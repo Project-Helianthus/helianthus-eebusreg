@@ -29,6 +29,13 @@ var syncDirectory = func(file *os.File) error {
 // fails. A test replaces it to force a rollback failure without directory modes.
 var restorePublishedConfiguration = restoreConfiguration
 
+// writeRestoredConfiguration copies acknowledged bytes into the published file.
+// A test replaces it to interrupt that copy. The copy is synced before the
+// file is shortened, so the interruption cannot leave the file empty.
+var writeRestoredConfiguration = func(file *os.File, payload []byte) (int, error) {
+	return file.Write(payload)
+}
+
 type storedRecord struct {
 	hasPower    bool
 	power       int64
@@ -82,7 +89,9 @@ func loadConfiguration(directory string) (map[string]storedRecord, error) {
 	}
 	text := strings.TrimSpace(string(payload))
 	if text == "" {
-		return map[string]storedRecord{}, nil
+		// A missing file is the empty store. An empty file is a truncated
+		// write, and treating it as no records would replace every binding.
+		return nil, errConfiguration
 	}
 	lines := strings.Split(text, "\n")
 	if lines[0] != configurationHeader {
@@ -228,8 +237,9 @@ func writeConfiguration(directory string, payload []byte) error {
 	}
 	// Open reads this path. The directory entry is not durable until the sync
 	// succeeds, so put the previous bytes back. Creating a rollback file can
-	// fail while the existing file is still writable; rewriting it in place
-	// still keeps an unacknowledged value from becoming the next open.
+	// fail while the existing file is still writable. The fallback copies the
+	// acknowledged bytes back and shortens the file only after they are
+	// synced, so an interruption cannot leave the shared file empty.
 	missing := errors.Is(readErr, os.ErrNotExist)
 	if restorePublishedConfiguration(directory, path, previous, missing) != nil {
 		if rewriteConfigurationInPlace(path, previous, missing) != nil {
@@ -241,6 +251,8 @@ func writeConfiguration(directory string, payload []byte) error {
 
 // rewriteConfigurationInPlace restores acknowledged bytes without creating a
 // directory entry. The rename rollback needs a new file; this path does not.
+// Shortening happens only after the restored bytes are synced. Truncating
+// first would leave the shared file empty if the copy were interrupted.
 func rewriteConfigurationInPlace(path string, previous []byte, missing bool) error {
 	if missing {
 		err := os.Remove(path)
@@ -249,14 +261,26 @@ func rewriteConfigurationInPlace(path string, previous []byte, missing bool) err
 		}
 		return nil
 	}
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
+	file, err := os.OpenFile(path, os.O_WRONLY, 0)
 	if err != nil {
 		return errConfiguration
 	}
-	written, writeErr := file.Write(previous)
-	syncErr := file.Sync()
+	written, writeErr := writeRestoredConfiguration(file, previous)
+	var syncErr error
+	var truncErr error
+	var trailErr error
+	if writeErr == nil && written == len(previous) {
+		syncErr = file.Sync()
+	}
+	if writeErr == nil && written == len(previous) && syncErr == nil {
+		truncErr = file.Truncate(int64(len(previous)))
+	}
+	if writeErr == nil && written == len(previous) && syncErr == nil && truncErr == nil {
+		trailErr = file.Sync()
+	}
 	closeErr := file.Close()
-	if writeErr != nil || written != len(previous) || syncErr != nil || closeErr != nil {
+	incomplete := writeErr != nil || written != len(previous) || syncErr != nil
+	if incomplete || truncErr != nil || trailErr != nil || closeErr != nil {
 		return errConfiguration
 	}
 	return nil

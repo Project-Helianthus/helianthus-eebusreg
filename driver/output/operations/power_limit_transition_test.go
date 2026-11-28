@@ -533,6 +533,71 @@ func TestPowerLimitUseCasesStayIndependent(t *testing.T) {
 	requireEqual(t, "consumption watts", consumption.Obligation().Watts, int64(1000))
 }
 
+func TestPowerLimitActiveLimitAcceptedAtTheZeroInstantExpires(t *testing.T) {
+	at := time.Time{}
+	for _, use := range []UseCase{UseCaseConsumption, UseCaseProduction} {
+		t.Run(string(use), func(t *testing.T) {
+			service := openDeclared(t, t.TempDir(), "resource.synthetic.unit", use, 815, "synthetic-evse", at)
+			sendHeartbeat(t, service, at)
+			acceptActive(t, service, at, activeWire(use), 30*time.Second)
+			early, err := service.Observe(later(at, 29*time.Second))
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireEqual(t, "early state", early.State, StateLimited)
+			requireEqual(t, "early release", early.Release, false)
+			requireEqual(t, "early active", service.Limit().Active, true)
+			due, err := service.Observe(later(at, 30*time.Second))
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireEqual(t, "state", due.State, StateUnlimitedControlled)
+			requireEqual(t, "clause", due.Clause, serviceClause(use, "908"))
+			requireEqual(t, "release", due.Release, true)
+			requireEqual(t, "active", service.Limit().Active, false)
+		})
+	}
+}
+
+func TestPowerLimitRefusedActivationAtInitDeadlineKeepsTheRelease(t *testing.T) {
+	for _, use := range []UseCase{UseCaseConsumption, UseCaseProduction} {
+		t.Run(string(use), func(t *testing.T) {
+			at := baseTime()
+			observed := openDeclared(t, t.TempDir(), "resource.synthetic.unit", use, 815, "synthetic-evse", at)
+			sendHeartbeat(t, observed, later(at, 100*time.Second))
+			alone, err := observed.Observe(later(at, initWindow))
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireEqual(t, "observed release", alone.Release, true)
+			requireEqual(t, "observed state", alone.State, StateUnlimitedAutonomous)
+			requireEqual(t, "observed clause", alone.Clause, serviceClause(use, "906"))
+
+			service := openDeclared(t, t.TempDir(), "resource.synthetic.unit", use, 815, "synthetic-evse", at)
+			sendHeartbeat(t, service, later(at, 100*time.Second))
+			var calls int
+			decision, err := service.WriteLimit(later(at, initWindow), LimitWrite{
+				Active:    true,
+				WireWatts: activeWire(use),
+				Duration:  time.Minute,
+				Route:     routeResult(RouteResultRefused, &calls),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireEqual(t, "calls", calls, 1)
+			requireEqual(t, "reply", decision.Reply, ReplyNACK)
+			requireEqual(t, "report", decision.Report, ReportRejected)
+			requireEqual(t, "evaluated", decision.Evaluated, true)
+			requireEqual(t, "release", decision.Release, true)
+			requireEqual(t, "kept", decision.KeptPrevious, true)
+			requireEqual(t, "state", decision.State, StateUnlimitedControlled)
+			requireEqual(t, "clause", decision.Clause, serviceClause(use, "918"))
+			requireEqual(t, "active", service.Limit().Active, false)
+		})
+	}
+}
+
 func serviceClause(use UseCase, id string) string {
 	if use == UseCaseProduction {
 		return "LPP-" + id

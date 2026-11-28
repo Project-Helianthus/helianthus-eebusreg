@@ -37,7 +37,9 @@ func (s *Service) heartbeatLapsed(at time.Time) bool {
 }
 
 func (s *Service) limitDeadline(at time.Time) bool {
-	if s.state != StateLimited || !s.limit.Active || s.limit.Duration <= 0 || s.limitAcceptedAt.IsZero() {
+	// The acceptance instant may be the zero time. An active limit with a
+	// positive duration is the deadline; that instant is not a sentinel.
+	if s.state != StateLimited || !s.limit.Active || s.limit.Duration <= 0 {
 		return false
 	}
 	return !at.Before(s.limitAcceptedAt.Add(s.limit.Duration))
@@ -118,7 +120,10 @@ func (s *Service) acceptLimit(at time.Time, write LimitWrite) {
 
 func (s *Service) rejectLimit(write LimitWrite) {
 	s.noteLimitWrite()
-	expired := s.edgeRelease && s.edgeClause == s.clause("908")
+	// advance may already have released, including the init timeout and an
+	// expired limit. The refused write still applies, and that release stays
+	// on this decision so the caller does not miss it.
+	released := s.edgeRelease
 	s.edgeKept = true
 	s.edgeRelease = false
 	switch s.state {
@@ -135,7 +140,7 @@ func (s *Service) rejectLimit(write LimitWrite) {
 	default:
 		s.rejectOutsideControl(write)
 	}
-	if expired {
+	if released {
 		s.edgeRelease = true
 	}
 }
