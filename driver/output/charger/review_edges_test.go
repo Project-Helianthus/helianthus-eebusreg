@@ -190,6 +190,81 @@ func TestChargerOutputMeasurementIdentity(t *testing.T) {
 	}
 }
 
+func TestChargerOutputSameConnectorPhaseCurrents(t *testing.T) {
+	// 11 A and 17 A on one connector and phase are both served.
+	// Reversing the facts must not change the values peers read.
+	// Two equal readings on that connector stay one row.
+	currents := []eebusruntime.LensFact{
+		connectorCurrent("shared", "a", "11"),
+		connectorCurrent("shared", "a", "17"),
+	}
+	for _, reverse := range []bool{false, true} {
+		facts := append([]eebusruntime.LensFact{}, currents...)
+		if reverse {
+			facts[0], facts[1] = facts[1], facts[0]
+		}
+		binding, _, service := newChargerBinding(t)
+		if loss := binding.Apply(eebusruntime.LensResult{
+			Family: "charger", ResourceID: "bay", LensAdmitted: true, RuntimeEnabled: true,
+			Facts: facts,
+		}); len(loss) != 0 {
+			t.Fatalf("apply loss %v", loss)
+		}
+		rows := readRows(t, entityAt(t, service, []spinemodel.AddressEntityType{2}))
+		if phaseNumbers(rows, "acCurrent", "a") != "11,17" {
+			t.Fatalf("reverse %v currents %+v", reverse, rows)
+		}
+	}
+	same := []eebusruntime.LensFact{
+		connectorCurrent("shared", "a", "11"),
+		connectorCurrent("shared", "a", "11"),
+	}
+	binding, _, service := newChargerBinding(t)
+	if loss := binding.Apply(eebusruntime.LensResult{
+		Family: "charger", ResourceID: "bay", LensAdmitted: true, RuntimeEnabled: true,
+		Facts: same,
+	}); len(loss) != 0 {
+		t.Fatalf("equal apply loss %v", loss)
+	}
+	rows := readRows(t, entityAt(t, service, []spinemodel.AddressEntityType{2}))
+	if phaseNumbers(rows, "acCurrent", "a") != "11" {
+		t.Fatalf("equal currents %+v", rows)
+	}
+}
+
+func TestChargerOutputUntaggedReadingKeepsMeasurementID(t *testing.T) {
+	// An untagged 11 A phase reading keeps its measurement id when a later cut
+	// places a tagged 17 A reading first and the same untagged 11 A second.
+	// The tagged value must not force a new key for the untagged row.
+	binding, _, service := newChargerBinding(t)
+	untagged := lensQuantity("evse.ac.current", "a", "11", 0, "unit.ampere")
+	result := eebusruntime.LensResult{
+		Family: "charger", ResourceID: "bay", LensAdmitted: true, RuntimeEnabled: true,
+		Facts: []eebusruntime.LensFact{untagged},
+	}
+	if loss := binding.Apply(result); len(loss) != 0 {
+		t.Fatalf("apply loss %v", loss)
+	}
+	entity := entityAt(t, service, []spinemodel.AddressEntityType{2})
+	untaggedID := idByNumber(t, identityRows(t, entity), "acCurrent", "a", 11)
+
+	tagged := connectorCurrent("bay-1", "a", "17")
+	result.Facts = []eebusruntime.LensFact{tagged, untagged}
+	if loss := binding.Apply(result); len(loss) != 0 {
+		t.Fatalf("tagged apply loss %v", loss)
+	}
+	after := identityRows(t, entity)
+	if got := rowByID(t, after, untaggedID); got.number != 11 || got.scope != "acCurrent" || got.phase != "a" {
+		t.Fatalf("untagged id moved to the tagged connector: %+v", got)
+	}
+	if idByNumber(t, after, "acCurrent", "a", 17) == untaggedID {
+		t.Fatal("tagged reading took the untagged measurement id")
+	}
+	if phaseNumbers(readRows(t, entity), "acCurrent", "a") != "11,17" {
+		t.Fatalf("phase currents %+v", readRows(t, entity))
+	}
+}
+
 func TestChargerOutputReplacedNodeReleasesPublication(t *testing.T) {
 	// Replacing the runtime node releases the previous node from the publication
 	// map. Repeating the replacement leaves only the current node of this

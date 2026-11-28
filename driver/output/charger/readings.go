@@ -659,13 +659,7 @@ func chargerRows(result Result) []wireRow {
 		seen[row.key] = struct{}{}
 	}
 	for _, row := range measured {
-		// A connector keeps its measurement. Without one, a value suffix keeps
-		// two readings that share a scope and phase, so fact order cannot choose one.
-		if row.connector != "" {
-			row.key += "/connector/" + row.connector
-		} else if _, clash := varied[row.key]; clash {
-			row.key += "/" + strconv.FormatInt(row.number, 10) + "/" + strconv.FormatInt(int64(row.scale), 10)
-		}
+		row.key = measurementKey(row, varied)
 		if _, dup := seen[row.key]; dup {
 			continue
 		}
@@ -673,6 +667,25 @@ func chargerRows(result Result) []wireRow {
 		rows = append(rows, row)
 	}
 	return rows
+}
+
+// measurementKey is scope, phase and connector. Number and scale stay out of
+// that identity. They are appended only when readings that share it disagree,
+// so fact order cannot drop one. A tagged reading is a different identity and
+// does not change the key of an untagged reading.
+func measurementKey(row wireRow, varied map[string]struct{}) string {
+	key := identityKey(row)
+	if _, clash := varied[key]; clash {
+		key += "/" + strconv.FormatInt(row.number, 10) + "/" + strconv.FormatInt(int64(row.scale), 10)
+	}
+	return key
+}
+
+func identityKey(row wireRow) string {
+	if row.connector == "" {
+		return row.key
+	}
+	return row.key + "/connector/" + row.connector
 }
 
 func measurementRows(result Result) []wireRow {
@@ -696,13 +709,14 @@ func variedMeasurementKeys(rows []wireRow) map[string]struct{} {
 	first := map[string]sample{}
 	varied := map[string]struct{}{}
 	for _, row := range rows {
-		previous, seen := first[row.key]
+		key := identityKey(row)
+		previous, seen := first[key]
 		if !seen {
-			first[row.key] = sample{number: row.number, scale: row.scale}
+			first[key] = sample{number: row.number, scale: row.scale}
 			continue
 		}
 		if previous.number != row.number || previous.scale != row.scale {
-			varied[row.key] = struct{}{}
+			varied[key] = struct{}{}
 		}
 	}
 	return varied
