@@ -3,6 +3,7 @@ package operations
 import (
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -285,6 +286,90 @@ func TestPowerLimitDirectorySyncFailureRestoresThePreviousFile(t *testing.T) {
 	}
 	requireEqual(t, "reloaded watts", reloaded.Failsafe().Watts, int64(900))
 	requireEqual(t, "reloaded origin", reloaded.Failsafe().PowerOrigin, OriginEnergyGuard)
+}
+
+func TestPowerLimitDirectorySyncAndRollbackFailureDoesNotAcknowledge(t *testing.T) {
+	directory := t.TempDir()
+	at := baseTime()
+	service := openDeclared(t, directory, "resource.synthetic.unit", UseCaseConsumption, 815, "synthetic-evse", at)
+	sendHeartbeat(t, service, later(at, time.Second))
+	written, err := service.WriteFailsafePower(later(at, 2*time.Second), 900)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireEqual(t, "first reply", written.Reply, ReplyACK)
+	previousSync := syncDirectory
+	syncDirectory = func(*os.File) error {
+		if chmodErr := os.Chmod(directory, 0o500); chmodErr != nil {
+			return chmodErr
+		}
+		return errors.New("directory sync failed")
+	}
+	t.Cleanup(func() {
+		syncDirectory = previousSync
+		if chmodErr := os.Chmod(directory, 0o700); chmodErr != nil {
+			t.Errorf("restore directory mode: %v", chmodErr)
+		}
+	})
+	decision, err := service.WriteFailsafePower(later(at, 3*time.Second), 1100)
+	if !errors.Is(err, errConfiguration) {
+		t.Fatalf("sync and rollback err = %v", err)
+	}
+	if decision.Reply == ReplyACK {
+		t.Fatal("failsafe write was acknowledged after directory sync and rollback failed")
+	}
+	requireEqual(t, "live watts", service.Failsafe().Watts, int64(900))
+	requireEqual(t, "live origin", service.Failsafe().PowerOrigin, OriginEnergyGuard)
+	payload, readErr := os.ReadFile(directory + "/power-limit-configuration")
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if !strings.Contains(string(payload), " 1100\n") {
+		t.Fatalf("rollback did not fail, configuration is %q", payload)
+	}
+}
+
+func TestPowerLimitPersistErrorAtExpiryDoesNotConsumeTheRelease(t *testing.T) {
+	at := baseTime()
+	for _, use := range []UseCase{UseCaseConsumption, UseCaseProduction} {
+		for _, kind := range []string{"power", "duration"} {
+			t.Run(string(use)+" "+kind, func(t *testing.T) {
+				service := openDeclared(t, t.TempDir(), "resource.synthetic.unit", use, 815, "synthetic-evse", at)
+				acceptedAt := enterLimited(t, service, at, activeWire(use), 30*time.Second)
+				expiry := later(acceptedAt, 30*time.Second)
+				previousSync := syncDirectory
+				syncDirectory = func(*os.File) error {
+					return errors.New("directory sync failed")
+				}
+				t.Cleanup(func() { syncDirectory = previousSync })
+				var decision Decision
+				var err error
+				if kind == "power" {
+					decision, err = service.WriteFailsafePower(expiry, 900)
+				} else {
+					decision, err = service.WriteFailsafeDuration(expiry, 3*time.Hour)
+				}
+				if !errors.Is(err, errConfiguration) {
+					t.Fatalf("persist err = %v", err)
+				}
+				if decision.Release || decision.Reply == ReplyACK {
+					t.Fatalf("failed write reported %+v", decision)
+				}
+				requireEqual(t, "state", service.State(), StateLimited)
+				requireEqual(t, "active", service.Limit().Active, true)
+				requireEqual(t, "watts", service.Failsafe().Watts, int64(815))
+				requireEqual(t, "duration", service.Failsafe().Duration, failsafeDurationMinimum)
+				observed, err := service.Observe(expiry)
+				if err != nil {
+					t.Fatal(err)
+				}
+				requireEqual(t, "release", observed.Release, true)
+				requireEqual(t, "clause", observed.Clause, serviceClause(use, "908"))
+				requireEqual(t, "observed state", observed.State, StateUnlimitedControlled)
+				requireEqual(t, "observed active", service.Limit().Active, false)
+			})
+		}
+	}
 }
 
 func TestPowerLimitRejectsACorruptConfigurationAndABadClock(t *testing.T) {

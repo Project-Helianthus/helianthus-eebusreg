@@ -222,10 +222,13 @@ func writeConfiguration(directory string, payload []byte) error {
 	if dirSyncErr == nil && dirCloseErr == nil {
 		return nil
 	}
-	// Rename has already replaced the file Open will load. Put the previous
-	// bytes back before reporting failure, so memory and the next open agree.
+	// The renamed file is what Open reads, but the directory entry is not
+	// durable until this sync succeeds. Put the previous bytes back so a
+	// failed write does not become the next open. If that rollback fails too,
+	// still report failure: the new bytes were not synced and may disappear
+	// after a crash, so they must not be acknowledged.
 	if restoreConfiguration(directory, path, previous, errors.Is(readErr, os.ErrNotExist)) != nil {
-		return nil
+		return errConfiguration
 	}
 	return errConfiguration
 }

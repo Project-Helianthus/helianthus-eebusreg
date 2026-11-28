@@ -43,6 +43,20 @@ func (s *Service) limitDeadline(at time.Time) bool {
 	return !at.Before(s.limitAcceptedAt.Add(s.limit.Duration))
 }
 
+// restoreUnreportedLimitExpiry undoes a limit expiry this call has not reported.
+// A failed failsafe write returns no decision, so the next observation must
+// still be able to report the release.
+func (s *Service) restoreUnreportedLimitExpiry() {
+	if s.state != StateUnlimitedControlled || !s.edgeRelease || s.edgeClause != s.clause("908") {
+		return
+	}
+	s.state = StateLimited
+	s.limit.Active = true
+	s.edgeClause = ""
+	s.edgeRelease = false
+	s.edgeKept = false
+}
+
 func (s *Service) failsafeDeadline(at time.Time) bool {
 	if s.state != StateFailsafe || s.failsafeEntered.IsZero() {
 		return false
@@ -99,7 +113,10 @@ func (s *Service) acceptLimit(at time.Time, write LimitWrite) {
 		id := s.deactivatedID()
 		s.limit = LimitData{Accepted: true, Active: false, WireWatts: write.WireWatts, Duration: write.Duration}
 		s.edgeClause = s.clause(id)
-		s.edgeRelease = id == "905" || id == "909" || id == "920"
+		// Keep a release this call already recorded. Expiry moves the state to
+		// unlimited/controlled before the deactivation is applied, and that
+		// pending release must still be reported with the acknowledgement.
+		s.edgeRelease = s.edgeRelease || id == "905" || id == "909" || id == "920"
 		s.edgeKept = false
 		s.state = StateUnlimitedControlled
 		return

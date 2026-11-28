@@ -26,7 +26,9 @@ func (s *Service) Heartbeat(at time.Time) (Decision, error) {
 		return Decision{}, err
 	}
 	s.lastHeartbeat = at
-	if s.state == StateFailsafe {
+	// The quiet exit is anchored to the first heartbeat received in failsafe.
+	// A later heartbeat must not restart that 120s timer.
+	if s.state == StateFailsafe && s.failsafeHeartbeat.IsZero() {
 		s.failsafeHeartbeat = at
 		s.failsafeSawLimit = false
 	}
@@ -200,6 +202,7 @@ func (s *Service) storeFailsafePower(watts int64) (Decision, error) {
 	if err := s.persistPower(); err != nil {
 		s.failsafeWatts = previousWatts
 		s.powerOrigin = previousOrigin
+		s.restoreUnreportedLimitExpiry()
 		return Decision{}, err
 	}
 	decision := s.take(ReplyACK, ReportAccepted, false, true)
@@ -216,6 +219,7 @@ func (s *Service) storeFailsafeDuration(at time.Time, duration time.Duration) (D
 	}
 	if err := s.persistDuration(); err != nil {
 		s.restore(saved)
+		s.restoreUnreportedLimitExpiry()
 		return Decision{}, err
 	}
 	decision := s.take(ReplyACK, ReportAccepted, false, true)
