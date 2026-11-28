@@ -46,6 +46,37 @@ func TestChargerOutputMeasurementRows(t *testing.T) {
 	assertRows(t, entity, updated)
 }
 
+func TestChargerOutputPhaseResourceID(t *testing.T) {
+	// The inbound fact key stores the phase resource id in evse.dimension.phase.
+	// phase-a and a /phase/ segment are phases. An id with no phase token is not.
+	binding, _, service := newChargerBinding(t)
+	result := eebusruntime.LensResult{
+		Family: "charger", ResourceID: "bay", LensAdmitted: true, RuntimeEnabled: true,
+		Facts: []eebusruntime.LensFact{
+			lensQuantity("evse.ac.active_power", "phase-a", "15", 2, "unit.watt"),
+			lensQuantity("evse.ac.current", "device/entity/phase/b", "12", 0, "unit.ampere"),
+			lensQuantity("evse.ac.voltage", "phase-c", "230", 0, "unit.volt"),
+			lensQuantity("evse.ac.active_power", "resource.opaque", "99", 0, "unit.watt"),
+		},
+	}
+	binding.Apply(result)
+	rows := readRows(t, entityAt(t, service, []spinemodel.AddressEntityType{2}))
+	for _, want := range []wantRow{
+		{scope: "acPower", measure: "power", unit: "W", number: 15, scale: 2, acType: "real", variant: "rms", phase: "a", reference: "neutral"},
+		{scope: "acCurrent", measure: "current", unit: "A", number: 12, acType: "real", variant: "rms", phase: "b"},
+		{scope: "acVoltage", measure: "voltage", unit: "V", number: 230, acType: "apparent", variant: "rms", phase: "c", reference: "neutral"},
+	} {
+		if !hasRow(rows, want) {
+			t.Fatalf("missing %+v in %+v", want, rows)
+		}
+	}
+	for _, row := range rows {
+		if row.number == 99 {
+			t.Fatalf("opaque phase id was served %+v", row)
+		}
+	}
+}
+
 func TestChargerOutputDerivedTotal(t *testing.T) {
 	// Member-sum fields are withheld, coefficient, exponent and unit.
 	// coefficient: "4" is the served number. A copied zero would serve 0.
@@ -167,6 +198,7 @@ func TestChargerOutputCommissioningState(t *testing.T) {
 		{"not ready", []eebusruntime.LensFact{lensSymbol("evse.status.fault", "clear"), lensSymbol("evse.status.readiness", "not_ready"), lensSymbol("evse.status.charging", "charging")}, "normalOperation"},
 		{"charging", []eebusruntime.LensFact{lensSymbol("evse.status.fault", "clear"), lensSymbol("evse.status.readiness", "ready"), lensSymbol("evse.status.charging", "charging")}, "normalOperation"},
 		{"unknown", []eebusruntime.LensFact{lensSymbol("evse.status.charging", "idle"), lensSymbol("evse.status.connection", "connected")}, ""},
+		{"unrecognized", []eebusruntime.LensFact{lensSymbol("evse.status.fault", "blocked")}, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -213,6 +245,7 @@ func TestChargerOutputPartialCutDropsPublishedTotal(t *testing.T) {
 	if !rowScope(readRows(t, entity), "acPowerTotal") {
 		t.Fatal("calculated total was not published")
 	}
+	before := featureAddress(t, entity, spinemodel.FeatureTypeTypeMeasurement)
 	result.Facts = []eebusruntime.LensFact{lensQuantity("evse.ac.active_power", "a", "18", 2, "unit.watt")}
 	result.MemberSum = &eebusruntime.LensMemberSum{
 		Withheld: true, Reason: "partial_cut", NotIncludedCount: 1,
@@ -229,6 +262,10 @@ func TestChargerOutputPartialCutDropsPublishedTotal(t *testing.T) {
 	if hasRow(rows, wantRow{scope: "acPower", measure: "power", unit: "W", number: 25, scale: 2, acType: "real", variant: "rms", phase: "b", reference: "neutral"}) {
 		t.Fatalf("omitted phase remained %+v", rows)
 	}
+	after := featureAddress(t, entity, spinemodel.FeatureTypeTypeMeasurement)
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("measurement feature address changed from %+v to %+v", before, after)
+	}
 }
 
 func TestChargerOutputWithheldCutRetiresMeasurements(t *testing.T) {
@@ -242,6 +279,7 @@ func TestChargerOutputWithheldCutRetiresMeasurements(t *testing.T) {
 			lensQuantity("evse.ac.total_active_power", "", "9000", 0, "unit.watt"),
 			lensQuantity("evse.ac.active_power", "a", "15", 2, "unit.watt"),
 		},
+		Operations: []eebusruntime.LensOperation{{Name: "evse.operation.set_allocated_current", Unit: "A", OwnCapability: true}},
 	}
 	withheld := &eebusruntime.LensMemberSum{
 		Withheld: true, Reason: "partial_cut", NotIncludedCount: 1,
@@ -278,6 +316,9 @@ func TestChargerOutputWithheldCutRetiresMeasurements(t *testing.T) {
 				if rowScope(rows, "acPowerTotal") || rowScope(rows, "acPower") {
 					t.Fatalf("previous readings remained %+v", rows)
 				}
+			}
+			if entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeElectricalConnection, spinemodel.RoleTypeServer) == nil || entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeLoadControl, spinemodel.RoleTypeServer) == nil {
+				t.Fatal("admitted current operation lost electrical connection or load control")
 			}
 			loss := binding.MonitoringLoss("bay")
 			if !chargerHas(loss, "partial_cut") || !chargerHas(loss, "asset-phase-b source_unavailable") {
@@ -475,6 +516,15 @@ type measuredRow struct {
 	scale                                              int8
 	acType, variant, phase, reference, voltage         string
 	connection                                         int64
+}
+
+func featureAddress(t *testing.T, entity spineapi.EntityLocalInterface, featureType spinemodel.FeatureTypeType) spinemodel.FeatureAddressType {
+	t.Helper()
+	feature := entity.FeatureOfTypeAndRole(featureType, spinemodel.RoleTypeServer)
+	if feature == nil || feature.Address() == nil {
+		t.Fatalf("no %s feature", featureType)
+	}
+	return *feature.Address()
 }
 
 func entityAt(t *testing.T, service *eebusservicebridge.Service, numbers []spinemodel.AddressEntityType) spineapi.EntityLocalInterface {

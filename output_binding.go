@@ -936,13 +936,15 @@ func announcementLoss(result LensResult) []string {
 	return nil
 }
 
+// consumptionApplied reports an applied active-power limit in watts.
+// An admitted charger current operation is not that limit, so a charger
+// never fills Energy Guard for Limitation of Power Consumption.
 func consumptionApplied(result LensResult) bool {
-	name, unit := operationActivePower, "W"
 	if result.Family == "charger" {
-		name, unit = operationAllocatedCurrent, "A"
+		return false
 	}
 	for _, operation := range result.Operations {
-		if !result.Overlapping && operation.OwnCapability && !operation.Converted && operation.Unit == unit && operation.Name == name {
+		if !result.Overlapping && operation.OwnCapability && !operation.Converted && operation.Unit == "W" && operation.Name == operationActivePower {
 			return true
 		}
 	}

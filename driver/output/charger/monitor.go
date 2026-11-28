@@ -143,7 +143,7 @@ func clearStaleMeasurements(result Result, place Placement) error {
 	if !ok {
 		return nil
 	}
-	return retireUnannouncedMeasurements(node, place.Address)
+	return retireUnannouncedMeasurements(node, place.Address, result)
 }
 
 func acceptGroup(attach func([]string) (string, error), features []string) (string, bool) {
@@ -186,6 +186,22 @@ func featuresForOperation(operation Operation) []string {
 		return nil
 	}
 	return []string{featureElectrical, featureLoad}
+}
+
+// restoreOperationFeatures puts back the electrical connection and load
+// control of an admitted current operation. Withdrawing power monitoring
+// removes the electrical connection that use case recorded, including the
+// one Serve just attached for the operation.
+func restoreOperationFeatures(node *eebusfacade.OutputNode, address string, result Result) error {
+	if node == nil || !letterAddress(address) {
+		return nil
+	}
+	for _, features := range operationFeatures(result) {
+		if _, err := node.AddServerFeatures(address, features); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func admitted(result Result) bool {

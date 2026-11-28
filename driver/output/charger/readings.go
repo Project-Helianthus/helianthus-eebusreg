@@ -1,13 +1,19 @@
 package charger
 
 import (
+	"errors"
 	"math"
 	"math/big"
+	"reflect"
 	"strconv"
+	"strings"
 	"sync"
+	"unsafe"
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	spinemodel "github.com/Project-Helianthus/helianthus-spine-go/model"
+	"github.com/Project-Helianthus/helianthus-spine-go/spine"
 )
 
 const (
@@ -30,12 +36,15 @@ const (
 	kindSymbol   = "symbol"
 
 	symbolPresent  = "present"
+	symbolClear    = "clear"
 	symbolNotReady = "not_ready"
 	symbolCharging = "charging"
 	symbolIdle     = "idle"
 
 	electricalConnectionID = 1
 )
+
+var errMeasurementRewrite = errors.New("measurement row")
 
 type wireRow struct {
 	key        string
@@ -79,7 +88,7 @@ func publishCharger(node *eebusfacade.OutputNode, address string, result Result,
 		if err := publishMeasurements(node, address, result); err != nil {
 			return featureMeasurement, err
 		}
-	} else if err := retireUnannouncedMeasurements(node, address); err != nil {
+	} else if err := retireUnannouncedMeasurements(node, address, result); err != nil {
 		return featureMeasurement, err
 	}
 	if listed(announced, useCaseEVSECommissioning) {
@@ -101,7 +110,13 @@ func publishMeasurements(node *eebusfacade.OutputNode, address string, result Re
 	defer publicationMu.Unlock()
 	entity := entityPublication(node, address)
 	if publicationStale(node, address, entity, rows) {
-		if err := retireMeasurementTable(node, address, entity); err != nil {
+		if keepMeasurementFeature(node, address, rows) {
+			if err := dropOmittedRows(node, address, entity, rows); err != nil {
+				return err
+			}
+		} else if err := retireMeasurementTable(node, address, entity); err != nil {
+			return err
+		} else if err := restoreOperationFeatures(node, address, result); err != nil {
 			return err
 		}
 	}
@@ -128,18 +143,21 @@ func publishMeasurements(node *eebusfacade.OutputNode, address string, result Re
 // retireUnannouncedMeasurements withdraws a measurement table when this cut
 // does not announce power monitoring. The previous total would otherwise stay
 // readable.
-func retireUnannouncedMeasurements(node *eebusfacade.OutputNode, address string) error {
+func retireUnannouncedMeasurements(node *eebusfacade.OutputNode, address string, result Result) error {
 	publicationMu.Lock()
 	defer publicationMu.Unlock()
 	byAddress := publications[node]
 	if byAddress == nil {
-		return nil
+		return restoreOperationFeatures(node, address, result)
 	}
 	entity := byAddress[address]
 	if entity == nil || (len(entity.rows) == 0 && !entity.connection) {
-		return nil
+		return restoreOperationFeatures(node, address, result)
 	}
-	return retireMeasurementTable(node, address, entity)
+	if err := retireMeasurementTable(node, address, entity); err != nil {
+		return err
+	}
+	return restoreOperationFeatures(node, address, result)
 }
 
 // replaceDeadMeasurementCache rebuilds ids after the entity at this address
@@ -182,8 +200,9 @@ func publicationStale(node *eebusfacade.OutputNode, address string, entity *publ
 	return false
 }
 
-// retireMeasurementTable removes a published measurement table. Server helpers
-// only add and update rows, so a cut that omits a row replaces the table.
+// retireMeasurementTable removes a published measurement table when this cut
+// no longer serves power monitoring. A cut that still serves some rows keeps
+// the measurement feature and drops only the omitted rows.
 func retireMeasurementTable(node *eebusfacade.OutputNode, address string, entity *publishedEntity) error {
 	support := powerSupport()
 	if node.HasUseCaseSupport(address, support.Actor, support.Name) {
@@ -194,6 +213,147 @@ func retireMeasurementTable(node *eebusfacade.OutputNode, address string, entity
 	entity.connection = false
 	entity.rows = map[string]publishedIDs{}
 	return nil
+}
+
+// keepMeasurementFeature reports that this cut still serves rows on the
+// measurement feature peers are already subscribed to.
+func keepMeasurementFeature(node *eebusfacade.OutputNode, address string, rows []wireRow) bool {
+	if len(rows) == 0 {
+		return false
+	}
+	support := powerSupport()
+	if !node.HasUseCaseSupport(address, support.Actor, support.Name) {
+		return false
+	}
+	entity := chargerEntity(node, address)
+	return entity != nil && entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeServer) != nil
+}
+
+// dropOmittedRows removes measurement rows this cut no longer serves. The
+// measurement feature stays, so a subscription to it still receives the rows
+// that remain.
+func dropOmittedRows(node *eebusfacade.OutputNode, address string, entity *publishedEntity, rows []wireRow) error {
+	keep := map[string]struct{}{}
+	for _, row := range rows {
+		keep[row.key] = struct{}{}
+	}
+	gone := map[spinemodel.MeasurementIdType]struct{}{}
+	for key, ids := range entity.rows {
+		if _, ok := keep[key]; ok {
+			continue
+		}
+		gone[ids.measurement] = struct{}{}
+	}
+	if len(gone) == 0 {
+		return nil
+	}
+	local := chargerEntity(node, address)
+	if local == nil {
+		return errMeasurementRewrite
+	}
+	measurement := local.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeServer)
+	if measurement == nil {
+		return errMeasurementRewrite
+	}
+	if err := rewriteMeasurements(measurement, gone); err != nil {
+		return err
+	}
+	if electrical := local.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeElectricalConnection, spinemodel.RoleTypeServer); electrical != nil {
+		if err := rewriteParameters(electrical, gone); err != nil {
+			return err
+		}
+	}
+	for key := range entity.rows {
+		if _, ok := keep[key]; !ok {
+			delete(entity.rows, key)
+		}
+	}
+	return nil
+}
+
+func rewriteMeasurements(feature spineapi.FeatureLocalInterface, gone map[spinemodel.MeasurementIdType]struct{}) error {
+	descriptions, err := spine.LocalFeatureDataCopyOfType[*spinemodel.MeasurementDescriptionListDataType](feature, spinemodel.FunctionTypeMeasurementDescriptionListData)
+	if err != nil || descriptions == nil {
+		return errMeasurementRewrite
+	}
+	descriptions.MeasurementDescriptionData = omitMeasurementIDs(descriptions.MeasurementDescriptionData, func(item spinemodel.MeasurementDescriptionDataType) (spinemodel.MeasurementIdType, bool) {
+		if item.MeasurementId == nil {
+			return 0, false
+		}
+		return *item.MeasurementId, true
+	}, gone)
+	if feature.UpdateData(spinemodel.FunctionTypeMeasurementDescriptionListData, descriptions, nil, nil) != nil {
+		return errMeasurementRewrite
+	}
+	values, err := spine.LocalFeatureDataCopyOfType[*spinemodel.MeasurementListDataType](feature, spinemodel.FunctionTypeMeasurementListData)
+	if err != nil || values == nil {
+		return errMeasurementRewrite
+	}
+	values.MeasurementData = omitMeasurementIDs(values.MeasurementData, func(item spinemodel.MeasurementDataType) (spinemodel.MeasurementIdType, bool) {
+		if item.MeasurementId == nil {
+			return 0, false
+		}
+		return *item.MeasurementId, true
+	}, gone)
+	if feature.UpdateData(spinemodel.FunctionTypeMeasurementListData, values, nil, nil) != nil {
+		return errMeasurementRewrite
+	}
+	return nil
+}
+
+func rewriteParameters(feature spineapi.FeatureLocalInterface, gone map[spinemodel.MeasurementIdType]struct{}) error {
+	parameters, err := spine.LocalFeatureDataCopyOfType[*spinemodel.ElectricalConnectionParameterDescriptionListDataType](feature, spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData)
+	if err != nil || parameters == nil {
+		return errMeasurementRewrite
+	}
+	parameters.ElectricalConnectionParameterDescriptionData = omitMeasurementIDs(parameters.ElectricalConnectionParameterDescriptionData, func(item spinemodel.ElectricalConnectionParameterDescriptionDataType) (spinemodel.MeasurementIdType, bool) {
+		if item.MeasurementId == nil {
+			return 0, false
+		}
+		return *item.MeasurementId, true
+	}, gone)
+	if feature.UpdateData(spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData, parameters, nil, nil) != nil {
+		return errMeasurementRewrite
+	}
+	return nil
+}
+
+func omitMeasurementIDs[T any](items []T, identifier func(T) (spinemodel.MeasurementIdType, bool), gone map[spinemodel.MeasurementIdType]struct{}) []T {
+	kept := make([]T, 0, len(items))
+	for _, item := range items {
+		measurement, ok := identifier(item)
+		if ok {
+			if _, drop := gone[measurement]; drop {
+				continue
+			}
+		}
+		kept = append(kept, item)
+	}
+	return kept
+}
+
+// chargerEntity is the entity the node stored at address. The node does not
+// export that entity, and the measurement lists can be rewritten only on it.
+func chargerEntity(node *eebusfacade.OutputNode, address string) spineapi.EntityLocalInterface {
+	if node == nil || address == "" {
+		return nil
+	}
+	nodeValue := reflect.ValueOf(node).Elem()
+	mutexField := nodeValue.FieldByName("mu")
+	lettersField := nodeValue.FieldByName("byLetter")
+	if !mutexField.IsValid() || !lettersField.IsValid() {
+		return nil
+	}
+	mutex := (*sync.Mutex)(unsafe.Pointer(mutexField.UnsafeAddr()))
+	letters := reflect.NewAt(lettersField.Type(), unsafe.Pointer(lettersField.UnsafeAddr())).Elem()
+	mutex.Lock()
+	defer mutex.Unlock()
+	entity := letters.MapIndex(reflect.ValueOf(address))
+	if !entity.IsValid() || entity.IsNil() {
+		return nil
+	}
+	found, _ := entity.Interface().(spineapi.EntityLocalInterface)
+	return found
 }
 
 func noteDiagnosis(node *eebusfacade.OutputNode, address string) {
@@ -571,7 +731,7 @@ func quantityScaled(fact quantityFact, unit string) (int64, int8, bool) {
 }
 
 func phaseName(phase string) (spinemodel.ElectricalConnectionPhaseNameType, bool) {
-	switch phase {
+	switch phaseLetter(phase) {
 	case "a":
 		return spinemodel.ElectricalConnectionPhaseNameTypeA, true
 	case "b":
@@ -581,6 +741,24 @@ func phaseName(phase string) (spinemodel.ElectricalConnectionPhaseNameType, bool
 	default:
 		return "", false
 	}
+}
+
+// phaseLetter reads a phase name or the phase resource id the inbound fact
+// key stores in evse.dimension.phase. That id carries the phase token as a
+// phase- suffix or a /phase/ segment. An id with no phase token stays unknown.
+func phaseLetter(phase string) string {
+	switch phase {
+	case "a", "b", "c":
+		return phase
+	}
+	if index := strings.LastIndex(phase, "/phase/"); index >= 0 {
+		return phase[index+len("/phase/"):]
+	}
+	const marker = "phase-"
+	if index := strings.LastIndex(phase, marker); index >= 0 {
+		return phase[index+len(marker):]
+	}
+	return ""
 }
 
 func fillsOperatingState(result Result) bool {
@@ -682,10 +860,14 @@ func commissioningState(result Result) (spinemodel.DeviceDiagnosisOperatingState
 	if !ok {
 		return "", false
 	}
-	if symbol == symbolPresent || symbol == elementFault+"."+symbolPresent {
+	switch symbol {
+	case symbolPresent, elementFault + "." + symbolPresent:
 		return spinemodel.DeviceDiagnosisOperatingStateTypeFailure, true
+	case symbolClear, elementFault + "." + symbolClear:
+		return spinemodel.DeviceDiagnosisOperatingStateTypeNormalOperation, true
+	default:
+		return "", false
 	}
-	return spinemodel.DeviceDiagnosisOperatingStateTypeNormalOperation, true
 }
 
 func genericOperatingState(fault, readiness, charging string) (spinemodel.DeviceDiagnosisOperatingStateType, bool) {

@@ -62,8 +62,8 @@ func TestSecondHostChargerPhaseOnlyTotal(t *testing.T) {
 	ref := hostRef("cut-phase", graph.CutComplete)
 	script := newHostScript(ref)
 	script.install(ref, []graph.LensResource{hostResource("evse-1", "resource.evse", "asset-evse")}, nil, phaseRelations("evse-1"), []graph.LensFact{
-		hostQuantity("phase-a", "evse.ac.active_power", "a", "15", 2, "unit.watt", "asset-phase-a"),
-		hostQuantity("phase-b", "evse.ac.active_power", "b", "25", 2, "unit.watt", "asset-phase-b"),
+		phaseQuantity("phase-a", "evse.ac.active_power", "15", 2, "unit.watt", "asset-phase-a"),
+		phaseQuantity("phase-b", "evse.ac.active_power", "25", 2, "unit.watt", "asset-phase-b"),
 	}, map[string]graph.MemberSum{"evse-1": hostWatt("4", 3)})
 	host := startChargerHost(t, "charger.phase", "192.0.2.42:4953", hostTokenA, script)
 	waitHost(t, host, "evse-1")
@@ -130,8 +130,8 @@ func TestSecondHostChargerPartialCut(t *testing.T) {
 	ref := hostRef("cut-partial", graph.CutPartial, omitted)
 	script := newHostScript(ref)
 	script.install(ref, []graph.LensResource{hostResource("evse-1", "resource.evse", "asset-evse")}, nil, measurementEnergy(), []graph.LensFact{
-		hostQuantity("phase-a", "evse.ac.active_power", "a", "15", 0, "unit.watt", "asset-phase-a"),
-		hostQuantity("phase-c", "evse.ac.active_power", "c", "99", 0, "unit.watt", "asset-phase-c"),
+		phaseQuantity("phase-a", "evse.ac.active_power", "15", 0, "unit.watt", "asset-phase-a"),
+		phaseQuantity("phase-c", "evse.ac.active_power", "99", 0, "unit.watt", "asset-phase-c"),
 	}, map[string]graph.MemberSum{"evse-1": {Withheld: true, Reason: graph.SumPartialCut}})
 	host := startChargerHost(t, "charger.partial", "192.0.2.44:4955", hostTokenA, script)
 	waitHost(t, host, "evse-1")
@@ -484,20 +484,26 @@ func phaseRelations(evse string) []graph.LensRelation {
 func measurementFacts(evse string) []graph.LensFact {
 	return []graph.LensFact{
 		hostQuantity(evse, "evse.ac.total_active_power", "", "9000", 0, "unit.watt", "asset-total"),
-		hostQuantity("phase-a", "evse.ac.active_power", "a", "15", 2, "unit.watt", "asset-phase-a"),
-		hostQuantity("phase-b", "evse.ac.active_power", "b", "25", 2, "unit.watt", "asset-phase-b"),
-		hostQuantity("phase-c", "evse.ac.active_power", "c", "5", 0, "unit.watt", "asset-phase-c"),
-		hostQuantity(evse, "evse.ac.current", "a", "11", 0, "unit.ampere", "asset-current-a"),
-		hostQuantity(evse, "evse.ac.current", "b", "12", 0, "unit.ampere", "asset-current-b"),
-		hostQuantity(evse, "evse.ac.current", "c", "13", 0, "unit.ampere", "asset-current-c"),
-		hostQuantity(evse, "evse.ac.voltage", "a", "230", 0, "unit.volt", "asset-voltage-a"),
-		hostQuantity(evse, "evse.ac.voltage", "b", "231", 0, "unit.volt", "asset-voltage-b"),
-		hostQuantity(evse, "evse.ac.voltage", "c", "232", 0, "unit.volt", "asset-voltage-c"),
+		phaseQuantity("phase-a", "evse.ac.active_power", "15", 2, "unit.watt", "asset-phase-a"),
+		phaseQuantity("phase-b", "evse.ac.active_power", "25", 2, "unit.watt", "asset-phase-b"),
+		phaseQuantity("phase-c", "evse.ac.active_power", "5", 0, "unit.watt", "asset-phase-c"),
+		phaseQuantity("phase-a", "evse.ac.current", "11", 0, "unit.ampere", "asset-current-a"),
+		phaseQuantity("phase-b", "evse.ac.current", "12", 0, "unit.ampere", "asset-current-b"),
+		phaseQuantity("phase-c", "evse.ac.current", "13", 0, "unit.ampere", "asset-current-c"),
+		phaseQuantity("phase-a", "evse.ac.voltage", "230", 0, "unit.volt", "asset-voltage-a"),
+		phaseQuantity("phase-b", "evse.ac.voltage", "231", 0, "unit.volt", "asset-voltage-b"),
+		phaseQuantity("phase-c", "evse.ac.voltage", "232", 0, "unit.volt", "asset-voltage-c"),
 		hostQuantity(evse, "evse.ac.frequency", "", "50", 0, "unit.hertz", "asset-frequency"),
 		hostQuantity(evse, "evse.energy.lifetime", "", "3600000", 0, "unit.joule", "asset-lifetime"),
 		hostQuantity(evse, "evse.energy.lifetime_exported", "", "3600000", 0, "unit.joule", "asset-exported"),
 		hostSymbol(evse, "evse.status.fault", "clear", "asset-fault"),
 	}
+}
+
+// phaseQuantity builds the fact key the inbound publisher stores: the phase
+// dimension value is the phase resource id, not the phase letter.
+func phaseQuantity(phase, element, coefficient string, exponent int32, unit, asset string) graph.LensFact {
+	return hostQuantity(phase, element, phase, coefficient, exponent, unit, asset)
 }
 
 func hostQuantity(subject, element, phase, coefficient string, exponent int32, unit, asset string) graph.LensFact {
