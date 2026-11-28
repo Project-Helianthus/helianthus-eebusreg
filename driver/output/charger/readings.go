@@ -2,8 +2,6 @@ package charger
 
 import (
 	"errors"
-	"math"
-	"math/big"
 	"reflect"
 	"strconv"
 	"strings"
@@ -521,6 +519,8 @@ func (row wireRow) clearSource() *spinemodel.MeasurementDataElementsType {
 }
 
 func chargerRows(result Result) []wireRow {
+	measured := measurementRows(result)
+	varied := variedMeasurementKeys(measured)
 	var rows []wireRow
 	if row, ok := totalReading(result); ok {
 		rows = append(rows, row)
@@ -529,10 +529,11 @@ func chargerRows(result Result) []wireRow {
 	for _, row := range rows {
 		seen[row.key] = struct{}{}
 	}
-	for _, fact := range result.Facts {
-		row, ok := measurementRow(fact, result.MissingElements)
-		if !ok {
-			continue
+	for _, row := range measured {
+		// Same scope and phase from two connectors are different readings.
+		// A value suffix keeps both, so fact order cannot choose one.
+		if _, clash := varied[row.key]; clash {
+			row.key += "/" + strconv.FormatInt(row.number, 10) + "/" + strconv.FormatInt(int64(row.scale), 10)
 		}
 		if _, dup := seen[row.key]; dup {
 			continue
@@ -541,6 +542,38 @@ func chargerRows(result Result) []wireRow {
 		rows = append(rows, row)
 	}
 	return rows
+}
+
+func measurementRows(result Result) []wireRow {
+	rows := make([]wireRow, 0, len(result.Facts))
+	for _, fact := range result.Facts {
+		row, ok := measurementRow(fact, result.MissingElements)
+		if !ok {
+			continue
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+func variedMeasurementKeys(rows []wireRow) map[string]struct{} {
+	type sample struct {
+		number int64
+		scale  int8
+	}
+	first := map[string]sample{}
+	varied := map[string]struct{}{}
+	for _, row := range rows {
+		previous, seen := first[row.key]
+		if !seen {
+			first[row.key] = sample{number: row.number, scale: row.scale}
+			continue
+		}
+		if previous.number != row.number || previous.scale != row.scale {
+			varied[row.key] = struct{}{}
+		}
+	}
+	return varied
 }
 
 func totalReading(result Result) (wireRow, bool) {
@@ -777,44 +810,6 @@ func fillsTotal(result Result) bool {
 	return derived
 }
 
-func energyLosses(result Result) []string {
-	var loss []string
-	for _, fact := range result.Facts {
-		name, ok := inexactEnergy(fact, result.MissingElements)
-		if !ok || listed(loss, name) {
-			continue
-		}
-		loss = append(loss, name)
-	}
-	return loss
-}
-
-func inexactEnergy(fact quantityFact, missing []string) (string, bool) {
-	produced := false
-	switch fact.Element {
-	case elementLifetime:
-	case elementExported:
-		produced = true
-	default:
-		return "", false
-	}
-	if listed(missing, fact.Element) || fact.Kind != kindQuantity || fact.Unit != unitJoule {
-		return "", false
-	}
-	rat, ok := decimalRat(fact.Coefficient, fact.Exponent)
-	if !ok || (produced && rat.Sign() < 0) {
-		return "", false
-	}
-	rat.Quo(rat, big.NewRat(3600, 1))
-	if produced {
-		rat.Neg(rat)
-	}
-	if _, _, exact := ratToScaled(rat); exact {
-		return "", false
-	}
-	return fact.Element, true
-}
-
 func hasMeasurement(result Result) bool {
 	if _, ok := reportedTotal(result); ok {
 		return true
@@ -883,124 +878,6 @@ func genericOperatingState(fault, readiness, charging string) (spinemodel.Device
 	default:
 		return "", false
 	}
-}
-
-func copyScaled(coefficient string, exponent int32) (int64, int8, bool) {
-	if exponent < math.MinInt8 || exponent > math.MaxInt8 {
-		return 0, 0, false
-	}
-	number, err := strconv.ParseInt(coefficient, 10, 64)
-	if err != nil {
-		return 0, 0, false
-	}
-	return number, int8(exponent), true
-}
-
-func jouleToWattHour(coefficient string, exponent int32, produced bool) (int64, int8, bool) {
-	rat, ok := decimalRat(coefficient, exponent)
-	if !ok {
-		return 0, 0, false
-	}
-	if produced && rat.Sign() < 0 {
-		return 0, 0, false
-	}
-	rat.Quo(rat, big.NewRat(3600, 1))
-	if produced {
-		rat.Neg(rat)
-	}
-	return ratToScaled(rat)
-}
-
-func decimalRat(coefficient string, exponent int32) (*big.Rat, bool) {
-	integer := new(big.Int)
-	if _, ok := integer.SetString(coefficient, 10); !ok {
-		return nil, false
-	}
-	rat := new(big.Rat).SetInt(integer)
-	if exponent == 0 {
-		return rat, true
-	}
-	abs := exponent
-	if abs < 0 {
-		abs = -abs
-	}
-	pow := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(abs)), nil)
-	scale := new(big.Rat).SetInt(pow)
-	if exponent > 0 {
-		rat.Mul(rat, scale)
-	} else {
-		rat.Quo(rat, scale)
-	}
-	return rat, true
-}
-
-func ratToScaled(rat *big.Rat) (int64, int8, bool) {
-	if rat == nil {
-		return 0, 0, false
-	}
-	negative := rat.Sign() < 0
-	num := new(big.Int).Abs(rat.Num())
-	den := new(big.Int).Set(rat.Denom())
-	twos := 0
-	for den.Bit(0) == 0 && den.Cmp(big.NewInt(0)) > 0 {
-		den.Rsh(den, 1)
-		twos++
-	}
-	fives := 0
-	five := big.NewInt(5)
-	mod := new(big.Int)
-	for den.Cmp(big.NewInt(1)) > 0 {
-		mod.Mod(den, five)
-		if mod.Sign() != 0 {
-			break
-		}
-		den.Quo(den, five)
-		fives++
-	}
-	if den.Cmp(big.NewInt(1)) != 0 {
-		return 0, 0, false
-	}
-	scale := twos
-	if fives > scale {
-		scale = fives
-	}
-	if twos < scale {
-		num.Mul(num, new(big.Int).Exp(big.NewInt(2), big.NewInt(int64(scale-twos)), nil))
-	}
-	if fives < scale {
-		num.Mul(num, new(big.Int).Exp(five, big.NewInt(int64(scale-fives)), nil))
-	}
-	ten := big.NewInt(10)
-	for scale > 0 {
-		mod.Mod(num, ten)
-		if mod.Sign() != 0 {
-			break
-		}
-		num.Quo(num, ten)
-		scale--
-	}
-	// A whole watt-hour integer can exceed int64 while number * 10^scale still
-	// fits. Shift exact factors of ten into a positive scale until the
-	// coefficient fits, and keep a value that does not divide evenly unknown.
-	for !num.IsInt64() {
-		if scale <= -math.MaxInt8 {
-			return 0, 0, false
-		}
-		mod.Mod(num, ten)
-		if mod.Sign() != 0 {
-			return 0, 0, false
-		}
-		num.Quo(num, ten)
-		scale--
-	}
-	if scale > math.MaxInt8 || scale < -math.MaxInt8 {
-		return 0, 0, false
-	}
-	number := num.Int64()
-	if negative {
-		number = -number
-	}
-	return number, int8(-scale), true
 }
 
 func spinePtr[T any](value T) *T { return &value }

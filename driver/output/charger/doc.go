@@ -13,8 +13,10 @@
 // power monitoring withdraws that table and leaves an admitted current
 // operation's electrical connection and load control in place. An unknown or
 // unrecognized fault leaves the commissioning state unset. A lifetime counter
-// that is not an exact number of watt-hours is a named loss. EVSE
-// Commissioning and Configuration is announced for the operating state or an
+// is served in watt-hours, and a quotient that does not terminate is the
+// finest scaled number that fits. Phase readings that share a scope and phase
+// but not a value are all served. EVSE Commissioning and Configuration is
+// announced for the operating state or an
 // admitted fault status. A rejected server feature withdraws only the use
 // case or the operation that needs it. An admitted allocated-current
 // operation is recognized. A consumption limit is not refused.

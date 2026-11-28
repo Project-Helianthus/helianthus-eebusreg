@@ -2,6 +2,7 @@ package charger_test
 
 import (
 	"reflect"
+	"strconv"
 	"testing"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
@@ -410,9 +411,10 @@ func TestChargerOutputWideLifetime(t *testing.T) {
 	}
 }
 
-func TestChargerOutputInexactLifetimeLoss(t *testing.T) {
-	// 3601 J is 3601/3600 Wh. That quotient is not an exact scaled number, so the row is omitted
-	// and the loss names the admitted counter. An exact 3600000 J counter stays 1000 Wh.
+func TestChargerOutputRepeatingLifetime(t *testing.T) {
+	// 3601 J is 3601/3600 Wh. That quotient does not terminate. It is served as
+	// 1000277777777777778 * 10^-18 Wh, not omitted, and it is not a loss.
+	// The phase power row stays.
 	binding, _, service := newChargerBinding(t)
 	result := eebusruntime.LensResult{
 		Family: "charger", ResourceID: "bay", LensAdmitted: true, RuntimeEnabled: true,
@@ -423,14 +425,61 @@ func TestChargerOutputInexactLifetimeLoss(t *testing.T) {
 	}
 	binding.Apply(result)
 	rows := readRows(t, entityAt(t, service, []spinemodel.AddressEntityType{2}))
-	if rowScope(rows, "acEnergyConsumed") {
-		t.Fatalf("inexact lifetime was served %+v", rows)
+	if !hasRow(rows, wantRow{scope: "acEnergyConsumed", measure: "energy", unit: "Wh", number: 1000277777777777778, scale: -18, acType: "real"}) {
+		t.Fatalf("lifetime %+v", rows)
 	}
 	if !hasRow(rows, wantRow{scope: "acPower", measure: "power", unit: "W", number: 15, acType: "real", variant: "rms", phase: "a", reference: "neutral"}) {
 		t.Fatalf("phase %+v", rows)
 	}
-	if !chargerHas(binding.MonitoringLoss("bay"), "evse.energy.lifetime") {
+	if chargerHas(binding.MonitoringLoss("bay"), "evse.energy.lifetime") {
 		t.Fatalf("loss %v", binding.MonitoringLoss("bay"))
+	}
+}
+
+func TestChargerOutputConnectorPhaseCurrents(t *testing.T) {
+	// Two connectors report different phase-a currents. Scope and phase match.
+	// Keeping the first fact would publish 11 A or 17 A according to order.
+	// Both orders serve both currents, and an equal pair stays one row.
+	// Phase-b power stays beside them.
+	currents := []eebusruntime.LensFact{
+		lensQuantity("evse.ac.current", "a", "11", 0, "unit.ampere"),
+		lensQuantity("evse.ac.current", "a", "17", 0, "unit.ampere"),
+	}
+	currents[0].Connector = "connector-1"
+	currents[1].Connector = "connector-2"
+	power := lensQuantity("evse.ac.active_power", "b", "25", 0, "unit.watt")
+	for _, reverse := range []bool{false, true} {
+		facts := append([]eebusruntime.LensFact{}, currents...)
+		if reverse {
+			facts[0], facts[1] = facts[1], facts[0]
+		}
+		binding, _, service := newChargerBinding(t)
+		binding.Apply(eebusruntime.LensResult{
+			Family: "charger", ResourceID: "bay", LensAdmitted: true, RuntimeEnabled: true,
+			Facts: append(facts, power),
+		})
+		rows := readRows(t, entityAt(t, service, []spinemodel.AddressEntityType{2}))
+		if phaseNumbers(rows, "acCurrent", "a") != "11,17" {
+			t.Fatalf("reverse %v currents %+v", reverse, rows)
+		}
+		if !hasRow(rows, wantRow{scope: "acPower", measure: "power", unit: "W", number: 25, acType: "real", variant: "rms", phase: "b", reference: "neutral"}) {
+			t.Fatalf("phase %+v", rows)
+		}
+	}
+	same := []eebusruntime.LensFact{
+		lensQuantity("evse.ac.current", "a", "11", 0, "unit.ampere"),
+		lensQuantity("evse.ac.current", "a", "11", 0, "unit.ampere"),
+	}
+	same[0].Connector = "connector-1"
+	same[1].Connector = "connector-2"
+	binding, _, service := newChargerBinding(t)
+	binding.Apply(eebusruntime.LensResult{
+		Family: "charger", ResourceID: "bay", LensAdmitted: true, RuntimeEnabled: true,
+		Facts: same,
+	})
+	rows := readRows(t, entityAt(t, service, []spinemodel.AddressEntityType{2}))
+	if phaseNumbers(rows, "acCurrent", "a") != "11" {
+		t.Fatalf("equal currents %+v", rows)
 	}
 }
 
@@ -626,6 +675,28 @@ func rowScope(rows []measuredRow, scope string) bool {
 		}
 	}
 	return false
+}
+
+func phaseNumbers(rows []measuredRow, scope, phase string) string {
+	var numbers []int64
+	for _, row := range rows {
+		if row.scope == scope && row.phase == phase {
+			numbers = append(numbers, row.number)
+		}
+	}
+	for index := 1; index < len(numbers); index++ {
+		for at := index; at > 0 && numbers[at] < numbers[at-1]; at-- {
+			numbers[at], numbers[at-1] = numbers[at-1], numbers[at]
+		}
+	}
+	text := ""
+	for index, number := range numbers {
+		if index > 0 {
+			text += ","
+		}
+		text += strconv.FormatInt(number, 10)
+	}
+	return text
 }
 
 func readRows(t *testing.T, entity spineapi.EntityLocalInterface) []measuredRow {

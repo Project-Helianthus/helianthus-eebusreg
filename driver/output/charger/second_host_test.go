@@ -142,6 +142,61 @@ func TestSecondHostChargerEVAndMeter(t *testing.T) {
 	}
 }
 
+func TestSecondHostChargerConnectorPhaseCurrents(t *testing.T) {
+	// Two connectors each have a phase-a resource and a different current.
+	// Scope and phase match after the phase letter is read from the slot.
+	// Reversing the phase resources and the facts still serves 11 A and 17 A.
+	// Serving only the earlier fact would follow that order. Phase-b power stays.
+	idOne := opaquePhaseID("a")
+	idTwo := "resource." + strings.Repeat("abcabcabcabcabca", 4)
+	idPhaseB := opaquePhaseID("b")
+	currents := []graph.LensFact{
+		phaseQuantity(idOne, "evse.ac.current", "11", 0, "unit.ampere", "asset-current-one"),
+		phaseQuantity(idTwo, "evse.ac.current", "17", 0, "unit.ampere", "asset-current-two"),
+	}
+	phases := []graph.LensResource{
+		connectorPhaseResource(idOne, "one", "a"),
+		connectorPhaseResource(idTwo, "two", "a"),
+		phasedResource("b"),
+	}
+	relations := []graph.LensRelation{
+		hostRelation("evse.relation.evse_connector", "evse-1", "connector-one", "asset-energy-connector-one"),
+		hostRelation("evse.relation.evse_connector", "evse-1", "connector-two", "asset-energy-connector-two"),
+		hostRelation("evse.relation.connector_phase", "connector-one", idOne, "asset-energy-phase-one"),
+		hostRelation("evse.relation.connector_phase", "connector-two", idTwo, "asset-energy-phase-two"),
+		hostRelation("evse.relation.connector_phase", "connector-one", idPhaseB, "asset-energy-phase-b"),
+	}
+	for _, reverse := range []bool{false, true} {
+		facts := append([]graph.LensFact{}, currents...)
+		resources := append([]graph.LensResource{}, phases...)
+		key := "charger.connectors.forward"
+		address := "192.0.2.45:4956"
+		token := hostTokenA
+		if reverse {
+			facts[0], facts[1] = facts[1], facts[0]
+			resources[0], resources[1] = resources[1], resources[0]
+			key = "charger.connectors.reversed"
+			address = "192.0.2.46:4957"
+			token = hostTokenB
+		}
+		facts = append(facts, phaseQuantity(idPhaseB, "evse.ac.active_power", "25", 0, "unit.watt", "asset-phase-b"))
+		ref := hostRef("cut-connectors", graph.CutComplete)
+		script := newHostScript(ref)
+		script.install(ref, []graph.LensResource{hostResource("evse-1", "resource.evse", "asset-evse")}, nil, relations, resources, facts, map[string]graph.MemberSum{
+			"evse-1": hostWatt("25", 0),
+		})
+		host := startChargerHost(t, key, address, token, script)
+		waitHost(t, host, "evse-1")
+		rows := readRows(t, hostEntity(t, host, "evse-1"))
+		if phaseNumbers(rows, "acCurrent", "a") != "11,17" {
+			t.Fatalf("reverse %v currents %+v", reverse, rows)
+		}
+		if !hasRow(rows, wantRow{scope: "acPower", measure: "power", unit: "W", number: 25, acType: "real", variant: "rms", phase: "b", reference: "neutral"}) {
+			t.Fatalf("phase %+v", rows)
+		}
+	}
+}
+
 func TestSecondHostChargerPartialCut(t *testing.T) {
 	// One phase asset is omitted. The peer gets that phase's sibling and no total.
 	// The manager reason names partial_cut and the omitted asset.
@@ -567,6 +622,16 @@ func phaseResources(letters ...string) []graph.LensResource {
 		resources = append(resources, phasedResource(letter))
 	}
 	return resources
+}
+
+func connectorPhaseResource(id, connector, letter string) graph.LensResource {
+	slot := "device/device.charger/entity/1/connector/" + connector + "/phase/" + letter
+	return graph.LensResource{Resource: semreg.Resource{
+		ResourceID: semreg.ResourceID(id),
+		Kind:       "resource.phase",
+		State:      semreg.ResourceCurrent,
+		Anchor:     semreg.ResourceAnchor{Slot: &slot},
+	}, AssetID: semreg.AssetID("asset-" + connector + "-phase-" + letter)}
 }
 
 func phasedResource(letter string) graph.LensResource {

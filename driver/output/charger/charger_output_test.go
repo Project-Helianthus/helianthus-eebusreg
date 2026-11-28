@@ -324,8 +324,21 @@ func TestChargerOutputEnergyScale(t *testing.T) {
 	if _, _, ok := jouleToWattHour("-3600000", 0, true); ok {
 		t.Fatal("negative export counter was served")
 	}
-	if _, _, ok := jouleToWattHour("1000", 0, false); ok {
-		t.Fatal("inexact joule became a watt hour")
+	// 1000 J is 5/18 Wh. That quotient does not terminate. The finest scaled
+	// number that fits is 2777777777777777778 * 10^-19.
+	remainder, scale, ok := jouleToWattHour("1000", 0, false)
+	if !ok || remainder != 2777777777777777778 || scale != -19 {
+		t.Fatalf("remainder %d scale %d ok %v", remainder, scale, ok)
+	}
+	// 3601 J is 3601/3600 Wh. The finest scaled number that fits is
+	// 1000277777777777778 * 10^-18. The same export counter is negative.
+	repeating, scale, ok := jouleToWattHour("3601", 0, false)
+	if !ok || repeating != 1000277777777777778 || scale != -18 {
+		t.Fatalf("repeating %d scale %d ok %v", repeating, scale, ok)
+	}
+	exportedRepeating, scale, ok := jouleToWattHour("3601", 0, true)
+	if !ok || exportedRepeating != -1000277777777777778 || scale != -18 {
+		t.Fatalf("repeating export %d scale %d ok %v", exportedRepeating, scale, ok)
 	}
 	// 36009 * 10^18 J is 100025 * 10^14 Wh. The whole integer does not fit in int64.
 	// The served coefficient is 100025 * 10^13 at scale 1. The export counter is negative.
