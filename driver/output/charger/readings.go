@@ -333,7 +333,9 @@ func rewriteParameters(feature spineapi.FeatureLocalInterface, gone map[spinemod
 }
 
 // removeMeasurementIDs deletes one measurement at a time and notifies subscribers
-// with that measurement's delete selector.
+// with that measurement's delete selector. A failed send leaves the publication
+// row in place. The next cut sends the delete again when the local list has
+// already dropped the measurement.
 func removeMeasurementIDs[T any, L any](
 	feature spineapi.FeatureLocalInterface,
 	function spinemodel.FunctionType,
@@ -358,16 +360,17 @@ func removeMeasurementIDs[T any, L any](
 			}
 			kept = append(kept, item)
 		}
-		if !found {
-			continue
+		if found {
+			assign(list, kept)
+			// Replacing the list notifies without a delete selector, and the stack
+			// notify builder does not deliver one: it passes the address of the
+			// selector interface. Subscribers therefore keep the removed row unless
+			// this command carries the selector type the filter field expects.
+			if feature.UpdateData(function, list, nil, nil) != nil {
+				return errMeasurementRewrite
+			}
 		}
-		assign(list, kept)
-		// Replacing the list notifies without a delete selector, and the stack
-		// notify builder does not deliver one: it passes the address of the
-		// selector interface. Subscribers therefore keep the removed row unless
-		// this command carries the selector type the filter field expects. The
-		// command data is the list after removal, so the row is not merged back.
-		if feature.UpdateData(function, list, nil, nil) != nil || feature.Device() == nil || feature.Address() == nil {
+		if feature.Device() == nil || feature.Address() == nil {
 			return errMeasurementRewrite
 		}
 		named := function
@@ -376,7 +379,34 @@ func removeMeasurementIDs[T any, L any](
 		deleted := spinemodel.FilterType{CmdControl: &spinemodel.CmdControlType{Delete: &spinemodel.ElementTagType{}}}
 		deleted.SetDataForFunction(spinemodel.EEBusTagTypeTypeSelector, function, selector(id))
 		cmd.Filter = []spinemodel.FilterType{deleted}
-		feature.Device().NotifySubscribers(feature.Address(), cmd)
+		// NotifySubscribers discards the sender error. The command data is the
+		// list after removal, so a delivered delete is not merged back.
+		if notifyMeasurementDelete(feature, cmd) != nil {
+			return errMeasurementRewrite
+		}
+	}
+	return nil
+}
+
+// notifyMeasurementDelete sends one delete to each subscriber and returns the
+// sender error NotifySubscribers would discard.
+func notifyMeasurementDelete(feature spineapi.FeatureLocalInterface, cmd spinemodel.CmdType) error {
+	device := feature.Device()
+	address := feature.Address()
+	if device == nil || address == nil || device.SubscriptionManager() == nil {
+		return errMeasurementRewrite
+	}
+	for _, subscription := range device.SubscriptionManager().SubscriptionsOnFeature(*address) {
+		if subscription == nil || subscription.ClientFeature == nil || subscription.ServerFeature == nil {
+			return errMeasurementRewrite
+		}
+		client := subscription.ClientFeature.Device()
+		if client == nil || client.Sender() == nil || subscription.ServerFeature.Address() == nil || subscription.ClientFeature.Address() == nil {
+			return errMeasurementRewrite
+		}
+		if _, err := client.Sender().Notify(subscription.ServerFeature.Address(), subscription.ClientFeature.Address(), cmd); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -671,8 +701,9 @@ func chargerRows(result Result) []wireRow {
 
 // measurementKey is scope, phase and connector. Number and scale stay out of
 // that identity. They are appended only when readings that share it disagree,
-// so fact order cannot drop one. A tagged reading is a different identity and
-// does not change the key of an untagged reading.
+// so fact order cannot drop one. The connector is escaped so that suffix
+// cannot spell another connector. A tagged reading is a different identity
+// and does not change the key of an untagged reading.
 func measurementKey(row wireRow, varied map[string]struct{}) string {
 	key := identityKey(row)
 	if _, clash := varied[key]; clash {
@@ -685,7 +716,28 @@ func identityKey(row wireRow) string {
 	if row.connector == "" {
 		return row.key
 	}
-	return row.key + "/connector/" + row.connector
+	return row.key + "/connector/" + escapeConnector(row.connector)
+}
+
+// escapeConnector keeps '/' out of the connector so a value suffix cannot
+// match a connector whose name is another connector plus that value.
+func escapeConnector(value string) string {
+	if !strings.ContainsAny(value, "%/") {
+		return value
+	}
+	var encoded strings.Builder
+	encoded.Grow(len(value))
+	for index := 0; index < len(value); index++ {
+		switch value[index] {
+		case '%':
+			encoded.WriteString("%25")
+		case '/':
+			encoded.WriteString("%2F")
+		default:
+			encoded.WriteByte(value[index])
+		}
+	}
+	return encoded.String()
 }
 
 func measurementRows(result Result) []wireRow {

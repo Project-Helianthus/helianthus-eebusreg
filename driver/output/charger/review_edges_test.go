@@ -303,6 +303,168 @@ func TestChargerOutputReplacedNodeReleasesPublication(t *testing.T) {
 	}
 }
 
+func TestChargerOutputConnectorSuffixIsDistinct(t *testing.T) {
+	// 11 A and 17 A on connector bay append /11/0 to the 11 A key.
+	// That text is also connector bay/11/0 carrying 23 A. All three phase-a
+	// currents are served, and reversing the facts does not drop one.
+	base := []eebusruntime.LensFact{
+		connectorCurrent("bay", "a", "11"),
+		connectorCurrent("bay", "a", "17"),
+		connectorCurrent("bay/11/0", "a", "23"),
+	}
+	for _, reverse := range []bool{false, true} {
+		facts := append([]eebusruntime.LensFact{}, base...)
+		if reverse {
+			for left, right := 0, len(facts)-1; left < right; left, right = left+1, right-1 {
+				facts[left], facts[right] = facts[right], facts[left]
+			}
+		}
+		binding, _, service := newChargerBinding(t)
+		if loss := binding.Apply(eebusruntime.LensResult{
+			Family: "charger", ResourceID: "bay", LensAdmitted: true, RuntimeEnabled: true,
+			Facts: facts,
+		}); len(loss) != 0 {
+			t.Fatalf("reverse %v apply loss %v", reverse, loss)
+		}
+		rows := readRows(t, entityAt(t, service, []spinemodel.AddressEntityType{2}))
+		if phaseNumbers(rows, "acCurrent", "a") != "11,17,23" {
+			t.Fatalf("reverse %v currents %+v", reverse, rows)
+		}
+	}
+}
+
+func TestChargerOutputFailedTotalDeleteIsRetried(t *testing.T) {
+	// The sender fails once on the total's delete while the subscription stays
+	// active. The publication row stays, and the same phase-only cut removes
+	// the subscriber's stale total.
+	binding, _, service := newChargerBinding(t)
+	total := lensQuantity("evse.ac.total_active_power", "", "9000", 0, "unit.watt")
+	phase := lensQuantity("evse.ac.active_power", "a", "15", 0, "unit.watt")
+	result := eebusruntime.LensResult{
+		Family: "charger", ResourceID: "bay", LensAdmitted: true, RuntimeEnabled: true,
+		Facts: []eebusruntime.LensFact{total, phase},
+	}
+	if loss := binding.Apply(result); len(loss) != 0 {
+		t.Fatalf("apply loss %v", loss)
+	}
+	entity := entityAt(t, service, []spinemodel.AddressEntityType{2})
+	measurement := entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeServer)
+	electrical := entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeElectricalConnection, spinemodel.RoleTypeServer)
+	if measurement == nil || electrical == nil {
+		t.Fatal("measurement features are absent")
+	}
+	totalID, ok := descriptionID(t, measurement, "acPowerTotal")
+	if !ok {
+		t.Fatal("total was not published")
+	}
+	sender := &failOnceTotalDeleteSender{total: totalID}
+	remote := spine.NewDeviceRemote(service.LocalDevice(), "subscriber-fixture", sender)
+	sender.remote = remote
+	client := spine.NewEntityRemote(remote, spinemodel.EntityTypeTypeCEM, []spinemodel.AddressEntityType{1})
+	remote.AddEntity(client)
+	remoteMeasurement := spine.NewFeatureRemote(client.NextFeatureId(), client, spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeClient)
+	remoteElectrical := spine.NewFeatureRemote(client.NextFeatureId(), client, spinemodel.FeatureTypeTypeElectricalConnection, spinemodel.RoleTypeClient)
+	client.AddFeature(remoteMeasurement)
+	client.AddFeature(remoteElectrical)
+	seedRemote(t, remoteMeasurement, measurement, spinemodel.FunctionTypeMeasurementDescriptionListData)
+	seedRemote(t, remoteMeasurement, measurement, spinemodel.FunctionTypeMeasurementListData)
+	seedRemote(t, remoteElectrical, electrical, spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData)
+	subscribeFeature(t, service.LocalDevice(), remote, measurement, remoteMeasurement)
+	subscribeFeature(t, service.LocalDevice(), remote, electrical, remoteElectrical)
+	subscriptions := len(service.LocalDevice().SubscriptionManager().SubscriptionsOnFeature(*measurement.Address()))
+	if subscriptions == 0 {
+		t.Fatal("measurement subscription is absent")
+	}
+
+	result.Facts = []eebusruntime.LensFact{phase}
+	result.MemberSum = nil
+	if loss := binding.Apply(result); len(loss) != 0 {
+		t.Fatalf("partial apply loss %v", loss)
+	}
+	if !sender.failedOnce {
+		t.Fatal("delete notify did not fail")
+	}
+	if !chargerHas(binding.MonitoringLoss("bay"), "measurement") {
+		t.Fatalf("failed delete was discarded, loss %v", binding.MonitoringLoss("bay"))
+	}
+	if !idSetHas(descriptionIDs(remoteMeasurement.DataCopy(spinemodel.FunctionTypeMeasurementDescriptionListData)), totalID) {
+		t.Fatal("failed delete removed the subscriber total")
+	}
+	if len(service.LocalDevice().SubscriptionManager().SubscriptionsOnFeature(*measurement.Address())) != subscriptions {
+		t.Fatal("subscription did not stay active")
+	}
+
+	if loss := binding.Apply(result); len(loss) != 0 {
+		t.Fatalf("retry apply loss %v", loss)
+	}
+	if sender.failed != "" {
+		t.Fatal(sender.failed)
+	}
+	assertCacheMatchesRead(t, measurement, remoteMeasurement, spinemodel.FunctionTypeMeasurementDescriptionListData, descriptionIDs)
+	assertCacheMatchesRead(t, measurement, remoteMeasurement, spinemodel.FunctionTypeMeasurementListData, valueIDs)
+	assertCacheMatchesRead(t, electrical, remoteElectrical, spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData, parameterIDs)
+	if idSetHas(descriptionIDs(remoteMeasurement.DataCopy(spinemodel.FunctionTypeMeasurementDescriptionListData)), totalID) ||
+		idSetHas(valueIDs(remoteMeasurement.DataCopy(spinemodel.FunctionTypeMeasurementListData)), totalID) ||
+		idSetHas(parameterIDs(remoteElectrical.DataCopy(spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData)), totalID) {
+		t.Fatal("retry left the subscriber total")
+	}
+	if len(service.LocalDevice().SubscriptionManager().SubscriptionsOnFeature(*measurement.Address())) != subscriptions {
+		t.Fatal("retry dropped the subscription")
+	}
+	if !hasRow(readRows(t, entity), wantRow{scope: "acPower", measure: "power", unit: "W", number: 15, acType: "real", variant: "rms", phase: "a", reference: "neutral"}) {
+		t.Fatal("phase was not kept")
+	}
+}
+
+func TestChargerOutputLookupFailureKeepsPublication(t *testing.T) {
+	// A node lookup that fails once, then returns the same live node, must not
+	// drop that node's publication cache. The next phase-only cut removes the
+	// total and does not add a second phase row.
+	binding, runtime, service := newChargerBindingRuntime(t)
+	total := lensQuantity("evse.ac.total_active_power", "", "9000", 0, "unit.watt")
+	phase := lensQuantity("evse.ac.active_power", "a", "15", 0, "unit.watt")
+	result := eebusruntime.LensResult{
+		Family: "charger", ResourceID: "bay", LensAdmitted: true, RuntimeEnabled: true,
+		Facts: []eebusruntime.LensFact{total, phase},
+	}
+	if loss := binding.Apply(result); len(loss) != 0 {
+		t.Fatalf("apply loss %v", loss)
+	}
+	entity := entityAt(t, service, []spinemodel.AddressEntityType{2})
+	phaseID := idByNumber(t, identityRows(t, entity), "acPower", "a", 15)
+	if !charger.PublicationHas(runtime.node) {
+		t.Fatal("published node is absent")
+	}
+	runtime.failLookup = 1
+	if loss := binding.Apply(result); len(loss) != 1 || loss[0] != "existing_node" {
+		t.Fatalf("lookup loss %v", loss)
+	}
+	if !charger.PublicationHas(runtime.node) {
+		t.Fatal("lookup failure released the live node")
+	}
+	result.Facts = []eebusruntime.LensFact{phase}
+	result.MemberSum = nil
+	if loss := binding.Apply(result); len(loss) != 0 {
+		t.Fatalf("phase-only loss %v", loss)
+	}
+	after := identityRows(t, entity)
+	if got := rowByID(t, after, phaseID); got.number != 15 || got.scope != "acPower" || got.phase != "a" {
+		t.Fatalf("phase row replaced %+v", got)
+	}
+	powers := 0
+	for _, row := range after {
+		if row.scope == "acPowerTotal" {
+			t.Fatalf("stale total remained %+v", after)
+		}
+		if row.scope == "acPower" && row.phase == "a" {
+			powers++
+		}
+	}
+	if powers != 1 {
+		t.Fatalf("phase rows %+v", after)
+	}
+}
+
 func connectorCurrent(connector, phase, coefficient string) eebusruntime.LensFact {
 	fact := lensQuantity("evse.ac.current", phase, coefficient, 0, "unit.ampere")
 	fact.Connector = connector
@@ -476,6 +638,44 @@ func (s *cacheSender) Bind(*spinemodel.FeatureAddressType, *spinemodel.FeatureAd
 
 func (s *cacheSender) Unbind(*spinemodel.FeatureAddressType, *spinemodel.FeatureAddressType) (*spinemodel.MsgCounterType, error) {
 	return nil, nil
+}
+
+type failOnceTotalDeleteSender struct {
+	cacheSender
+	total      spinemodel.MeasurementIdType
+	failedOnce bool
+}
+
+func (s *failOnceTotalDeleteSender) Notify(senderAddress, destination *spinemodel.FeatureAddressType, cmd spinemodel.CmdType) (*spinemodel.MsgCounterType, error) {
+	if !s.failedOnce {
+		if _, deleted := cmd.ExtractFilter(); deleted != nil {
+			if id, ok := selectorMeasurementID(deleted); ok && id == s.total {
+				s.failedOnce = true
+				return nil, errors.New("delete notify failed")
+			}
+		}
+	}
+	return s.cacheSender.Notify(senderAddress, destination, cmd)
+}
+
+func selectorMeasurementID(filter *spinemodel.FilterType) (spinemodel.MeasurementIdType, bool) {
+	if filter == nil {
+		return 0, false
+	}
+	data, err := filter.Data()
+	if err != nil || data == nil || data.Selector == nil {
+		return 0, false
+	}
+	value := reflect.ValueOf(data.Selector)
+	if value.Kind() != reflect.Ptr || value.IsNil() {
+		return 0, false
+	}
+	field := value.Elem().FieldByName("MeasurementId")
+	if !field.IsValid() || field.Kind() != reflect.Ptr || field.IsNil() {
+		return 0, false
+	}
+	id, ok := field.Elem().Interface().(spinemodel.MeasurementIdType)
+	return id, ok
 }
 
 func (s *cacheSender) Notify(_, destination *spinemodel.FeatureAddressType, cmd spinemodel.CmdType) (*spinemodel.MsgCounterType, error) {

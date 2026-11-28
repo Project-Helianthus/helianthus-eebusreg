@@ -155,7 +155,8 @@ func TestChargerOutputApplyEVActor(t *testing.T) {
 }
 
 type chargerRuntime struct {
-	node *openedNode
+	node       *openedNode
+	failLookup int
 }
 
 // openedNode is the facade node type. The exported method signature names this alias.
@@ -163,6 +164,10 @@ type openedNode = eebusfacade.OutputNode
 
 func (runtime *chargerRuntime) OutputNode() (*openedNode, error) {
 	if runtime == nil || runtime.node == nil {
+		return nil, errors.New("existing node is unavailable")
+	}
+	if runtime.failLookup > 0 {
+		runtime.failLookup--
 		return nil, errors.New("existing node is unavailable")
 	}
 	return runtime.node, nil
@@ -192,6 +197,12 @@ var chargerListenPort = 4791
 
 func newChargerBinding(t *testing.T) (*eebusruntime.OutputBinding, *eebusfacade.OutputNode, *eebusservicebridge.Service) {
 	t.Helper()
+	binding, runtime, service := newChargerBindingRuntime(t)
+	return binding, runtime.node, service
+}
+
+func newChargerBindingRuntime(t *testing.T) (*eebusruntime.OutputBinding, *chargerRuntime, *eebusservicebridge.Service) {
+	t.Helper()
 	port := chargerListenPort
 	chargerListenPort++
 	service, err := eebusfacade.NewPreparedOutputService(eebusfacade.RuntimeConfig{
@@ -209,11 +220,12 @@ func newChargerBinding(t *testing.T) (*eebusruntime.OutputBinding, *eebusfacade.
 	if err != nil {
 		t.Fatal(err)
 	}
-	binding, err := eebusruntime.NewOutputBinding(&chargerRuntime{node: node}, t.TempDir())
+	runtime := &chargerRuntime{node: node}
+	binding, err := eebusruntime.NewOutputBinding(runtime, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	return binding, node, service
+	return binding, runtime, service
 }
 
 func chargerApplyLens(resourceID string) eebusruntime.LensResult {

@@ -232,15 +232,16 @@ func NewOutputBinding(runtime Runtime, directory string) (*OutputBinding, error)
 // liveNodeLocked resolves this runtime's node on every call. When that runtime
 // replaced its service, the binding forgets the entities it added on the old
 // node, releases that node's charger publication cache, keeps the stored
-// addresses, and adds each entity again when a lens result names it. Without
-// that service it has no node.
+// addresses, and adds each entity again when a lens result names it. A lookup
+// that fails leaves the held node and its publication cache in place. Without
+// a node this call has nothing to serve.
 func (b *OutputBinding) liveNodeLocked() shipNode {
 	if b == nil {
 		return nil
 	}
 	node, err := openShipNode(b.runtime)
 	if err != nil || node == nil {
-		node = nil
+		return nil
 	}
 	if node != b.node {
 		if old, ok := b.node.(*eebusfacade.OutputNode); ok && old != nil {
