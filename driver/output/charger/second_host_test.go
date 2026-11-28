@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -34,13 +35,13 @@ func TestSecondHostChargerMeasurement(t *testing.T) {
 	// The peer reads the reported total, not the member sum, and every measurement row.
 	ref := hostRef("cut-measure", graph.CutComplete)
 	script := newHostScript(ref)
-	script.install(ref, []graph.LensResource{hostResource("evse-1", "resource.evse", "asset-evse")}, nil, measurementEnergy(), measurementFacts("evse-1"), map[string]graph.MemberSum{
+	script.install(ref, []graph.LensResource{hostResource("evse-1", "resource.evse", "asset-evse")}, nil, measurementEnergy(), phaseResources("a", "b", "c"), measurementFacts("evse-1"), map[string]graph.MemberSum{
 		"evse-1": hostWatt("4", 3),
 	})
 	host := startChargerHost(t, "charger.measure", "192.0.2.40:4951", hostTokenA, script)
 	otherRef := hostRef("cut-other", graph.CutComplete)
 	otherScript := newHostScript(otherRef)
-	otherScript.install(otherRef, []graph.LensResource{hostResource("evse-other", "resource.evse", "asset-other")}, nil, nil, nil, map[string]graph.MemberSum{
+	otherScript.install(otherRef, []graph.LensResource{hostResource("evse-other", "resource.evse", "asset-other")}, nil, nil, nil, nil, map[string]graph.MemberSum{
 		"evse-other": hostWatt("1", 0),
 	})
 	other := startChargerHost(t, "charger.other", "192.0.2.41:4952", hostTokenB, otherScript)
@@ -59,11 +60,17 @@ func TestSecondHostChargerMeasurement(t *testing.T) {
 func TestSecondHostChargerPhaseOnlyTotal(t *testing.T) {
 	// Phase power is 15*10^2 and 25*10^2. The member sum is coefficient 4 exponent 3.
 	// A naive coefficient add is 40. A renormalized watt sum is 4000 at scale 0.
+	// Each evse.dimension.phase value is an opaque resource id. The phase letter
+	// is only on that resource's anchor slot. A slot that is not a, b or c is not a row.
 	ref := hostRef("cut-phase", graph.CutComplete)
 	script := newHostScript(ref)
-	script.install(ref, []graph.LensResource{hostResource("evse-1", "resource.evse", "asset-evse")}, nil, phaseRelations("evse-1"), []graph.LensFact{
-		phaseQuantity("phase-a", "evse.ac.active_power", "15", 2, "unit.watt", "asset-phase-a"),
-		phaseQuantity("phase-b", "evse.ac.active_power", "25", 2, "unit.watt", "asset-phase-b"),
+	relations := append(phaseRelations("evse-1"), hostRelation("evse.relation.connector_phase", "connector-1", opaquePhaseID("d"), "asset-energy-phase-d"))
+	script.install(ref, []graph.LensResource{hostResource("evse-1", "resource.evse", "asset-evse")}, nil, relations, phaseResources("a", "b", "d"), []graph.LensFact{
+		phaseQuantity(opaquePhaseID("a"), "evse.ac.active_power", "15", 2, "unit.watt", "asset-phase-a"),
+		phaseQuantity(opaquePhaseID("b"), "evse.ac.active_power", "25", 2, "unit.watt", "asset-phase-b"),
+		phaseQuantity(opaquePhaseID("a"), "evse.ac.current", "11", 0, "unit.ampere", "asset-current-a"),
+		phaseQuantity(opaquePhaseID("b"), "evse.ac.voltage", "231", 0, "unit.volt", "asset-voltage-b"),
+		phaseQuantity(opaquePhaseID("d"), "evse.ac.active_power", "99", 0, "unit.watt", "asset-phase-d"),
 	}, map[string]graph.MemberSum{"evse-1": hostWatt("4", 3)})
 	host := startChargerHost(t, "charger.phase", "192.0.2.42:4953", hostTokenA, script)
 	waitHost(t, host, "evse-1")
@@ -71,8 +78,20 @@ func TestSecondHostChargerPhaseOnlyTotal(t *testing.T) {
 	if !hasRow(rows, wantRow{scope: "acPowerTotal", measure: "power", unit: "W", number: 4, scale: 3, calculated: true, acType: "real"}) {
 		t.Fatalf("total %+v", rows)
 	}
-	if !hasRow(rows, wantRow{scope: "acPower", measure: "power", unit: "W", number: 15, scale: 2, acType: "real", variant: "rms", phase: "a", reference: "neutral"}) || !hasRow(rows, wantRow{scope: "acPower", measure: "power", unit: "W", number: 25, scale: 2, acType: "real", variant: "rms", phase: "b", reference: "neutral"}) {
-		t.Fatalf("phases %+v", rows)
+	for _, want := range []wantRow{
+		{scope: "acPower", measure: "power", unit: "W", number: 15, scale: 2, acType: "real", variant: "rms", phase: "a", reference: "neutral"},
+		{scope: "acPower", measure: "power", unit: "W", number: 25, scale: 2, acType: "real", variant: "rms", phase: "b", reference: "neutral"},
+		{scope: "acCurrent", measure: "current", unit: "A", number: 11, acType: "real", variant: "rms", phase: "a"},
+		{scope: "acVoltage", measure: "voltage", unit: "V", number: 231, acType: "apparent", variant: "rms", phase: "b", reference: "neutral"},
+	} {
+		if !hasRow(rows, want) {
+			t.Fatalf("missing %+v in %+v", want, rows)
+		}
+	}
+	for _, row := range rows {
+		if row.number == 99 {
+			t.Fatalf("phase slot d was served %+v", row)
+		}
 	}
 }
 
@@ -92,7 +111,7 @@ func TestSecondHostChargerEVAndMeter(t *testing.T) {
 		hostRelation("evse.relation.connector_vehicle", "connector-1", "vehicle-1", "asset-rel-vehicle"),
 		hostContains("evse-decoy", "vehicle-1", "asset-rel-decoy"),
 		hostContains("evse-1", "meter-1", "asset-rel-meter"),
-	}, nil, nil, map[string]graph.MemberSum{
+	}, nil, nil, nil, map[string]graph.MemberSum{
 		"evse-1": hostWatt("1", 0), "evse-decoy": hostWatt("1", 0),
 	})
 	host := startChargerHost(t, "charger.ev", "192.0.2.43:4954", hostTokenA, script)
@@ -129,9 +148,9 @@ func TestSecondHostChargerPartialCut(t *testing.T) {
 	omitted := graph.NotIncludedAsset{AssetID: "asset-phase-c", Reason: graph.NotIncludedSourceUnavailable}
 	ref := hostRef("cut-partial", graph.CutPartial, omitted)
 	script := newHostScript(ref)
-	script.install(ref, []graph.LensResource{hostResource("evse-1", "resource.evse", "asset-evse")}, nil, measurementEnergy(), []graph.LensFact{
-		phaseQuantity("phase-a", "evse.ac.active_power", "15", 0, "unit.watt", "asset-phase-a"),
-		phaseQuantity("phase-c", "evse.ac.active_power", "99", 0, "unit.watt", "asset-phase-c"),
+	script.install(ref, []graph.LensResource{hostResource("evse-1", "resource.evse", "asset-evse")}, nil, measurementEnergy(), phaseResources("a", "b", "c"), []graph.LensFact{
+		phaseQuantity(opaquePhaseID("a"), "evse.ac.active_power", "15", 0, "unit.watt", "asset-phase-a"),
+		phaseQuantity(opaquePhaseID("c"), "evse.ac.active_power", "99", 0, "unit.watt", "asset-phase-c"),
 	}, map[string]graph.MemberSum{"evse-1": {Withheld: true, Reason: graph.SumPartialCut}})
 	host := startChargerHost(t, "charger.partial", "192.0.2.44:4955", hostTokenA, script)
 	waitHost(t, host, "evse-1")
@@ -157,7 +176,7 @@ func stopLeavesTheOther(t *testing.T, stopped, live *chargerHost) {
 	kept := stopped.binding.EntityAddress("evse-1")
 	stopped.instance.Stop(context.Background())
 	later := hostRef("cut-stopped-later", graph.CutComplete)
-	stopped.script.install(later, []graph.LensResource{hostResource("evse-later", "resource.evse", "asset-later")}, nil, nil, nil, nil)
+	stopped.script.install(later, []graph.LensResource{hostResource("evse-later", "resource.evse", "asset-later")}, nil, nil, nil, nil, nil)
 	stopped.script.push(later)
 	if stopped.script.readsCount() != reads || stopped.binding.EntityAddress("evse-later") != "" || stopped.binding.EntityAddress("evse-1") != kept {
 		t.Fatalf("stopped host changed, reads %d address %q", stopped.script.readsCount(), stopped.binding.EntityAddress("evse-later"))
@@ -166,7 +185,7 @@ func stopLeavesTheOther(t *testing.T, stopped, live *chargerHost) {
 	live.script.install(added, []graph.LensResource{
 		hostResource("evse-other", "resource.evse", "asset-other"),
 		hostResource("evse-added", "resource.evse", "asset-added"),
-	}, nil, nil, nil, map[string]graph.MemberSum{
+	}, nil, nil, nil, nil, map[string]graph.MemberSum{
 		"evse-other": hostWatt("1", 0), "evse-added": hostWatt("1", 0),
 	})
 	live.script.push(added)
@@ -344,10 +363,10 @@ func newHostScript(ref graph.CutRef) *hostScript {
 	}
 }
 
-func (script *hostScript) install(ref graph.CutRef, resources []graph.LensResource, topology, energy []graph.LensRelation, facts []graph.LensFact, sums map[string]graph.MemberSum) {
+func (script *hostScript) install(ref graph.CutRef, resources []graph.LensResource, topology, energy []graph.LensRelation, phases []graph.LensResource, facts []graph.LensFact, sums map[string]graph.MemberSum) {
 	script.set(ref, "lens.installation_hierarchy", graph.LensResult{Resources: resources, Relations: topology})
 	script.set(ref, "lens.equipment_composition", graph.LensResult{Resources: resources})
-	script.set(ref, "lens.energy_flow", graph.LensResult{Relations: energy, Facts: facts})
+	script.set(ref, "lens.energy_flow", graph.LensResult{Resources: phases, Relations: energy, Facts: facts})
 	for id, sum := range sums {
 		script.setSum(ref, id, sum)
 	}
@@ -470,29 +489,29 @@ func hostWatt(coefficient string, exponent int32) graph.MemberSum {
 }
 
 func measurementEnergy() []graph.LensRelation {
-	return append(phaseRelations("evse-1"), hostRelation("evse.relation.connector_phase", "connector-1", "phase-c", "asset-energy-phase-c"))
+	return append(phaseRelations("evse-1"), hostRelation("evse.relation.connector_phase", "connector-1", opaquePhaseID("c"), "asset-energy-phase-c"))
 }
 
 func phaseRelations(evse string) []graph.LensRelation {
 	return []graph.LensRelation{
 		hostRelation("evse.relation.evse_connector", evse, "connector-1", "asset-energy-connector"),
-		hostRelation("evse.relation.connector_phase", "connector-1", "phase-a", "asset-energy-phase-a"),
-		hostRelation("evse.relation.connector_phase", "connector-1", "phase-b", "asset-energy-phase-b"),
+		hostRelation("evse.relation.connector_phase", "connector-1", opaquePhaseID("a"), "asset-energy-phase-a"),
+		hostRelation("evse.relation.connector_phase", "connector-1", opaquePhaseID("b"), "asset-energy-phase-b"),
 	}
 }
 
 func measurementFacts(evse string) []graph.LensFact {
 	return []graph.LensFact{
 		hostQuantity(evse, "evse.ac.total_active_power", "", "9000", 0, "unit.watt", "asset-total"),
-		phaseQuantity("phase-a", "evse.ac.active_power", "15", 2, "unit.watt", "asset-phase-a"),
-		phaseQuantity("phase-b", "evse.ac.active_power", "25", 2, "unit.watt", "asset-phase-b"),
-		phaseQuantity("phase-c", "evse.ac.active_power", "5", 0, "unit.watt", "asset-phase-c"),
-		phaseQuantity("phase-a", "evse.ac.current", "11", 0, "unit.ampere", "asset-current-a"),
-		phaseQuantity("phase-b", "evse.ac.current", "12", 0, "unit.ampere", "asset-current-b"),
-		phaseQuantity("phase-c", "evse.ac.current", "13", 0, "unit.ampere", "asset-current-c"),
-		phaseQuantity("phase-a", "evse.ac.voltage", "230", 0, "unit.volt", "asset-voltage-a"),
-		phaseQuantity("phase-b", "evse.ac.voltage", "231", 0, "unit.volt", "asset-voltage-b"),
-		phaseQuantity("phase-c", "evse.ac.voltage", "232", 0, "unit.volt", "asset-voltage-c"),
+		phaseQuantity(opaquePhaseID("a"), "evse.ac.active_power", "15", 2, "unit.watt", "asset-phase-a"),
+		phaseQuantity(opaquePhaseID("b"), "evse.ac.active_power", "25", 2, "unit.watt", "asset-phase-b"),
+		phaseQuantity(opaquePhaseID("c"), "evse.ac.active_power", "5", 0, "unit.watt", "asset-phase-c"),
+		phaseQuantity(opaquePhaseID("a"), "evse.ac.current", "11", 0, "unit.ampere", "asset-current-a"),
+		phaseQuantity(opaquePhaseID("b"), "evse.ac.current", "12", 0, "unit.ampere", "asset-current-b"),
+		phaseQuantity(opaquePhaseID("c"), "evse.ac.current", "13", 0, "unit.ampere", "asset-current-c"),
+		phaseQuantity(opaquePhaseID("a"), "evse.ac.voltage", "230", 0, "unit.volt", "asset-voltage-a"),
+		phaseQuantity(opaquePhaseID("b"), "evse.ac.voltage", "231", 0, "unit.volt", "asset-voltage-b"),
+		phaseQuantity(opaquePhaseID("c"), "evse.ac.voltage", "232", 0, "unit.volt", "asset-voltage-c"),
 		hostQuantity(evse, "evse.ac.frequency", "", "50", 0, "unit.hertz", "asset-frequency"),
 		hostQuantity(evse, "evse.energy.lifetime", "", "3600000", 0, "unit.joule", "asset-lifetime"),
 		hostQuantity(evse, "evse.energy.lifetime_exported", "", "3600000", 0, "unit.joule", "asset-exported"),
@@ -500,8 +519,8 @@ func measurementFacts(evse string) []graph.LensFact {
 	}
 }
 
-// phaseQuantity builds the fact key the inbound publisher stores: the phase
-// dimension value is the phase resource id, not the phase letter.
+// phaseQuantity builds the fact key the inbound publisher stores. The phase
+// dimension value is the opaque phase resource id. The letter is not in that id.
 func phaseQuantity(phase, element, coefficient string, exponent int32, unit, asset string) graph.LensFact {
 	return hostQuantity(phase, element, phase, coefficient, exponent, unit, asset)
 }
@@ -527,6 +546,37 @@ func hostFact(subject, element, phase, asset string, value *semreg.Value) graph.
 		Subject:    semreg.ResourceID(subject),
 		Candidates: []semreg.FactCandidate{{CandidateID: semreg.CandidateID("cand-" + asset), Value: value, Quality: hostQuality()}},
 	}
+}
+
+func opaquePhaseID(letter string) string {
+	switch letter {
+	case "a":
+		return "resource." + strings.Repeat("0123456789abcdef", 4)
+	case "b":
+		return "resource." + strings.Repeat("fedcba9876543210", 4)
+	case "c":
+		return "resource." + strings.Repeat("0011223344556677", 4)
+	default:
+		return "resource." + strings.Repeat("89abcdef01234567", 4)
+	}
+}
+
+func phaseResources(letters ...string) []graph.LensResource {
+	resources := make([]graph.LensResource, 0, len(letters))
+	for _, letter := range letters {
+		resources = append(resources, phasedResource(letter))
+	}
+	return resources
+}
+
+func phasedResource(letter string) graph.LensResource {
+	slot := "device/device.charger/entity/1/connector/phase/" + letter
+	return graph.LensResource{Resource: semreg.Resource{
+		ResourceID: semreg.ResourceID(opaquePhaseID(letter)),
+		Kind:       "resource.phase",
+		State:      semreg.ResourceCurrent,
+		Anchor:     semreg.ResourceAnchor{Slot: &slot},
+	}, AssetID: semreg.AssetID("asset-phase-" + letter)}
 }
 
 func phaseDimension(phase string) []semreg.Dimension {

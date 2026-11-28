@@ -743,9 +743,9 @@ func phaseName(phase string) (spinemodel.ElectricalConnectionPhaseNameType, bool
 	}
 }
 
-// phaseLetter reads a phase name or the phase resource id the inbound fact
-// key stores in evse.dimension.phase. That id carries the phase token as a
-// phase- suffix or a /phase/ segment. An id with no phase token stays unknown.
+// phaseLetter reads a phase letter, a slot segment /phase/<letter>, or a
+// phase- token. An opaque resource id has none of those and stays unknown.
+// The lens conversion supplies the letter from the phase resource slot.
 func phaseLetter(phase string) string {
 	switch phase {
 	case "a", "b", "c":
@@ -979,7 +979,21 @@ func ratToScaled(rat *big.Rat) (int64, int8, bool) {
 		num.Quo(num, ten)
 		scale--
 	}
-	if scale > math.MaxInt8 || !num.IsInt64() {
+	// A whole watt-hour integer can exceed int64 while number * 10^scale still
+	// fits. Shift exact factors of ten into a positive scale until the
+	// coefficient fits, and keep a value that does not divide evenly unknown.
+	for !num.IsInt64() {
+		if scale <= -math.MaxInt8 {
+			return 0, 0, false
+		}
+		mod.Mod(num, ten)
+		if mod.Sign() != 0 {
+			return 0, 0, false
+		}
+		num.Quo(num, ten)
+		scale--
+	}
+	if scale > math.MaxInt8 || scale < -math.MaxInt8 {
 		return 0, 0, false
 	}
 	number := num.Int64()

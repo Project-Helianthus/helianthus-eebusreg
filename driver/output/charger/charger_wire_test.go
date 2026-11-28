@@ -385,6 +385,31 @@ func TestChargerOutputReapplyAfterWithdraw(t *testing.T) {
 	}
 }
 
+func TestChargerOutputWideLifetime(t *testing.T) {
+	// 36009 * 10^18 J is 100025 * 10^14 Wh. That whole watt-hour integer exceeds int64.
+	// The row is served as 100025 * 10^13 at scale 1, and the export counter is negative.
+	// Dropping the row, or naming it as an inexact loss, loses a counter that fits a scaled number.
+	binding, _, service := newChargerBinding(t)
+	result := eebusruntime.LensResult{
+		Family: "charger", ResourceID: "bay", LensAdmitted: true, RuntimeEnabled: true,
+		Facts: []eebusruntime.LensFact{
+			lensQuantity("evse.energy.lifetime", "", "36009", 18, "unit.joule"),
+			lensQuantity("evse.energy.lifetime_exported", "", "36009", 18, "unit.joule"),
+		},
+	}
+	binding.Apply(result)
+	rows := readRows(t, entityAt(t, service, []spinemodel.AddressEntityType{2}))
+	if !hasRow(rows, wantRow{scope: "acEnergyConsumed", measure: "energy", unit: "Wh", number: 1000250000000000000, scale: 1, acType: "real"}) {
+		t.Fatalf("consumed %+v", rows)
+	}
+	if !hasRow(rows, wantRow{scope: "acEnergyProduced", measure: "energy", unit: "Wh", number: -1000250000000000000, scale: 1, acType: "real"}) {
+		t.Fatalf("produced %+v", rows)
+	}
+	if chargerHas(binding.MonitoringLoss("bay"), "evse.energy.lifetime") || chargerHas(binding.MonitoringLoss("bay"), "evse.energy.lifetime_exported") {
+		t.Fatalf("loss %v", binding.MonitoringLoss("bay"))
+	}
+}
+
 func TestChargerOutputInexactLifetimeLoss(t *testing.T) {
 	// 3601 J is 3601/3600 Wh. That quotient is not an exact scaled number, so the row is omitted
 	// and the loss names the admitted counter. An exact 3600000 J counter stays 1000 Wh.

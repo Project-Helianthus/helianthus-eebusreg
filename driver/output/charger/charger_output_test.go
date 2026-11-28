@@ -327,6 +327,16 @@ func TestChargerOutputEnergyScale(t *testing.T) {
 	if _, _, ok := jouleToWattHour("1000", 0, false); ok {
 		t.Fatal("inexact joule became a watt hour")
 	}
+	// 36009 * 10^18 J is 100025 * 10^14 Wh. The whole integer does not fit in int64.
+	// The served coefficient is 100025 * 10^13 at scale 1. The export counter is negative.
+	wide, scale, ok := jouleToWattHour("36009", 18, false)
+	if !ok || wide != 1000250000000000000 || scale != 1 {
+		t.Fatalf("wide lifetime %d scale %d ok %v", wide, scale, ok)
+	}
+	exported, scale, ok := jouleToWattHour("36009", 18, true)
+	if !ok || exported != -1000250000000000000 || scale != 1 {
+		t.Fatalf("wide export %d scale %d ok %v", exported, scale, ok)
+	}
 }
 
 func TestChargerOutputGenericOperatingState(t *testing.T) {

@@ -3,6 +3,7 @@ package base
 import (
 	"context"
 	"errors"
+	"strings"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
@@ -108,7 +109,9 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 		if !sameCompleteness(ref, energy.Cut) {
 			return preparedCut{omissions: omissionsOf(ref, hierarchy.Cut, composition.Cut, energy.Cut)}, errCutMismatch
 		}
-		drafts[index].facts = appendFacts(drafts[index].facts, energyFacts(energy, drafts[index].id, kinds, omitted))
+		selected := energyFacts(energy, drafts[index].id, kinds, omitted)
+		rewritePhaseDimensions(selected, phaseLetters(energy.Resources))
+		drafts[index].facts = appendFacts(drafts[index].facts, selected)
 		drafts[index].sumOmissions = omissionsOf(ref, energy.Cut)
 		sum, err := input.SumMembers(ctx, ref, request, activePowerDefinition(drafts[index].facts), semreg.ResourceID(drafts[index].id))
 		if err != nil {
@@ -637,6 +640,77 @@ func quantityUnit(value semreg.Value) string {
 		return ""
 	}
 	return string(value.Quantity.Unit)
+}
+
+// rewritePhaseDimensions replaces an opaque phase resource id with the phase
+// letter on that resource's anchor slot. The inbound publisher stores the
+// resource id in evse.dimension.phase. The letter is the slot's phase
+// segment. An id with no a, b or c slot stays as it is.
+func rewritePhaseDimensions(facts []graph.LensFact, letters map[string]string) {
+	if len(letters) == 0 {
+		return
+	}
+	for index := range facts {
+		dimensions := append([]semreg.Dimension(nil), facts[index].Key.Dimensions...)
+		changed := false
+		for at := range dimensions {
+			if string(dimensions[at].ID) != dimensionPhase || dimensions[at].Value.Text == nil {
+				continue
+			}
+			letter, ok := letters[*dimensions[at].Value.Text]
+			if !ok || letter == "" {
+				continue
+			}
+			text := letter
+			dimensions[at].Value.Text = &text
+			changed = true
+		}
+		if changed {
+			facts[index].Key.Dimensions = dimensions
+		}
+	}
+}
+
+func phaseLetters(resources []graph.LensResource) map[string]string {
+	letters := map[string]string{}
+	conflict := map[string]struct{}{}
+	for _, resource := range resources {
+		if resource.Resource.Anchor.Slot == nil {
+			continue
+		}
+		letter, ok := slotPhase(*resource.Resource.Anchor.Slot)
+		if !ok {
+			continue
+		}
+		id := string(resource.Resource.ResourceID)
+		if id == "" {
+			continue
+		}
+		if _, bad := conflict[id]; bad {
+			continue
+		}
+		if previous, exists := letters[id]; exists && previous != letter {
+			delete(letters, id)
+			conflict[id] = struct{}{}
+			continue
+		}
+		letters[id] = letter
+	}
+	return letters
+}
+
+func slotPhase(slot string) (string, bool) {
+	const marker = "/phase/"
+	index := strings.LastIndex(slot, marker)
+	if index < 0 {
+		return "", false
+	}
+	switch slot[index+len(marker):] {
+	case "a", "b", "c":
+		return slot[index+len(marker):], true
+	default:
+		return "", false
+	}
 }
 
 func dimensionText(key semreg.FactKey, id string) string {
