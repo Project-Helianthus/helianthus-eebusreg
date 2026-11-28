@@ -58,6 +58,7 @@ type Outcome struct {
 // Placement is the entity the binding stored for the lens resource.
 // Binding is false when there is no binding. Found is false when that
 // resource has no entity. Node is false when the binding has no node.
+// Retired is an output node this binding stopped using.
 type Placement struct {
 	Binding bool
 	Found   bool
@@ -65,4 +66,5 @@ type Placement struct {
 	Address string
 	Node    bool
 	Surface any
+	Retired any
 }

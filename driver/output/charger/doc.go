@@ -15,9 +15,11 @@
 // unrecognized fault leaves the commissioning state unset. A lifetime counter
 // is served in watt-hours, and a quotient that does not terminate is the
 // finest scaled number that fits. Phase readings that share a scope and phase
-// but not a value are all served. EVSE Commissioning and Configuration is
-// announced for the operating state or an
-// admitted fault status. A rejected server feature withdraws only the use
+// are all served when each names a connector or the values differ. Monitoring
+// of Power Consumption advertises a scenario only when a row for it is served.
+// EVSE Commissioning and Configuration advertises manufacturer data only when
+// the EVSE already has device classification. It is announced for the operating
+// state or an admitted fault status. A rejected server feature withdraws only the use
 // case or the operation that needs it. An admitted allocated-current
 // operation is recognized. A consumption limit is not refused.
 package charger

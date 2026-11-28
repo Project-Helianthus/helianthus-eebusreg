@@ -80,6 +80,7 @@ func Monitor(result Result) Outcome {
 // features of each admitted operation. attach is called once per group. A
 // rejected group withdraws only the use case or operation that needs it.
 func Serve(result Result, place Placement, attach func([]string) (string, error)) Outcome {
+	releaseRetired(place.Retired)
 	outcome := Monitor(result)
 	operations := operationFeatures(result)
 	if !place.Binding || (len(outcome.Announced) == 0 && len(operations) == 0) {
@@ -122,6 +123,16 @@ func Serve(result Result, place Placement, attach func([]string) (string, error)
 	}
 	sort.Strings(outcome.Loss)
 	return outcome
+}
+
+func releaseRetired(retired any) {
+	node, _ := retired.(*eebusfacade.OutputNode)
+	if node == nil {
+		return
+	}
+	publicationMu.Lock()
+	delete(publications, node)
+	publicationMu.Unlock()
 }
 
 func clearStaleDiagnosis(result Result, place Placement) error {

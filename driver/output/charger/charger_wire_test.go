@@ -439,7 +439,7 @@ func TestChargerOutputRepeatingLifetime(t *testing.T) {
 func TestChargerOutputConnectorPhaseCurrents(t *testing.T) {
 	// Two connectors report different phase-a currents. Scope and phase match.
 	// Keeping the first fact would publish 11 A or 17 A according to order.
-	// Both orders serve both currents, and an equal pair stays one row.
+	// Both orders serve both currents, and an equal pair stays one row per connector.
 	// Phase-b power stays beside them.
 	currents := []eebusruntime.LensFact{
 		lensQuantity("evse.ac.current", "a", "11", 0, "unit.ampere"),
@@ -478,7 +478,7 @@ func TestChargerOutputConnectorPhaseCurrents(t *testing.T) {
 		Facts: same,
 	})
 	rows := readRows(t, entityAt(t, service, []spinemodel.AddressEntityType{2}))
-	if phaseNumbers(rows, "acCurrent", "a") != "11" {
+	if phaseNumbers(rows, "acCurrent", "a") != "11,11" {
 		t.Fatalf("equal currents %+v", rows)
 	}
 }
@@ -767,7 +767,7 @@ func assertChargerSupport(t *testing.T, entity spineapi.EntityLocalInterface) {
 		t.Fatal(err)
 	}
 	assertSupport(t, data, entity, spinemodel.UseCaseActorTypeMonitoredUnit, spinemodel.UseCaseNameTypeMonitoringOfPowerConsumption, "1.0.0", []spinemodel.UseCaseScenarioSupportType{1, 2, 3, 4, 5})
-	assertSupport(t, data, entity, spinemodel.UseCaseActorTypeEVSE, spinemodel.UseCaseNameTypeEVSECommissioningAndConfiguration, "1.0.1", []spinemodel.UseCaseScenarioSupportType{1, 2})
+	assertSupport(t, data, entity, spinemodel.UseCaseActorTypeEVSE, spinemodel.UseCaseNameTypeEVSECommissioningAndConfiguration, "1.0.1", []spinemodel.UseCaseScenarioSupportType{2})
 }
 
 func assertSupport(t *testing.T, data *spinemodel.NodeManagementUseCaseDataType, entity spineapi.EntityLocalInterface, actor spinemodel.UseCaseActorType, name spinemodel.UseCaseNameType, version string, scenarios []spinemodel.UseCaseScenarioSupportType) {

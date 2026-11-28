@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/charger"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 )
 
@@ -230,8 +231,9 @@ func NewOutputBinding(runtime Runtime, directory string) (*OutputBinding, error)
 
 // liveNodeLocked resolves this runtime's node on every call. When that runtime
 // replaced its service, the binding forgets the entities it added on the old
-// node, keeps the stored addresses, and adds each entity again when a lens
-// result names it. Without that service it has no node.
+// node, releases that node's charger publication cache, keeps the stored
+// addresses, and adds each entity again when a lens result names it. Without
+// that service it has no node.
 func (b *OutputBinding) liveNodeLocked() shipNode {
 	if b == nil {
 		return nil
@@ -241,6 +243,11 @@ func (b *OutputBinding) liveNodeLocked() shipNode {
 		node = nil
 	}
 	if node != b.node {
+		if old, ok := b.node.(*eebusfacade.OutputNode); ok && old != nil {
+			charger.Serve(charger.Result{}, charger.Placement{Retired: old}, func([]string) (string, error) {
+				return "", nil
+			})
+		}
 		b.byResource = map[string]boundEntity{}
 		b.order = nil
 		b.gaps = map[string][]string{}

@@ -96,7 +96,7 @@ func TestChargerOutputApplyMandatoryElement(t *testing.T) {
 func TestChargerOutputApplyConsumptionLimit(t *testing.T) {
 	// Operation fields are name, unit, own capability and converted.
 	// admitted: load control is attached and the three refusal strings are absent.
-	// name: featuresForOperation compares the name, so active power attaches no load control.
+	// name: featuresForOperation compares the name. The unit stays A, so dropping the name comparison attaches load control.
 	// unit: featuresForOperation compares the unit, so watts attach no load control.
 	// own capability: featuresForOperation requires it.
 	// converted: featuresForOperation rejects it.
@@ -108,7 +108,7 @@ func TestChargerOutputApplyConsumptionLimit(t *testing.T) {
 		loadControl bool
 	}{
 		{"admitted", &eebusruntime.LensOperation{Name: "evse.operation.set_allocated_current", Unit: "A", OwnCapability: true}, true},
-		{"name", &eebusruntime.LensOperation{Name: "active power", Unit: "W", OwnCapability: true}, false},
+		{"name", &eebusruntime.LensOperation{Name: "active power", Unit: "A", OwnCapability: true}, false},
 		{"unit", &eebusruntime.LensOperation{Name: "evse.operation.set_allocated_current", Unit: "W", OwnCapability: true}, false},
 		{"own capability", &eebusruntime.LensOperation{Name: "evse.operation.set_allocated_current", Unit: "A"}, false},
 		{"converted", &eebusruntime.LensOperation{Name: "evse.operation.set_allocated_current", Unit: "A", OwnCapability: true, Converted: true}, false},

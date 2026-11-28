@@ -53,7 +53,7 @@ func TestChargerOutputEVActor(t *testing.T) {
 func TestChargerOutputConsumptionLimitWrite(t *testing.T) {
 	// Operation fields are name, unit, own capability and converted.
 	// admitted: the allocated current operation is recognized. The refusal strings are absent.
-	// name: recognizedCurrent compares the operation name, so active power is not recognized.
+	// name: recognizedCurrent compares the operation name. The unit stays A, so dropping the name comparison recognizes it.
 	// unit: recognizedCurrent compares the unit, so watts are not recognized.
 	// own capability: recognizedCurrent requires it, so visibility alone is not recognized.
 	// converted: recognizedCurrent rejects it, so a converted value is not recognized.
@@ -64,7 +64,7 @@ func TestChargerOutputConsumptionLimitWrite(t *testing.T) {
 		recognized bool
 	}{
 		"admitted":       {[]Operation{{Name: "evse.operation.set_allocated_current", Unit: "A", OwnCapability: true}}, true},
-		"name":           {[]Operation{{Name: "active power", Unit: "W", OwnCapability: true}}, false},
+		"name":           {[]Operation{{Name: "active power", Unit: "A", OwnCapability: true}}, false},
 		"unit":           {[]Operation{{Name: "evse.operation.set_allocated_current", Unit: "W", OwnCapability: true}}, false},
 		"own capability": {[]Operation{{Name: "evse.operation.set_allocated_current", Unit: "A"}}, false},
 		"converted":      {[]Operation{{Name: "evse.operation.set_allocated_current", Unit: "A", OwnCapability: true, Converted: true}}, false},

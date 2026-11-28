@@ -307,7 +307,7 @@ func TestOutputBindingServerFeatures(t *testing.T) {
 	// unit: amperes do not map a watt limit. The production gate requires watts for that limit.
 	// own capability: visibility without it adds no load control. The production gate ignores visibility.
 	// converted: true adds no load control. The production gate rejects a converted value.
-	// allocated current on a charger maps to load control. An active-power limit on a charger does not.
+	// allocated current on a charger maps to load control. An active-power name stays in amperes, so dropping the name comparison attaches load control.
 	binding := newOutputBinding(t)
 	inverter := outputBindingInverter("north")
 	inverter.Elements = []string{"inverter ac measurement", "energy", "temperature", "operating state", "apparent power", "reactive power", "line-to-line voltage", "string dc"}
@@ -366,10 +366,10 @@ func TestOutputBindingServerFeatures(t *testing.T) {
 	if len(charger.Apply(admitted)) != 0 || !outputBindingHasType(charger.ServerFeatures("bay"), "load control") {
 		t.Fatalf("allocated current %v", charger.ServerFeatures("bay"))
 	}
-	watts := admitted
-	watts.ResourceID = "otherbay"
-	watts.Operations = []LensOperation{{Name: "active power", Unit: "W", OwnCapability: true}}
-	if len(charger.Apply(watts)) != 0 || outputBindingHasType(charger.ServerFeatures("otherbay"), "load control") {
+	named := admitted
+	named.ResourceID = "otherbay"
+	named.Operations = []LensOperation{{Name: "active power", Unit: "A", OwnCapability: true}}
+	if len(charger.Apply(named)) != 0 || outputBindingHasType(charger.ServerFeatures("otherbay"), "load control") {
 		t.Fatal("charger active power became load control")
 	}
 }

@@ -1,0 +1,546 @@
+package charger_test
+
+import (
+	"errors"
+	"net/netip"
+	"reflect"
+	"sort"
+	"testing"
+
+	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/charger"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
+	spinemodel "github.com/Project-Helianthus/helianthus-spine-go/model"
+	"github.com/Project-Helianthus/helianthus-spine-go/spine"
+)
+
+func TestChargerOutputPartialCutDropsCachedTotal(t *testing.T) {
+	// A subscriber caches a reported total and a phase. The next cut withholds
+	// the total and keeps the phase. The subscriber cache must match a fresh
+	// read: descriptions, values and electrical parameters omit the total.
+	binding, _, service := newChargerBinding(t)
+	total := lensQuantity("evse.ac.total_active_power", "", "9000", 0, "unit.watt")
+	phase := lensQuantity("evse.ac.active_power", "a", "15", 0, "unit.watt")
+	result := eebusruntime.LensResult{
+		Family: "charger", ResourceID: "bay", LensAdmitted: true, RuntimeEnabled: true,
+		Facts: []eebusruntime.LensFact{total, phase},
+	}
+	if loss := binding.Apply(result); len(loss) != 0 {
+		t.Fatalf("apply loss %v", loss)
+	}
+	entity := entityAt(t, service, []spinemodel.AddressEntityType{2})
+	measurement := entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeServer)
+	electrical := entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeElectricalConnection, spinemodel.RoleTypeServer)
+	if measurement == nil || electrical == nil {
+		t.Fatal("measurement features are absent")
+	}
+	totalID, ok := descriptionID(t, measurement, "acPowerTotal")
+	if !ok {
+		t.Fatal("total was not published")
+	}
+	sender := &cacheSender{}
+	remote := spine.NewDeviceRemote(service.LocalDevice(), "subscriber-fixture", sender)
+	sender.remote = remote
+	client := spine.NewEntityRemote(remote, spinemodel.EntityTypeTypeCEM, []spinemodel.AddressEntityType{1})
+	remote.AddEntity(client)
+	remoteMeasurement := spine.NewFeatureRemote(client.NextFeatureId(), client, spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeClient)
+	remoteElectrical := spine.NewFeatureRemote(client.NextFeatureId(), client, spinemodel.FeatureTypeTypeElectricalConnection, spinemodel.RoleTypeClient)
+	client.AddFeature(remoteMeasurement)
+	client.AddFeature(remoteElectrical)
+	seedRemote(t, remoteMeasurement, measurement, spinemodel.FunctionTypeMeasurementDescriptionListData)
+	seedRemote(t, remoteMeasurement, measurement, spinemodel.FunctionTypeMeasurementListData)
+	seedRemote(t, remoteElectrical, electrical, spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData)
+	subscribeFeature(t, service.LocalDevice(), remote, measurement, remoteMeasurement)
+	subscribeFeature(t, service.LocalDevice(), remote, electrical, remoteElectrical)
+
+	result.Facts = []eebusruntime.LensFact{phase}
+	result.MemberSum = nil
+	if loss := binding.Apply(result); len(loss) != 0 {
+		t.Fatalf("partial apply loss %v", loss)
+	}
+	if sender.failed != "" {
+		t.Fatal(sender.failed)
+	}
+	assertCacheMatchesRead(t, measurement, remoteMeasurement, spinemodel.FunctionTypeMeasurementDescriptionListData, descriptionIDs)
+	assertCacheMatchesRead(t, measurement, remoteMeasurement, spinemodel.FunctionTypeMeasurementListData, valueIDs)
+	assertCacheMatchesRead(t, electrical, remoteElectrical, spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData, parameterIDs)
+	if _, still := descriptionID(t, measurement, "acPowerTotal"); still {
+		t.Fatal("fresh read still has the total")
+	}
+	if idSetHas(descriptionIDs(remoteMeasurement.DataCopy(spinemodel.FunctionTypeMeasurementDescriptionListData)), totalID) ||
+		idSetHas(valueIDs(remoteMeasurement.DataCopy(spinemodel.FunctionTypeMeasurementListData)), totalID) ||
+		idSetHas(parameterIDs(remoteElectrical.DataCopy(spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData)), totalID) {
+		t.Fatal("subscriber cache kept the withheld total")
+	}
+	if !hasRow(readRows(t, entity), wantRow{scope: "acPower", measure: "power", unit: "W", number: 15, acType: "real", variant: "rms", phase: "a", reference: "neutral"}) {
+		t.Fatal("phase was not kept")
+	}
+}
+
+func TestChargerOutputFrequencyOnlyAdvertisesFrequency(t *testing.T) {
+	// A cold frequency-only cut advertises only the frequency scenario.
+	// A power read has no row. Every advertised scenario has a row.
+	binding, _, service := newChargerBinding(t)
+	if loss := binding.Apply(eebusruntime.LensResult{
+		Family: "charger", ResourceID: "bay", LensAdmitted: true, RuntimeEnabled: true,
+		Facts: []eebusruntime.LensFact{lensQuantity("evse.ac.frequency", "", "50", 0, "unit.hertz")},
+	}); len(loss) != 0 {
+		t.Fatalf("apply loss %v", loss)
+	}
+	entity := entityAt(t, service, []spinemodel.AddressEntityType{2})
+	assertSupport(t, nodeUseCases(t, entity), entity, spinemodel.UseCaseActorTypeMonitoredUnit, spinemodel.UseCaseNameTypeMonitoringOfPowerConsumption, "1.0.0", []spinemodel.UseCaseScenarioSupportType{5})
+	rows := readRows(t, entity)
+	if !hasRow(rows, wantRow{scope: "acFrequency", measure: "frequency", unit: "Hz", number: 50}) {
+		t.Fatalf("frequency %+v", rows)
+	}
+	if rowScope(rows, "acPower") || rowScope(rows, "acPowerTotal") || rowScope(rows, "acCurrent") || rowScope(rows, "acVoltage") || rowScope(rows, "acEnergyConsumed") || rowScope(rows, "acEnergyProduced") {
+		t.Fatalf("frequency-only read %+v", rows)
+	}
+}
+
+func TestChargerOutputCommissioningScenarioTracksClassification(t *testing.T) {
+	// Scenario 1 is advertised only when the EVSE has device classification.
+	// Without that feature the advertisement is scenario 2 alone.
+	binding, node, service := newChargerBinding(t)
+	result := eebusruntime.LensResult{
+		Family: "charger", ResourceID: "bay", LensAdmitted: true, RuntimeEnabled: true,
+		Facts: []eebusruntime.LensFact{lensSymbol("evse.status.fault", "clear")},
+	}
+	if loss := binding.Apply(result); len(loss) != 0 {
+		t.Fatalf("apply loss %v", loss)
+	}
+	entity := entityAt(t, service, []spinemodel.AddressEntityType{2})
+	assertSupport(t, nodeUseCases(t, entity), entity, spinemodel.UseCaseActorTypeEVSE, spinemodel.UseCaseNameTypeEVSECommissioningAndConfiguration, "1.0.1", []spinemodel.UseCaseScenarioSupportType{2})
+	if entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeDeviceClassification, spinemodel.RoleTypeServer) != nil {
+		t.Fatal("device classification was present")
+	}
+	if _, err := node.AddServerFeatures("a", []string{"device classification"}); err != nil {
+		t.Fatal(err)
+	}
+	if loss := binding.Apply(result); len(loss) != 0 {
+		t.Fatalf("second apply loss %v", loss)
+	}
+	assertSupport(t, nodeUseCases(t, entity), entity, spinemodel.UseCaseActorTypeEVSE, spinemodel.UseCaseNameTypeEVSECommissioningAndConfiguration, "1.0.1", []spinemodel.UseCaseScenarioSupportType{1, 2})
+	if entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeDeviceClassification, spinemodel.RoleTypeServer) == nil {
+		t.Fatal("device classification is absent")
+	}
+}
+
+func TestChargerOutputMeasurementIdentity(t *testing.T) {
+	// Identity fields are element, phase and connector. The number is not part of the key.
+	// connector: swapping the phase-a currents of two connectors keeps each measurement id.
+	// Dropping the connector makes the id follow the number.
+	// phase: swapping phase-a and phase-b currents of one connector keeps each id with its phase.
+	// Dropping the phase makes the ids exchange.
+	// element: swapping current and power on one connector and phase keeps each id with its element.
+	// Dropping the element makes the ids exchange.
+	left := connectorCurrent("left", "a", "11")
+	right := connectorCurrent("right", "a", "17")
+	phaseA := connectorCurrent("phasepair", "a", "4")
+	phaseB := connectorCurrent("phasepair", "b", "8")
+	elementCurrent := connectorCurrent("elementpair", "a", "30")
+	elementPower := connectorPower("elementpair", "a", "20")
+	binding, _, service := newChargerBinding(t)
+	result := eebusruntime.LensResult{
+		Family: "charger", ResourceID: "bay", LensAdmitted: true, RuntimeEnabled: true,
+		Facts: []eebusruntime.LensFact{left, right, phaseA, phaseB, elementCurrent, elementPower},
+	}
+	if loss := binding.Apply(result); len(loss) != 0 {
+		t.Fatalf("apply loss %v", loss)
+	}
+	entity := entityAt(t, service, []spinemodel.AddressEntityType{2})
+	before := identityRows(t, entity)
+	leftID := idByNumber(t, before, "acCurrent", "a", 11)
+	rightID := idByNumber(t, before, "acCurrent", "a", 17)
+	phaseAID := idByNumber(t, before, "acCurrent", "a", 4)
+	phaseBID := idByNumber(t, before, "acCurrent", "b", 8)
+	currentID := idByNumber(t, before, "acCurrent", "a", 30)
+	powerID := idByNumber(t, before, "acPower", "a", 20)
+
+	result.Facts = []eebusruntime.LensFact{
+		connectorCurrent("left", "a", "17"),
+		connectorCurrent("right", "a", "11"),
+		connectorCurrent("phasepair", "a", "8"),
+		connectorCurrent("phasepair", "b", "4"),
+		connectorCurrent("elementpair", "a", "20"),
+		connectorPower("elementpair", "a", "30"),
+	}
+	if loss := binding.Apply(result); len(loss) != 0 {
+		t.Fatalf("swap loss %v", loss)
+	}
+	after := identityRows(t, entity)
+	if got := rowByID(t, after, leftID); got.number != 17 || got.scope != "acCurrent" || got.phase != "a" {
+		t.Fatalf("left connector id followed the number: %+v", got)
+	}
+	if got := rowByID(t, after, rightID); got.number != 11 || got.scope != "acCurrent" || got.phase != "a" {
+		t.Fatalf("right connector id followed the number: %+v", got)
+	}
+	if got := rowByID(t, after, phaseAID); got.number != 8 || got.scope != "acCurrent" || got.phase != "a" {
+		t.Fatalf("phase-a id moved: %+v", got)
+	}
+	if got := rowByID(t, after, phaseBID); got.number != 4 || got.scope != "acCurrent" || got.phase != "b" {
+		t.Fatalf("phase-b id moved: %+v", got)
+	}
+	if got := rowByID(t, after, currentID); got.number != 20 || got.scope != "acCurrent" || got.phase != "a" {
+		t.Fatalf("current id moved to power: %+v", got)
+	}
+	if got := rowByID(t, after, powerID); got.number != 30 || got.scope != "acPower" || got.phase != "a" {
+		t.Fatalf("power id moved to current: %+v", got)
+	}
+}
+
+func TestChargerOutputReplacedNodeReleasesPublication(t *testing.T) {
+	// Replacing the runtime node releases the previous node from the publication
+	// map. Repeating the replacement leaves only the current node of this
+	// binding and a second node that was not replaced.
+	held := &chargerRuntime{}
+	binding, current := newSwappableBinding(t, held)
+	otherBinding, other := newSwappableBinding(t, &chargerRuntime{})
+	publishFrequency(t, binding)
+	publishFrequency(t, otherBinding)
+	if !charger.PublicationHas(current) || !charger.PublicationHas(other) {
+		t.Fatal("published nodes are absent")
+	}
+	seen := map[*eebusfacade.OutputNode]struct{}{current: {}, other: {}}
+	for step := 0; step < 8; step++ {
+		next := openChargerNode(t)
+		seen[next] = struct{}{}
+		previous := current
+		held.node = next
+		publishFrequency(t, binding)
+		if charger.PublicationHas(previous) {
+			t.Fatalf("replaced node at step %d is still published", step)
+		}
+		if !charger.PublicationHas(next) || !charger.PublicationHas(other) {
+			t.Fatalf("live nodes missing at step %d", step)
+		}
+		present := 0
+		for node := range seen {
+			if charger.PublicationHas(node) {
+				present++
+			}
+		}
+		if present != 2 {
+			t.Fatalf("published nodes from this test = %d, want 2", present)
+		}
+		current = next
+	}
+}
+
+func connectorCurrent(connector, phase, coefficient string) eebusruntime.LensFact {
+	fact := lensQuantity("evse.ac.current", phase, coefficient, 0, "unit.ampere")
+	fact.Connector = connector
+	return fact
+}
+
+func connectorPower(connector, phase, coefficient string) eebusruntime.LensFact {
+	fact := lensQuantity("evse.ac.active_power", phase, coefficient, 0, "unit.watt")
+	fact.Connector = connector
+	return fact
+}
+
+type identityRow struct {
+	id           spinemodel.MeasurementIdType
+	scope, phase string
+	number       int64
+}
+
+func identityRows(t *testing.T, entity spineapi.EntityLocalInterface) []identityRow {
+	t.Helper()
+	descriptions := featureData[*spinemodel.MeasurementDescriptionListDataType](t, entity, spinemodel.FeatureTypeTypeMeasurement, spinemodel.FunctionTypeMeasurementDescriptionListData)
+	parameters := featureData[*spinemodel.ElectricalConnectionParameterDescriptionListDataType](t, entity, spinemodel.FeatureTypeTypeElectricalConnection, spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData)
+	values := featureData[*spinemodel.MeasurementListDataType](t, entity, spinemodel.FeatureTypeTypeMeasurement, spinemodel.FunctionTypeMeasurementListData)
+	phaseOf := map[spinemodel.MeasurementIdType]string{}
+	for _, parameter := range parameters.ElectricalConnectionParameterDescriptionData {
+		if parameter.MeasurementId == nil {
+			continue
+		}
+		phaseOf[*parameter.MeasurementId] = textOf(parameter.AcMeasuredPhases)
+	}
+	numberOf := map[spinemodel.MeasurementIdType]int64{}
+	for _, value := range values.MeasurementData {
+		if value.MeasurementId == nil || value.Value == nil || value.Value.Number == nil {
+			continue
+		}
+		numberOf[*value.MeasurementId] = int64(*value.Value.Number)
+	}
+	rows := make([]identityRow, 0, len(descriptions.MeasurementDescriptionData))
+	for _, description := range descriptions.MeasurementDescriptionData {
+		if description.MeasurementId == nil {
+			t.Fatal("description without an id")
+		}
+		id := *description.MeasurementId
+		number, ok := numberOf[id]
+		if !ok {
+			t.Fatalf("value missing for %d", id)
+		}
+		rows = append(rows, identityRow{id: id, scope: textOf(description.ScopeType), phase: phaseOf[id], number: number})
+	}
+	return rows
+}
+
+func idByNumber(t *testing.T, rows []identityRow, scope, phase string, number int64) spinemodel.MeasurementIdType {
+	t.Helper()
+	var found spinemodel.MeasurementIdType
+	count := 0
+	for _, row := range rows {
+		if row.scope == scope && row.phase == phase && row.number == number {
+			found = row.id
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("%s %s %d matches %d in %+v", scope, phase, number, count, rows)
+	}
+	return found
+}
+
+func rowByID(t *testing.T, rows []identityRow, id spinemodel.MeasurementIdType) identityRow {
+	t.Helper()
+	for _, row := range rows {
+		if row.id == id {
+			return row
+		}
+	}
+	t.Fatalf("measurement %d is absent in %+v", id, rows)
+	return identityRow{}
+}
+
+func publishFrequency(t *testing.T, binding *eebusruntime.OutputBinding) {
+	t.Helper()
+	if loss := binding.Apply(eebusruntime.LensResult{
+		Family: "charger", ResourceID: "bay", LensAdmitted: true, RuntimeEnabled: true,
+		Facts: []eebusruntime.LensFact{lensQuantity("evse.ac.frequency", "", "50", 0, "unit.hertz")},
+	}); len(loss) != 0 {
+		t.Fatalf("apply loss %v", loss)
+	}
+}
+
+func newSwappableBinding(t *testing.T, runtime *chargerRuntime) (*eebusruntime.OutputBinding, *eebusfacade.OutputNode) {
+	t.Helper()
+	if runtime.node == nil {
+		runtime.node = openChargerNode(t)
+	}
+	binding, err := eebusruntime.NewOutputBinding(runtime, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return binding, runtime.node
+}
+
+func openChargerNode(t *testing.T) *eebusfacade.OutputNode {
+	t.Helper()
+	port := chargerListenPort
+	chargerListenPort++
+	service, err := eebusfacade.NewPreparedOutputService(eebusfacade.RuntimeConfig{
+		Interface:     "fixture-interface",
+		ListenPort:    port,
+		ListenAddress: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(port)),
+	}, chargerNodeToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { service.Shutdown() })
+	backend := eebusfacade.NewOutputServiceBackend(service)
+	t.Cleanup(func() { _ = backend.Close() })
+	node, err := eebusfacade.OpenOutputNode(backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return node
+}
+
+func nodeUseCases(t *testing.T, entity spineapi.EntityLocalInterface) *spinemodel.NodeManagementUseCaseDataType {
+	t.Helper()
+	device := entity.Device()
+	if device == nil || device.NodeManagement() == nil {
+		t.Fatal("node management is absent")
+	}
+	data, err := spine.LocalFeatureDataCopyOfType[*spinemodel.NodeManagementUseCaseDataType](device.NodeManagement(), spinemodel.FunctionTypeNodeManagementUseCaseData)
+	if err != nil || data == nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+type cacheSender struct {
+	remote *spine.DeviceRemote
+	failed string
+}
+
+func (s *cacheSender) ProcessResponseForMsgCounterReference(*spinemodel.MsgCounterType) {}
+
+func (s *cacheSender) Request(spinemodel.CmdClassifierType, *spinemodel.FeatureAddressType, *spinemodel.FeatureAddressType, bool, []spinemodel.CmdType) (*spinemodel.MsgCounterType, error) {
+	return nil, nil
+}
+
+func (s *cacheSender) ResultSuccess(*spinemodel.HeaderType, *spinemodel.FeatureAddressType) error {
+	return nil
+}
+
+func (s *cacheSender) ResultError(*spinemodel.HeaderType, *spinemodel.FeatureAddressType, *spinemodel.ErrorType) error {
+	return nil
+}
+
+func (s *cacheSender) Reply(*spinemodel.HeaderType, *spinemodel.FeatureAddressType, spinemodel.CmdType) error {
+	return nil
+}
+
+func (s *cacheSender) Subscribe(*spinemodel.FeatureAddressType, *spinemodel.FeatureAddressType, spinemodel.FeatureTypeType) (*spinemodel.MsgCounterType, error) {
+	return nil, nil
+}
+
+func (s *cacheSender) Unsubscribe(*spinemodel.FeatureAddressType, *spinemodel.FeatureAddressType) (*spinemodel.MsgCounterType, error) {
+	return nil, nil
+}
+
+func (s *cacheSender) Bind(*spinemodel.FeatureAddressType, *spinemodel.FeatureAddressType, spinemodel.FeatureTypeType) (*spinemodel.MsgCounterType, error) {
+	return nil, nil
+}
+
+func (s *cacheSender) Unbind(*spinemodel.FeatureAddressType, *spinemodel.FeatureAddressType) (*spinemodel.MsgCounterType, error) {
+	return nil, nil
+}
+
+func (s *cacheSender) Notify(_, destination *spinemodel.FeatureAddressType, cmd spinemodel.CmdType) (*spinemodel.MsgCounterType, error) {
+	if s.remote == nil || destination == nil {
+		s.failed = "notify without a subscriber"
+		return nil, errors.New(s.failed)
+	}
+	feature := s.remote.FeatureByAddress(destination)
+	if feature == nil {
+		s.failed = "notify destination is absent"
+		return nil, errors.New(s.failed)
+	}
+	data, err := cmd.Data()
+	if err != nil || data.Function == nil {
+		s.failed = "notify data is absent"
+		return nil, errors.New(s.failed)
+	}
+	partial, deleted := cmd.ExtractFilter()
+	if _, updateErr := feature.UpdateData(true, *data.Function, data.Value, partial, deleted); updateErr != nil {
+		s.failed = updateErr.String()
+		return nil, errors.New(s.failed)
+	}
+	return nil, nil
+}
+
+func (s *cacheSender) Write(*spinemodel.FeatureAddressType, *spinemodel.FeatureAddressType, spinemodel.CmdType) (*spinemodel.MsgCounterType, error) {
+	return nil, nil
+}
+
+func (s *cacheSender) DatagramForMsgCounter(spinemodel.MsgCounterType) (spinemodel.DatagramType, error) {
+	return spinemodel.DatagramType{}, nil
+}
+
+func seedRemote(t *testing.T, remote spineapi.FeatureRemoteInterface, local spineapi.FeatureLocalInterface, function spinemodel.FunctionType) {
+	t.Helper()
+	data, err := spine.LocalFeatureDataCopyOfType[any](local, function)
+	if err != nil || data == nil {
+		t.Fatalf("seed %s: %v", function, err)
+	}
+	if _, updateErr := remote.UpdateData(true, function, data, nil, nil); updateErr != nil {
+		t.Fatalf("seed %s: %s", function, updateErr.String())
+	}
+}
+
+func subscribeFeature(t *testing.T, local spineapi.DeviceLocalInterface, remote *spine.DeviceRemote, server spineapi.FeatureLocalInterface, client spineapi.FeatureRemoteInterface) {
+	t.Helper()
+	kind := server.Type()
+	if err := local.SubscriptionManager().AddSubscription(remote, spinemodel.SubscriptionManagementRequestCallType{
+		ClientAddress:     client.Address(),
+		ServerAddress:     server.Address(),
+		ServerFeatureType: &kind,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func descriptionID(t *testing.T, feature spineapi.FeatureLocalInterface, scope string) (spinemodel.MeasurementIdType, bool) {
+	t.Helper()
+	list, err := spine.LocalFeatureDataCopyOfType[*spinemodel.MeasurementDescriptionListDataType](feature, spinemodel.FunctionTypeMeasurementDescriptionListData)
+	if err != nil || list == nil {
+		t.Fatal(err)
+	}
+	for _, item := range list.MeasurementDescriptionData {
+		if item.MeasurementId != nil && textOf(item.ScopeType) == scope {
+			return *item.MeasurementId, true
+		}
+	}
+	return 0, false
+}
+
+func assertCacheMatchesRead(t *testing.T, local spineapi.FeatureLocalInterface, remote spineapi.FeatureRemoteInterface, function spinemodel.FunctionType, ids func(any) []spinemodel.MeasurementIdType) {
+	t.Helper()
+	fresh, err := spine.LocalFeatureDataCopyOfType[any](local, function)
+	if err != nil || fresh == nil {
+		t.Fatal(err)
+	}
+	cached := remote.DataCopy(function)
+	if !reflect.DeepEqual(ids(fresh), ids(cached)) {
+		t.Fatalf("%s fresh %v cache %v", function, ids(fresh), ids(cached))
+	}
+}
+
+func descriptionIDs(data any) []spinemodel.MeasurementIdType {
+	list, _ := data.(*spinemodel.MeasurementDescriptionListDataType)
+	if list == nil {
+		return nil
+	}
+	return sortedIDs(list.MeasurementDescriptionData, func(item spinemodel.MeasurementDescriptionDataType) (spinemodel.MeasurementIdType, bool) {
+		if item.MeasurementId == nil {
+			return 0, false
+		}
+		return *item.MeasurementId, true
+	})
+}
+
+func valueIDs(data any) []spinemodel.MeasurementIdType {
+	list, _ := data.(*spinemodel.MeasurementListDataType)
+	if list == nil {
+		return nil
+	}
+	return sortedIDs(list.MeasurementData, func(item spinemodel.MeasurementDataType) (spinemodel.MeasurementIdType, bool) {
+		if item.MeasurementId == nil {
+			return 0, false
+		}
+		return *item.MeasurementId, true
+	})
+}
+
+func parameterIDs(data any) []spinemodel.MeasurementIdType {
+	list, _ := data.(*spinemodel.ElectricalConnectionParameterDescriptionListDataType)
+	if list == nil {
+		return nil
+	}
+	return sortedIDs(list.ElectricalConnectionParameterDescriptionData, func(item spinemodel.ElectricalConnectionParameterDescriptionDataType) (spinemodel.MeasurementIdType, bool) {
+		if item.MeasurementId == nil {
+			return 0, false
+		}
+		return *item.MeasurementId, true
+	})
+}
+
+func sortedIDs[T any](items []T, idOf func(T) (spinemodel.MeasurementIdType, bool)) []spinemodel.MeasurementIdType {
+	ids := make([]spinemodel.MeasurementIdType, 0, len(items))
+	for _, item := range items {
+		id, ok := idOf(item)
+		if ok {
+			ids = append(ids, id)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids
+}
+
+func idSetHas(ids []spinemodel.MeasurementIdType, want spinemodel.MeasurementIdType) bool {
+	for _, id := range ids {
+		if id == want {
+			return true
+		}
+	}
+	return false
+}
+
+var _ spineapi.SenderInterface = (*cacheSender)(nil)
