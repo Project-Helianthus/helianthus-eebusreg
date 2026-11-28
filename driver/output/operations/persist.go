@@ -31,9 +31,16 @@ var restorePublishedConfiguration = restoreConfiguration
 
 // writeRestoredConfiguration copies acknowledged bytes into the published file.
 // A test replaces it to interrupt that copy. The copy is synced before the
-// file is shortened, so the interruption cannot leave the file empty.
+// file is shortened, so an interruption that writes nothing leaves the
+// published bytes in place.
 var writeRestoredConfiguration = func(file *os.File, payload []byte) (int, error) {
 	return file.Write(payload)
+}
+
+// commitRestoredConfiguration writes the acknowledged bytes again from the
+// start after a torn copy. A test replaces it to stop that rewrite.
+var commitRestoredConfiguration = func(file *os.File, previous []byte) (int, error) {
+	return file.WriteAt(previous, 0)
 }
 
 type storedRecord struct {
@@ -253,6 +260,10 @@ func writeConfiguration(directory string, payload []byte) error {
 // directory entry. The rename rollback needs a new file; this path does not.
 // Shortening happens only after the restored bytes are synced. Truncating
 // first would leave the shared file empty if the copy were interrupted.
+// A copy that stops on the first differing digit leaves that digit in front
+// of the longer published power. The acknowledged bytes are written again
+// from the start. If that rewrite does not finish, the torn image is
+// discarded so the next open cannot apply the spliced value.
 func rewriteConfigurationInPlace(path string, previous []byte, missing bool) error {
 	if missing {
 		err := os.Remove(path)
@@ -266,21 +277,33 @@ func rewriteConfigurationInPlace(path string, previous []byte, missing bool) err
 		return errConfiguration
 	}
 	written, writeErr := writeRestoredConfiguration(file, previous)
-	var syncErr error
+	if writeErr != nil || written != len(previous) {
+		repaired := false
+		if written > 0 {
+			n, commitErr := commitRestoredConfiguration(file, previous)
+			repaired = commitErr == nil && n == len(previous)
+		}
+		if !repaired {
+			if written > 0 {
+				if truncErr := file.Truncate(0); truncErr == nil {
+					_ = file.Sync()
+				}
+			}
+			_ = file.Close()
+			return errConfiguration
+		}
+	}
+	syncErr := file.Sync()
 	var truncErr error
 	var trailErr error
-	if writeErr == nil && written == len(previous) {
-		syncErr = file.Sync()
-	}
-	if writeErr == nil && written == len(previous) && syncErr == nil {
+	if syncErr == nil {
 		truncErr = file.Truncate(int64(len(previous)))
 	}
-	if writeErr == nil && written == len(previous) && syncErr == nil && truncErr == nil {
+	if syncErr == nil && truncErr == nil {
 		trailErr = file.Sync()
 	}
 	closeErr := file.Close()
-	incomplete := writeErr != nil || written != len(previous) || syncErr != nil
-	if incomplete || truncErr != nil || trailErr != nil || closeErr != nil {
+	if syncErr != nil || truncErr != nil || trailErr != nil || closeErr != nil {
 		return errConfiguration
 	}
 	return nil
