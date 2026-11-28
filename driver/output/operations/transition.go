@@ -26,10 +26,13 @@ func (s *Service) Heartbeat(at time.Time) (Decision, error) {
 		return Decision{}, err
 	}
 	s.lastHeartbeat = at
+	s.heartbeatSeen = true
 	// The quiet exit is anchored to the first heartbeat received in failsafe.
-	// A later heartbeat must not restart that 120s timer.
-	if s.state == StateFailsafe && s.failsafeHeartbeat.IsZero() {
+	// A later heartbeat must not restart that 120s timer. The zero time is a
+	// real instant when the caller opened on time.Time{}, not a missing heartbeat.
+	if s.state == StateFailsafe && !s.failsafeHeartbeatSeen {
 		s.failsafeHeartbeat = at
+		s.failsafeHeartbeatSeen = true
 		s.failsafeSawLimit = false
 	}
 	return s.take("", "", false, false), nil
@@ -83,6 +86,7 @@ func (s *Service) WriteFailsafePower(at time.Time, watts int64) (Decision, error
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	saved := s.snapshot()
 	if err := s.begin(at); err != nil {
 		return Decision{}, err
 	}
@@ -98,7 +102,12 @@ func (s *Service) WriteFailsafePower(at time.Time, watts int64) (Decision, error
 		decision.KeptPrevious = true
 		return decision, nil
 	}
-	return s.storeFailsafePower(watts)
+	decision, err := s.storeFailsafePower(watts)
+	if err != nil {
+		s.undoUnreportedWrite(saved)
+		return Decision{}, err
+	}
+	return decision, nil
 }
 
 // WriteFailsafeDuration accepts a failsafe duration minimum inside the two-hour to twenty-four-hour range.
@@ -108,6 +117,7 @@ func (s *Service) WriteFailsafeDuration(at time.Time, duration time.Duration) (D
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	saved := s.snapshot()
 	if err := s.begin(at); err != nil {
 		return Decision{}, err
 	}
@@ -123,7 +133,12 @@ func (s *Service) WriteFailsafeDuration(at time.Time, duration time.Duration) (D
 		decision.KeptPrevious = true
 		return decision, nil
 	}
-	return s.storeFailsafeDuration(at, duration)
+	decision, err := s.storeFailsafeDuration(at, duration)
+	if err != nil {
+		s.undoUnreportedWrite(saved)
+		return Decision{}, err
+	}
+	return decision, nil
 }
 
 func (s *Service) begin(at time.Time) error {
@@ -175,7 +190,7 @@ func classify(result RouteResult) (Reply, Report, bool, bool) {
 func (s *Service) withinEvaluation(at time.Time) bool {
 	switch s.state {
 	case StateInit, StateFailsafe, StateUnlimitedAutonomous:
-		if s.lastHeartbeat.IsZero() || at.Before(s.lastHeartbeat) {
+		if !s.heartbeatSeen || at.Before(s.lastHeartbeat) {
 			return false
 		}
 		return !at.After(s.lastHeartbeat.Add(evaluationWindow))
@@ -195,14 +210,9 @@ func (s *Service) wellFormed(write LimitWrite) bool {
 }
 
 func (s *Service) storeFailsafePower(watts int64) (Decision, error) {
-	previousWatts := s.failsafeWatts
-	previousOrigin := s.powerOrigin
 	s.failsafeWatts = watts
 	s.powerOrigin = OriginEnergyGuard
 	if err := s.persistPower(); err != nil {
-		s.failsafeWatts = previousWatts
-		s.powerOrigin = previousOrigin
-		s.restoreUnreportedLimitExpiry()
 		return Decision{}, err
 	}
 	decision := s.take(ReplyACK, ReportAccepted, false, true)
@@ -211,15 +221,12 @@ func (s *Service) storeFailsafePower(watts int64) (Decision, error) {
 }
 
 func (s *Service) storeFailsafeDuration(at time.Time, duration time.Duration) (Decision, error) {
-	saved := s.snapshot()
 	s.failsafeDuration = duration
 	s.durationOrigin = OriginEnergyGuard
 	if s.failsafeDeadline(at) {
 		s.enterAutonomous("922")
 	}
 	if err := s.persistDuration(); err != nil {
-		s.restore(saved)
-		s.restoreUnreportedLimitExpiry()
 		return Decision{}, err
 	}
 	decision := s.take(ReplyACK, ReportAccepted, false, true)

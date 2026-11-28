@@ -43,16 +43,18 @@ type Service struct {
 	entered         time.Time
 	now             time.Time
 	lastHeartbeat   time.Time
+	heartbeatSeen   bool
 	limit           LimitData
 	limitAcceptedAt time.Time
 
-	failsafeWatts     int64
-	failsafeDuration  time.Duration
-	powerOrigin       Origin
-	durationOrigin    Origin
-	failsafeEntered   time.Time
-	failsafeHeartbeat time.Time
-	failsafeSawLimit  bool
+	failsafeWatts         int64
+	failsafeDuration      time.Duration
+	powerOrigin           Origin
+	durationOrigin        Origin
+	failsafeEntered       time.Time
+	failsafeHeartbeat     time.Time
+	failsafeHeartbeatSeen bool
+	failsafeSawLimit      bool
 
 	edgeClause  string
 	edgeRelease bool
@@ -70,12 +72,6 @@ func Open(directory, resource string, use UseCase, source Source, at time.Time) 
 	if err := validateService(directory, resource, use); err != nil {
 		return nil, err
 	}
-	persistGate.Lock()
-	records, err := loadConfiguration(directory)
-	persistGate.Unlock()
-	if err != nil {
-		return nil, err
-	}
 	service := &Service{
 		mu:        new(sync.Mutex),
 		family:    source.Family,
@@ -87,8 +83,16 @@ func Open(directory, resource string, use UseCase, source Source, at time.Time) 
 	}
 	watts, origin, ok := resolvePower(source)
 	if !ok {
+		// Stored configuration cannot supply the missing power source, so a
+		// malformed record for another resource must not hide this loss.
 		service.loss = missingPreconfiguration(source.Family)
 		return service, nil
+	}
+	persistGate.Lock()
+	records, err := loadConfiguration(directory)
+	persistGate.Unlock()
+	if err != nil {
+		return nil, err
 	}
 	duration, durationOrigin := resolveDuration(source)
 	if rec, found := records[configurationKey(resource, use)]; found {

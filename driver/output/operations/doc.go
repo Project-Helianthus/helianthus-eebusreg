@@ -10,6 +10,9 @@
 // init window, the heartbeat absence of limited and unlimited/controlled, and
 // the failsafe heartbeat that is not followed by a limit write. A write outside
 // the 60s window is not evaluated, changes nothing, and is answered NACK.
+// Those timer and acknowledgement rules are specified in the canonical
+// helianthus-docs-eebus repository:
+// https://github.com/Project-Helianthus/helianthus-docs-eebus
 //
 // The route function is the setting-owner result. It runs only for a
 // well-formed limit write inside the window, and it must not call the service.

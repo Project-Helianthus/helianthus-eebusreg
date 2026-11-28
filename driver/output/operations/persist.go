@@ -25,6 +25,10 @@ var syncDirectory = func(file *os.File) error {
 	return file.Sync()
 }
 
+// restorePublishedConfiguration puts the previous bytes back when that commit
+// fails. A test replaces it to force a rollback failure without directory modes.
+var restorePublishedConfiguration = restoreConfiguration
+
 type storedRecord struct {
 	hasPower    bool
 	power       int64
@@ -222,15 +226,40 @@ func writeConfiguration(directory string, payload []byte) error {
 	if dirSyncErr == nil && dirCloseErr == nil {
 		return nil
 	}
-	// The renamed file is what Open reads, but the directory entry is not
-	// durable until this sync succeeds. Put the previous bytes back so a
-	// failed write does not become the next open. If that rollback fails too,
-	// still report failure: the new bytes were not synced and may disappear
-	// after a crash, so they must not be acknowledged.
-	if restoreConfiguration(directory, path, previous, errors.Is(readErr, os.ErrNotExist)) != nil {
-		return errConfiguration
+	// Open reads this path. The directory entry is not durable until the sync
+	// succeeds, so put the previous bytes back. Creating a rollback file can
+	// fail while the existing file is still writable; rewriting it in place
+	// still keeps an unacknowledged value from becoming the next open.
+	missing := errors.Is(readErr, os.ErrNotExist)
+	if restorePublishedConfiguration(directory, path, previous, missing) != nil {
+		if rewriteConfigurationInPlace(path, previous, missing) != nil {
+			return errConfiguration
+		}
 	}
 	return errConfiguration
+}
+
+// rewriteConfigurationInPlace restores acknowledged bytes without creating a
+// directory entry. The rename rollback needs a new file; this path does not.
+func rewriteConfigurationInPlace(path string, previous []byte, missing bool) error {
+	if missing {
+		err := os.Remove(path)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return errConfiguration
+		}
+		return nil
+	}
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		return errConfiguration
+	}
+	written, writeErr := file.Write(previous)
+	syncErr := file.Sync()
+	closeErr := file.Close()
+	if writeErr != nil || written != len(previous) || syncErr != nil || closeErr != nil {
+		return errConfiguration
+	}
+	return nil
 }
 
 func restoreConfiguration(directory, path string, previous []byte, missing bool) error {

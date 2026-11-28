@@ -30,7 +30,7 @@ func (s *Service) advance(at time.Time) {
 }
 
 func (s *Service) heartbeatLapsed(at time.Time) bool {
-	if s.lastHeartbeat.IsZero() {
+	if !s.heartbeatSeen {
 		return true
 	}
 	return !at.Before(s.lastHeartbeat.Add(heartbeatAbsence))
@@ -43,20 +43,6 @@ func (s *Service) limitDeadline(at time.Time) bool {
 	return !at.Before(s.limitAcceptedAt.Add(s.limit.Duration))
 }
 
-// restoreUnreportedLimitExpiry undoes a limit expiry this call has not reported.
-// A failed failsafe write returns no decision, so the next observation must
-// still be able to report the release.
-func (s *Service) restoreUnreportedLimitExpiry() {
-	if s.state != StateUnlimitedControlled || !s.edgeRelease || s.edgeClause != s.clause("908") {
-		return
-	}
-	s.state = StateLimited
-	s.limit.Active = true
-	s.edgeClause = ""
-	s.edgeRelease = false
-	s.edgeKept = false
-}
-
 func (s *Service) failsafeDeadline(at time.Time) bool {
 	if s.state != StateFailsafe || s.failsafeEntered.IsZero() {
 		return false
@@ -65,7 +51,7 @@ func (s *Service) failsafeDeadline(at time.Time) bool {
 }
 
 func (s *Service) failsafeQuiet(at time.Time) bool {
-	if s.state != StateFailsafe || s.failsafeHeartbeat.IsZero() || s.failsafeSawLimit {
+	if s.state != StateFailsafe || !s.failsafeHeartbeatSeen || s.failsafeSawLimit {
 		return false
 	}
 	return !at.Before(s.failsafeHeartbeat.Add(heartbeatAbsence))
@@ -75,6 +61,7 @@ func (s *Service) enterFailsafe(at time.Time, id string) {
 	s.state = StateFailsafe
 	s.failsafeEntered = at
 	s.failsafeHeartbeat = time.Time{}
+	s.failsafeHeartbeatSeen = false
 	s.failsafeSawLimit = false
 	s.edgeClause = s.clause(id)
 	s.edgeRelease = false
@@ -84,7 +71,7 @@ func (s *Service) enterFailsafe(at time.Time, id string) {
 // heartbeatAbsenceAt is when a missing heartbeat takes effect.
 // A later observation must not restart the failsafe duration from that observation.
 func (s *Service) heartbeatAbsenceAt(at time.Time) time.Time {
-	if s.lastHeartbeat.IsZero() {
+	if !s.heartbeatSeen {
 		return at
 	}
 	started := s.lastHeartbeat.Add(heartbeatAbsence)
@@ -191,37 +178,48 @@ func (s *Service) activatedID() string {
 }
 
 type serviceSnapshot struct {
-	state             State
-	limit             LimitData
-	limitAcceptedAt   time.Time
-	failsafeWatts     int64
-	failsafeDuration  time.Duration
-	powerOrigin       Origin
-	durationOrigin    Origin
-	failsafeEntered   time.Time
-	failsafeHeartbeat time.Time
-	failsafeSawLimit  bool
-	edgeClause        string
-	edgeRelease       bool
-	edgeKept          bool
+	state                 State
+	limit                 LimitData
+	limitAcceptedAt       time.Time
+	failsafeWatts         int64
+	failsafeDuration      time.Duration
+	powerOrigin           Origin
+	durationOrigin        Origin
+	failsafeEntered       time.Time
+	failsafeHeartbeat     time.Time
+	failsafeHeartbeatSeen bool
+	failsafeSawLimit      bool
+	heartbeatSeen         bool
+	edgeClause            string
+	edgeRelease           bool
+	edgeKept              bool
 }
 
 func (s *Service) snapshot() serviceSnapshot {
 	return serviceSnapshot{
-		state:             s.state,
-		limit:             s.limit,
-		limitAcceptedAt:   s.limitAcceptedAt,
-		failsafeWatts:     s.failsafeWatts,
-		failsafeDuration:  s.failsafeDuration,
-		powerOrigin:       s.powerOrigin,
-		durationOrigin:    s.durationOrigin,
-		failsafeEntered:   s.failsafeEntered,
-		failsafeHeartbeat: s.failsafeHeartbeat,
-		failsafeSawLimit:  s.failsafeSawLimit,
-		edgeClause:        s.edgeClause,
-		edgeRelease:       s.edgeRelease,
-		edgeKept:          s.edgeKept,
+		state:                 s.state,
+		limit:                 s.limit,
+		limitAcceptedAt:       s.limitAcceptedAt,
+		failsafeWatts:         s.failsafeWatts,
+		failsafeDuration:      s.failsafeDuration,
+		powerOrigin:           s.powerOrigin,
+		durationOrigin:        s.durationOrigin,
+		failsafeEntered:       s.failsafeEntered,
+		failsafeHeartbeat:     s.failsafeHeartbeat,
+		failsafeHeartbeatSeen: s.failsafeHeartbeatSeen,
+		failsafeSawLimit:      s.failsafeSawLimit,
+		heartbeatSeen:         s.heartbeatSeen,
+		edgeClause:            s.edgeClause,
+		edgeRelease:           s.edgeRelease,
+		edgeKept:              s.edgeKept,
 	}
+}
+
+// undoUnreportedWrite drops a failsafe write that was not stored. The call
+// returns no decision, so every timer transition it reached is put back and
+// the next observation can report it.
+func (s *Service) undoUnreportedWrite(saved serviceSnapshot) {
+	s.restore(saved)
 }
 
 func (s *Service) restore(saved serviceSnapshot) {
@@ -234,7 +232,9 @@ func (s *Service) restore(saved serviceSnapshot) {
 	s.durationOrigin = saved.durationOrigin
 	s.failsafeEntered = saved.failsafeEntered
 	s.failsafeHeartbeat = saved.failsafeHeartbeat
+	s.failsafeHeartbeatSeen = saved.failsafeHeartbeatSeen
 	s.failsafeSawLimit = saved.failsafeSawLimit
+	s.heartbeatSeen = saved.heartbeatSeen
 	s.edgeClause = saved.edgeClause
 	s.edgeRelease = saved.edgeRelease
 	s.edgeKept = saved.edgeKept

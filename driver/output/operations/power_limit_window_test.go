@@ -5,6 +5,29 @@ import (
 	"time"
 )
 
+func TestPowerLimitHeartbeatAtTheZeroInstantOpensTheWindow(t *testing.T) {
+	at := time.Time{}
+	for _, use := range []UseCase{UseCaseConsumption, UseCaseProduction} {
+		t.Run(string(use), func(t *testing.T) {
+			service := openDeclared(t, t.TempDir(), "resource.synthetic.unit", use, 815, "synthetic-evse", at)
+			sendHeartbeat(t, service, at)
+			var calls int
+			decision, err := service.WriteLimit(later(at, time.Second), LimitWrite{
+				Active:    true,
+				WireWatts: activeWire(use),
+				Route:     routeResult(RouteResultAccepted, &calls),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireEqual(t, "calls", calls, 1)
+			requireEqual(t, "reply", decision.Reply, ReplyACK)
+			requireEqual(t, "evaluated", decision.Evaluated, true)
+			requireEqual(t, "state", decision.State, StateLimited)
+		})
+	}
+}
+
 func TestPowerLimitEvaluationWindowAcceptsTheFiftyNinthSecondOnly(t *testing.T) {
 	for _, use := range []UseCase{UseCaseConsumption, UseCaseProduction} {
 		for _, name := range []string{"init", "failsafe", "autonomous"} {
