@@ -217,6 +217,8 @@ def keep_charger_package():
     # The root file imports driver/output/charger. Relocating every driver
     # package leaves that import unloadable, and the lint baseline rejects
     # the resulting diagnostic. This package stays; the rest stays relocated.
+    # External tests stay out: they import packages that remain relocated.
+    # The same-package tests stay, so a function they call is not unused.
     if ORIGINAL_DRIVER is None:
         return
     source = ORIGINAL_DRIVER / "output" / "charger"
@@ -224,7 +226,19 @@ def keep_charger_package():
     if not source.is_dir() or destination.exists():
         return
     destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(source, destination)
+    shutil.copytree(source, destination, ignore=_external_charger_tests)
+
+
+def _external_charger_tests(directory, names):
+    skipped = []
+    folder = Path(directory)
+    for name in names:
+        if not name.endswith("_test.go"):
+            continue
+        text = (folder / name).read_text(encoding="utf-8")
+        if text.startswith("package charger_test\n") or text.startswith("package charger_test\r\n"):
+            skipped.append(name)
+    return skipped
 
 
 def write_inbound(name, text):

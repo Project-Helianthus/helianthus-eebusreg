@@ -172,13 +172,25 @@ func (o *Output) applyCut(ctx context.Context, input semdriver.SemanticInput, cu
 		o.noteReadFailure(prepared.omissions)
 		return nil
 	}
+	// Record the prepared lines before Apply. Apply is the long section that
+	// makes entity addresses visible, and a reader of those addresses must
+	// already see this cut's member sum. The second record settles losses
+	// and withdrawals after Apply returns.
+	o.record(prepared, nil, false)
 	losses := [][]string(nil)
 	if o.binding != nil {
 		losses = o.binding.ApplyCut(prepared.results)
 	}
-	o.record(prepared, losses)
+	if blockBeforeRecord != nil {
+		blockBeforeRecord()
+	}
+	o.record(prepared, losses, true)
 	return nil
 }
+
+// blockBeforeRecord lets a test read the manager reason after addresses
+// exist and before the settling record. Production leaves it nil.
+var blockBeforeRecord func()
 
 func (o *Output) noteReadFailure(omissions []AssetGap) {
 	o.withState(func(state *feedState) {
@@ -191,7 +203,7 @@ func (o *Output) noteReadFailure(omissions []AssetGap) {
 	})
 }
 
-func (o *Output) record(prepared preparedCut, losses [][]string) {
+func (o *Output) record(prepared preparedCut, losses [][]string, settle bool) {
 	o.withState(func(state *feedState) {
 		lines := make([]ResourceLine, 0, len(prepared.results))
 		for index, result := range prepared.results {
@@ -216,7 +228,7 @@ func (o *Output) record(prepared preparedCut, losses [][]string) {
 			}
 			lines = append(lines, line)
 		}
-		if !prepared.partial {
+		if settle && !prepared.partial {
 			for id, asset := range state.applied {
 				if _, present := prepared.seen[id]; present {
 					continue

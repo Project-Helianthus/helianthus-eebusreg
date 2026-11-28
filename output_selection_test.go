@@ -197,7 +197,10 @@ func TestOutputSelectionEnergyGuardNeedsMandatoryScenarios(t *testing.T) {
 	charger := outputSelectionCharger("charger-1")
 	charger.UseCase = useCaseConsumption
 	charger.Operations = []LensOperation{{Name: operationActivePower, Unit: "W", OwnCapability: true}}
-	for _, result := range []LensResult{noLimit, converted, noFailsafe, missing, charger} {
+	ampere := outputSelectionCharger("charger-ampere")
+	ampere.UseCase = useCaseConsumption
+	ampere.Operations = []LensOperation{{Name: operationAllocatedCurrent, Unit: "A", OwnCapability: true}}
+	for _, result := range []LensResult{noLimit, converted, noFailsafe, missing, charger, ampere} {
 		selection := selectOutputs(true, []LensResult{result}, nil, nil)
 		if len(selection.Results) != 1 {
 			t.Fatalf("%s not selected", result.ResourceID)
