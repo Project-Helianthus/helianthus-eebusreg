@@ -192,6 +192,31 @@ func TestOutputFeedMixedCut(t *testing.T) {
 	}
 }
 
+// TestOutputFeedMemberSumVisibleWithAddress reads the member sum once the
+// entity address exists, while the settling record is still blocked. The
+// sum is recorded with the prepared cut, before Apply returns the address.
+func TestOutputFeedMemberSumVisibleWithAddress(t *testing.T) {
+	release := make(chan struct{})
+	blockBeforeRecord = func() { <-release }
+	t.Cleanup(func() { blockBeforeRecord = nil })
+	script, _ := mixedScript()
+	node := openFeedNode(t, 4773, feedTokenB)
+	binding := newFeedBinding(t, t.TempDir(), node)
+	run := startFeed(t, binding, true, script)
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	waitAddress(t, binding, "evse-1")
+	line, ok := lineByID(run.output.Reason(), "evse-1")
+	if !ok || line.SumWithheld || line.SumCoefficient != "7" || line.SumExponent != 1 || line.SumUnit != "unit.watt" || line.SumReason != "" {
+		t.Fatalf("member sum line %+v", line)
+	}
+}
+
 var mixedPublished = []string{
 	"inv-1", "string-1", "dc-1", "evse-1", "evse-2", "station-1", "vehicle-1", "meter-1",
 	"battery-1", "circuit-1", "circuit-2", "zone-1", "room-zone", "room-circuit", "room-alone", "room-ambiguous", "grid-1",
