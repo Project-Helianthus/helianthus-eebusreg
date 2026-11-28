@@ -658,7 +658,7 @@ func ensureConnection(node *eebusfacade.OutputNode, address string, entity *publ
 func writeRow(node *eebusfacade.OutputNode, address string, entity *publishedEntity, row wireRow) error {
 	ids, ok := entity.rows[row.key]
 	if !ok {
-		measurementID, err := node.AddMeasurementDescription(address, row.description())
+		measurementID, err := addChargerMeasurement(node, address, entity, row)
 		if err != nil {
 			return err
 		}
@@ -672,6 +672,61 @@ func writeRow(node *eebusfacade.OutputNode, address string, entity *publishedEnt
 		return err
 	}
 	return node.UpdateMeasurementValue(address, ids.measurement, row.measurementValue(ids.measurement), row.clearSource())
+}
+
+// addChargerMeasurement stores a new description under an id that is still
+// free. A failed delete has already dropped that description from the local
+// list while the publication cache keeps the id, and the library allocator
+// would hand that id to this row. The retry would then delete the new row.
+func addChargerMeasurement(node *eebusfacade.OutputNode, address string, entity *publishedEntity, row wireRow) (spinemodel.MeasurementIdType, error) {
+	local := chargerEntity(node, address)
+	if local == nil {
+		return 0, errMeasurementRewrite
+	}
+	measurement := local.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeServer)
+	if measurement == nil {
+		return 0, errMeasurementRewrite
+	}
+	identifier := nextMeasurementID(measurement, entity)
+	description := row.description()
+	description.MeasurementId = &identifier
+	list := &spinemodel.MeasurementDescriptionListDataType{
+		MeasurementDescriptionData: []spinemodel.MeasurementDescriptionDataType{description},
+	}
+	if measurement.UpdateData(spinemodel.FunctionTypeMeasurementDescriptionListData, list, spinemodel.NewFilterTypePartial(), nil) != nil {
+		return 0, errMeasurementRewrite
+	}
+	return identifier, nil
+}
+
+// nextMeasurementID is the next id above every description still stored and
+// every id the publication cache still holds. The cache holds an id whose
+// delete notify has not succeeded.
+func nextMeasurementID(feature spineapi.FeatureLocalInterface, entity *publishedEntity) spinemodel.MeasurementIdType {
+	var highest spinemodel.MeasurementIdType
+	seen := false
+	consider := func(id spinemodel.MeasurementIdType) {
+		if !seen || id > highest {
+			highest = id
+			seen = true
+		}
+	}
+	if list, err := spine.LocalFeatureDataCopyOfType[*spinemodel.MeasurementDescriptionListDataType](feature, spinemodel.FunctionTypeMeasurementDescriptionListData); err == nil && list != nil {
+		for _, item := range list.MeasurementDescriptionData {
+			if item.MeasurementId != nil {
+				consider(*item.MeasurementId)
+			}
+		}
+	}
+	if entity != nil {
+		for _, ids := range entity.rows {
+			consider(ids.measurement)
+		}
+	}
+	if !seen {
+		return 0
+	}
+	return highest + 1
 }
 
 // restoreCachedMeasurement writes a description or parameter again when a

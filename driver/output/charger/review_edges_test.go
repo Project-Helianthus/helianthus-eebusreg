@@ -526,6 +526,128 @@ func TestChargerOutputFailedTotalDeleteIsRetried(t *testing.T) {
 	}
 }
 
+func TestChargerOutputPendingDeleteDoesNotReuseMeasurementID(t *testing.T) {
+	// Frequency is measurement 0 and phase power is measurement 1. The next
+	// cut keeps frequency, replaces power with current, and the first delete
+	// of measurement 1 fails. Current must not take that pending id. Repeating
+	// the cut deletes the power id, leaves the current id in place, and does
+	// not tell the subscriber to delete the current.
+	binding, _, service := newChargerBinding(t)
+	frequency := lensQuantity("evse.ac.frequency", "", "50", 0, "unit.hertz")
+	power := lensQuantity("evse.ac.active_power", "a", "15", 0, "unit.watt")
+	current := lensQuantity("evse.ac.current", "a", "6", 0, "unit.ampere")
+	result := eebusruntime.LensResult{
+		Family: "charger", ResourceID: "bay", LensAdmitted: true, RuntimeEnabled: true,
+		Facts: []eebusruntime.LensFact{frequency, power},
+	}
+	if loss := binding.Apply(result); len(loss) != 0 {
+		t.Fatalf("apply loss %v", loss)
+	}
+	entity := entityAt(t, service, []spinemodel.AddressEntityType{2})
+	measurement := entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeServer)
+	electrical := entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeElectricalConnection, spinemodel.RoleTypeServer)
+	if measurement == nil || electrical == nil {
+		t.Fatal("measurement features are absent")
+	}
+	frequencyID, ok := descriptionID(t, measurement, "acFrequency")
+	if !ok || frequencyID != 0 {
+		t.Fatalf("frequency id = %d present %v", frequencyID, ok)
+	}
+	powerID, ok := descriptionID(t, measurement, "acPower")
+	if !ok || powerID != 1 {
+		t.Fatalf("power id = %d present %v", powerID, ok)
+	}
+	sender := &pendingDeleteSender{pending: powerID}
+	remote, remoteMeasurement, remoteElectrical := subscribeRemote(t, service.LocalDevice(), sender, "subscriber-pending", measurement, electrical)
+	sender.remote = remote
+
+	result.Facts = []eebusruntime.LensFact{frequency, current}
+	if loss := binding.Apply(result); len(loss) != 0 {
+		t.Fatalf("replace loss %v", loss)
+	}
+	if !sender.failedOnce {
+		t.Fatal("delete notify did not fail")
+	}
+	if !chargerHas(binding.MonitoringLoss("bay"), "measurement") {
+		t.Fatalf("failed delete was discarded, loss %v", binding.MonitoringLoss("bay"))
+	}
+	measurement = entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeServer)
+	electrical = entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeElectricalConnection, spinemodel.RoleTypeServer)
+	if measurement == nil || electrical == nil {
+		t.Fatal("measurement features were replaced")
+	}
+	if got, still := descriptionID(t, measurement, "acFrequency"); !still || got != frequencyID {
+		t.Fatalf("frequency id changed to %d present %v", got, still)
+	}
+	if _, still := descriptionID(t, measurement, "acPower"); still {
+		t.Fatal("fresh read still has phase power")
+	}
+	currentID, ok := descriptionID(t, measurement, "acCurrent")
+	if !ok {
+		t.Fatal("current was not published")
+	}
+	if currentID == powerID || currentID == frequencyID {
+		t.Fatalf("current reused a reserved id %d", currentID)
+	}
+	if got := rowByID(t, identityRows(t, entity), currentID); got.number != 6 || got.scope != "acCurrent" || got.phase != "a" {
+		t.Fatalf("current row %+v", got)
+	}
+
+	marked := len(sender.deleted)
+	if loss := binding.Apply(result); len(loss) != 0 {
+		t.Fatalf("repeat loss %v", loss)
+	}
+	if sender.failed != "" {
+		t.Fatal(sender.failed)
+	}
+	if chargerHas(binding.MonitoringLoss("bay"), "measurement") {
+		t.Fatalf("retry still reports the delete, loss %v", binding.MonitoringLoss("bay"))
+	}
+	if got, still := descriptionID(t, measurement, "acCurrent"); !still || got != currentID {
+		t.Fatalf("repeat recreated current as %d present %v", got, still)
+	}
+	if got := rowByID(t, identityRows(t, entity), currentID); got.number != 6 || got.scope != "acCurrent" || got.phase != "a" {
+		t.Fatalf("repeat current row %+v", got)
+	}
+	if got, still := descriptionID(t, measurement, "acFrequency"); !still || got != frequencyID {
+		t.Fatalf("repeat frequency id %d present %v", got, still)
+	}
+	deletedPower := false
+	for _, id := range sender.deleted[marked:] {
+		if id == currentID {
+			t.Fatalf("repeat deleted the current measurement %d in %v", currentID, sender.deleted[marked:])
+		}
+		if id == powerID {
+			deletedPower = true
+		}
+	}
+	if !deletedPower {
+		t.Fatalf("repeat did not delete pending power %d, deletes %v", powerID, sender.deleted[marked:])
+	}
+	for _, cached := range []struct {
+		name string
+		data any
+		ids  func(any) []spinemodel.MeasurementIdType
+	}{
+		{"description", remoteMeasurement.DataCopy(spinemodel.FunctionTypeMeasurementDescriptionListData), descriptionIDs},
+		{"value", remoteMeasurement.DataCopy(spinemodel.FunctionTypeMeasurementListData), valueIDs},
+		{"parameter", remoteElectrical.DataCopy(spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData), parameterIDs},
+	} {
+		if !idSetHas(cached.ids(cached.data), currentID) {
+			t.Fatalf("subscriber lost the current %s", cached.name)
+		}
+		if idSetHas(cached.ids(cached.data), powerID) {
+			t.Fatalf("subscriber kept the power %s", cached.name)
+		}
+	}
+	if number, present := measurementNumber(remoteMeasurement.DataCopy(spinemodel.FunctionTypeMeasurementListData), currentID); !present || number != 6 {
+		t.Fatalf("subscriber current %d present %v", number, present)
+	}
+	if number, present := measurementNumber(remoteMeasurement.DataCopy(spinemodel.FunctionTypeMeasurementListData), frequencyID); !present || number != 50 {
+		t.Fatalf("subscriber frequency %d present %v", number, present)
+	}
+}
+
 func TestChargerOutputLaterSubscriberDropsWithheldTotal(t *testing.T) {
 	// Two subscribers cache power and frequency. The first sender fails every
 	// notify. The later subscriber still drops the withheld power rows. The
@@ -881,6 +1003,24 @@ func measurementNumber(data any, id spinemodel.MeasurementIdType) (int64, bool) 
 
 func (s *failingSender) Notify(*spinemodel.FeatureAddressType, *spinemodel.FeatureAddressType, spinemodel.CmdType) (*spinemodel.MsgCounterType, error) {
 	return nil, errors.New("send failed")
+}
+
+type pendingDeleteSender struct {
+	cacheSender
+	pending    spinemodel.MeasurementIdType
+	failedOnce bool
+	deleted    []spinemodel.MeasurementIdType
+}
+
+func (s *pendingDeleteSender) Notify(senderAddress, destination *spinemodel.FeatureAddressType, cmd spinemodel.CmdType) (*spinemodel.MsgCounterType, error) {
+	if id, ok := rowDeleteID(cmd); ok {
+		s.deleted = append(s.deleted, id)
+		if !s.failedOnce && id == s.pending {
+			s.failedOnce = true
+			return nil, errors.New("delete notify failed")
+		}
+	}
+	return s.cacheSender.Notify(senderAddress, destination, cmd)
 }
 
 type failOnceTotalDeleteSender struct {
