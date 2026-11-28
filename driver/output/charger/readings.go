@@ -83,22 +83,29 @@ func publishCharger(node *eebusfacade.OutputNode, address string, result Result,
 	if node == nil || !letterAddress(address) {
 		return "", nil
 	}
+	var measurementErr error
 	if listed(announced, useCasePowerMonitoring) {
 		if err := publishMeasurements(node, address, result); err != nil {
-			return featureMeasurement, err
+			measurementErr = err
 		}
 	} else if err := retireUnannouncedMeasurements(node, address, result); err != nil {
 		return featureMeasurement, err
 	}
+	var diagnosisErr error
 	if listed(announced, useCaseEVSECommissioning) {
 		if err := publishDiagnosis(node, address, result); err != nil {
-			return featureDiagnosis, err
+			diagnosisErr = err
+		} else {
+			noteDiagnosis(node, address)
 		}
-		noteDiagnosis(node, address)
-		return "", nil
+	} else if err := publishUnknownDiagnosis(node, address, result); err != nil {
+		diagnosisErr = err
 	}
-	if err := publishUnknownDiagnosis(node, address, result); err != nil {
-		return featureDiagnosis, err
+	if measurementErr != nil {
+		return featureMeasurement, measurementErr
+	}
+	if diagnosisErr != nil {
+		return featureDiagnosis, diagnosisErr
 	}
 	return "", nil
 }
@@ -108,10 +115,13 @@ func publishMeasurements(node *eebusfacade.OutputNode, address string, result Re
 	publicationMu.Lock()
 	defer publicationMu.Unlock()
 	entity := entityPublication(node, address)
+	// A failed delete notify stays in the cache for the next cut. It does not
+	// block the retained rows or the scenario support of this cut.
+	var deleteErr error
 	if publicationStale(node, address, entity, rows) {
 		if keepMeasurementFeature(node, address, rows) {
 			if err := dropOmittedRows(node, address, entity, rows); err != nil {
-				return err
+				deleteErr = err
 			}
 		} else if err := retireMeasurementTable(node, address, entity); err != nil {
 			return err
@@ -120,7 +130,7 @@ func publishMeasurements(node *eebusfacade.OutputNode, address string, result Re
 		}
 	}
 	if len(rows) == 0 {
-		return nil
+		return deleteErr
 	}
 	if err := replaceDeadMeasurementCache(node, address, entity, rows); err != nil {
 		return err
@@ -136,7 +146,7 @@ func publishMeasurements(node *eebusfacade.OutputNode, address string, result Re
 			return err
 		}
 	}
-	return nil
+	return deleteErr
 }
 
 // retireUnannouncedMeasurements withdraws a measurement table when this cut
@@ -782,7 +792,7 @@ func (row wireRow) clearSource() *spinemodel.MeasurementDataElementsType {
 }
 
 func chargerRows(result Result) []wireRow {
-	measured := measurementRows(result)
+	measured := distinctMeasurements(measurementRows(result))
 	varied := variedMeasurementKeys(measured)
 	var rows []wireRow
 	if row, ok := totalReading(result); ok {
@@ -804,11 +814,39 @@ func chargerRows(result Result) []wireRow {
 	return rows
 }
 
+// distinctMeasurements keeps one copy of each equal sample inside an identity.
+// A repeated value beside a different value does not become its own row.
+func distinctMeasurements(rows []wireRow) []wireRow {
+	type sample struct {
+		number int64
+		scale  int8
+	}
+	seen := map[string]map[sample]struct{}{}
+	kept := make([]wireRow, 0, len(rows))
+	for _, row := range rows {
+		key := identityKey(row)
+		samples := seen[key]
+		if samples == nil {
+			samples = map[sample]struct{}{}
+			seen[key] = samples
+		}
+		item := sample{number: row.number, scale: row.scale}
+		if _, dup := samples[item]; dup {
+			continue
+		}
+		samples[item] = struct{}{}
+		kept = append(kept, row)
+	}
+	return kept
+}
+
 // measurementKey is scope, phase and connector. Number and scale stay out of
-// that identity. Readings that share it and disagree take the next ordinal of
-// that identity, so a later value keeps the row. The connector is escaped so
-// that ordinal cannot spell another connector. A tagged reading is a different
-// identity and does not change the key of an untagged reading.
+// that identity. The first reading of an identity keeps the bare key, including
+// when a later cut adds a different value, so subscribers are not told to
+// delete a measurement the cut still contains. Each further distinct reading
+// takes the next ordinal. The connector is escaped so that ordinal cannot
+// spell another connector. A tagged reading is a different identity and does
+// not change the key of an untagged reading.
 func measurementKey(row wireRow, varied map[string]struct{}, ordinal map[string]int) string {
 	key := identityKey(row)
 	if _, clash := varied[key]; !clash {
@@ -816,7 +854,10 @@ func measurementKey(row wireRow, varied map[string]struct{}, ordinal map[string]
 	}
 	index := ordinal[key]
 	ordinal[key] = index + 1
-	return key + "/" + strconv.Itoa(index)
+	if index == 0 {
+		return key
+	}
+	return key + "/" + strconv.Itoa(index-1)
 }
 
 func identityKey(row wireRow) string {

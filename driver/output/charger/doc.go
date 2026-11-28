@@ -9,13 +9,17 @@
 // sum, marked calculated. A withheld sum stays the named total loss. The
 // free-text total name does not register the use case and does not hide that
 // loss when no total row is served. A later cut drops a measurement it does
-// not serve and keeps the measurement feature. A cut that no longer announces
+// not serve and keeps the measurement feature. A failed delete notify is
+// reported and retried, and the readings that remain are refreshed on that
+// cut. A cut that no longer announces
 // power monitoring withdraws that table and leaves an admitted current
 // operation's electrical connection and load control in place. An unknown or
 // unrecognized fault leaves the commissioning state unset. A lifetime counter
 // is served in watt-hours, and a quotient that does not terminate is the
 // finest scaled number that fits. Phase readings that share a scope and phase
-// are all served when the connectors differ or the values differ. The
+// are all served when the connectors differ or the values differ. Equal
+// samples of one identity stay one row, and the first reading keeps its key
+// when a different value appears. The
 // connector is escaped so a row suffix cannot spell another connector. A
 // tagged reading does not change the key of an untagged reading. Monitoring
 // of Power Consumption advertises a scenario only when a row for it is served.
