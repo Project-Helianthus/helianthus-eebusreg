@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 var (
@@ -113,7 +114,7 @@ func validateService(directory, resource string, use UseCase) error {
 	if resource == "" {
 		return errResource
 	}
-	if strings.ContainsAny(resource, " \t\r\n") {
+	if containsWhitespace(resource) {
 		return errResourceKey
 	}
 	if !knownUse(use) {
@@ -144,6 +145,15 @@ func resolveDuration(source Source) (time.Duration, Origin) {
 		return *source.DeviceDuration, OriginDevice
 	}
 	return failsafeDurationMinimum, OriginRangeMinimum
+}
+
+func containsWhitespace(value string) bool {
+	for _, r := range value {
+		if unicode.IsSpace(r) {
+			return true
+		}
+	}
+	return false
 }
 
 func missingPreconfiguration(family string) string {

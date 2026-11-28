@@ -16,7 +16,14 @@ const configurationFileName = "power-limit-configuration"
 
 const configurationHeader = "power-limit-configuration 1"
 
+const configurationTempPattern = configurationFileName + ".*.tmp"
+
 var persistGate sync.Mutex
+
+// syncDirectory commits the directory entry after a configuration rename.
+var syncDirectory = func(file *os.File) error {
+	return file.Sync()
+}
 
 type storedRecord struct {
 	hasPower    bool
@@ -110,7 +117,7 @@ func parseConfigurationLine(line string) (storedRecord, string, error) {
 	}
 	resource, useName, kind, value := fields[0], fields[1], fields[2], fields[3]
 	use := UseCase(useName)
-	if !knownUse(use) || strings.ContainsAny(resource, " \t\r\n") {
+	if !knownUse(use) || containsWhitespace(resource) {
 		return storedRecord{}, "", errConfiguration
 	}
 	key := configurationKey(resource, use)
@@ -186,12 +193,17 @@ func writeConfiguration(directory string, payload []byte) error {
 		return errConfiguration
 	}
 	path := filepath.Join(directory, configurationFileName)
-	temporary := path + ".new"
-	file, err := os.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	previous, readErr := os.ReadFile(path)
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		_ = handle.Close()
+		return errConfiguration
+	}
+	file, err := os.CreateTemp(directory, configurationTempPattern)
 	if err != nil {
 		_ = handle.Close()
 		return errConfiguration
 	}
+	temporary := file.Name()
 	_, writeErr := file.Write(payload)
 	syncErr := file.Sync()
 	closeErr := file.Close()
@@ -205,9 +217,41 @@ func writeConfiguration(directory string, payload []byte) error {
 		_ = handle.Close()
 		return errConfiguration
 	}
-	dirSyncErr := handle.Sync()
+	dirSyncErr := syncDirectory(handle)
 	dirCloseErr := handle.Close()
-	if dirSyncErr != nil || dirCloseErr != nil {
+	if dirSyncErr == nil && dirCloseErr == nil {
+		return nil
+	}
+	// Rename has already replaced the file Open will load. Put the previous
+	// bytes back before reporting failure, so memory and the next open agree.
+	if restoreConfiguration(directory, path, previous, errors.Is(readErr, os.ErrNotExist)) != nil {
+		return nil
+	}
+	return errConfiguration
+}
+
+func restoreConfiguration(directory, path string, previous []byte, missing bool) error {
+	if missing {
+		err := os.Remove(path)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return errConfiguration
+		}
+		return nil
+	}
+	file, err := os.CreateTemp(directory, configurationTempPattern)
+	if err != nil {
+		return errConfiguration
+	}
+	temporary := file.Name()
+	_, writeErr := file.Write(previous)
+	syncErr := file.Sync()
+	closeErr := file.Close()
+	if writeErr != nil || syncErr != nil || closeErr != nil {
+		_ = os.Remove(temporary)
+		return errConfiguration
+	}
+	if err := os.Rename(temporary, path); err != nil {
+		_ = os.Remove(temporary)
 		return errConfiguration
 	}
 	return nil

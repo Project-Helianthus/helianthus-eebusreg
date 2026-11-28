@@ -199,6 +199,94 @@ func TestPowerLimitDurationRangeIsAcceptedAndPersisted(t *testing.T) {
 	requireEqual(t, "power stayed declared", reloaded.Failsafe().PowerOrigin, OriginDeclared)
 }
 
+func TestPowerLimitWhitespaceResourceDoesNotSplitSharedConfiguration(t *testing.T) {
+	directory := t.TempDir()
+	at := baseTime()
+	kept := openDeclared(t, directory, "resource.synthetic.unit", UseCaseConsumption, 815, "synthetic-evse", at)
+	sendHeartbeat(t, kept, later(at, time.Second))
+	written, err := kept.WriteFailsafePower(later(at, 2*time.Second), 900)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireEqual(t, "kept reply", written.Reply, ReplyACK)
+	for _, resource := range []string{
+		"resource.synthetic\u00a0unit",
+		"resource.synthetic\u2003unit",
+		"resource.synthetic\vunit",
+	} {
+		_, err := Open(directory, resource, UseCaseConsumption, Source{
+			Family:   "synthetic-evse",
+			Declared: pointer(815),
+		}, at)
+		if !errors.Is(err, errResourceKey) {
+			t.Fatalf("%q err = %v", resource, err)
+		}
+	}
+	reloaded, err := Open(directory, "resource.synthetic.unit", UseCaseConsumption, Source{
+		Family:   "synthetic-evse",
+		Declared: pointer(815),
+	}, later(at, time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireEqual(t, "reloaded watts", reloaded.Failsafe().Watts, int64(900))
+}
+
+func TestPowerLimitUnrelatedDraftFileSurvivesFailsafeWrite(t *testing.T) {
+	directory := t.TempDir()
+	at := baseTime()
+	draft := writeSentinel(t, directory, "power-limit-configuration.new", "unrelated-configuration-draft\n")
+	service := openDeclared(t, directory, "resource.synthetic.unit", UseCaseProduction, 640, "synthetic-inverter", at)
+	sendHeartbeat(t, service, later(at, time.Second))
+	written, err := service.WriteFailsafePower(later(at, 2*time.Second), 900)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireEqual(t, "reply", written.Reply, ReplyACK)
+	sentinelUnchanged(t, draft, "unrelated-configuration-draft\n")
+	reloaded, err := Open(directory, "resource.synthetic.unit", UseCaseProduction, Source{
+		Family:   "synthetic-inverter",
+		Declared: pointer(640),
+	}, later(at, time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireEqual(t, "reloaded watts", reloaded.Failsafe().Watts, int64(900))
+	sentinelUnchanged(t, draft, "unrelated-configuration-draft\n")
+}
+
+func TestPowerLimitDirectorySyncFailureRestoresThePreviousFile(t *testing.T) {
+	directory := t.TempDir()
+	at := baseTime()
+	service := openDeclared(t, directory, "resource.synthetic.unit", UseCaseConsumption, 815, "synthetic-evse", at)
+	sendHeartbeat(t, service, later(at, time.Second))
+	written, err := service.WriteFailsafePower(later(at, 2*time.Second), 900)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireEqual(t, "first reply", written.Reply, ReplyACK)
+	previousSync := syncDirectory
+	syncDirectory = func(*os.File) error {
+		return errors.New("directory sync failed")
+	}
+	t.Cleanup(func() { syncDirectory = previousSync })
+	_, err = service.WriteFailsafePower(later(at, 3*time.Second), 1100)
+	if !errors.Is(err, errConfiguration) {
+		t.Fatalf("sync err = %v", err)
+	}
+	requireEqual(t, "live watts", service.Failsafe().Watts, int64(900))
+	requireEqual(t, "live origin", service.Failsafe().PowerOrigin, OriginEnergyGuard)
+	reloaded, err := Open(directory, "resource.synthetic.unit", UseCaseConsumption, Source{
+		Family:   "synthetic-evse",
+		Declared: pointer(815),
+	}, later(at, time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireEqual(t, "reloaded watts", reloaded.Failsafe().Watts, int64(900))
+	requireEqual(t, "reloaded origin", reloaded.Failsafe().PowerOrigin, OriginEnergyGuard)
+}
+
 func TestPowerLimitRejectsACorruptConfigurationAndABadClock(t *testing.T) {
 	directory := t.TempDir()
 	if err := os.WriteFile(directory+"/power-limit-configuration", []byte("not-a-configuration\n"), 0o600); err != nil {

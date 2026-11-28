@@ -9,9 +9,9 @@ func (s *Service) advance(at time.Time) {
 	if s.heartbeatLapsed(at) {
 		switch s.state {
 		case StateUnlimitedControlled:
-			s.enterFailsafe(at, "911")
+			s.enterFailsafe(s.heartbeatAbsenceAt(at), "911")
 		case StateLimited:
-			s.enterFailsafe(at, "912")
+			s.enterFailsafe(s.heartbeatAbsenceAt(at), "912")
 		}
 	}
 	if s.limitDeadline(at) {
@@ -67,6 +67,19 @@ func (s *Service) enterFailsafe(at time.Time, id string) {
 	s.edgeKept = false
 }
 
+// heartbeatAbsenceAt is when a missing heartbeat takes effect.
+// A later observation must not restart the failsafe duration from that observation.
+func (s *Service) heartbeatAbsenceAt(at time.Time) time.Time {
+	if s.lastHeartbeat.IsZero() {
+		return at
+	}
+	started := s.lastHeartbeat.Add(heartbeatAbsence)
+	if started.After(at) {
+		return at
+	}
+	return started
+}
+
 func (s *Service) enterAutonomous(id string) {
 	s.state = StateUnlimitedAutonomous
 	s.edgeClause = s.clause(id)
@@ -101,22 +114,25 @@ func (s *Service) acceptLimit(at time.Time, write LimitWrite) {
 
 func (s *Service) rejectLimit(write LimitWrite) {
 	s.noteLimitWrite()
+	expired := s.edgeRelease && s.edgeClause == s.clause("908")
 	s.edgeKept = true
 	s.edgeRelease = false
 	switch s.state {
 	case StateInit:
+		s.edgeClause = s.clause("003/1")
 		if write.Active {
 			s.edgeClause = s.clause("902")
 			s.state = StateUnlimitedControlled
-			return
 		}
-		s.edgeClause = s.clause("003/1")
 	case StateUnlimitedControlled:
 		s.edgeClause = s.clause("907/1")
 	case StateLimited:
 		s.edgeClause = s.clause("907/2")
 	default:
 		s.rejectOutsideControl(write)
+	}
+	if expired {
+		s.edgeRelease = true
 	}
 }
 

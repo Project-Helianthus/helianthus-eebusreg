@@ -282,6 +282,110 @@ func TestPowerLimitFailsafeExitsAfterHeartbeatQuietOrDuration(t *testing.T) {
 	}
 }
 
+func TestPowerLimitLateObserveRunsFailsafeFromHeartbeatAbsence(t *testing.T) {
+	for _, use := range []UseCase{UseCaseConsumption, UseCaseProduction} {
+		t.Run(string(use), func(t *testing.T) {
+			at := baseTime()
+			late := openDeclared(t, t.TempDir(), "resource.synthetic.unit", use, 815, "synthetic-evse", at)
+			sendHeartbeat(t, late, at)
+			acceptActive(t, late, at, activeWire(use), 0)
+			caughtUp, err := late.Observe(later(at, 3*time.Hour))
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireEqual(t, "caught up state", caughtUp.State, StateUnlimitedAutonomous)
+			requireEqual(t, "caught up clause", caughtUp.Clause, serviceClause(use, "922"))
+			requireEqual(t, "caught up release", caughtUp.Release, true)
+			requireEqual(t, "caught up force", caughtUp.Obligation.InForce, false)
+
+			partial := openDeclared(t, t.TempDir(), "resource.synthetic.unit", use, 815, "synthetic-evse", at)
+			sendHeartbeat(t, partial, at)
+			acceptActive(t, partial, at, activeWire(use), 0)
+			entered, err := partial.Observe(later(at, time.Hour))
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireEqual(t, "partial state", entered.State, StateFailsafe)
+			requireEqual(t, "partial clause", entered.Clause, serviceClause(use, "912"))
+			requireEqual(t, "partial watts", entered.Obligation.Watts, int64(815))
+			early, err := partial.Observe(later(at, heartbeatAbsence+failsafeDurationMinimum-time.Second))
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireEqual(t, "partial early", early.State, StateFailsafe)
+			due, err := partial.Observe(later(at, heartbeatAbsence+failsafeDurationMinimum))
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireEqual(t, "partial due", due.State, StateUnlimitedAutonomous)
+			requireEqual(t, "partial due clause", due.Clause, serviceClause(use, "922"))
+			requireEqual(t, "partial due release", due.Release, true)
+
+			controlled := openDeclared(t, t.TempDir(), "resource.synthetic.unit", use, 700, "synthetic-evse", at)
+			enterControlled(t, controlled, at)
+			caughtUp, err = controlled.Observe(later(at, 3*time.Hour))
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireEqual(t, "controlled state", caughtUp.State, StateUnlimitedAutonomous)
+			requireEqual(t, "controlled clause", caughtUp.Clause, serviceClause(use, "922"))
+			requireEqual(t, "controlled release", caughtUp.Release, true)
+		})
+	}
+}
+
+func TestPowerLimitRefusedReplacementAtExpiryKeepsTheRelease(t *testing.T) {
+	for _, use := range []UseCase{UseCaseConsumption, UseCaseProduction} {
+		t.Run(string(use), func(t *testing.T) {
+			at := baseTime()
+			before := openDeclared(t, t.TempDir(), "resource.synthetic.unit", use, 815, "synthetic-evse", at)
+			acceptedAt := enterLimited(t, before, at, activeWire(use), 30*time.Second)
+			var calls int
+			early, err := before.WriteLimit(later(acceptedAt, 29*time.Second), LimitWrite{
+				Active:    true,
+				WireWatts: activeWire(use) * 2,
+				Duration:  time.Minute,
+				Route:     routeResult(RouteResultRefused, &calls),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireEqual(t, "early calls", calls, 1)
+			requireEqual(t, "early reply", early.Reply, ReplyNACK)
+			requireEqual(t, "early release", early.Release, false)
+			requireEqual(t, "early state", early.State, StateLimited)
+			requireEqual(t, "early active", before.Limit().Active, true)
+
+			service := openDeclared(t, t.TempDir(), "resource.synthetic.unit", use, 815, "synthetic-evse", at)
+			acceptedAt = enterLimited(t, service, at, activeWire(use), 30*time.Second)
+			calls = 0
+			decision, err := service.WriteLimit(later(acceptedAt, 30*time.Second), LimitWrite{
+				Active:    true,
+				WireWatts: activeWire(use) * 2,
+				Duration:  time.Minute,
+				Route:     routeResult(RouteResultRefused, &calls),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireEqual(t, "calls", calls, 1)
+			requireEqual(t, "reply", decision.Reply, ReplyNACK)
+			requireEqual(t, "release", decision.Release, true)
+			requireEqual(t, "kept", decision.KeptPrevious, true)
+			requireEqual(t, "state", decision.State, StateUnlimitedControlled)
+			requireEqual(t, "clause", decision.Clause, serviceClause(use, "907/1"))
+			requireEqual(t, "active", service.Limit().Active, false)
+			requireEqual(t, "wire", service.Limit().WireWatts, activeWire(use))
+			followed, err := service.Observe(later(acceptedAt, 30*time.Second))
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireEqual(t, "followed release", followed.Release, false)
+			requireEqual(t, "followed state", followed.State, StateUnlimitedControlled)
+		})
+	}
+}
+
 func TestPowerLimitDeactivationAndExpiryRelease(t *testing.T) {
 	for _, use := range []UseCase{UseCaseConsumption, UseCaseProduction} {
 		t.Run(string(use), func(t *testing.T) {
