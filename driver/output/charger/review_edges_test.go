@@ -194,6 +194,7 @@ func TestChargerOutputSameConnectorPhaseCurrents(t *testing.T) {
 	// 11 A and 17 A on one connector and phase are both served.
 	// Reversing the facts must not change the values peers read.
 	// Two equal readings on that connector stay one row.
+	// Changing 11 A to 12 A keeps both measurement ids.
 	currents := []eebusruntime.LensFact{
 		connectorCurrent("shared", "a", "11"),
 		connectorCurrent("shared", "a", "17"),
@@ -229,6 +230,36 @@ func TestChargerOutputSameConnectorPhaseCurrents(t *testing.T) {
 	rows := readRows(t, entityAt(t, service, []spinemodel.AddressEntityType{2}))
 	if phaseNumbers(rows, "acCurrent", "a") != "11" {
 		t.Fatalf("equal currents %+v", rows)
+	}
+
+	binding, _, service = newChargerBinding(t)
+	changed := eebusruntime.LensResult{
+		Family: "charger", ResourceID: "bay", LensAdmitted: true, RuntimeEnabled: true,
+		Facts: []eebusruntime.LensFact{
+			connectorCurrent("shared", "a", "11"),
+			connectorCurrent("shared", "a", "17"),
+		},
+	}
+	if loss := binding.Apply(changed); len(loss) != 0 {
+		t.Fatalf("identity apply loss %v", loss)
+	}
+	entity := entityAt(t, service, []spinemodel.AddressEntityType{2})
+	before := identityRows(t, entity)
+	changedID := idByNumber(t, before, "acCurrent", "a", 11)
+	keptID := idByNumber(t, before, "acCurrent", "a", 17)
+	changed.Facts = []eebusruntime.LensFact{
+		connectorCurrent("shared", "a", "12"),
+		connectorCurrent("shared", "a", "17"),
+	}
+	if loss := binding.Apply(changed); len(loss) != 0 {
+		t.Fatalf("changed apply loss %v", loss)
+	}
+	after := identityRows(t, entity)
+	if got := rowByID(t, after, changedID); got.number != 12 || got.scope != "acCurrent" || got.phase != "a" {
+		t.Fatalf("changed current took a new id %+v", got)
+	}
+	if got := rowByID(t, after, keptID); got.number != 17 || got.scope != "acCurrent" || got.phase != "a" {
+		t.Fatalf("unchanged current moved %+v", got)
 	}
 }
 
@@ -304,9 +335,9 @@ func TestChargerOutputReplacedNodeReleasesPublication(t *testing.T) {
 }
 
 func TestChargerOutputConnectorSuffixIsDistinct(t *testing.T) {
-	// 11 A and 17 A on connector bay append /11/0 to the 11 A key.
-	// That text is also connector bay/11/0 carrying 23 A. All three phase-a
-	// currents are served, and reversing the facts does not drop one.
+	// Connector bay carries 11 A and 17 A beside connector bay/11/0 carrying 23 A.
+	// That connector name is a value suffix. All three phase-a currents are
+	// served, and reversing the facts does not drop one.
 	base := []eebusruntime.LensFact{
 		connectorCurrent("bay", "a", "11"),
 		connectorCurrent("bay", "a", "17"),
@@ -394,6 +425,26 @@ func TestChargerOutputFailedTotalDeleteIsRetried(t *testing.T) {
 		t.Fatal("subscription did not stay active")
 	}
 
+	result.Facts = []eebusruntime.LensFact{total, phase}
+	if loss := binding.Apply(result); len(loss) != 0 {
+		t.Fatalf("restore loss %v", loss)
+	}
+	restoredMeasurement := entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeServer)
+	restoredElectrical := entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeElectricalConnection, spinemodel.RoleTypeServer)
+	if restoredMeasurement == nil || restoredElectrical == nil || !reflect.DeepEqual(restoredMeasurement.Address(), measurement.Address()) || !reflect.DeepEqual(restoredElectrical.Address(), electrical.Address()) {
+		t.Fatal("restore replaced the measurement feature")
+	}
+	if got, ok := descriptionID(t, restoredMeasurement, "acPowerTotal"); !ok || got != totalID {
+		t.Fatalf("restored description id = %v present %v", got, ok)
+	}
+	if got := rowByID(t, identityRows(t, entity), totalID); got.number != 9000 || got.scope != "acPowerTotal" {
+		t.Fatalf("restored total %+v", got)
+	}
+	if !idSetHas(parameterIDs(localFeatureData(t, restoredElectrical, spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData)), totalID) {
+		t.Fatal("restored total parameter is absent")
+	}
+
+	result.Facts = []eebusruntime.LensFact{phase}
 	if loss := binding.Apply(result); len(loss) != 0 {
 		t.Fatalf("retry apply loss %v", loss)
 	}
@@ -413,6 +464,54 @@ func TestChargerOutputFailedTotalDeleteIsRetried(t *testing.T) {
 	}
 	if !hasRow(readRows(t, entity), wantRow{scope: "acPower", measure: "power", unit: "W", number: 15, acType: "real", variant: "rms", phase: "a", reference: "neutral"}) {
 		t.Fatal("phase was not kept")
+	}
+}
+
+func TestChargerOutputLaterSubscriberDropsWithheldTotal(t *testing.T) {
+	// Two subscribers cache the total. The first sender fails. The later
+	// subscriber still drops the withheld total on that apply.
+	binding, _, service := newChargerBinding(t)
+	total := lensQuantity("evse.ac.total_active_power", "", "9000", 0, "unit.watt")
+	phase := lensQuantity("evse.ac.active_power", "a", "15", 0, "unit.watt")
+	result := eebusruntime.LensResult{
+		Family: "charger", ResourceID: "bay", LensAdmitted: true, RuntimeEnabled: true,
+		Facts: []eebusruntime.LensFact{total, phase},
+	}
+	if loss := binding.Apply(result); len(loss) != 0 {
+		t.Fatalf("apply loss %v", loss)
+	}
+	entity := entityAt(t, service, []spinemodel.AddressEntityType{2})
+	measurement := entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeServer)
+	electrical := entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeElectricalConnection, spinemodel.RoleTypeServer)
+	if measurement == nil || electrical == nil {
+		t.Fatal("measurement features are absent")
+	}
+	totalID, ok := descriptionID(t, measurement, "acPowerTotal")
+	if !ok {
+		t.Fatal("total was not published")
+	}
+	local := service.LocalDevice()
+	failed := &failingSender{}
+	subscribeRemote(t, local, failed, "subscriber-failed", measurement, electrical)
+	healthy := &cacheSender{}
+	healthyRemote, healthyMeasurement, healthyElectrical := subscribeRemote(t, local, healthy, "subscriber-healthy", measurement, electrical)
+	healthy.remote = healthyRemote
+	if subscribed := len(local.SubscriptionManager().SubscriptionsOnFeature(*measurement.Address())); subscribed != 2 {
+		t.Fatalf("measurement subscribers = %d", subscribed)
+	}
+
+	result.Facts = []eebusruntime.LensFact{phase}
+	result.MemberSum = nil
+	if loss := binding.Apply(result); len(loss) != 0 {
+		t.Fatalf("partial apply loss %v", loss)
+	}
+	if healthy.failed != "" {
+		t.Fatal(healthy.failed)
+	}
+	if idSetHas(descriptionIDs(healthyMeasurement.DataCopy(spinemodel.FunctionTypeMeasurementDescriptionListData)), totalID) ||
+		idSetHas(valueIDs(healthyMeasurement.DataCopy(spinemodel.FunctionTypeMeasurementListData)), totalID) ||
+		idSetHas(parameterIDs(healthyElectrical.DataCopy(spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData)), totalID) {
+		t.Fatal("later subscriber kept the withheld total")
 	}
 }
 
@@ -640,6 +739,14 @@ func (s *cacheSender) Unbind(*spinemodel.FeatureAddressType, *spinemodel.Feature
 	return nil, nil
 }
 
+type failingSender struct {
+	cacheSender
+}
+
+func (s *failingSender) Notify(*spinemodel.FeatureAddressType, *spinemodel.FeatureAddressType, spinemodel.CmdType) (*spinemodel.MsgCounterType, error) {
+	return nil, errors.New("send failed")
+}
+
 type failOnceTotalDeleteSender struct {
 	cacheSender
 	total      spinemodel.MeasurementIdType
@@ -720,6 +827,23 @@ func seedRemote(t *testing.T, remote spineapi.FeatureRemoteInterface, local spin
 	}
 }
 
+func subscribeRemote(t *testing.T, local spineapi.DeviceLocalInterface, sender spineapi.SenderInterface, ski string, measurement, electrical spineapi.FeatureLocalInterface) (*spine.DeviceRemote, spineapi.FeatureRemoteInterface, spineapi.FeatureRemoteInterface) {
+	t.Helper()
+	remote := spine.NewDeviceRemote(local, ski, sender)
+	client := spine.NewEntityRemote(remote, spinemodel.EntityTypeTypeCEM, []spinemodel.AddressEntityType{1})
+	remote.AddEntity(client)
+	remoteMeasurement := spine.NewFeatureRemote(client.NextFeatureId(), client, spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeClient)
+	remoteElectrical := spine.NewFeatureRemote(client.NextFeatureId(), client, spinemodel.FeatureTypeTypeElectricalConnection, spinemodel.RoleTypeClient)
+	client.AddFeature(remoteMeasurement)
+	client.AddFeature(remoteElectrical)
+	seedRemote(t, remoteMeasurement, measurement, spinemodel.FunctionTypeMeasurementDescriptionListData)
+	seedRemote(t, remoteMeasurement, measurement, spinemodel.FunctionTypeMeasurementListData)
+	seedRemote(t, remoteElectrical, electrical, spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData)
+	subscribeFeature(t, local, remote, measurement, remoteMeasurement)
+	subscribeFeature(t, local, remote, electrical, remoteElectrical)
+	return remote, remoteMeasurement, remoteElectrical
+}
+
 func subscribeFeature(t *testing.T, local spineapi.DeviceLocalInterface, remote *spine.DeviceRemote, server spineapi.FeatureLocalInterface, client spineapi.FeatureRemoteInterface) {
 	t.Helper()
 	kind := server.Type()
@@ -730,6 +854,15 @@ func subscribeFeature(t *testing.T, local spineapi.DeviceLocalInterface, remote 
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func localFeatureData(t *testing.T, feature spineapi.FeatureLocalInterface, function spinemodel.FunctionType) any {
+	t.Helper()
+	data, err := spine.LocalFeatureDataCopyOfType[any](feature, function)
+	if err != nil || data == nil {
+		t.Fatal(err)
+	}
+	return data
 }
 
 func descriptionID(t *testing.T, feature spineapi.FeatureLocalInterface, scope string) (spinemodel.MeasurementIdType, bool) {

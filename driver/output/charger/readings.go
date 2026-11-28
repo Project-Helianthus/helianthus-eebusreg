@@ -161,15 +161,27 @@ func retireUnannouncedMeasurements(node *eebusfacade.OutputNode, address string,
 
 // replaceDeadMeasurementCache rebuilds ids after the entity at this address
 // was removed. A cached id that the new measurement server does not hold is
-// not a row that can be updated.
+// not a row that can be updated. A description removed by a failed delete is
+// written again under the cached id; that absence does not replace the feature.
 func replaceDeadMeasurementCache(node *eebusfacade.OutputNode, address string, entity *publishedEntity, rows []wireRow) error {
 	if len(entity.rows) == 0 {
 		return nil
+	}
+	local := chargerEntity(node, address)
+	var measurement spineapi.FeatureLocalInterface
+	if local != nil {
+		measurement = local.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeServer)
+	}
+	if measurement == nil {
+		return retireMeasurementTable(node, address, entity)
 	}
 	for _, row := range rows {
 		ids, ok := entity.rows[row.key]
 		if !ok {
 			continue
+		}
+		if !descriptionListed(measurement, ids.measurement) {
+			return nil
 		}
 		if node.UpdateMeasurementValue(address, ids.measurement, row.measurementValue(ids.measurement), row.clearSource()) == nil {
 			return nil
@@ -254,13 +266,17 @@ func dropOmittedRows(node *eebusfacade.OutputNode, address string, entity *publi
 	if measurement == nil {
 		return errMeasurementRewrite
 	}
+	var failed error
 	if err := rewriteMeasurements(measurement, gone); err != nil {
-		return err
+		failed = err
 	}
 	if electrical := local.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeElectricalConnection, spinemodel.RoleTypeServer); electrical != nil {
-		if err := rewriteParameters(electrical, gone); err != nil {
-			return err
+		if err := rewriteParameters(electrical, gone); err != nil && failed == nil {
+			failed = err
 		}
+	}
+	if failed != nil {
+		return failed
 	}
 	for key := range entity.rows {
 		if _, ok := keep[key]; !ok {
@@ -271,7 +287,7 @@ func dropOmittedRows(node *eebusfacade.OutputNode, address string, entity *publi
 }
 
 func rewriteMeasurements(feature spineapi.FeatureLocalInterface, gone map[spinemodel.MeasurementIdType]struct{}) error {
-	if err := removeMeasurementIDs(feature, spinemodel.FunctionTypeMeasurementDescriptionListData, gone,
+	failed := removeMeasurementIDs(feature, spinemodel.FunctionTypeMeasurementDescriptionListData, gone,
 		func(list *spinemodel.MeasurementDescriptionListDataType) []spinemodel.MeasurementDescriptionDataType {
 			return list.MeasurementDescriptionData
 		},
@@ -288,10 +304,8 @@ func rewriteMeasurements(feature spineapi.FeatureLocalInterface, gone map[spinem
 			copied := id
 			return &spinemodel.MeasurementDescriptionListDataSelectorsType{MeasurementId: &copied}
 		},
-	); err != nil {
-		return err
-	}
-	return removeMeasurementIDs(feature, spinemodel.FunctionTypeMeasurementListData, gone,
+	)
+	if err := removeMeasurementIDs(feature, spinemodel.FunctionTypeMeasurementListData, gone,
 		func(list *spinemodel.MeasurementListDataType) []spinemodel.MeasurementDataType {
 			return list.MeasurementData
 		},
@@ -308,7 +322,10 @@ func rewriteMeasurements(feature spineapi.FeatureLocalInterface, gone map[spinem
 			copied := id
 			return &spinemodel.MeasurementListDataSelectorsType{MeasurementId: &copied}
 		},
-	)
+	); err != nil && failed == nil {
+		failed = err
+	}
+	return failed
 }
 
 func rewriteParameters(feature spineapi.FeatureLocalInterface, gone map[spinemodel.MeasurementIdType]struct{}) error {
@@ -334,8 +351,8 @@ func rewriteParameters(feature spineapi.FeatureLocalInterface, gone map[spinemod
 
 // removeMeasurementIDs deletes one measurement at a time and notifies subscribers
 // with that measurement's delete selector. A failed send leaves the publication
-// row in place. The next cut sends the delete again when the local list has
-// already dropped the measurement.
+// row in place and does not skip later subscribers. The next cut sends the
+// delete again when the local list has already dropped the measurement.
 func removeMeasurementIDs[T any, L any](
 	feature spineapi.FeatureLocalInterface,
 	function spinemodel.FunctionType,
@@ -345,10 +362,14 @@ func removeMeasurementIDs[T any, L any](
 	idOf func(T) (spinemodel.MeasurementIdType, bool),
 	selector func(spinemodel.MeasurementIdType) any,
 ) error {
+	var failed error
 	for id := range gone {
 		list, err := spine.LocalFeatureDataCopyOfType[*L](feature, function)
 		if err != nil || list == nil {
-			return errMeasurementRewrite
+			if failed == nil {
+				failed = errMeasurementRewrite
+			}
+			continue
 		}
 		kept := make([]T, 0, len(items(list)))
 		found := false
@@ -367,11 +388,17 @@ func removeMeasurementIDs[T any, L any](
 			// selector interface. Subscribers therefore keep the removed row unless
 			// this command carries the selector type the filter field expects.
 			if feature.UpdateData(function, list, nil, nil) != nil {
-				return errMeasurementRewrite
+				if failed == nil {
+					failed = errMeasurementRewrite
+				}
+				continue
 			}
 		}
 		if feature.Device() == nil || feature.Address() == nil {
-			return errMeasurementRewrite
+			if failed == nil {
+				failed = errMeasurementRewrite
+			}
+			continue
 		}
 		named := function
 		cmd := spinemodel.CmdType{Function: &named}
@@ -381,34 +408,42 @@ func removeMeasurementIDs[T any, L any](
 		cmd.Filter = []spinemodel.FilterType{deleted}
 		// NotifySubscribers discards the sender error. The command data is the
 		// list after removal, so a delivered delete is not merged back.
-		if notifyMeasurementDelete(feature, cmd) != nil {
-			return errMeasurementRewrite
+		if err := notifyMeasurementDelete(feature, cmd); err != nil && failed == nil {
+			failed = err
 		}
 	}
-	return nil
+	return failed
 }
 
 // notifyMeasurementDelete sends one delete to each subscriber and returns the
-// sender error NotifySubscribers would discard.
+// sender error NotifySubscribers would discard. One failed send does not skip
+// a later subscriber.
 func notifyMeasurementDelete(feature spineapi.FeatureLocalInterface, cmd spinemodel.CmdType) error {
 	device := feature.Device()
 	address := feature.Address()
 	if device == nil || address == nil || device.SubscriptionManager() == nil {
 		return errMeasurementRewrite
 	}
+	var failed error
 	for _, subscription := range device.SubscriptionManager().SubscriptionsOnFeature(*address) {
 		if subscription == nil || subscription.ClientFeature == nil || subscription.ServerFeature == nil {
-			return errMeasurementRewrite
+			if failed == nil {
+				failed = errMeasurementRewrite
+			}
+			continue
 		}
 		client := subscription.ClientFeature.Device()
 		if client == nil || client.Sender() == nil || subscription.ServerFeature.Address() == nil || subscription.ClientFeature.Address() == nil {
-			return errMeasurementRewrite
+			if failed == nil {
+				failed = errMeasurementRewrite
+			}
+			continue
 		}
-		if _, err := client.Sender().Notify(subscription.ServerFeature.Address(), subscription.ClientFeature.Address(), cmd); err != nil {
-			return err
+		if _, err := client.Sender().Notify(subscription.ServerFeature.Address(), subscription.ClientFeature.Address(), cmd); err != nil && failed == nil {
+			failed = err
 		}
 	}
-	return nil
+	return failed
 }
 
 // chargerEntity is the entity the node stored at address. The node does not
@@ -623,8 +658,77 @@ func writeRow(node *eebusfacade.OutputNode, address string, entity *publishedEnt
 		}
 		ids = publishedIDs{measurement: measurementID, parameter: parameterID}
 		entity.rows[row.key] = ids
+	} else if err := restoreCachedMeasurement(node, address, row, ids); err != nil {
+		return err
 	}
 	return node.UpdateMeasurementValue(address, ids.measurement, row.measurementValue(ids.measurement), row.clearSource())
+}
+
+// restoreCachedMeasurement writes a description or parameter again when a
+// failed delete removed it and the publication cache still holds its id.
+func restoreCachedMeasurement(node *eebusfacade.OutputNode, address string, row wireRow, ids publishedIDs) error {
+	local := chargerEntity(node, address)
+	if local == nil {
+		return errMeasurementRewrite
+	}
+	measurement := local.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeServer)
+	if measurement == nil {
+		return errMeasurementRewrite
+	}
+	if !descriptionListed(measurement, ids.measurement) {
+		description := row.description()
+		identifier := ids.measurement
+		description.MeasurementId = &identifier
+		list := &spinemodel.MeasurementDescriptionListDataType{
+			MeasurementDescriptionData: []spinemodel.MeasurementDescriptionDataType{description},
+		}
+		if measurement.UpdateData(spinemodel.FunctionTypeMeasurementDescriptionListData, list, spinemodel.NewFilterTypePartial(), nil) != nil {
+			return errMeasurementRewrite
+		}
+	}
+	electrical := local.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeElectricalConnection, spinemodel.RoleTypeServer)
+	if electrical == nil {
+		return errMeasurementRewrite
+	}
+	if parameterListed(electrical, ids.measurement) {
+		return nil
+	}
+	parameter := row.parameter(ids.measurement)
+	parameterID := ids.parameter
+	parameter.ParameterId = &parameterID
+	parameters := &spinemodel.ElectricalConnectionParameterDescriptionListDataType{
+		ElectricalConnectionParameterDescriptionData: []spinemodel.ElectricalConnectionParameterDescriptionDataType{parameter},
+	}
+	if electrical.UpdateData(spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData, parameters, spinemodel.NewFilterTypePartial(), nil) != nil {
+		return errMeasurementRewrite
+	}
+	return nil
+}
+
+func descriptionListed(feature spineapi.FeatureLocalInterface, id spinemodel.MeasurementIdType) bool {
+	list, err := spine.LocalFeatureDataCopyOfType[*spinemodel.MeasurementDescriptionListDataType](feature, spinemodel.FunctionTypeMeasurementDescriptionListData)
+	if err != nil || list == nil {
+		return false
+	}
+	for _, item := range list.MeasurementDescriptionData {
+		if item.MeasurementId != nil && *item.MeasurementId == id {
+			return true
+		}
+	}
+	return false
+}
+
+func parameterListed(feature spineapi.FeatureLocalInterface, measurementID spinemodel.MeasurementIdType) bool {
+	list, err := spine.LocalFeatureDataCopyOfType[*spinemodel.ElectricalConnectionParameterDescriptionListDataType](feature, spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData)
+	if err != nil || list == nil {
+		return false
+	}
+	for _, item := range list.ElectricalConnectionParameterDescriptionData {
+		if item.MeasurementId != nil && *item.MeasurementId == measurementID {
+			return true
+		}
+	}
+	return false
 }
 
 func (row wireRow) description() spinemodel.MeasurementDescriptionDataType {
@@ -688,8 +792,9 @@ func chargerRows(result Result) []wireRow {
 	for _, row := range rows {
 		seen[row.key] = struct{}{}
 	}
+	ordinal := map[string]int{}
 	for _, row := range measured {
-		row.key = measurementKey(row, varied)
+		row.key = measurementKey(row, varied, ordinal)
 		if _, dup := seen[row.key]; dup {
 			continue
 		}
@@ -700,16 +805,18 @@ func chargerRows(result Result) []wireRow {
 }
 
 // measurementKey is scope, phase and connector. Number and scale stay out of
-// that identity. They are appended only when readings that share it disagree,
-// so fact order cannot drop one. The connector is escaped so that suffix
-// cannot spell another connector. A tagged reading is a different identity
-// and does not change the key of an untagged reading.
-func measurementKey(row wireRow, varied map[string]struct{}) string {
+// that identity. Readings that share it and disagree take the next ordinal of
+// that identity, so a later value keeps the row. The connector is escaped so
+// that ordinal cannot spell another connector. A tagged reading is a different
+// identity and does not change the key of an untagged reading.
+func measurementKey(row wireRow, varied map[string]struct{}, ordinal map[string]int) string {
 	key := identityKey(row)
-	if _, clash := varied[key]; clash {
-		key += "/" + strconv.FormatInt(row.number, 10) + "/" + strconv.FormatInt(int64(row.scale), 10)
+	if _, clash := varied[key]; !clash {
+		return key
 	}
-	return key
+	index := ordinal[key]
+	ordinal[key] = index + 1
+	return key + "/" + strconv.Itoa(index)
 }
 
 func identityKey(row wireRow) string {

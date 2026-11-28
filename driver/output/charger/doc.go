@@ -15,9 +15,9 @@
 // unrecognized fault leaves the commissioning state unset. A lifetime counter
 // is served in watt-hours, and a quotient that does not terminate is the
 // finest scaled number that fits. Phase readings that share a scope and phase
-// are all served when the connectors differ or the values differ. A value
-// suffix cannot spell another connector. A tagged reading does not change
-// the key of an untagged reading. Monitoring
+// are all served when the connectors differ or the values differ. The
+// connector is escaped so a row suffix cannot spell another connector. A
+// tagged reading does not change the key of an untagged reading. Monitoring
 // of Power Consumption advertises a scenario only when a row for it is served.
 // EVSE Commissioning and Configuration advertises manufacturer data only when
 // the EVSE already has device classification. It is announced for the operating
