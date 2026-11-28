@@ -1,0 +1,227 @@
+package operations
+
+import (
+	"errors"
+	"os"
+	"testing"
+	"time"
+)
+
+func TestPowerLimitPowerSourceOrderAndDeclaredInit(t *testing.T) {
+	at := baseTime()
+	directory := t.TempDir()
+	device := int64(11)
+	nominal := int64(22)
+	declared := int64(33)
+	service, err := Open(directory, "resource.synthetic.unit", UseCaseConsumption, Source{
+		Family:         "synthetic-evse",
+		DeviceFailsafe: &device,
+		Nominal:        &nominal,
+		Declared:       &declared,
+	}, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireEqual(t, "device watts", service.Failsafe().Watts, int64(11))
+	requireEqual(t, "device origin", service.Failsafe().PowerOrigin, OriginDevice)
+	device = 99
+	requireEqual(t, "copied watts", service.Failsafe().Watts, int64(11))
+
+	negative := int64(-5)
+	nominalOnly, err := Open(directory, "resource.synthetic.nominal", UseCaseProduction, Source{
+		Family:         "synthetic-inverter",
+		DeviceFailsafe: &negative,
+		Nominal:        &nominal,
+		Declared:       &declared,
+	}, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireEqual(t, "nominal watts", nominalOnly.Failsafe().Watts, int64(22))
+	requireEqual(t, "nominal origin", nominalOnly.Failsafe().PowerOrigin, OriginNominal)
+
+	declaredOnly := openDeclared(t, directory, "resource.synthetic.declared", UseCaseConsumption, 815, "synthetic-evse", at)
+	requireEqual(t, "declared watts", declaredOnly.Obligation().Watts, int64(815))
+	requireEqual(t, "declared origin", declaredOnly.Obligation().PowerOrigin, OriginDeclared)
+	requireEqual(t, "declared state", declaredOnly.State(), StateInit)
+
+	hours := 3 * time.Hour
+	withDuration, err := Open(directory, "resource.synthetic.duration", UseCaseProduction, Source{
+		Family:         "synthetic-inverter",
+		Declared:       pointer(640),
+		DeviceDuration: &hours,
+	}, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireEqual(t, "device duration", withDuration.Failsafe().Duration, 3*time.Hour)
+	requireEqual(t, "device duration origin", withDuration.Failsafe().DurationOrigin, OriginDevice)
+
+	short := time.Hour
+	long := 25 * time.Hour
+	for _, candidate := range []*time.Duration{&short, &long, nil} {
+		opened, err := Open(directory, "resource.synthetic.range", UseCaseConsumption, Source{
+			Family:         "synthetic-evse",
+			Declared:       pointer(10),
+			DeviceDuration: candidate,
+		}, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireEqual(t, "range duration", opened.Failsafe().Duration, failsafeDurationMinimum)
+		requireEqual(t, "range origin", opened.Failsafe().DurationOrigin, OriginRangeMinimum)
+	}
+}
+
+func TestPowerLimitMissingPreconfigurationDoesNotStart(t *testing.T) {
+	directory := t.TempDir()
+	addresses := writeSentinel(t, directory, "entity-addresses", "resource.synthetic.unit a\n")
+	announcements := writeSentinel(t, directory, "announcements", "monitoring unchanged\n")
+	service, err := Open(directory, "resource.synthetic.unit", UseCaseConsumption, Source{Family: "synthetic-inverter"}, baseTime())
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireEqual(t, "started", service.Started(), false)
+	requireEqual(t, "loss", service.Loss(), "power limit preconfiguration missing for synthetic-inverter")
+	requireEqual(t, "state", service.State(), State(""))
+	sentinelUnchanged(t, addresses, "resource.synthetic.unit a\n")
+	sentinelUnchanged(t, announcements, "monitoring unchanged\n")
+	if _, err := service.WriteLimit(baseTime(), LimitWrite{Active: true, WireWatts: 1, Route: routeResult(RouteResultAccepted, nil)}); !errors.Is(err, errNotStarted) {
+		t.Fatalf("write err = %v", err)
+	}
+	if _, statErr := os.Stat(directory + "/power-limit-configuration"); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("missing source wrote configuration: %v", statErr)
+	}
+
+	unknown, err := Open(directory, "resource.synthetic.other", UseCaseProduction, Source{}, baseTime())
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireEqual(t, "unknown loss", unknown.Loss(), "power limit preconfiguration missing for an unknown device family")
+	started := openDeclared(t, directory, "resource.synthetic.unit", UseCaseConsumption, 815, "synthetic-inverter", baseTime())
+	requireEqual(t, "started loss", started.Loss(), "")
+	requireEqual(t, "started state", started.State(), StateInit)
+	sentinelUnchanged(t, addresses, "resource.synthetic.unit a\n")
+	sentinelUnchanged(t, announcements, "monitoring unchanged\n")
+}
+
+func TestPowerLimitFailsafeConfigurationReloadsForTheSameBinding(t *testing.T) {
+	directory := t.TempDir()
+	at := baseTime()
+	addresses := writeSentinel(t, directory, "entity-addresses", "resource.synthetic.unit a\n")
+	first := openDeclared(t, directory, "resource.synthetic.unit", UseCaseConsumption, 815, "synthetic-evse", at)
+	sendHeartbeat(t, first, later(at, time.Second))
+	written, err := first.WriteFailsafePower(later(at, 2*time.Second), 900)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireEqual(t, "power reply", written.Reply, ReplyACK)
+	requireEqual(t, "power origin", first.Failsafe().PowerOrigin, OriginEnergyGuard)
+	durationDecision, err := first.WriteFailsafeDuration(later(at, 3*time.Second), 3*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireEqual(t, "duration reply", durationDecision.Reply, ReplyACK)
+	requireEqual(t, "duration clause", durationDecision.Clause, "LPC-002/2")
+
+	reloaded, err := Open(directory, "resource.synthetic.unit", UseCaseConsumption, Source{
+		Family:   "synthetic-evse",
+		Declared: pointer(815),
+	}, later(at, time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireEqual(t, "reloaded state", reloaded.State(), StateInit)
+	requireEqual(t, "reloaded watts", reloaded.Failsafe().Watts, int64(900))
+	requireEqual(t, "reloaded power origin", reloaded.Failsafe().PowerOrigin, OriginEnergyGuard)
+	requireEqual(t, "reloaded duration", reloaded.Failsafe().Duration, 3*time.Hour)
+	requireEqual(t, "reloaded duration origin", reloaded.Failsafe().DurationOrigin, OriginEnergyGuard)
+	requireEqual(t, "init watts", reloaded.Obligation().Watts, int64(900))
+
+	other := openDeclared(t, directory, "resource.synthetic.other", UseCaseConsumption, 815, "synthetic-evse", at)
+	requireEqual(t, "other watts", other.Failsafe().Watts, int64(815))
+	requireEqual(t, "other origin", other.Failsafe().PowerOrigin, OriginDeclared)
+	production := openDeclared(t, directory, "resource.synthetic.unit", UseCaseProduction, 640, "synthetic-inverter", at)
+	requireEqual(t, "production watts", production.Failsafe().Watts, int64(640))
+
+	blocked, err := Open(directory, "resource.synthetic.unit", UseCaseConsumption, Source{Family: "synthetic-evse"}, later(at, 2*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireEqual(t, "stored value does not start", blocked.Started(), false)
+	sentinelUnchanged(t, addresses, "resource.synthetic.unit a\n")
+}
+
+func TestPowerLimitDurationRangeIsAcceptedAndPersisted(t *testing.T) {
+	directory := t.TempDir()
+	at := baseTime()
+	service := openDeclared(t, directory, "resource.synthetic.unit", UseCaseProduction, 640, "synthetic-inverter", at)
+	sendHeartbeat(t, service, later(at, time.Second))
+	for _, duration := range []time.Duration{failsafeDurationMinimum, 3 * time.Hour, failsafeDurationMaximum} {
+		decision, err := service.WriteFailsafeDuration(later(at, 2*time.Second), duration)
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireEqual(t, "reply", decision.Reply, ReplyACK)
+		requireEqual(t, "duration", service.Failsafe().Duration, duration)
+	}
+	rejected, err := service.WriteFailsafeDuration(later(at, 3*time.Second), failsafeDurationMinimum-time.Nanosecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireEqual(t, "short reply", rejected.Reply, ReplyNACK)
+	requireEqual(t, "short clause", rejected.Clause, "LPP-003/2")
+	requireEqual(t, "short kept", service.Failsafe().Duration, failsafeDurationMaximum)
+	rejected, err = service.WriteFailsafeDuration(later(at, 4*time.Second), failsafeDurationMaximum+time.Nanosecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireEqual(t, "long reply", rejected.Reply, ReplyNACK)
+	requireEqual(t, "long kept", service.Failsafe().Duration, failsafeDurationMaximum)
+
+	negative, err := service.WriteFailsafePower(later(at, 5*time.Second), -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireEqual(t, "negative reply", negative.Reply, ReplyNACK)
+	requireEqual(t, "negative clause", negative.Clause, "LPP-003/2")
+	requireEqual(t, "negative kept", service.Failsafe().Watts, int64(640))
+
+	reloaded, err := Open(directory, "resource.synthetic.unit", UseCaseProduction, Source{
+		Family:   "synthetic-inverter",
+		Declared: pointer(640),
+	}, later(at, time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireEqual(t, "persisted duration", reloaded.Failsafe().Duration, failsafeDurationMaximum)
+	requireEqual(t, "persisted watts", reloaded.Failsafe().Watts, int64(640))
+	requireEqual(t, "power stayed declared", reloaded.Failsafe().PowerOrigin, OriginDeclared)
+}
+
+func TestPowerLimitRejectsACorruptConfigurationAndABadClock(t *testing.T) {
+	directory := t.TempDir()
+	if err := os.WriteFile(directory+"/power-limit-configuration", []byte("not-a-configuration\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Open(directory, "resource.synthetic.unit", UseCaseConsumption, Source{Declared: pointer(1)}, baseTime())
+	if !errors.Is(err, errConfiguration) {
+		t.Fatalf("corrupt file err = %v", err)
+	}
+	if _, err := Open(directory, "resource has space", UseCaseConsumption, Source{Declared: pointer(1)}, baseTime()); !errors.Is(err, errResourceKey) {
+		t.Fatalf("resource err = %v", err)
+	}
+	if _, err := Open(directory, "", UseCaseConsumption, Source{Declared: pointer(1)}, baseTime()); !errors.Is(err, errResource) {
+		t.Fatalf("empty resource err = %v", err)
+	}
+	if _, err := Open(directory, "resource.synthetic.unit", UseCase("other"), Source{Declared: pointer(1)}, baseTime()); !errors.Is(err, errUseCase) {
+		t.Fatalf("use case err = %v", err)
+	}
+	service := openDeclared(t, t.TempDir(), "resource.synthetic.unit", UseCaseConsumption, 10, "synthetic-evse", baseTime())
+	if _, err := service.Observe(baseTime().Add(-time.Second)); !errors.Is(err, errTime) {
+		t.Fatalf("clock err = %v", err)
+	}
+	if _, err := (*Service)(nil).Heartbeat(baseTime()); !errors.Is(err, errAbsent) {
+		t.Fatalf("nil err = %v", err)
+	}
+}
