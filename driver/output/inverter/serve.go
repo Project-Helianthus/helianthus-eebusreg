@@ -24,6 +24,18 @@ type fact = struct {
 	PassiveSign bool
 }
 
+// Serve registers inverter and power-consumption monitoring and publishes facts
+// on an Inverter already added at address on the facade's opaque OutputNode.
+// The fact slice uses anonymous structs with Element and Phase strings, Value
+// (semreg.Value), Assertion (semreg.AssertionKind), and PassiveSign (bool).
+// Use an empty Phase for aggregate and unscoped facts. Set PassiveSign for
+// signed AC power, current, and power factor only when their values follow the
+// passive sign convention (consumption is positive).
+//
+// Each call updates the supplied facts and retains prior values for omitted
+// facts. Loss strings identify an unknown hierarchy parent and elements
+// whose values or scopes could not be represented. An error can leave earlier
+// updates from the same call in place.
 func Serve(surface any, address string, facts []fact) ([]string, error) {
 	node, ok := surface.(*eebusfacade.OutputNode)
 	if !ok || node == nil {

@@ -25,6 +25,17 @@ type fact = struct {
 	Assertion semreg.AssertionKind
 }
 
+// Serve registers PV-string monitoring and publishes facts on a PVString
+// already added at address on the facade's opaque OutputNode. The entity must
+// sit under an Inverter in a PV or PVESHybrid hierarchy, and resourceKind must
+// be "resource.pv_string".
+//
+// The fact slice uses anonymous structs with Element and Phase strings, Value
+// (semreg.Value), and Assertion (semreg.AssertionKind). Supply string-scoped
+// facts with an empty Phase. Calls update supplied values and retain omitted
+// measurements. Loss strings identify unsupported elements and supplied
+// measurements whose values are published as unknown. An error can leave
+// earlier updates from the same call in place.
 func Serve(surface any, address, resourceKind string, facts []fact) ([]string, error) {
 	if resourceKind != "resource.pv_string" {
 		return nil, errors.New("resource is not a PV string")

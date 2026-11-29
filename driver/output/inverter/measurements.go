@@ -33,16 +33,28 @@ func publishMeasurements(entity spineapi.EntityLocalInterface, facts []fact, los
 				continue
 			}
 			fact, present := selected(facts, row.element, phase.key)
+			id := model.MeasurementIdType(index*len(phases) + phaseIndex + 1)
 			if !present {
+				parameterID := model.ElectricalConnectionParameterIdType(id)
+				if slices.ContainsFunc(nominals, func(nominal characteristicRow) bool {
+					if nominal.parameter != parameterID {
+						return false
+					}
+					_, supplied := selected(facts, nominal.element, "")
+					return supplied
+				}) {
+					parameters.ElectricalConnectionParameterDescriptionData = append(parameters.ElectricalConnectionParameterDescriptionData, electricalParameter(id, row, phaseIndex))
+				}
 				continue
 			}
-			id := model.MeasurementIdType(index*len(phases) + phaseIndex + 1)
 			description := model.MeasurementDescriptionDataType{
 				MeasurementId: &id, MeasurementType: ptr(row.kind), ScopeType: ptr(row.scope), Unit: ptr(row.wireUnit),
 			}
 			if row.acType != "" {
 				description.CommodityType = ptr(model.CommodityTypeTypeElectricity)
-				parameters.ElectricalConnectionParameterDescriptionData = append(parameters.ElectricalConnectionParameterDescriptionData, electricalParameter(id, row, phaseIndex))
+				parameter := electricalParameter(id, row, phaseIndex)
+				parameter.MeasurementId = &id
+				parameters.ElectricalConnectionParameterDescriptionData = append(parameters.ElectricalConnectionParameterDescriptionData, parameter)
 			}
 			descriptions.MeasurementDescriptionData = append(descriptions.MeasurementDescriptionData, description)
 			value := quantity(fact.Value, row.unit, row.wireUnit)
@@ -88,8 +100,8 @@ func publishMeasurements(entity spineapi.EntityLocalInterface, facts []fact, los
 func electricalParameter(id model.MeasurementIdType, row measurementRow, phaseIndex int) model.ElectricalConnectionParameterDescriptionDataType {
 	parameter := model.ElectricalConnectionParameterDescriptionDataType{
 		ElectricalConnectionId: ptr(connectionID), ParameterId: ptr(model.ElectricalConnectionParameterIdType(id)),
-		MeasurementId: &id, VoltageType: ptr(model.ElectricalConnectionVoltageTypeTypeAc),
-		ScopeType: ptr(row.scope),
+		VoltageType: ptr(model.ElectricalConnectionVoltageTypeTypeAc),
+		ScopeType:   ptr(row.scope),
 	}
 	if row.kind != "frequency" {
 		parameter.AcMeasurementType = ptr(row.acType)

@@ -1,8 +1,12 @@
 package string
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
@@ -11,6 +15,20 @@ import (
 	model "github.com/Project-Helianthus/helianthus-spine-go/model"
 	"github.com/Project-Helianthus/helianthus-spine-go/spine"
 )
+
+func TestServeHasGodoc(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "serve.go", nil, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == "Serve" &&
+			strings.HasPrefix(fn.Doc.Text(), "Serve ") {
+			return
+		}
+	}
+	t.Fatal("Serve needs a declaration comment")
+}
 
 func TestStringServesOnlyStringMeasurements(t *testing.T) {
 	node, entity := preparedString(t, "PV", "Inverter")

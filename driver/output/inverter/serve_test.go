@@ -1,9 +1,13 @@
 package inverter
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/netip"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
@@ -12,6 +16,94 @@ import (
 	model "github.com/Project-Helianthus/helianthus-spine-go/model"
 	"github.com/Project-Helianthus/helianthus-spine-go/spine"
 )
+
+func TestServeHasGodoc(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "serve.go", nil, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == "Serve" &&
+			strings.HasPrefix(fn.Doc.Text(), "Serve ") {
+			return
+		}
+	}
+	t.Fatal("Serve needs a declaration comment")
+}
+
+func TestInverterNominalsWithoutAggregateMeasurements(t *testing.T) {
+	node, entity := preparedInverter(t, "PV")
+	ratings := []fact{
+		quantityFact("pv.nameplate.production_nominal_maximum", "", "5", 3, "unit.watt"),
+		quantityFact("pv.nameplate.apparent_consumption_nominal_maximum", "", "6", 3, "unit.volt_ampere"),
+	}
+	serve := func(facts []fact) {
+		t.Helper()
+		if losses, err := Serve(node, "b", facts); err != nil || len(losses) != 0 {
+			t.Fatalf("serve losses %v, error %v", losses, err)
+		}
+	}
+	serve(append(slices.Clone(ratings), quantityFact("pv.ac.active_power", "a", "-1", 3, "unit.watt")))
+
+	electrical := serverFeature(entity, model.FeatureTypeTypeElectricalConnection)
+	assertParameters := func(linked bool) {
+		t.Helper()
+		params := outputData[*model.ElectricalConnectionParameterDescriptionListDataType](t, electrical, model.FunctionTypeElectricalConnectionParameterDescriptionListData)
+		if len(params.ElectricalConnectionParameterDescriptionData) != 3 {
+			t.Fatalf("expected two aggregate parameters and one phase parameter: %+v", params)
+		}
+		for id, scope := range map[model.ElectricalConnectionParameterIdType]model.ScopeTypeType{1: "acPowerTotal", 8: "acPowerApparentTotal"} {
+			index := slices.IndexFunc(params.ElectricalConnectionParameterDescriptionData, func(row model.ElectricalConnectionParameterDescriptionDataType) bool {
+				return row.ParameterId != nil && *row.ParameterId == id
+			})
+			if index < 0 {
+				t.Fatalf("missing nominal parameter %d", id)
+			}
+			row := params.ElectricalConnectionParameterDescriptionData[index]
+			if row.ElectricalConnectionId == nil || *row.ElectricalConnectionId != 1 ||
+				row.ScopeType == nil || *row.ScopeType != scope ||
+				(row.MeasurementId != nil) != linked || (linked && *row.MeasurementId != model.MeasurementIdType(id)) {
+				t.Fatalf("parameter %d has wrong scope or measurement link: %+v", id, row)
+			}
+		}
+	}
+	assertParameters(false)
+	measurement := serverFeature(entity, model.FeatureTypeTypeMeasurement)
+	if list := peerMeasurementRead(t, measurement); len(list.MeasurementData) != 1 {
+		t.Fatalf("nameplate publication created live samples: %+v", list)
+	}
+	readRatings := func() *model.ElectricalConnectionCharacteristicListDataType {
+		t.Helper()
+		return outputData[*model.ElectricalConnectionCharacteristicListDataType](t, electrical, model.FunctionTypeElectricalConnectionCharacteristicListData)
+	}
+	published := readRatings()
+	want := []struct {
+		kind model.ElectricalConnectionCharacteristicTypeType
+		id   model.ElectricalConnectionParameterIdType
+		max  float64
+	}{{"powerProductionNominalMax", 1, 5000}, {"apparentPowerConsumptionNominalMax", 8, 6000}}
+	if len(published.ElectricalConnectionCharacteristicData) != len(want) {
+		t.Fatalf("published ratings: %+v", published)
+	}
+	for index, rating := range want {
+		row := published.ElectricalConnectionCharacteristicData[index]
+		if row.CharacteristicType == nil || *row.CharacteristicType != rating.kind ||
+			row.ParameterId == nil || *row.ParameterId != rating.id || row.Value == nil || row.Value.GetValue() != rating.max {
+			t.Fatalf("rating %d: %+v", index, row)
+		}
+	}
+
+	serve([]fact{
+		quantityFact("pv.ac.aggregate_active_power", "", "-1", 3, "unit.watt"),
+		quantityFact("pv.ac.aggregate_apparent_power", "", "12", 2, "unit.volt_ampere"),
+	})
+	assertParameters(true)
+	serve(ratings)
+	assertParameters(true)
+	if got := readRatings(); !reflect.DeepEqual(got, published) {
+		t.Fatalf("rating replay changed the characteristics: %+v", got)
+	}
+}
 
 func TestInverterServesMonitoringScenariosAndMeasurements(t *testing.T) {
 	node, entity := preparedInverter(t, "PVESHybrid")

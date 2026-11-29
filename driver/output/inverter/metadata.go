@@ -171,16 +171,9 @@ func publishNominals(entity spineapi.EntityLocalInterface, facts []fact, losses 
 		list = &model.ElectricalConnectionCharacteristicListDataType{}
 	}
 	changed := false
-	parameters, _ := spine.LocalFeatureDataCopyOfType[*model.ElectricalConnectionParameterDescriptionListDataType](feature, model.FunctionTypeElectricalConnectionParameterDescriptionListData)
 	for _, row := range nominals {
 		fact, present := selected(facts, row.element, "")
 		if !present {
-			continue
-		}
-		if parameters == nil || !slices.ContainsFunc(parameters.ElectricalConnectionParameterDescriptionData, func(parameter model.ElectricalConnectionParameterDescriptionDataType) bool {
-			return parameter.ElectricalConnectionId != nil && *parameter.ElectricalConnectionId == connectionID && parameter.ParameterId != nil && *parameter.ParameterId == row.parameter
-		}) {
-			*losses = append(*losses, row.element)
 			continue
 		}
 		value := quantity(fact.Value, row.unit, row.wireUnit)
