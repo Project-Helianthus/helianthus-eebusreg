@@ -10,9 +10,18 @@ import (
 )
 
 func TestPowerLimitOneByteRestoreDoesNotOpenSplicedPower(t *testing.T) {
+	t.Run("affected binding sorts last", func(t *testing.T) {
+		restoreOneByteAndReopen(t, "resource.synthetic.unit", false)
+	})
+	t.Run("affected binding sorts first", func(t *testing.T) {
+		restoreOneByteAndReopen(t, "resource.synthetic.first", true)
+	})
+}
+
+func restoreOneByteAndReopen(t *testing.T, resource string, affectedFirst bool) {
 	directory := t.TempDir()
 	at := baseTime()
-	service := openDeclared(t, directory, "resource.synthetic.unit", UseCaseConsumption, 815, "synthetic-evse", at)
+	service := openDeclared(t, directory, resource, UseCaseConsumption, 815, "synthetic-evse", at)
 	otherService := openDeclared(t, directory, "resource.synthetic.other", UseCaseProduction, 640, "synthetic-inverter", at)
 	sendHeartbeat(t, service, later(at, time.Second))
 	sendHeartbeat(t, otherService, later(at, time.Second))
@@ -39,6 +48,11 @@ func TestPowerLimitOneByteRestoreDoesNotOpenSplicedPower(t *testing.T) {
 	acknowledged, readErr := os.ReadFile(directory + "/power-limit-configuration")
 	if readErr != nil {
 		t.Fatal(readErr)
+	}
+	_, afterHeader, found := bytes.Cut(acknowledged, []byte{'\n'})
+	firstRecord, _, _ := bytes.Cut(afterHeader, []byte{'\n'})
+	if !found || bytes.HasPrefix(firstRecord, []byte(resource+" ")) != affectedFirst {
+		t.Fatalf("first record %q, affected first %v", firstRecord, affectedFirst)
 	}
 	previousSync := syncDirectory
 	previousRestore := restorePublishedConfiguration
@@ -123,7 +137,7 @@ func TestPowerLimitOneByteRestoreDoesNotOpenSplicedPower(t *testing.T) {
 	if strings.Contains(string(payload), " 9100") || strings.Contains(string(payload), " 1100\n") {
 		t.Fatalf("spliced failsafe published: %q", payload)
 	}
-	reloaded, err := Open(directory, "resource.synthetic.unit", UseCaseConsumption, Source{
+	reloaded, err := Open(directory, resource, UseCaseConsumption, Source{
 		Family:   "synthetic-evse",
 		Declared: pointer(815),
 	}, later(at, time.Hour))

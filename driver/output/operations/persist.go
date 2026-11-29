@@ -421,9 +421,10 @@ func writeAcknowledgedBytes(file *os.File, previous []byte) error {
 // path is opened again. When both positioned writes add nothing, a sequential
 // write on a new descriptor still installs the acknowledged bytes, so Open
 // cannot adopt the spliced power. A sequential copy that stops early drops
-// the torn line, so the next open cannot load the spliced power. Each
-// successful rewrite syncs those bytes before shortening the file and syncs
-// the acknowledged length afterward. When that shortening fails, the bytes
+// the torn line and keeps every later binding, so the next open cannot load
+// the spliced power. Each successful rewrite syncs those bytes before
+// shortening the file and syncs the acknowledged length afterward. When that
+// shortening fails, the bytes
 // past the acknowledged image are blanked so a stale suffix cannot reject
 // the restored records.
 func restoreExactImage(file *os.File, previous []byte) error {
@@ -505,8 +506,9 @@ func writeExactSequential(file *os.File, previous []byte) error {
 
 // dropTornConfigurationTail keeps the acknowledged lines that are still whole.
 // A copy that stops on the first differing digit leaves that digit in front of
-// a longer power. Cutting back to the previous line removes that power, and
-// earlier records in the acknowledged image stay.
+// a longer power. Removing that line drops the spliced power. Records before
+// the tear stay. Complete lines of later bindings stay too, so a tear in the
+// first binding does not reduce the store to its header.
 func dropTornConfigurationTail(file *os.File, previous []byte) error {
 	image, err := os.ReadFile(file.Name())
 	if err != nil {
@@ -529,13 +531,74 @@ func dropTornConfigurationTail(file *os.File, previous []byte) error {
 	} else {
 		cut++
 	}
-	if err := file.Truncate(int64(cut)); err != nil {
+	kept := intactBindingsAfterTear(image, previous, cut)
+	n, writeErr := file.WriteAt(kept, 0)
+	if writeErr != nil || n != len(kept) {
+		return errConfiguration
+	}
+	if err := file.Truncate(int64(len(kept))); err != nil {
 		return errConfiguration
 	}
 	if err := syncExactRestoredConfiguration(file); err != nil {
 		return errConfiguration
 	}
 	return nil
+}
+
+// intactBindingsAfterTear returns the whole lines before cut and the complete
+// lines of other bindings that follow the torn line. Lines of the torn binding
+// that follow the splice are omitted with it.
+func intactBindingsAfterTear(image, previous []byte, cut int) []byte {
+	if cut < 0 {
+		cut = 0
+	}
+	if cut > len(image) {
+		cut = len(image)
+	}
+	kept := append([]byte(nil), image[:cut]...)
+	if cut >= len(previous) || cut >= len(image) {
+		return kept
+	}
+	acknowledged, _, _ := bytes.Cut(previous[cut:], []byte{'\n'})
+	torn, ok := recordBinding(acknowledged)
+	if !ok {
+		return kept
+	}
+	_, rest, found := bytes.Cut(image[cut:], []byte{'\n'})
+	if !found {
+		return kept
+	}
+	for {
+		line, remain, lineOK := bytes.Cut(rest, []byte{'\n'})
+		if !lineOK {
+			return kept
+		}
+		if intactOtherBinding(line, torn) {
+			kept = append(kept, line...)
+			kept = append(kept, '\n')
+		}
+		if len(remain) == 0 {
+			return kept
+		}
+		rest = remain
+	}
+}
+
+func recordBinding(line []byte) (string, bool) {
+	fields := bytes.Fields(line)
+	if len(fields) != 4 {
+		return "", false
+	}
+	return string(fields[0]) + " " + string(fields[1]), true
+}
+
+func intactOtherBinding(line []byte, torn string) bool {
+	binding, ok := recordBinding(line)
+	if !ok || binding == torn {
+		return false
+	}
+	_, _, err := parseConfigurationLine(string(line))
+	return err == nil
 }
 
 // finishExactLength makes previous durable before the file is shortened.
