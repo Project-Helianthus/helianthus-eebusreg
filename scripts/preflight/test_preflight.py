@@ -46,6 +46,7 @@ EXEMPLAR_PATH = "driver/examples/peer/measurement_rows.go"
 ORIGINALS = {}
 SCRATCH = None
 ORIGINAL_DRIVER = None
+ROOT_DRIVER_PACKAGES = {}
 INITIAL_DEBRIS = ()
 SUITE_OWNS_DRIVER = False
 DOC_EXTENSIONS = {
@@ -114,7 +115,7 @@ def fresh_dir(*parts):
 
 
 def setUpModule():
-    global SCRATCH, ORIGINAL_DRIVER, INITIAL_DEBRIS, SUITE_OWNS_DRIVER
+    global SCRATCH, ORIGINAL_DRIVER, ROOT_DRIVER_PACKAGES, INITIAL_DEBRIS, SUITE_OWNS_DRIVER
     # Tool caches write README and trim.txt. Those names fail the API boundary
     # walk when they sit anywhere under the checkout, including .tmp.
     INITIAL_DEBRIS = tuple(checkout_debris())
@@ -132,6 +133,7 @@ def setUpModule():
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     driver = REPO / "driver"
     if driver.exists():
+        ROOT_DRIVER_PACKAGES = root_driver_packages()
         ORIGINAL_DRIVER = scratch_dir("original-driver")
         shutil.move(str(driver), str(ORIGINAL_DRIVER))
     SUITE_OWNS_DRIVER = True
@@ -213,32 +215,43 @@ def move_driver():
     shutil.move(str(path), str(sink / ("driver-" + str(len(list(sink.iterdir()))))))
 
 
-def keep_charger_package():
-    # The root file imports driver/output/charger. Relocating every driver
-    # package leaves that import unloadable, and the lint baseline rejects
-    # the resulting diagnostic. This package stays; the rest stays relocated.
-    # External tests stay out: they import packages that remain relocated.
-    # The same-package tests stay, so a function they call is not unused.
+def root_driver_packages():
+    # Capture the root package's full dependency graph while driver is intact.
+    package_format = '{{.Dir}}{{range .XTestGoFiles}}{{"\t"}}{{.}}{{end}}'
+    completed = subprocess.run(
+        ["go", "list", "-mod=readonly", "-deps", "-f", package_format, "."],
+        cwd=REPO,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(detail(completed))
+    packages = {}
+    driver = REPO / "driver"
+    for line in completed.stdout.splitlines():
+        directory, *external_tests = line.split("\t")
+        path = Path(directory).resolve()
+        if path.is_relative_to(driver):
+            packages[path.relative_to(driver)] = set(external_tests)
+    return packages
+
+
+def keep_root_driver_packages():
+    # Lint needs the root package and its driver dependencies to load.
+    # Keep same-package tests for lint and omit external tests, which can
+    # import driver packages that the fixture has relocated.
     if ORIGINAL_DRIVER is None:
         return
-    source = ORIGINAL_DRIVER / "output" / "charger"
-    destination = REPO / "driver" / "output" / "charger"
-    if not source.is_dir() or destination.exists():
-        return
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(source, destination, ignore=_external_charger_tests)
-
-
-def _external_charger_tests(directory, names):
-    skipped = []
-    folder = Path(directory)
-    for name in names:
-        if not name.endswith("_test.go"):
-            continue
-        text = (folder / name).read_text(encoding="utf-8")
-        if text.startswith("package charger_test\n") or text.startswith("package charger_test\r\n"):
-            skipped.append(name)
-    return skipped
+    for relative, external_tests in ROOT_DRIVER_PACKAGES.items():
+        source = ORIGINAL_DRIVER / relative
+        destination = REPO / "driver" / relative
+        destination.mkdir(parents=True, exist_ok=True)
+        for path in source.iterdir():
+            if path.is_file() and path.name not in external_tests:
+                shutil.copy2(path, destination / path.name)
+            elif path.is_dir() and path.name == "testdata":
+                shutil.copytree(path, destination / path.name, dirs_exist_ok=True)
 
 
 def write_inbound(name, text):
@@ -258,7 +271,7 @@ def package_file(function, body):
 
 
 def run_preflight(manifest, donor):
-    keep_charger_package()
+    keep_root_driver_packages()
     return subprocess.run(
         [
             sys.executable,
