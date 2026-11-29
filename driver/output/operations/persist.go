@@ -43,6 +43,14 @@ var commitRestoredConfiguration = func(file *os.File, previous []byte) (int, err
 	return file.WriteAt(previous, 0)
 }
 
+// finishRestoredConfiguration writes acknowledged bytes at an offset. A test
+// replaces it to stop after the first differing digit. The caller continues
+// from the returned count. A later call that writes nothing cannot repair the
+// torn power, and the caller discards that image.
+var finishRestoredConfiguration = func(file *os.File, payload []byte, offset int64) (int, error) {
+	return file.WriteAt(payload, offset)
+}
+
 type storedRecord struct {
 	hasPower    bool
 	power       int64
@@ -249,7 +257,8 @@ func writeConfiguration(directory string, payload []byte) error {
 	// fail while the existing file is still writable. The fallback copies the
 	// acknowledged bytes back and shortens the file only after they are
 	// synced. An interruption must not leave the unacknowledged bytes in
-	// place, and it must not shorten the shared file to empty.
+	// place. A copy that stops early continues from that offset. If it adds
+	// no further byte, the torn image is discarded.
 	missing := errors.Is(readErr, os.ErrNotExist)
 	if restorePublishedConfiguration(directory, path, previous, missing) != nil {
 		if rewriteConfigurationInPlace(path, previous, missing) != nil {
@@ -264,10 +273,10 @@ func writeConfiguration(directory string, payload []byte) error {
 // Shortening happens only after the restored bytes are synced. Truncating
 // first would leave the shared file empty if the copy were interrupted.
 // A copy that stops on the first differing digit leaves that digit in front
-// of the longer published power. The acknowledged bytes are written again
-// from the start. If that rewrite does not finish, they are written once
-// more. The shared file is not shortened to empty, so another binding stays
-// readable.
+// of the longer published power. The acknowledged bytes continue from that
+// offset, so both bindings stay in the acknowledged image. If a later copy
+// adds no byte, the torn image is discarded and the next open cannot apply
+// the spliced value.
 func rewriteConfigurationInPlace(path string, previous []byte, missing bool) error {
 	if missing {
 		err := os.Remove(path)
@@ -284,8 +293,7 @@ func rewriteConfigurationInPlace(path string, previous []byte, missing bool) err
 	if writeErr != nil || written != len(previous) {
 		n, commitErr := commitRestoredConfiguration(file, previous)
 		if commitErr != nil || n != len(previous) {
-			n, commitErr = file.WriteAt(previous, 0)
-			if commitErr != nil || n != len(previous) {
+			if err := writeAcknowledgedBytes(file, previous); err != nil {
 				_ = file.Close()
 				return errConfiguration
 			}
@@ -305,6 +313,40 @@ func rewriteConfigurationInPlace(path string, previous []byte, missing bool) err
 		return errConfiguration
 	}
 	return nil
+}
+
+// writeAcknowledgedBytes copies previous into file from the start. A short
+// copy continues at the returned offset. Stopping on the first differing
+// digit would leave that digit in front of a longer published power. When a
+// copy adds no further byte, the torn image is discarded.
+func writeAcknowledgedBytes(file *os.File, previous []byte) error {
+	offset := 0
+	for offset < len(previous) {
+		n, writeErr := finishRestoredConfiguration(file, previous[offset:], int64(offset))
+		if n < 0 {
+			n = 0
+		}
+		remain := len(previous) - offset
+		if n > remain {
+			n = remain
+		}
+		if n == 0 {
+			break
+		}
+		offset += n
+		if writeErr != nil {
+			// A short copy reports an error after the bytes it did write.
+			// Continue at the new offset instead of leaving the spliced power.
+			continue
+		}
+	}
+	if offset == len(previous) {
+		return nil
+	}
+	if truncErr := file.Truncate(0); truncErr == nil {
+		_ = file.Sync()
+	}
+	return errConfiguration
 }
 
 func restoreConfiguration(directory, path string, previous []byte, missing bool) error {
