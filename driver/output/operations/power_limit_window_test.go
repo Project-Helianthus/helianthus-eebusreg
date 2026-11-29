@@ -32,6 +32,12 @@ func TestPowerLimitLateWriteNACKIsTheRowInterpretation(t *testing.T) {
 	if interpretation == "" || !strings.Contains(interpretation, "not a prescribed protocol reply") {
 		t.Fatal("late-write negative acknowledgement is not recorded as this row's interpretation")
 	}
+	if strings.Contains(interpretation, "changes nothing") {
+		t.Fatal("late write at the init deadline is described as changing nothing")
+	}
+	if !strings.Contains(interpretation, "init deadline") || !strings.Contains(interpretation, "failsafe obligation") {
+		t.Fatal("late write at the init deadline does not say that the call releases the failsafe obligation")
+	}
 }
 
 func packageCommentParagraphs(payload string) []string {

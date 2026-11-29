@@ -67,6 +67,18 @@ var writeExactRestoredConfiguration = func(file *os.File, previous []byte) (int,
 	return file.WriteAt(previous, 0)
 }
 
+// writeSequentialRestoredConfiguration writes acknowledged bytes in order.
+// A test replaces it to stop after one byte and fail every later write.
+var writeSequentialRestoredConfiguration = func(file *os.File, payload []byte) (int, error) {
+	return file.Write(payload)
+}
+
+// truncateRestoredConfiguration shortens a restored file to the acknowledged
+// length. A test replaces it so the truncation call itself fails.
+var truncateRestoredConfiguration = func(file *os.File, size int64) error {
+	return file.Truncate(size)
+}
+
 // syncExactRestoredConfiguration commits an exact restore. The restored
 // bytes are committed before the file is shortened, and the acknowledged
 // length is committed afterward.
@@ -333,7 +345,7 @@ func rewriteConfigurationInPlace(path string, previous []byte, missing bool) err
 	var truncErr error
 	var trailErr error
 	if syncErr == nil {
-		truncErr = file.Truncate(int64(len(previous)))
+		truncErr = shortenRestoredConfiguration(file, int64(len(previous)))
 	}
 	if syncErr == nil && truncErr == nil {
 		trailErr = file.Sync()
@@ -408,9 +420,12 @@ func writeAcknowledgedBytes(file *os.File, previous []byte) error {
 // from the start. When this descriptor cannot finish that write, the same
 // path is opened again. When both positioned writes add nothing, a sequential
 // write on a new descriptor still installs the acknowledged bytes, so Open
-// cannot adopt the spliced power. Each successful rewrite syncs those bytes
-// before shortening the file and syncs the acknowledged length afterward, so
-// a shorter length cannot keep the unacknowledged power.
+// cannot adopt the spliced power. A sequential copy that stops early drops
+// the torn line, so the next open cannot load the spliced power. Each
+// successful rewrite syncs those bytes before shortening the file and syncs
+// the acknowledged length afterward. When that shortening fails, the bytes
+// past the acknowledged image are blanked so a stale suffix cannot reject
+// the restored records.
 func restoreExactImage(file *os.File, previous []byte) error {
 	if configurationImageMatches(file.Name(), previous) {
 		return nil
@@ -462,27 +477,106 @@ func writeExactSequential(file *os.File, previous []byte) error {
 	}
 	written := 0
 	for written < len(previous) {
-		n, err := file.Write(previous[written:])
-		if n > 0 {
-			written += n
+		n, err := writeSequentialRestoredConfiguration(file, previous[written:])
+		if n < 0 {
+			n = 0
 		}
-		if err != nil || n == 0 {
+		remain := len(previous) - written
+		if n > remain {
+			n = remain
+		}
+		written += n
+		if err == nil && n > 0 {
+			continue
+		}
+		if written == len(previous) {
+			return finishExactLength(file, previous)
+		}
+		if configurationImageMatches(file.Name(), previous) {
+			return nil
+		}
+		if dropTornConfigurationTail(file, previous) != nil {
 			return errConfiguration
 		}
+		return errConfiguration
 	}
 	return finishExactLength(file, previous)
 }
 
+// dropTornConfigurationTail keeps the acknowledged lines that are still whole.
+// A copy that stops on the first differing digit leaves that digit in front of
+// a longer power. Cutting back to the previous line removes that power, and
+// earlier records in the acknowledged image stay.
+func dropTornConfigurationTail(file *os.File, previous []byte) error {
+	image, err := os.ReadFile(file.Name())
+	if err != nil {
+		return errConfiguration
+	}
+	if bytes.Equal(image, previous) {
+		return nil
+	}
+	limit := len(image)
+	if len(previous) < limit {
+		limit = len(previous)
+	}
+	matched := 0
+	for matched < limit && image[matched] == previous[matched] {
+		matched++
+	}
+	cut := bytes.LastIndex(previous[:matched], []byte{'\n'})
+	if cut < 0 {
+		cut = 0
+	} else {
+		cut++
+	}
+	if err := file.Truncate(int64(cut)); err != nil {
+		return errConfiguration
+	}
+	if err := syncExactRestoredConfiguration(file); err != nil {
+		return errConfiguration
+	}
+	return nil
+}
+
 // finishExactLength makes previous durable before the file is shortened.
 // Shortening first can leave a parseable prefix of the unacknowledged power.
+// A failed shorten blanks the unacknowledged tail instead of leaving a suffix
+// that the next open would reject.
 func finishExactLength(file *os.File, previous []byte) error {
 	if err := syncExactRestoredConfiguration(file); err != nil {
 		return errConfiguration
 	}
-	if err := file.Truncate(int64(len(previous))); err != nil {
+	if err := shortenRestoredConfiguration(file, int64(len(previous))); err != nil {
 		return errConfiguration
 	}
 	if err := syncExactRestoredConfiguration(file); err != nil {
+		return errConfiguration
+	}
+	return nil
+}
+
+func shortenRestoredConfiguration(file *os.File, length int64) error {
+	if truncateRestoredConfiguration(file, length) == nil {
+		return nil
+	}
+	return blankRestoredTail(file, length)
+}
+
+func blankRestoredTail(file *os.File, length int64) error {
+	info, err := file.Stat()
+	if err != nil {
+		return errConfiguration
+	}
+	if info.Size() < length {
+		return errConfiguration
+	}
+	extra := info.Size() - length
+	if extra == 0 {
+		return nil
+	}
+	blank := bytes.Repeat([]byte{' '}, int(extra))
+	n, err := file.WriteAt(blank, length)
+	if err != nil || int64(n) != extra {
 		return errConfiguration
 	}
 	return nil
