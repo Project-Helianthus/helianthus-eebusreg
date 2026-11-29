@@ -4,6 +4,7 @@ import (
 	"math"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
@@ -20,6 +21,7 @@ func TestVehicleMeasurementsAndRetainedValues(t *testing.T) {
 		quantity("evse.vehicle.state_of_health", "", "87", -2, "unit.ratio"),
 		quantity("evse.vehicle.travel_range", "", "27", 4, "unit.metre"),
 		quantity("evse.vehicle.battery_capacity", "", "36", 5, "unit.joule"),
+		quantity("evse.ac.connected_phases", "", "3", 0, "unit.one"),
 		quantity("evse.ac.current", "a", "7", 0, "unit.ampere"),
 		quantity("evse.ac.current", "b", "8", 0, "unit.ampere"),
 		quantity("evse.ac.current", "c", "9", 0, "unit.ampere"),
@@ -61,6 +63,53 @@ func TestVehicleMeasurementsAndRetainedValues(t *testing.T) {
 	data = readFeature(t, entity, model.FeatureTypeTypeMeasurement, model.CmdType{MeasurementListData: &model.MeasurementListDataType{}}).MeasurementListData
 	if data.MeasurementData[0].Value != nil || number(data.MeasurementData[1].Value) != 87 {
 		t.Fatal("explicit unknown must clear only its own value")
+	}
+}
+
+func TestEVCEMScenarioOneRequiresConnectedPhases(t *testing.T) {
+	node, entity := preparedVehicle(t)
+	current := quantity("evse.ac.current", "a", "7", 0, "unit.ampere")
+	connected := quantity("evse.ac.connected_phases", "", "3", 0, "unit.one")
+	for _, step := range []struct {
+		name  string
+		facts []fact
+		want  *uint
+	}{
+		{"current alone", []fact{current}, nil},
+		{"explicit count", []fact{connected}, ptr(uint(3))},
+		{"omitted count with new phase reading", []fact{quantity("evse.ac.current", "b", "8", 0, "unit.ampere")}, ptr(uint(3))},
+		{"fractional count", []fact{quantity("evse.ac.connected_phases", "", "15", -1, "unit.one")}, nil},
+		{"restored count", []fact{connected}, ptr(uint(3))},
+		{"explicitly unknown count", []fact{{Element: connected.Element}}, nil},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			losses, err := Serve(node, "b", "a", step.facts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := readFeature(t, entity, model.FeatureTypeTypeElectricalConnection,
+				model.CmdType{ElectricalConnectionDescriptionListData: &model.ElectricalConnectionDescriptionListDataType{}}).
+				ElectricalConnectionDescriptionListData.ElectricalConnectionDescriptionData
+			if len(data) != 1 || data[0].ElectricalConnectionId == nil || *data[0].ElectricalConnectionId != connectionID {
+				t.Fatalf("unexpected electrical connection description: %+v", data)
+			}
+			got := data[0].AcConnectedPhases
+			if step.want != nil {
+				if got == nil || *got != *step.want {
+					t.Fatalf("connected phases = %v, want %d", got, *step.want)
+				}
+				assertSupport(t, entity, evcem, "1.0.1", []model.UseCaseScenarioSupportType{1})
+				return
+			}
+			if got != nil || node.HasUseCaseSupport("b", model.UseCaseActorTypeEV, evcem) {
+				t.Fatal("advertised current scenario without an explicit connected-phase count")
+			}
+			if !slices.ContainsFunc(losses, func(loss string) bool {
+				return strings.Contains(loss, "scenario 1:") && strings.Contains(loss, connected.Element)
+			}) {
+				t.Fatalf("missing connected-phase mapping loss: %v", losses)
+			}
+		})
 	}
 }
 

@@ -93,6 +93,8 @@ func publishUseCases(entity spineapi.EntityLocalInterface, ready map[scenarioKey
 		}
 		if mandatoryReady && (!useCase.atLeastOne || len(available) != 0) {
 			entity.AddUseCaseSupport(model.UseCaseActorTypeEV, useCase.name, useCase.version, useCase.revision, true, available)
+		} else if useCase.name == evcem && entity.HasUseCaseSupport(model.UseCaseActorTypeEV, evcem) {
+			entity.RemoveUseCaseSupport(model.UseCaseActorTypeEV, evcem)
 		}
 	}
 	return losses

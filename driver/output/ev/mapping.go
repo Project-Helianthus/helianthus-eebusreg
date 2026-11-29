@@ -35,10 +35,11 @@ var measurements = []measurementRow{
 }
 
 const (
-	capacityElement  = "evse.vehicle.battery_capacity"
-	standardElement  = "evse.session.communication_standard"
-	asymmetryElement = "evse.session.asymmetric_charging"
-	sleepElement     = "evse.vehicle.sleep"
+	capacityElement        = "evse.vehicle.battery_capacity"
+	connectedPhasesElement = "evse.ac.connected_phases"
+	standardElement        = "evse.session.communication_standard"
+	asymmetryElement       = "evse.session.asymmetric_charging"
+	sleepElement           = "evse.vehicle.sleep"
 
 	evcc  = model.UseCaseNameTypeEVCommissioningAndConfiguration
 	evcem = model.UseCaseNameTypeMeasurementOfElectricityDuringEVCharging
@@ -82,7 +83,7 @@ var commissioningScenarios = []scenarioRow{
 }
 
 var measurementScenarios = []scenarioRow{
-	{1, recommended, "evse.ac.current"},
+	{1, recommended, "requires evse.ac.current and " + connectedPhasesElement},
 	{2, optional, "evse.ac.active_power"},
 	{3, optional, "evse.energy.session"},
 }

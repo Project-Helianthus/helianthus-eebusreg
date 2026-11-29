@@ -69,15 +69,20 @@ func publishMeasurements(entity spineapi.EntityLocalInterface, selected map[fact
 				return losses, errors.New(err.String())
 			}
 		}
-		if len(parameters.ElectricalConnectionParameterDescriptionData) != 0 {
-			if err := publishParameters(entity, parameters); err != nil {
-				return losses, err
-			}
-		}
+	}
+	phaseFact, present := selected[factKey{element: connectedPhasesElement}]
+	phases, err := publishConnection(entity, parameters, phaseFact, present)
+	if err != nil {
+		return losses, err
+	}
+	if changed {
 		if err := writeData(feature, model.FunctionTypeMeasurementListData, values); err != nil {
 			return losses, err
 		}
 	}
+	currentScenario := scenarioKey{evcem, 1}
+	ready[currentScenario] = ready[currentScenario] && phases != nil
+
 	capacity, err := publishCapacity(entity, selected, ready)
 	return append(losses, capacity...), err
 }
@@ -127,22 +132,57 @@ func measureParameter(id model.MeasurementIdType, row measurementRow, phase mode
 	return parameter
 }
 
-func publishParameters(entity spineapi.EntityLocalInterface, parameters *model.ElectricalConnectionParameterDescriptionListDataType) error {
-	electrical := serverFeature(entity, model.FeatureTypeTypeElectricalConnection,
-		model.FunctionTypeElectricalConnectionDescriptionListData, model.FunctionTypeElectricalConnectionParameterDescriptionListData)
+func publishConnection(entity spineapi.EntityLocalInterface, parameters *model.ElectricalConnectionParameterDescriptionListDataType, input fact, present bool) (*uint, error) {
+	function := model.FunctionTypeElectricalConnectionDescriptionListData
+	electrical := entity.FeatureOfTypeAndRole(model.FeatureTypeTypeElectricalConnection, model.RoleTypeServer)
+	prior := localData[*model.ElectricalConnectionDescriptionListDataType](electrical, function)
+	var previous *uint
+	if prior != nil {
+		for _, connection := range prior.ElectricalConnectionDescriptionData {
+			if connection.ElectricalConnectionId != nil && *connection.ElectricalConnectionId == connectionID {
+				previous = connection.AcConnectedPhases
+				break
+			}
+		}
+	}
+	phases := previous
+	if present {
+		phases = connectedPhaseCount(input)
+	}
+	hasParameters := len(parameters.ElectricalConnectionParameterDescriptionData) != 0
+	if !hasParameters && (!present || phases == nil && previous == nil) {
+		return phases, nil
+	}
+
+	electrical = serverFeature(entity, model.FeatureTypeTypeElectricalConnection, function,
+		model.FunctionTypeElectricalConnectionParameterDescriptionListData)
 	description := &model.ElectricalConnectionDescriptionListDataType{
 		ElectricalConnectionDescriptionData: []model.ElectricalConnectionDescriptionDataType{{
 			ElectricalConnectionId: ptr(connectionID), PowerSupplyType: ptr(model.ElectricalConnectionVoltageTypeTypeAc),
-			PositiveEnergyDirection: ptr(model.EnergyDirectionTypeConsume),
+			PositiveEnergyDirection: ptr(model.EnergyDirectionTypeConsume), AcConnectedPhases: phases,
 		}},
 	}
-	if err := writeData(electrical, model.FunctionTypeElectricalConnectionDescriptionListData, description); err != nil {
-		return err
+	if err := writeData(electrical, function, description); err != nil {
+		return nil, err
 	}
-	if err := electrical.UpdateData(model.FunctionTypeElectricalConnectionParameterDescriptionListData, parameters, model.NewFilterTypePartial(), nil); err != nil {
-		return errors.New(err.String())
+	if hasParameters {
+		if err := electrical.UpdateData(model.FunctionTypeElectricalConnectionParameterDescriptionListData, parameters, model.NewFilterTypePartial(), nil); err != nil {
+			return nil, errors.New(err.String())
+		}
 	}
-	return nil
+	return phases, nil
+}
+
+func connectedPhaseCount(input fact) *uint {
+	if input.Assertion != semreg.AssertionObserved {
+		return nil
+	}
+	value := scaled(input.Value, quantityRow{"unit.one", identity})
+	// SemReg decimals are canonical. Counts of one to three have exponent zero.
+	if value == nil || *value.Scale != 0 || *value.Number < 1 || *value.Number > 3 {
+		return nil
+	}
+	return ptr(uint(*value.Number))
 }
 
 func publishCapacity(entity spineapi.EntityLocalInterface, selected map[factKey]fact, ready map[scenarioKey]bool) ([]string, error) {
