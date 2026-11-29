@@ -251,6 +251,48 @@ func TestAutomaticEVCEMWithdrawalRemovesExclusiveFeatures(t *testing.T) {
 	}
 }
 
+func TestEVCEMRestoresPhaseMappingForRetainedCurrent(t *testing.T) {
+	node, entity := preparedVehicle(t)
+	connected := quantity(connectedPhasesElement, "", "3", 0, "unit.one")
+	if _, err := Serve(node, "b", "a", []fact{
+		quantity("evse.vehicle.state_of_charge", "", "5", -1, "unit.ratio"),
+		quantity("evse.ac.current", "b", "8", 0, "unit.ampere"),
+		connected,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertSupport(t, entity, evcem, "1.0.1", []model.UseCaseScenarioSupportType{1})
+
+	if _, err := Serve(node, "b", "a", []fact{{Element: connectedPhasesElement}}); err != nil {
+		t.Fatal(err)
+	}
+	if entity.FeatureOfTypeAndRole(model.FeatureTypeTypeElectricalConnection, model.RoleTypeServer) != nil {
+		t.Fatal("electrical connection server survived EVCEM withdrawal")
+	}
+	assertSupport(t, entity, evsoc, "1.0.0", []model.UseCaseScenarioSupportType{1})
+
+	// Restore only the count so the current must come from the retained Measurement server.
+	if _, err := Serve(node, "b", "a", []fact{connected}); err != nil {
+		t.Fatal(err)
+	}
+	assertSupport(t, entity, evcem, "1.0.1", []model.UseCaseScenarioSupportType{1})
+	readings := readFeature(t, entity, model.FeatureTypeTypeMeasurement,
+		model.CmdType{MeasurementListData: &model.MeasurementListDataType{}}).MeasurementListData.MeasurementData
+	if len(readings) != 2 || readings[1].MeasurementId == nil || number(readings[1].Value) != 8 {
+		t.Fatalf("missing retained current: %+v", readings)
+	}
+	reply := readFeature(t, entity, model.FeatureTypeTypeElectricalConnection,
+		model.CmdType{ElectricalConnectionParameterDescriptionListData: &model.ElectricalConnectionParameterDescriptionListDataType{}})
+	if reply.ElectricalConnectionParameterDescriptionListData == nil {
+		t.Fatal("restored electrical connection has no parameter descriptions")
+	}
+	parameters := reply.ElectricalConnectionParameterDescriptionListData.ElectricalConnectionParameterDescriptionData
+	if len(parameters) != 1 || parameters[0].MeasurementId == nil || *parameters[0].MeasurementId != *readings[1].MeasurementId ||
+		parameters[0].AcMeasuredPhases == nil || *parameters[0].AcMeasuredPhases != "b" {
+		t.Fatalf("missing phase b mapping for retained current %d: %+v", *readings[1].MeasurementId, parameters)
+	}
+}
+
 func TestVehicleRequiresItsEVSEParent(t *testing.T) {
 	node, entity := preparedVehicle(t)
 	if !node.NestedUnder("b", "a") {

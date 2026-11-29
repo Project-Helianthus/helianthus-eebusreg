@@ -23,6 +23,7 @@ func publishMeasurements(entity spineapi.EntityLocalInterface, selected map[fact
 	descriptions := &model.MeasurementDescriptionListDataType{}
 	parameters := &model.ElectricalConnectionParameterDescriptionListDataType{}
 	changed := false
+	newParameters := false
 	for index, row := range measurements {
 		useCase := evsoc
 		if row.phases || row.scope == model.ScopeTypeTypeCharge {
@@ -48,14 +49,18 @@ func publishMeasurements(entity spineapi.EntityLocalInterface, selected map[fact
 				} else if reading.Value != nil {
 					values.MeasurementData = append(values.MeasurementData, reading)
 					descriptions.MeasurementDescriptionData = append(descriptions.MeasurementDescriptionData, measureDescription(id, row, useCase))
-					if useCase == evcem {
-						parameters.ElectricalConnectionParameterDescriptionData = append(parameters.ElectricalConnectionParameterDescriptionData, measureParameter(id, row, phase))
-					}
+					newParameters = newParameters || useCase == evcem
 					slot = len(values.MeasurementData) - 1
 					changed = true
 				}
 			}
-			if slot >= 0 && row.scope != model.ScopeTypeTypeCharge {
+			if slot < 0 {
+				continue
+			}
+			if useCase == evcem {
+				parameters.ElectricalConnectionParameterDescriptionData = append(parameters.ElectricalConnectionParameterDescriptionData, measureParameter(id, row, phase))
+			}
+			if row.scope != model.ScopeTypeTypeCharge {
 				ready[scenarioKey{useCase, row.scenario}] = true
 			}
 		}
@@ -71,7 +76,7 @@ func publishMeasurements(entity spineapi.EntityLocalInterface, selected map[fact
 		}
 	}
 	phaseFact, present := selected[factKey{element: connectedPhasesElement}]
-	phases, err := publishConnection(entity, parameters, phaseFact, present)
+	phases, err := publishConnection(entity, parameters, newParameters, phaseFact, present)
 	if err != nil {
 		return losses, err
 	}
@@ -132,7 +137,7 @@ func measureParameter(id model.MeasurementIdType, row measurementRow, phase mode
 	return parameter
 }
 
-func publishConnection(entity spineapi.EntityLocalInterface, parameters *model.ElectricalConnectionParameterDescriptionListDataType, input fact, present bool) (*uint, error) {
+func publishConnection(entity spineapi.EntityLocalInterface, parameters *model.ElectricalConnectionParameterDescriptionListDataType, newParameters bool, input fact, present bool) (*uint, error) {
 	function := model.FunctionTypeElectricalConnectionDescriptionListData
 	electrical := entity.FeatureOfTypeAndRole(model.FeatureTypeTypeElectricalConnection, model.RoleTypeServer)
 	prior := localData[*model.ElectricalConnectionDescriptionListDataType](electrical, function)
@@ -149,8 +154,7 @@ func publishConnection(entity spineapi.EntityLocalInterface, parameters *model.E
 	if present {
 		phases = connectedPhaseCount(input)
 	}
-	hasParameters := len(parameters.ElectricalConnectionParameterDescriptionData) != 0
-	if !hasParameters && (!present || phases == nil && previous == nil) {
+	if !newParameters && (!present || phases == nil && previous == nil) {
 		return phases, nil
 	}
 
@@ -165,7 +169,8 @@ func publishConnection(entity spineapi.EntityLocalInterface, parameters *model.E
 	if err := writeData(electrical, function, description); err != nil {
 		return nil, err
 	}
-	if hasParameters {
+	// Withdrawal can remove these parameters while EVSOC retains the measurements.
+	if len(parameters.ElectricalConnectionParameterDescriptionData) != 0 && (newParameters || previous == nil && phases != nil) {
 		if err := electrical.UpdateData(model.FunctionTypeElectricalConnectionParameterDescriptionListData, parameters, model.NewFilterTypePartial(), nil); err != nil {
 			return nil, errors.New(err.String())
 		}
