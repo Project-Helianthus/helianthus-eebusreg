@@ -152,10 +152,17 @@ func (n *OutputNode) ServePowerLimit(address string, kind PowerLimitKind, handle
 	record, err := n.startPowerLimit(address, entity, kind, handler)
 	state.mu.Lock()
 	delete(state.busy, address)
-	if err != nil {
+	// Shutdown nils the record map. Assigning after that panics.
+	if err != nil || state.records == nil {
 		state.wake.Broadcast()
 		state.mu.Unlock()
-		return err
+		if err == nil {
+			record.stop()
+		}
+		if err != nil {
+			return err
+		}
+		return errOutputNode
 	}
 	if existing := state.records[address]; existing != nil && existing != record {
 		existing.stop()
@@ -197,6 +204,7 @@ func (n *OutputNode) startPowerLimit(address string, entity spineapi.EntityLocal
 		record.stop()
 		return nil, errOutputNode
 	}
+	n.notePowerLimitFeatures(address, kind)
 	return record, nil
 }
 func (n *OutputNode) addPowerLimitUseCase(address string, entity spineapi.EntityLocalInterface, kind PowerLimitKind, handler PowerLimitHandler) (*powerLimitRecord, error) {
@@ -242,6 +250,9 @@ func (record *powerLimitRecord) stop() {
 		record.production.RemoveUseCase()
 		_ = spine.Events.Unsubscribe(record.production)
 		_ = spine.Events.Unsubscribe(record.production.UseCaseBase)
+	}
+	if record.node != nil {
+		record.node.releasePowerLimitFeatures(record.address, record.kind)
 	}
 }
 func (n *OutputNode) deliverPowerLimit(record *powerLimitRecord, event eebusapi.EventType) {
@@ -309,7 +320,10 @@ func (record *powerLimitRecord) onLimitWrite(msg *spineapi.Message) {
 	approve, approved, seen := record.resolution(msg)
 	record.commitMu.Lock()
 	defer record.commitMu.Unlock()
-	if approve && !record.admissible(msg, approved, seen) {
+	// The entity can leave while the handler decides. Approving then writes the detached feature.
+	if record.stopped.Load() || n == nil || !n.samePowerLimitEntity(record) {
+		approve = false
+	} else if approve && !record.admissible(msg, approved, seen) {
 		approve = false
 	}
 	record.voteFeature(spinemodel.FeatureTypeTypeLoadControl, msg, approve)
@@ -353,6 +367,10 @@ func (record *powerLimitRecord) onConfigurationWrite(msg *spineapi.Message) {
 	if !writeApprovalOpen(record.entity, spinemodel.FeatureTypeTypeDeviceConfiguration, msg) {
 		return
 	}
+	if !record.configurationKept(msg) {
+		record.voteFeature(spinemodel.FeatureTypeTypeDeviceConfiguration, msg, false)
+		return
+	}
 	parsed := record.pendingNotes(msg)
 	prior := record.configurationNoted.Swap(true)
 	for _, note := range parsed {
@@ -376,12 +394,17 @@ func (record *powerLimitRecord) pendingNotes(msg *spineapi.Message) []powerLimit
 	if msg == nil || msg.Cmd.DeviceConfigurationKeyValueListData == nil {
 		return nil
 	}
+	selector, selected := selectedConfigurationKeyID(msg.FilterPartial)
 	var notes []powerLimitNote
 	for _, item := range msg.Cmd.DeviceConfigurationKeyValueListData.DeviceConfigurationKeyValueData {
-		if item.KeyId == nil || item.Value == nil {
+		identifier := item.KeyId
+		if identifier == nil && selected {
+			identifier = &selector
+		}
+		if identifier == nil || item.Value == nil {
 			continue
 		}
-		signal, ok := record.signalForKey(*item.KeyId)
+		signal, ok := record.signalForKey(*identifier)
 		if !ok {
 			continue
 		}

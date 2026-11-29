@@ -231,3 +231,142 @@ func writeApprovalOpen(entity spineapi.EntityLocalInterface, featureType spinemo
 	timer := bySki.MapIndex(reflect.ValueOf(*msg.RequestHeader.MsgCounter))
 	return timer.IsValid() && !timer.IsNil()
 }
+
+func powerLimitServerFeatures() []string {
+	return []string{"device configuration", "device diagnosis", "electrical connection", "load control"}
+}
+
+// notePowerLimitFeatures records the server features this use case needs.
+// Withdrawing another use case then keeps a shared diagnosis server and its heartbeat.
+func (n *OutputNode) notePowerLimitFeatures(address string, kind PowerLimitKind) {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	_ = n.noteUseCaseLocked(address, OutputUseCase{
+		Actor:    spinemodel.UseCaseActorTypeControllableSystem,
+		Name:     powerLimitUseCaseName(kind),
+		Features: powerLimitServerFeatures(),
+	})
+}
+
+func (n *OutputNode) releasePowerLimitFeatures(address string, kind PowerLimitKind) {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.useCases == nil || n.useCases[address] == nil {
+		return
+	}
+	key := outputUseCaseKey{actor: spinemodel.UseCaseActorTypeControllableSystem, name: powerLimitUseCaseName(kind)}
+	features := append([]string(nil), n.useCases[address][key]...)
+	delete(n.useCases[address], key)
+	_ = n.dropFeaturesLocked(address, features, outputUseCaseKey{})
+}
+
+// configurationKept reports whether approving msg would keep every stored configuration key.
+// A remote write with no partial filter replaces the whole list.
+func (record *powerLimitRecord) configurationKept(msg *spineapi.Message) bool {
+	if record == nil || msg == nil || msg.Cmd.DeviceConfigurationKeyValueListData == nil {
+		return true
+	}
+	stored, ok := record.storedConfiguration()
+	if !ok {
+		return false
+	}
+	result, ok := record.configurationResult(msg, stored)
+	if !ok {
+		return false
+	}
+	targeted := targetedConfigurationKeys(msg)
+	for _, item := range stored {
+		if item.KeyId == nil {
+			continue
+		}
+		found, exists := configurationByID(result, *item.KeyId)
+		if !exists {
+			return false
+		}
+		if _, hit := targeted[*item.KeyId]; hit {
+			continue
+		}
+		if !reflect.DeepEqual(item.Value, found.Value) || !reflect.DeepEqual(item.IsValueChangeable, found.IsValueChangeable) {
+			return false
+		}
+	}
+	return true
+}
+
+func (record *powerLimitRecord) storedConfiguration() ([]spinemodel.DeviceConfigurationKeyValueDataType, bool) {
+	if record == nil || record.entity == nil {
+		return nil, false
+	}
+	feature := record.entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeDeviceConfiguration, spinemodel.RoleTypeServer)
+	if feature == nil {
+		return nil, false
+	}
+	stored, err := spine.LocalFeatureDataCopyOfType[*spinemodel.DeviceConfigurationKeyValueListDataType](feature, spinemodel.FunctionTypeDeviceConfigurationKeyValueListData)
+	if err != nil || stored == nil {
+		return nil, true
+	}
+	items := make([]spinemodel.DeviceConfigurationKeyValueDataType, len(stored.DeviceConfigurationKeyValueData))
+	copy(items, stored.DeviceConfigurationKeyValueData)
+	return items, true
+}
+
+func (record *powerLimitRecord) configurationResult(msg *spineapi.Message, stored []spinemodel.DeviceConfigurationKeyValueDataType) ([]spinemodel.DeviceConfigurationKeyValueDataType, bool) {
+	written := msg.Cmd.DeviceConfigurationKeyValueListData
+	if written == nil {
+		return nil, false
+	}
+	if msg.FilterPartial == nil && msg.FilterDelete == nil {
+		return written.DeviceConfigurationKeyValueData, true
+	}
+	if msg.FilterPartial != nil && len(written.DeviceConfigurationKeyValueData) == 0 {
+		return nil, false
+	}
+	items := make([]spinemodel.DeviceConfigurationKeyValueDataType, len(stored))
+	copy(items, stored)
+	updated, success := (&spinemodel.DeviceConfigurationKeyValueListDataType{DeviceConfigurationKeyValueData: items}).UpdateList(true, true, written, msg.FilterPartial, msg.FilterDelete)
+	if !success {
+		return nil, false
+	}
+	merged, ok := updated.([]spinemodel.DeviceConfigurationKeyValueDataType)
+	return merged, ok
+}
+
+func targetedConfigurationKeys(msg *spineapi.Message) map[spinemodel.DeviceConfigurationKeyIdType]struct{} {
+	targets := map[spinemodel.DeviceConfigurationKeyIdType]struct{}{}
+	if msg == nil || msg.Cmd.DeviceConfigurationKeyValueListData == nil {
+		return targets
+	}
+	selector, selected := selectedConfigurationKeyID(msg.FilterPartial)
+	for _, item := range msg.Cmd.DeviceConfigurationKeyValueListData.DeviceConfigurationKeyValueData {
+		if item.KeyId != nil {
+			targets[*item.KeyId] = struct{}{}
+			continue
+		}
+		if selected {
+			targets[selector] = struct{}{}
+		}
+	}
+	return targets
+}
+
+func configurationByID(items []spinemodel.DeviceConfigurationKeyValueDataType, id spinemodel.DeviceConfigurationKeyIdType) (spinemodel.DeviceConfigurationKeyValueDataType, bool) {
+	for _, item := range items {
+		if item.KeyId != nil && *item.KeyId == id {
+			return item, true
+		}
+	}
+	return spinemodel.DeviceConfigurationKeyValueDataType{}, false
+}
+
+func selectedConfigurationKeyID(filter *spinemodel.FilterType) (spinemodel.DeviceConfigurationKeyIdType, bool) {
+	if filter == nil || filter.DeviceConfigurationKeyValueListDataSelectors == nil || filter.DeviceConfigurationKeyValueListDataSelectors.KeyId == nil {
+		return 0, false
+	}
+	return *filter.DeviceConfigurationKeyValueListDataSelectors.KeyId, true
+}

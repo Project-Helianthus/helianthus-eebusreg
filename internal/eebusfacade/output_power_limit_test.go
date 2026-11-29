@@ -1,12 +1,14 @@
 package eebusfacade
 
 import (
+	"encoding/json"
 	"errors"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/Project-Helianthus/helianthus-eebus-go/features/server"
+	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	spinemodel "github.com/Project-Helianthus/helianthus-spine-go/model"
 	"github.com/Project-Helianthus/helianthus-spine-go/spine"
 	spineutil "github.com/Project-Helianthus/helianthus-spine-go/util"
@@ -38,16 +40,18 @@ func (r *powerLimitRecorder) count() int {
 }
 
 type powerLimitSink struct {
-	mu sync.Mutex
-	n  int
+	mu       sync.Mutex
+	n        int
+	messages [][]byte
 }
 
-func (s *powerLimitSink) WriteShipMessageWithPayload([]byte) {
+func (s *powerLimitSink) WriteShipMessageWithPayload(message []byte) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	s.n++
+	s.messages = append(s.messages, append([]byte(nil), message...))
 	s.mu.Unlock()
 }
 
@@ -749,4 +753,308 @@ func TestOutputPowerLimitNominalMax(t *testing.T) {
 	if err != nil || len(found) != 1 || found[0].Value == nil || found[0].Value.GetValue() != 6400 {
 		t.Fatalf("nominal %v %+v", err, found)
 	}
+}
+
+func TestOutputPowerLimitShutdownDuringRegistration(t *testing.T) {
+	// Closing the backend while the first registration is paused returns an error.
+	service, _, backend := newOutputNodeRuntimeOn(t, 4727, "223344556677889900aabbccddeeff11")
+	if err := service.Setup(); err != nil {
+		t.Fatal(err)
+	}
+	node, err := OpenOutputNode(backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := node.AddEntity("EVSE", "a", ""); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	releaseGate := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(releaseGate) }) }
+	t.Cleanup(func() {
+		release()
+		powerLimitStartGate = nil
+		releasePowerLimits(node)
+	})
+	powerLimitStartGate = func() {
+		close(started)
+		<-releaseGate
+	}
+	errc := make(chan error, 1)
+	go func() {
+		errc <- node.ServePowerLimit("a", PowerLimitKindConsumption, (&powerLimitRecorder{}).HandlePowerLimit)
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("registration did not reach the gate")
+	}
+	if err := backend.Close(); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if err := <-errc; !errors.Is(err, errOutputNode) {
+		t.Fatalf("registration %v", err)
+	}
+}
+
+type powerLimitHold struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (h *powerLimitHold) HandlePowerLimit(PowerLimitEvent) PowerLimitAnswer {
+	h.once.Do(func() { close(h.entered) })
+	<-h.release
+	return PowerLimitAnswer{Answered: true, Approve: true}
+}
+
+func TestOutputPowerLimitWithdrawDuringApproval(t *testing.T) {
+	// Releasing an approving handler after the entity is gone is a negative acknowledgement.
+	harness, _ := newPowerLimitHarness(t, "EVSE", PowerLimitKindConsumption)
+	seedPowerLimit(t, harness, 2500, true)
+	hold := &powerLimitHold{entered: make(chan struct{}), release: make(chan struct{})}
+	t.Cleanup(func() {
+		select {
+		case <-hold.release:
+		default:
+			close(hold.release)
+		}
+	})
+	if err := harness.node.ServePowerLimit("a", PowerLimitKindConsumption, hold.HandlePowerLimit); err != nil {
+		t.Fatal(err)
+	}
+	harness.feature.SetWriteApprovalTimeout(5 * time.Second)
+	before := harness.sink.count()
+	harness.write(t, 900, true, 0)
+	select {
+	case <-hold.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler did not start")
+	}
+	if err := harness.node.RemoveEntity("a"); err != nil {
+		t.Fatal(err)
+	}
+	close(hold.release)
+	waitPowerLimitReply(t, harness.sink, before)
+	if got := powerLimitResultCode(t, harness.sink, harness.counter); got != spinemodel.ErrorNumberTypeCommandRejected {
+		t.Fatalf("result %d", got)
+	}
+	assertPowerLimitValue(t, harness, 2500, true)
+}
+
+func TestOutputPowerLimitFailsafeSiblingPreserved(t *testing.T) {
+	// A write of one failsafe key keeps the seeded sibling values.
+	harness, recorder := newPowerLimitHarness(t, "EVSE", PowerLimitKindConsumption)
+	setPowerLimitFailsafe(t, harness.entity, spinemodel.DeviceConfigurationKeyNameTypeFailsafeConsumptionActivePowerLimit, 80, true)
+	setPowerLimitDuration(t, harness.entity, 3*time.Hour, true)
+	identifier, err := harness.node.AddConfigurationDescription("a", spinemodel.DeviceConfigurationKeyValueDescriptionDataType{
+		KeyName:   spineutil.Ptr(spinemodel.DeviceConfigurationKeyNameTypePeakPowerOfPVSystem),
+		ValueType: spineutil.Ptr(spinemodel.DeviceConfigurationKeyValueTypeTypeScaledNumber),
+		Unit:      spineutil.Ptr(spinemodel.UnitOfMeasurementTypeW),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := harness.node.UpdateConfigurationValue("a", identifier, spinemodel.DeviceConfigurationKeyValueDataType{
+		Value:             &spinemodel.DeviceConfigurationKeyValueValueType{ScaledNumber: spinemodel.NewScaledNumberType(50)},
+		IsValueChangeable: spineutil.Ptr(true),
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	key := powerLimitKeyID(t, harness.entity, spinemodel.DeviceConfigurationKeyNameTypeFailsafeConsumptionActivePowerLimit)
+	before := harness.sink.count()
+	writePowerLimitConfiguration(t, harness, key, 999, false, true)
+	waitPowerLimitReply(t, harness.sink, before)
+	if got := powerLimitResultCode(t, harness.sink, harness.counter); got != spinemodel.ErrorNumberTypeCommandRejected {
+		t.Fatalf("result %d", got)
+	}
+	if recorder.count() != 0 {
+		t.Fatalf("handler saw %d", recorder.count())
+	}
+	if got := powerLimitStoredNumber(t, harness.entity, spinemodel.DeviceConfigurationKeyNameTypeFailsafeConsumptionActivePowerLimit); got != 80 {
+		t.Fatalf("failsafe %v", got)
+	}
+	if got := powerLimitStoredDuration(t, harness.entity, spinemodel.DeviceConfigurationKeyNameTypeFailsafeDurationMinimum); got != 3*time.Hour {
+		t.Fatalf("duration %v", got)
+	}
+	if got := powerLimitStoredNumber(t, harness.entity, spinemodel.DeviceConfigurationKeyNameTypePeakPowerOfPVSystem); got != 50 {
+		t.Fatalf("sibling %v", got)
+	}
+}
+
+func TestOutputPowerLimitFailsafeSelectorCallback(t *testing.T) {
+	// After an id-bearing failsafe write, a partial write that names the key only in its selector
+	// produces one callback carrying the committed value.
+	harness, recorder := newPowerLimitHarness(t, "EVSE", PowerLimitKindConsumption)
+	key := powerLimitKeyID(t, harness.entity, spinemodel.DeviceConfigurationKeyNameTypeFailsafeConsumptionActivePowerLimit)
+	harness.writeConfiguration(t, key, 80)
+	first := waitPowerLimitEvent(t, recorder, 1)
+	if first.Signal != PowerLimitSignalFailsafeLimit || first.Watts != 80 {
+		t.Fatalf("first %+v", first)
+	}
+	before := recorder.count()
+	writePowerLimitConfiguration(t, harness, key, 140, true, false)
+	event := waitPowerLimitEvent(t, recorder, before+1)
+	if event.Signal != PowerLimitSignalFailsafeLimit || event.Watts != 140 {
+		t.Fatalf("second %+v", event)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if recorder.count() != before+1 {
+		t.Fatalf("callbacks %d", recorder.count())
+	}
+	if got := powerLimitStoredNumber(t, harness.entity, spinemodel.DeviceConfigurationKeyNameTypeFailsafeConsumptionActivePowerLimit); got != 140 {
+		t.Fatalf("stored %v", got)
+	}
+}
+
+func TestOutputPowerLimitMonitoringWithdrawalKeepsHeartbeat(t *testing.T) {
+	// Withdrawing Monitoring of Inverter leaves Limitation of Power Production and its heartbeat.
+	node := openPowerLimitNode(t)
+	if err := node.AddEntity("Inverter", "a", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := node.RegisterUseCase("a", OutputUseCase{
+		Actor:       spinemodel.UseCaseActorTypeInverter,
+		Name:        spinemodel.UseCaseNameTypeMonitoringOfInverter,
+		Version:     "1.0.0",
+		SubRevision: spinemodel.UseCaseDocumentSubRevisionRelease,
+		Available:   true,
+		Scenarios:   []spinemodel.UseCaseScenarioSupportType{1},
+		Features:    []string{"measurement", "device diagnosis"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := node.ServePowerLimit("a", PowerLimitKindProduction, (&powerLimitRecorder{}).HandlePowerLimit); err != nil {
+		t.Fatal(err)
+	}
+	if err := node.WithdrawUseCase("a", spinemodel.UseCaseActorTypeInverter, spinemodel.UseCaseNameTypeMonitoringOfInverter); err != nil {
+		t.Fatal(err)
+	}
+	if node.HasUseCaseSupport("a", spinemodel.UseCaseActorTypeInverter, spinemodel.UseCaseNameTypeMonitoringOfInverter) {
+		t.Fatal("monitoring stayed announced")
+	}
+	features := node.ServerFeatures("a")
+	if powerLimitNameListed(features, "measurement") || !powerLimitNameListed(features, "device diagnosis") {
+		t.Fatalf("features %v", features)
+	}
+	assertPowerLimitServed(t, node, "a", PowerLimitKindProduction)
+}
+
+func powerLimitNameListed(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
+
+func writePowerLimitConfiguration(t *testing.T, h *powerLimitHarness, key spinemodel.DeviceConfigurationKeyIdType, watts float64, partial bool, withID bool) {
+	t.Helper()
+	h.counter++
+	feature := h.entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeDeviceConfiguration, spinemodel.RoleTypeServer)
+	if feature == nil {
+		t.Fatal("missing device configuration")
+	}
+	item := spinemodel.DeviceConfigurationKeyValueDataType{
+		Value: &spinemodel.DeviceConfigurationKeyValueValueType{ScaledNumber: spinemodel.NewScaledNumberType(watts)},
+	}
+	if withID {
+		item.KeyId = spineutil.Ptr(key)
+	}
+	remoteFeature := spine.NewFeatureRemote(2, h.guard, spinemodel.FeatureTypeTypeDeviceConfiguration, spinemodel.RoleTypeClient)
+	message := &spineapi.Message{
+		RequestHeader: &spinemodel.HeaderType{
+			AddressSource:      remoteFeature.Address(),
+			AddressDestination: feature.Address(),
+			MsgCounter:         spineutil.Ptr(h.counter),
+			AckRequest:         spineutil.Ptr(true),
+		},
+		CmdClassifier: spinemodel.CmdClassifierTypeWrite,
+		FeatureRemote: remoteFeature,
+		DeviceRemote:  h.remote,
+		EntityRemote:  h.guard,
+		Cmd: spinemodel.CmdType{
+			DeviceConfigurationKeyValueListData: &spinemodel.DeviceConfigurationKeyValueListDataType{
+				DeviceConfigurationKeyValueData: []spinemodel.DeviceConfigurationKeyValueDataType{item},
+			},
+		},
+	}
+	if partial {
+		filter := spinemodel.NewFilterTypePartial()
+		filter.DeviceConfigurationKeyValueListDataSelectors = &spinemodel.DeviceConfigurationKeyValueListDataSelectorsType{
+			KeyId: spineutil.Ptr(key),
+		}
+		message.FilterPartial = filter
+	}
+	if err := feature.HandleMessage(message); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func powerLimitResultCode(t *testing.T, sink *powerLimitSink, counter spinemodel.MsgCounterType) spinemodel.ErrorNumberType {
+	t.Helper()
+	sink.mu.Lock()
+	messages := append([][]byte(nil), sink.messages...)
+	sink.mu.Unlock()
+	var found bool
+	var number spinemodel.ErrorNumberType
+	for _, payload := range messages {
+		var datagram spinemodel.Datagram
+		if err := json.Unmarshal(payload, &datagram); err != nil {
+			continue
+		}
+		header := datagram.Datagram.Header
+		if header.MsgCounterReference == nil || *header.MsgCounterReference != counter || len(datagram.Datagram.Payload.Cmd) == 0 {
+			continue
+		}
+		result := datagram.Datagram.Payload.Cmd[0].ResultData
+		if result == nil || result.ErrorNumber == nil {
+			continue
+		}
+		number = *result.ErrorNumber
+		found = true
+	}
+	if !found {
+		t.Fatalf("missing result %d", counter)
+	}
+	return number
+}
+
+func powerLimitStoredNumber(t *testing.T, entity spineapi.EntityLocalInterface, name spinemodel.DeviceConfigurationKeyNameType) float64 {
+	t.Helper()
+	data := powerLimitStoredKey(t, entity, name)
+	if data.Value == nil || data.Value.ScaledNumber == nil {
+		t.Fatalf("number %s missing", name)
+	}
+	return data.Value.ScaledNumber.GetValue()
+}
+
+func powerLimitStoredDuration(t *testing.T, entity spineapi.EntityLocalInterface, name spinemodel.DeviceConfigurationKeyNameType) time.Duration {
+	t.Helper()
+	data := powerLimitStoredKey(t, entity, name)
+	if data.Value == nil || data.Value.Duration == nil {
+		t.Fatalf("duration %s missing", name)
+	}
+	got, err := data.Value.Duration.GetTimeDuration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+func powerLimitStoredKey(t *testing.T, entity spineapi.EntityLocalInterface, name spinemodel.DeviceConfigurationKeyNameType) spinemodel.DeviceConfigurationKeyValueDataType {
+	t.Helper()
+	configuration, err := server.NewDeviceConfiguration(entity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := configuration.GetKeyValueDataForFilter(spinemodel.DeviceConfigurationKeyValueDescriptionDataType{KeyName: spineutil.Ptr(name)})
+	if err != nil || data == nil {
+		t.Fatalf("key %s %v", name, err)
+	}
+	return *data
 }
