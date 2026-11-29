@@ -38,6 +38,9 @@ func TestPowerLimitLateWriteNACKIsTheRowInterpretation(t *testing.T) {
 	if !strings.Contains(interpretation, "init deadline") || !strings.Contains(interpretation, "releases the failsafe obligation") {
 		t.Fatal("late write at the init deadline does not say that the call releases the failsafe obligation")
 	}
+	if strings.Contains(interpretation, "next call") || !strings.Contains(interpretation, "same call") {
+		t.Fatal("late write at the init deadline does not release the failsafe obligation in that same call")
+	}
 }
 
 func packageCommentParagraphs(payload string) []string {

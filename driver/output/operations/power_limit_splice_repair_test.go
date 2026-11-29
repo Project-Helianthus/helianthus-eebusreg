@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-func TestPowerLimitLeadingSpliceBlankFailureRemovesTheStore(t *testing.T) {
+func TestPowerLimitLeadingSpliceBlankFailureKeepsProduction(t *testing.T) {
 	directory := t.TempDir()
 	at := baseTime()
 	service, otherService := acknowledgeConsumptionAndProduction(t, directory, at, "resource.synthetic.first")
@@ -59,10 +59,12 @@ func TestPowerLimitLeadingSpliceBlankFailureRemovesTheStore(t *testing.T) {
 	}
 	requireEqual(t, "live watts", service.Failsafe().Watts, int64(900))
 	requireEqual(t, "live production watts", otherService.Failsafe().Watts, int64(700))
-	_, statErr := os.Stat(filepath.Join(directory, configurationFileName))
-	if !errors.Is(statErr, os.ErrNotExist) {
-		payload, _ := os.ReadFile(filepath.Join(directory, configurationFileName))
-		t.Fatalf("unrepairable splice left %q, stat %v", payload, statErr)
+	stored, statErr := os.ReadFile(filepath.Join(directory, configurationFileName))
+	if statErr != nil {
+		t.Fatalf("shared store err = %v", statErr)
+	}
+	if stringsContainsPower(stored, "9100") || stringsContainsPower(stored, "1100") || !bytes.Contains(stored, []byte(" 700\n")) {
+		t.Fatalf("blank failure published %q", stored)
 	}
 	reloaded, err := Open(directory, "resource.synthetic.first", UseCaseConsumption, Source{
 		Family:   "synthetic-evse",
@@ -88,10 +90,11 @@ func TestPowerLimitLeadingSpliceBlankFailureRemovesTheStore(t *testing.T) {
 	if other.Failsafe().Watts == 9100 {
 		t.Fatal("open returned 9100 W for the other binding")
 	}
-	requireEqual(t, "production watts", other.Failsafe().Watts, int64(640))
-	requireEqual(t, "production duration", other.Failsafe().Duration, failsafeDurationMinimum)
-	requireEqual(t, "production power origin", other.Failsafe().PowerOrigin, OriginDeclared)
-	requireEqual(t, "production duration origin", other.Failsafe().DurationOrigin, OriginRangeMinimum)
+	requireEqual(t, "production watts", other.Failsafe().Watts, int64(700))
+	requireEqual(t, "production duration", other.Failsafe().Duration, 4*time.Hour)
+	requireEqual(t, "production power origin", other.Failsafe().PowerOrigin, OriginEnergyGuard)
+	requireEqual(t, "production duration origin", other.Failsafe().DurationOrigin, OriginEnergyGuard)
+	requireEqual(t, "production obligation", other.Obligation().Watts, int64(700))
 }
 
 func TestPowerLimitLeadingSpaceRollbackKeepsTheProductionHeader(t *testing.T) {

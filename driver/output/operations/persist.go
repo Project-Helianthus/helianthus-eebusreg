@@ -84,11 +84,8 @@ var writeKeptConfiguration = func(file *os.File, payload []byte) (int, error) {
 
 // republishKeptConfiguration publishes intact lines as a new file when the
 // in-place cleanup cannot replace a leading splice. A test replaces it to
-// fail that publication. The replacement is committed in its parent directory
-// before publication succeeds. If that commit fails, the torn lines are
-// blanked on the file that was open before the rename, so a directory entry
-// that still names it cannot return the spliced power. If that write also
-// fails, a linked splice is removed.
+// fail that publication. If publication fails, the torn lines are blanked.
+// If that write also fails, the intact lines are installed in place.
 var republishKeptConfiguration = publishKeptConfiguration
 
 // writeBlankedConfiguration writes the torn image with unkept lines blanked.
@@ -316,18 +313,10 @@ func writeConfiguration(directory string, payload []byte) error {
 	if dirSyncErr == nil && dirCloseErr == nil {
 		return nil
 	}
-	// Open reads this path. The directory entry is not durable until the sync
-	// succeeds, so put the previous bytes back. Creating a rollback file can
-	// fail while the existing file is still writable. The fallback copies the
-	// acknowledged bytes back and shortens the file only after they are
-	// synced. An interruption must not leave the unacknowledged bytes in
-	// place. A copy that stops early continues from that offset. If it adds
-	// no further byte, the remaining acknowledged bytes are written on this
-	// file. If that write also adds nothing, the acknowledged bytes are
-	// written from the start. A positioned rewrite that adds nothing is
-	// followed by a sequential rewrite of those bytes. Emptying the shared
-	// file would drop every binding, and shortening it before the restored
-	// bytes are durable would leave the spliced power.
+	// The directory entry is not durable until the sync succeeds, so put the
+	// previous bytes back. A failed rollback copies them in place. Emptying
+	// the shared file would drop every binding, and a spliced power must not
+	// remain for the next open.
 	missing := errors.Is(readErr, os.ErrNotExist)
 	if restorePublishedConfiguration(directory, path, previous, missing) != nil {
 		if rewriteConfigurationInPlace(path, previous, missing) != nil {
@@ -443,27 +432,11 @@ func writeAcknowledgedBytes(file *os.File, previous []byte) error {
 	return nil
 }
 
-// restoreExactImage puts previous onto file without shortening the shared
-// store to zero. A same-width rollback can already be the acknowledged
-// image; emptying it would drop every binding. A longer splice is overwritten
-// from the start. When this descriptor cannot finish that write, the same
-// path is opened again. When both positioned writes add nothing, a sequential
-// write on a new descriptor still installs the acknowledged bytes, so Open
-// cannot adopt the spliced power. A sequential copy that stops early keeps
-// each intact acknowledged field once. A spliced power drops that binding.
-// An inserted record that shifts a later copy does not. Truncation still
-// removes a torn binding that sorts last when the cleanup write fails. A
-// failed truncation blanks the tail that follows the intact prefix. A
-// leading splice that the cleanup write does not replace is published again
-// as a new file. If that publication fails, the torn lines are blanked so
-// the next open does not load the splice and the intact records stay.
-// When no acknowledged binding remains, the file is removed so the next open
-// uses the declared fallback instead of rejecting a header. Each successful
-// rewrite syncs those bytes before
-// shortening the file and syncs the acknowledged length afterward. When that
-// shortening fails, the bytes
-// past the acknowledged image are blanked so a stale suffix cannot reject
-// the restored records.
+// restoreExactImage puts previous onto file without emptying the shared
+// store. Positioned rewrites run first. A sequential copy that stops early
+// keeps each intact acknowledged field and drops a spliced power. A stale
+// digit suffix is not part of the last token. A successful rewrite syncs
+// before shortening, and a failed shorten blanks the tail.
 func restoreExactImage(file *os.File, previous []byte) error {
 	if configurationImageMatches(file.Name(), previous) {
 		return nil
@@ -543,17 +516,10 @@ func writeExactSequential(file *os.File, previous []byte) error {
 }
 
 // dropTornConfigurationTail keeps the acknowledged lines that are still whole.
-// A copy that stops on the first differing digit leaves that digit in front of
-// a longer power. Removing that binding drops the spliced power. A failed
-// cleanup write still truncates when those lines are a prefix, which is the
-// case when the torn binding sorts last. A failed truncation blanks the
-// tail after that prefix. A leading splice is not a prefix: truncation would
-// keep it, so the intact lines are published as a new file and the parent
-// directory is synced. If that publication fails, the torn lines are blanked
-// and the intact records stay. If the blank cannot be written, a linked
-// splice is removed so the next open cannot return it.
-// A header with no remaining binding is removed: Open rejects that file and
-// would not start on the declared fallback.
+// A torn binding that sorts last is a prefix and is cut even when cleanup
+// cannot write it. A leading splice is published again, or blanked, and the
+// intact lines stay if that blank cannot be written. A header with no
+// remaining binding is removed so the next open uses the declared fallback.
 func dropTornConfigurationTail(file *os.File, previous []byte) error {
 	image, err := os.ReadFile(file.Name())
 	if err != nil {
@@ -562,6 +528,7 @@ func dropTornConfigurationTail(file *os.File, previous []byte) error {
 	if bytes.Equal(image, previous) {
 		return nil
 	}
+	image = configurationWithoutStaleSuffix(image, previous)
 	kept := intactConfiguration(image, previous)
 	if !configurationHasRecord(kept) {
 		return removeConfigurationFile(file.Name())
@@ -583,19 +550,10 @@ func dropTornConfigurationTail(file *os.File, previous []byte) error {
 }
 
 // finishKeptConfiguration makes kept the durable image. Those bytes are synced
-// before the file is shortened, including when they are already a prefix. The
-// prefix can be an unsynced rollback, and shortening first can persist the
-// unacknowledged binding that had the same width. When the in-place write does
-// not land and the intact lines are not already a prefix, truncation would
-// leave the splice, so the intact lines are published as a new file.
-// If that publication fails, the torn lines are blanked in the image captured
-// before the cleanup write. Publication syncs the parent directory after the
-// rename; without that sync a crash can bring the spliced file back. A short
-// write is not read back: it can cover the only intact copy of a later record.
-// The intact records stay, and the next open does not load the splice. When
-// the blank cannot be written, a linked splice is removed. Shortening uses the
-// same fallback as an exact restore: a failed truncation blanks the tail after
-// the intact prefix instead of leaving a parseable splice there.
+// before the file is shortened, including when they are already a prefix.
+// Shortening first can persist an unacknowledged binding of the same width.
+// A failed sync still removes the tail: leaving it reopens a spliced power.
+// When the intact lines are not a prefix, they are published or blanked.
 func finishKeptConfiguration(file *os.File, image, kept []byte, written int) error {
 	prefix := bytes.HasPrefix(image, kept)
 	landed := written == len(kept)
@@ -605,13 +563,11 @@ func finishKeptConfiguration(file *os.File, image, kept []byte, written int) err
 		}
 		return blankUnkeptConfigurationLines(file, image, kept)
 	}
-	if err := syncExactRestoredConfiguration(file); err != nil {
-		return errConfiguration
-	}
+	syncErr := syncExactRestoredConfiguration(file)
 	if err := shortenRestoredConfiguration(file, int64(len(kept))); err != nil {
 		return errConfiguration
 	}
-	if err := syncExactRestoredConfiguration(file); err != nil {
+	if syncErr != nil || syncExactRestoredConfiguration(file) != nil {
 		return errConfiguration
 	}
 	return nil
@@ -623,6 +579,7 @@ func finishKeptConfiguration(file *os.File, image, kept []byte, written int) err
 // then miss that copy. Blank lines are not records. The repaired image is
 // written from the start and synced.
 func blankUnkeptConfigurationLines(file *os.File, image, kept []byte) error {
+	image = repairedConfigurationHeader(image)
 	spans, ok := unkeptConfigurationSpans(image, kept)
 	if !ok {
 		return errConfiguration
@@ -674,8 +631,9 @@ func syncParentDirectory(directory string) error {
 	return nil
 }
 
-// discardTornConfiguration removes a linked splice that could not be blanked.
-// A replacement that is already the intact image, or the repaired bytes, stays.
+// discardTornConfiguration installs the intact lines when blanking could not.
+// Removing the file would drop an acknowledged binding. An empty kept image
+// is removed so the next open can use the declared fallback.
 func discardTornConfiguration(path string, kept, repaired []byte) error {
 	current, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -684,11 +642,70 @@ func discardTornConfiguration(path string, kept, repaired []byte) error {
 	if err == nil && (bytes.Equal(current, kept) || bytes.Equal(current, repaired)) {
 		return errConfiguration
 	}
-	if removeConfigurationFile(path) != nil {
+	if !configurationHasRecord(kept) {
+		if removeConfigurationFile(path) != nil {
+			return errConfiguration
+		}
+		_ = syncParentDirectory(filepath.Dir(path))
 		return errConfiguration
 	}
-	_ = syncParentDirectory(filepath.Dir(path))
+	file, openErr := os.OpenFile(path, os.O_WRONLY, 0)
+	if openErr != nil {
+		return errConfiguration
+	}
+	n, writeErr := file.WriteAt(kept, 0)
+	shortErr := shortenRestoredConfiguration(file, int64(len(kept)))
+	syncErr := syncExactRestoredConfiguration(file)
+	closeErr := file.Close()
+	if writeErr != nil || n != len(kept) || shortErr != nil || syncErr != nil || closeErr != nil {
+		return errConfiguration
+	}
 	return errConfiguration
+}
+
+// configurationWithoutStaleSuffix drops a digit tail that extends the last token.
+func configurationWithoutStaleSuffix(image, previous []byte) []byte {
+	if len(previous) < 2 || previous[len(previous)-1] != '\n' || len(image) < len(previous) {
+		return image
+	}
+	end := len(previous) - 1
+	if !bytes.Equal(image[:end], previous[:end]) || image[end-1] == '\n' {
+		return image
+	}
+	tail := image[end:]
+	if tail[len(tail)-1] == '\n' {
+		tail = tail[:len(tail)-1]
+	}
+	if len(tail) == 0 || bytes.IndexByte(tail, '\n') >= 0 {
+		return image
+	}
+	for _, b := range tail {
+		if b < '0' || b > '9' {
+			return image
+		}
+	}
+	return image[:end]
+}
+
+// repairedConfigurationHeader restores a header a one-byte rollback damaged.
+func repairedConfigurationHeader(image []byte) []byte {
+	line, _, _ := bytes.Cut(image, []byte{'\n'})
+	header := []byte(configurationHeader)
+	if len(line) != len(header) || bytes.Equal(line, header) {
+		return image
+	}
+	differ := 0
+	for i := range line {
+		if line[i] != header[i] {
+			differ++
+		}
+	}
+	if differ != 1 && strings.TrimSpace(string(line)) != configurationHeader {
+		return image
+	}
+	repaired := append([]byte(nil), image...)
+	copy(repaired, header)
+	return repaired
 }
 
 type configurationSpan struct {
