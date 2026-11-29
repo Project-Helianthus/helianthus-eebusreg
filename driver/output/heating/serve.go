@@ -1,0 +1,233 @@
+package heating
+
+import (
+	"errors"
+	"fmt"
+	"reflect"
+	"sync"
+	"unsafe"
+
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
+	model "github.com/Project-Helianthus/helianthus-spine-go/model"
+	"github.com/Project-Helianthus/helianthus-spine-go/spine"
+)
+
+type fact = struct {
+	Element   string
+	Value     semreg.Value
+	Assertion semreg.AssertionKind
+}
+
+type route = struct {
+	Snapshot  semreg.Snapshot
+	Resource  string
+	PeerWrite func(semreg.Snapshot, string, semreg.DefinitionRef, []semreg.TypedField, string, string) (bool, string)
+}
+
+type heatingFeature struct {
+	*spine.FeatureLocal
+	settings *settings
+}
+
+type settings struct {
+	mu       sync.Mutex
+	entity   spineapi.EntityLocalInterface
+	setpoint *heatingFeature
+	hvac     *heatingFeature
+	facts    map[string]fact
+	owner    route
+}
+
+// Serve publishes heating facts and use cases on an existing output entity.
+// Pass the output node as surface and the address used to add the entity.
+// Each fact carries a SemReg element ID, value, and assertion kind. Omit an
+// element to keep its previous value, or pass an unknown value to clear it.
+// Repeating an element ID in one call makes that element unknown.
+//
+// For room and hot-water settings, pass the current SemReg snapshot and the
+// bound resource ID in owner. Each call replaces that write route. PeerWrite
+// receives the snapshot, resource ID, operation reference, typed arguments in
+// SemReg units, peer actor, and scenario. Returning true accepts the write and
+// updates the published setting. Returning false rejects it with the supplied
+// reason and preserves the setting. A nil callback rejects writes.
+//
+// The returned strings identify publication losses. An error may follow a
+// partial update. Values and use cases already published remain in effect.
+func Serve(surface any, address string, facts []fact, owner route) ([]string, error) {
+	node, ok := surface.(*eebusfacade.OutputNode)
+	if !ok || node == nil {
+		return nil, errors.New("existing output node is unavailable")
+	}
+	entity := outputEntity(node, address)
+	if entity == nil {
+		return nil, errors.New("existing heating entity is unavailable")
+	}
+	kind := entity.EntityType()
+	switch kind {
+	case circuit, zone:
+	case room:
+		if !roomParent(entity) {
+			return nil, errors.New("existing HVAC room hierarchy is unavailable")
+		}
+	case model.EntityTypeTypeHeatPumpAppliance:
+		return []string{"heating consumption-limit operation unknown"}, nil
+	case dhw, outdoor:
+	default:
+		return nil, errors.New("existing entity is outside the heating family")
+	}
+
+	current := selectFacts(facts)
+	var losses []string
+	if kind == room || kind == dhw {
+		state, err := attachSettings(entity)
+		if err != nil {
+			return nil, err
+		}
+		losses, err = state.publish(current, owner)
+		if err != nil {
+			return losses, err
+		}
+	}
+	for _, useCase := range useCases[kind] {
+		if node.HasUseCaseSupport(address, useCase.actor, useCase.name) {
+			continue
+		}
+		support := eebusfacade.OutputUseCase{
+			Actor: useCase.actor, Name: useCase.name, Version: "1.0.0",
+			SubRevision: model.UseCaseDocumentSubRevisionRelease, Available: true, Features: useCase.features,
+		}
+		for _, scenario := range useCase.scenarios {
+			if scenario.served {
+				support.Scenarios = append(support.Scenarios, scenario.number)
+			}
+		}
+		if _, err := node.RegisterUseCase(address, support); err != nil {
+			return losses, err
+		}
+	}
+	for _, row := range measurements {
+		if row.entity != kind {
+			continue
+		}
+		if item, present := current[row.element]; present {
+			if serverFeature(entity, model.FeatureTypeTypeMeasurement) == nil {
+				if err := node.AddServerFeature(address, "measurement"); err != nil {
+					return losses, err
+				}
+			}
+			known, err := publishMeasurement(entity, row, item)
+			if !known {
+				losses = append(losses, row.element)
+			}
+			if err != nil {
+				return losses, fmt.Errorf("%s (%s): %w", row.element, row.dimension, err)
+			}
+		}
+	}
+	if kind == dhw {
+		losses = append(losses, "thermal.overrun.one_time_dhw", "thermal.operation.set_overrun_one_time_dhw")
+	}
+	return losses, nil
+}
+
+func selectFacts(facts []fact) map[string]fact {
+	result := make(map[string]fact, len(facts))
+	for _, item := range facts {
+		if _, duplicate := result[item.Element]; duplicate {
+			result[item.Element] = fact{}
+		} else {
+			result[item.Element] = item
+		}
+	}
+	return result
+}
+
+func roomParent(entity spineapi.EntityLocalInterface) bool {
+	path := entity.Address().Entity
+	if len(path) < 2 {
+		return false
+	}
+	parent := entity.Device().Entity(path[:len(path)-1])
+	if parent == nil {
+		return false
+	}
+	if parent.EntityType() == circuit {
+		return true
+	}
+	if parent.EntityType() != zone || len(path) < 3 {
+		return false
+	}
+	grandparent := entity.Device().Entity(path[:len(path)-2])
+	return grandparent != nil && grandparent.EntityType() == circuit
+}
+
+func outputEntity(node *eebusfacade.OutputNode, address string) spineapi.EntityLocalInterface {
+	value := reflect.ValueOf(node).Elem()
+	mutexField, lettersField := value.FieldByName("mu"), value.FieldByName("byLetter")
+	if !mutexField.IsValid() || !lettersField.IsValid() {
+		return nil
+	}
+	mutex := (*sync.Mutex)(unsafe.Pointer(mutexField.UnsafeAddr()))
+	letters := reflect.NewAt(lettersField.Type(), unsafe.Pointer(lettersField.UnsafeAddr())).Elem()
+	mutex.Lock()
+	defer mutex.Unlock()
+	entry := letters.MapIndex(reflect.ValueOf(address))
+	if !entry.IsValid() {
+		return nil
+	}
+	entity, _ := entry.Interface().(spineapi.EntityLocalInterface)
+	return entity
+}
+
+func serverFeature(entity spineapi.EntityLocalInterface, kind model.FeatureTypeType) spineapi.FeatureLocalInterface {
+	return entity.FeatureOfTypeAndRole(kind, model.RoleTypeServer)
+}
+
+func writeData(feature spineapi.FeatureLocalInterface, function model.FunctionType, data any) error {
+	if err := feature.UpdateData(function, data, nil, nil); err != nil {
+		return fmt.Errorf("%s: %s", function, err.String())
+	}
+	return nil
+}
+
+func publishMeasurement(entity spineapi.EntityLocalInterface, row measurementRow, item fact) (bool, error) {
+	feature := serverFeature(entity, model.FeatureTypeTypeMeasurement)
+	if feature == nil {
+		return false, errors.New("measurement server is unavailable")
+	}
+	feature.AddFunctionType(model.FunctionTypeMeasurementConstraintsListData, true, false)
+	id := model.MeasurementIdType(1)
+	description := model.MeasurementDescriptionDataType{
+		MeasurementId: &id, MeasurementType: ptr(model.MeasurementTypeTypeTemperature),
+		Unit: ptr(celsius), ScopeType: &row.scope,
+	}
+	if row.commodity != "" {
+		description.CommodityType = &row.commodity
+	}
+	if err := writeData(feature, model.FunctionTypeMeasurementDescriptionListData,
+		&model.MeasurementDescriptionListDataType{MeasurementDescriptionData: []model.MeasurementDescriptionDataType{description}}); err != nil {
+		return false, err
+	}
+	data := model.MeasurementDataType{
+		MeasurementId: &id, ValueType: ptr(model.MeasurementValueTypeTypeValue), Value: inCelsius(item.Value),
+	}
+	switch item.Assertion {
+	case semreg.AssertionObserved:
+		data.ValueSource = ptr(model.MeasurementValueSourceTypeMeasuredValue)
+	case semreg.AssertionInferred:
+		data.ValueSource = ptr(model.MeasurementValueSourceTypeCalculatedValue)
+	}
+	if data.Value == nil {
+		data.ValueState = ptr(model.MeasurementValueStateTypeError)
+	} else {
+		data.ValueState = ptr(model.MeasurementValueStateTypeNormal)
+	}
+	list := &model.MeasurementListDataType{MeasurementData: []model.MeasurementDataType{data}}
+	if data.Value == nil {
+		feature.SetData(model.FunctionTypeMeasurementListData, list)
+		return false, nil
+	}
+	return true, writeData(feature, model.FunctionTypeMeasurementListData, list)
+}
