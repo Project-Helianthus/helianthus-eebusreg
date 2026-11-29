@@ -107,33 +107,36 @@ func TestPowerLimitPeerWriteWaitsForOwnedFlight(t *testing.T) {
 }
 
 func TestPowerLimitUnknownDeliveryForgetsAllocatedCurrent(t *testing.T) {
-	// 6900/(230+231+229) is 10 A. Unknown delivery drops the remembered 15 A,
-	// so the following 15 A request is sent.
+	// An unknown result after a possible 10 A write invalidates the remembered 15 A.
 	snapshot := publishEVSE(t, evseSpec{phases: threePhases("230", "231", "229")})
 	capture := measureCapture(snapshot, "1000")
 	budget := Budget{Timeout: time.Second}
-	relay := NewRelay()
-	ops := &recordingOps{}
-	if _, err := relay.Consumption(context.Background(), ops, capture, plantEVSE, 11000, false, budget); err != nil {
-		t.Fatal(err)
+	for _, delivery := range []operation.DeliveryState{operation.DeliveryUnknown, operation.DeliverySent} {
+		t.Run(string(delivery), func(t *testing.T) {
+			relay := NewRelay()
+			ops := &recordingOps{}
+			if _, err := relay.Consumption(context.Background(), ops, capture, plantEVSE, 11000, false, budget); err != nil {
+				t.Fatal(err)
+			}
+			ops.status = string(RouteResultUnknown)
+			ops.delivery = delivery
+			outcome, err := relay.Consumption(context.Background(), ops, capture, plantEVSE, 6900, false, budget)
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireEqual(t, "unknown reply", outcome.Reply, ReplyNACK)
+			requireEqual(t, "unknown calls", ops.count(), 2)
+			ops.status = ""
+			ops.delivery = ""
+			outcome, err = relay.Consumption(context.Background(), ops, capture, plantEVSE, 11000, false, budget)
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireAmpere(t, outcome, ops, "15")
+			requireEqual(t, "restored calls", ops.count(), 3)
+			requireEqual(t, "restored", outcome.Reason == reasonUnchanged, false)
+		})
 	}
-	ops.status = string(RouteResultUnknown)
-	ops.delivery = operation.DeliveryUnknown
-	outcome, err := relay.Consumption(context.Background(), ops, capture, plantEVSE, 6900, false, budget)
-	if err != nil {
-		t.Fatal(err)
-	}
-	requireEqual(t, "unknown reply", outcome.Reply, ReplyNACK)
-	requireEqual(t, "unknown calls", ops.count(), 2)
-	ops.status = ""
-	ops.delivery = ""
-	outcome, err = relay.Consumption(context.Background(), ops, capture, plantEVSE, 11000, false, budget)
-	if err != nil {
-		t.Fatal(err)
-	}
-	requireAmpere(t, outcome, ops, "15")
-	requireEqual(t, "restored calls", ops.count(), 3)
-	requireEqual(t, "restored", outcome.Reason == reasonUnchanged, false)
 }
 
 func TestPowerLimitUnsentWriteKeepsAllocatedCurrent(t *testing.T) {

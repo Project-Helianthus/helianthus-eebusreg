@@ -7,7 +7,17 @@ import (
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 )
+
+type powerLimitRelay interface {
+	Production(context.Context, semdriver.ScopedOperations, operations.Capture, string, int64, bool, bool, operations.Budget) (operations.Outcome, error)
+	Consumption(context.Context, semdriver.ScopedOperations, operations.Capture, string, int64, bool, operations.Budget) (operations.Outcome, error)
+}
+
+type powerLimitServer interface {
+	ServePowerLimit(string, eebusfacade.PowerLimitKind, eebusfacade.PowerLimitHandler) error
+}
 
 func monitorInverterLens(result LensResult) monitoringOutcome {
 	if !monitoringAdmitted(result) {
@@ -163,11 +173,11 @@ func (b *OutputBinding) applyInverterPowerLimit(result LensResult, outcome monit
 	return outcome
 }
 
-func inverterPowerLimitTarget(b *OutputBinding, result LensResult) (*eebusfacade.OutputNode, string, bool) {
+func inverterPowerLimitTarget(b *OutputBinding, result LensResult) (powerLimitServer, string, bool) {
 	if b == nil || result.Family != "inverter" {
 		return nil, "", false
 	}
-	node, ok := b.node.(*eebusfacade.OutputNode)
+	node, ok := b.node.(powerLimitServer)
 	if !ok || node == nil {
 		return nil, "", false
 	}
@@ -211,14 +221,14 @@ func inverterPowerLimitHandler(eebusfacade.PowerLimitEvent) eebusfacade.PowerLim
 // This path has no execution budget, so the route holds and sends nothing.
 func (b *OutputBinding) answerInverterPowerLimit(event eebusfacade.PowerLimitEvent) eebusfacade.PowerLimitAnswer {
 	limit := event.Signal == eebusfacade.PowerLimitSignalLimit
-	_, _ = operations.NewRelay().Production(context.Background(), nil, operations.Capture{}, "", int64(event.Watts), limit && event.Active, !limit || !event.Active, operations.Budget{})
+	_, _ = b.limitRelay.Production(context.Background(), nil, operations.Capture{}, "", int64(event.Watts), limit && event.Active, !limit || !event.Active, operations.Budget{})
 	return eebusfacade.PowerLimitAnswer{}
 }
 
 // holdChargerConsumption enters the consumption route for an admitted charger.
 // This path has no execution budget, so the route holds and the loss is unchanged.
 func (b *OutputBinding) holdChargerConsumption(served LensResult, loss []string) []string {
-	_, _ = operations.NewRelay().Consumption(context.Background(), nil, operations.Capture{}, served.ResourceID, 0, false, operations.Budget{})
+	_, _ = b.limitRelay.Consumption(context.Background(), nil, operations.Capture{}, served.ResourceID, 0, false, operations.Budget{})
 	return loss
 }
 

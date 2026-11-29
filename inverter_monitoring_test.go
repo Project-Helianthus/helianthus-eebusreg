@@ -1,9 +1,13 @@
 package eebusruntime
 
 import (
+	"context"
+	"reflect"
 	"testing"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 )
 
 func TestInverterMonitoring(t *testing.T) {
@@ -408,23 +412,85 @@ func TestInverterMonitoringPowerLimitLossServed(t *testing.T) {
 }
 
 func TestInverterMonitoringPowerLimitHeld(t *testing.T) {
-	binding := &OutputBinding{}
-	answer := binding.answerInverterPowerLimit(eebusfacade.PowerLimitEvent{
+	node := &monitoringLimitNode{outputBindingFakeNode: newOutputBindingFakeNode()}
+	useOutputBindingNode(t, func() (shipNode, error) { return node, nil })
+	binding, err := NewOutputBinding(nil, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay := &monitoringLimitRelay{}
+	binding.limitRelay = relay
+	if loss := binding.Apply(outputBindingInverter("north")); len(loss) != 0 {
+		t.Fatalf("inverter apply loss %v", loss)
+	}
+	if node.handler == nil || node.address != binding.EntityAddress("north") || node.kind != eebusfacade.PowerLimitKindProduction {
+		t.Fatalf("production handler registration for %q (%v)", node.address, node.kind)
+	}
+	answer := node.handler(eebusfacade.PowerLimitEvent{
 		Signal: eebusfacade.PowerLimitSignalLimit, Active: true, Watts: -5000,
 	})
 	if answer.Answered || answer.Approve {
 		t.Fatalf("limit answer %+v", answer)
 	}
-	heartbeat := binding.answerInverterPowerLimit(eebusfacade.PowerLimitEvent{
+	heartbeat := node.handler(eebusfacade.PowerLimitEvent{
 		Signal: eebusfacade.PowerLimitSignalHeartbeat, Watts: 100,
 	})
 	if heartbeat.Answered || heartbeat.Approve {
 		t.Fatalf("heartbeat answer %+v", heartbeat)
 	}
+	charger := LensResult{Family: "charger", ResourceID: "charger-1", LensAdmitted: true, RuntimeEnabled: true}
+	if loss := binding.Apply(charger); len(loss) != 0 {
+		t.Fatalf("charger apply loss %v", loss)
+	}
+	want := []monitoringLimitCall{
+		{production: true, watts: -5000, activeWire: true},
+		{production: true, watts: 100, release: true},
+		{resource: charger.ResourceID},
+	}
+	if !reflect.DeepEqual(relay.calls, want) {
+		t.Fatalf("relay calls %+v, want %+v with empty budgets", relay.calls, want)
+	}
 	loss := binding.holdChargerConsumption(LensResult{ResourceID: "charger-1"}, []string{"kept"})
 	if len(loss) != 1 || loss[0] != "kept" {
 		t.Fatalf("loss %v", loss)
 	}
+}
+
+type monitoringLimitNode struct {
+	*outputBindingFakeNode
+	address string
+	kind    eebusfacade.PowerLimitKind
+	handler eebusfacade.PowerLimitHandler
+}
+
+func (n *monitoringLimitNode) ServePowerLimit(address string, kind eebusfacade.PowerLimitKind, handler eebusfacade.PowerLimitHandler) error {
+	n.address, n.kind, n.handler = address, kind, handler
+	return nil
+}
+
+type monitoringLimitCall struct {
+	production bool
+	resource   string
+	watts      int64
+	activeWire bool
+	release    bool
+	budget     operations.Budget
+}
+
+type monitoringLimitRelay struct {
+	calls []monitoringLimitCall
+}
+
+func (r *monitoringLimitRelay) Production(_ context.Context, _ semdriver.ScopedOperations, _ operations.Capture, resource string, watts int64, activeWire, release bool, budget operations.Budget) (operations.Outcome, error) {
+	r.calls = append(r.calls, monitoringLimitCall{
+		production: true, resource: resource, watts: watts, activeWire: activeWire, release: release, budget: budget,
+	})
+	return operations.Outcome{}, nil
+}
+
+func (r *monitoringLimitRelay) Consumption(_ context.Context, _ semdriver.ScopedOperations, _ operations.Capture, resource string, watts int64, release bool, budget operations.Budget) (operations.Outcome, error) {
+	r.calls = append(r.calls, monitoringLimitCall{resource: resource, watts: watts, release: release, budget: budget})
+	return operations.Outcome{}, nil
 }
 
 func TestInverterMonitoringPowerLimitUnanswered(t *testing.T) {

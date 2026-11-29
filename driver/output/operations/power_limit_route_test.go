@@ -82,6 +82,20 @@ func TestPowerLimitConversionActivePhases(t *testing.T) {
 	requireInputs(t, outcome, []int64{230, 232})
 }
 
+func TestPowerLimitPhaseFactWithConnectorDimension(t *testing.T) {
+	connector, phase := "1", "a"
+	key := semreg.FactKey{
+		PackID: packEVSE, PackVersion: packVersion, FactID: factVoltage,
+		Dimensions: []semreg.Dimension{
+			{ID: dimensionConnector, Value: semreg.Value{Kind: semreg.ValueText, Text: &connector}},
+			{ID: dimensionPhase, Value: semreg.Value{Kind: semreg.ValueText, Text: &phase}},
+		},
+	}
+	if gotPhase, gotKind, ok := phaseFact(key); !ok || gotPhase != phase || gotKind != factVoltage {
+		t.Fatalf("voltage fact resolved to phase %q and kind %q, found %t", gotPhase, gotKind, ok)
+	}
+}
+
 func TestPowerLimitConversionFloorAndCap(t *testing.T) {
 	// 1000 W on three phases is below 6 A, so the set case is 0 A and not a release.
 	snapshot := publishEVSE(t, evseSpec{phases: threePhases("230", "230", "230")})

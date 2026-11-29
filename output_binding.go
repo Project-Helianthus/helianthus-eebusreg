@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 )
 
@@ -114,6 +115,7 @@ type OutputBinding struct {
 	runtime    Runtime
 	operations interface{}
 	fallbacks  []OutputPowerLimitFallback
+	limitRelay powerLimitRelay
 }
 
 type boundEntity struct {
@@ -225,6 +227,7 @@ func NewOutputBinding(runtime Runtime, directory string) (*OutputBinding, error)
 		node:       node,
 		gaps:       map[string][]string{},
 		runtime:    runtime,
+		limitRelay: operations.NewRelay(),
 	}, nil
 }
 
@@ -249,12 +252,10 @@ func (b *OutputBinding) liveNodeLocked() shipNode {
 	return node
 }
 
-// Apply adds the entity of an admitted lens result. A PV String is added only
-// when its parent is an Inverter already applied from this binding. A use-case
-// text that forbids device type EnergyManagementSystem adds nothing and names
-// that prohibition. Apply also serves the use cases of an inverter, a PV
-// string or a charger, and MonitoringLoss returns what that serving did not
-// publish.
+// Apply adds an admitted entity and serves its use cases. A PV String requires
+// an Inverter already applied by this binding. A use case that forbids
+// EnergyManagementSystem prevents the addition and names the prohibition.
+// MonitoringLoss reports features that could not be served.
 func (b *OutputBinding) Apply(result LensResult) []string {
 	if b == nil {
 		return applyLoss(errExistingNode)
@@ -279,9 +280,8 @@ func (b *OutputBinding) Apply(result LensResult) []string {
 		served := withExtensionElements(result)
 		switch result.Family {
 		case "charger":
-			// A rejected charger feature withdraws only the use case or the
-			// operation that needs it, so the entity stays applied and
-			// MonitoringLoss names that feature.
+			// A rejected feature withdraws its use case or operation.
+			// The entity stays applied and MonitoringLoss names the feature.
 			b.recordGaps(result.ResourceID, b.holdChargerConsumption(served, b.serveChargerOutput(served).Loss))
 			return announcementLoss(result)
 		case "inverter", "pv string":

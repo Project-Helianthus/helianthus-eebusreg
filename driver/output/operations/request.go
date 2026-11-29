@@ -156,7 +156,8 @@ func argumentMemoryFor(result semdriver.OperationResult, err error) argumentMemo
 		return argumentStore
 	}
 	// The write may have reached the device, so the remembered argument is no longer known.
-	if result.Delivery == operation.DeliveryUnknown {
+	if result.Delivery == operation.DeliveryUnknown ||
+		(result.Delivery == operation.DeliverySent && string(result.Status) == string(RouteResultUnknown)) {
 		return argumentDrop
 	}
 	return argumentKeep

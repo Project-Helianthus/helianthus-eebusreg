@@ -216,7 +216,10 @@ func factOn(key semreg.FactKey, fact, dimension, text string) bool {
 
 func dimensionText(key semreg.FactKey, id string) (string, bool) {
 	for _, dimension := range key.Dimensions {
-		if string(dimension.ID) != id || dimension.Value.Kind != semreg.ValueText || dimension.Value.Text == nil {
+		if string(dimension.ID) != id {
+			continue
+		}
+		if dimension.Value.Kind != semreg.ValueText || dimension.Value.Text == nil {
 			return "", false
 		}
 		return *dimension.Value.Text, true
