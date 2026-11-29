@@ -34,12 +34,15 @@ func ServeControl(surface any, address string, facts []fact, modeChangeable bool
 	if variant == "" {
 		return nil, errors.New("existing storage inverter hierarchy is unavailable")
 	}
-	if err := announce(node, address, "Inverter", "controlOfBattery", controlScenarios,
-		[]string{"device configuration", "device diagnosis"}); err != nil {
+	if err := node.AddServerFeature(address, "device configuration"); err != nil {
 		return nil, err
 	}
 	control, err := attachControl(entity)
 	if err != nil {
+		return nil, err
+	}
+	if err := announce(node, address, "Inverter", "controlOfBattery", controlScenarios,
+		[]string{"device configuration", "device diagnosis", "setpoint"}); err != nil {
 		return nil, err
 	}
 	control.mu.Lock()
@@ -99,9 +102,6 @@ func attachControl(entity spineapi.EntityLocalInterface) (*controlFeature, error
 	}
 	control.config.AddFunctionType(model.FunctionTypeDeviceConfigurationKeyValueDescriptionListData, true, false)
 	control.config.AddFunctionType(model.FunctionTypeDeviceConfigurationKeyValueListData, true, true)
-	if err := control.config.AddWriteApprovalCallback(control.onConfiguration); err != nil {
-		return nil, err
-	}
 	entity.AddFeature(control)
 	return control, nil
 }
@@ -166,7 +166,8 @@ func (control *controlFeature) publishSetpoint(id model.SetpointIdType, row cont
 
 func (control *controlFeature) publishConfiguration(row controlRow, value semreg.Value, present, changeable bool, losses *[]string) error {
 	descriptions := localData[model.DeviceConfigurationKeyValueDescriptionListDataType](control.config, model.FunctionTypeDeviceConfigurationKeyValueDescriptionListData)
-	if _, exists := configurationID(descriptions, row.key); exists && !present {
+	if id, exists := configurationID(descriptions, row.key); exists && !present {
+		control.keys[id] = row
 		return nil
 	}
 	var native *model.DeviceConfigurationKeyValueValueType

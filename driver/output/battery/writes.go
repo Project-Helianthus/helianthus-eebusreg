@@ -30,27 +30,66 @@ func (control *controlFeature) onSetpoint(msg *spineapi.Message) {
 	control.ApproveOrDenyWrite(msg, result)
 }
 
-func (control *controlFeature) onConfiguration(msg *spineapi.Message) {
+// ApproveBatteryConfiguration handles a single key owned by Control of Battery.
+// The shared configuration feature commits the resulting message after approval.
+func (control *controlFeature) ApproveBatteryConfiguration(msg *spineapi.Message) (model.ErrorType, bool) {
+	// Grid Guard writes to the shared failsafe duration belong to production.
+	if msg.EntityRemote != nil && msg.EntityRemote.EntityType() == model.EntityTypeTypeGridGuard {
+		return model.ErrorType{}, false
+	}
 	control.mu.Lock()
 	defer control.mu.Unlock()
-	result := rejected("")
-	if cem(msg) && msg.Cmd.DeviceConfigurationKeyValueListData != nil &&
-		len(msg.Cmd.DeviceConfigurationKeyValueListData.DeviceConfigurationKeyValueData) == 1 {
-		item := msg.Cmd.DeviceConfigurationKeyValueListData.DeviceConfigurationKeyValueData[0]
-		if item.KeyId != nil && configFilters(msg, *item.KeyId) {
-			row, found := control.keys[*item.KeyId]
-			if found && !row.readOnly && control.changeable(*item.KeyId) && item.IsValueChangeable == nil {
-				value := configurationArgument(row, item.Value)
-				if value.Kind != "" {
-					result = control.dispatch(row, []semreg.TypedField{{ID: semreg.DefinitionID(row.element), Value: value}})
-					if result.ErrorNumber == model.ErrorNumberTypeNoError {
-						control.configurationUpdate(msg, item)
-					}
-				}
-			}
+	written := msg.Cmd.DeviceConfigurationKeyValueListData
+	if written == nil {
+		return model.ErrorType{}, false
+	}
+	items := written.DeviceConfigurationKeyValueData
+	if len(items) == 1 && items[0].KeyId != nil {
+		item := items[0]
+		if row, found := control.keys[*item.KeyId]; found {
+			return control.approveConfigurationKey(msg, item, row), true
 		}
 	}
-	control.config.ApproveOrDenyWrite(msg, result)
+	// A replacement or selector-based write must not change a battery key
+	// through the production approver, including the shared duration key.
+	return rejected(""), control.changesConfigurationKey(msg, items)
+}
+
+func (control *controlFeature) approveConfigurationKey(msg *spineapi.Message, item model.DeviceConfigurationKeyValueDataType, row controlRow) model.ErrorType {
+	if !cem(msg) || !configFilters(msg, *item.KeyId) || row.readOnly || !control.changeable(*item.KeyId) || item.IsValueChangeable != nil {
+		return rejected("")
+	}
+	value := configurationArgument(row, item.Value)
+	if value.Kind == "" {
+		return rejected("")
+	}
+	result := control.dispatch(row, []semreg.TypedField{{ID: semreg.DefinitionID(row.element), Value: value}})
+	if result.ErrorNumber == model.ErrorNumberTypeNoError {
+		msg.FilterPartial = model.NewFilterTypePartial()
+	}
+	return result
+}
+
+func (control *controlFeature) changesConfigurationKey(msg *spineapi.Message, written []model.DeviceConfigurationKeyValueDataType) bool {
+	stored := localData[model.DeviceConfigurationKeyValueListDataType](control.config, model.FunctionTypeDeviceConfigurationKeyValueListData)
+	previous := stored.DeviceConfigurationKeyValueData
+	if msg.FilterPartial != nil || msg.FilterDelete != nil {
+		var ok bool
+		written, ok = model.UpdateList(true, slices.Clone(previous), written, msg.FilterPartial, msg.FilterDelete)
+		if !ok {
+			return false
+		}
+	}
+	for _, row := range written {
+		if row.KeyId == nil {
+			continue
+		}
+		if _, owns := control.keys[*row.KeyId]; owns &&
+			!slices.ContainsFunc(previous, func(old model.DeviceConfigurationKeyValueDataType) bool { return reflect.DeepEqual(old, row) }) {
+			return true
+		}
+	}
+	return false
 }
 
 func (control *controlFeature) setpointUpdate(msg *spineapi.Message, item model.SetpointDataType) {
@@ -75,19 +114,6 @@ func (control *controlFeature) setpointUpdate(msg *spineapi.Message, item model.
 	}
 	msg.Cmd.SetpointListData = values
 	msg.FilterPartial, msg.FilterDelete = nil, nil
-}
-
-func (control *controlFeature) configurationUpdate(msg *spineapi.Message, item model.DeviceConfigurationKeyValueDataType) {
-	values := localData[model.DeviceConfigurationKeyValueListDataType](control.config, model.FunctionTypeDeviceConfigurationKeyValueListData)
-	for _, old := range values.DeviceConfigurationKeyValueData {
-		if old.KeyId != nil && *old.KeyId == *item.KeyId {
-			old.Value = item.Value
-			values.DeviceConfigurationKeyValueData = put(values.DeviceConfigurationKeyValueData, configurationKey, old)
-			break
-		}
-	}
-	msg.Cmd.DeviceConfigurationKeyValueListData = values
-	msg.FilterPartial = nil
 }
 
 func cem(msg *spineapi.Message) bool {

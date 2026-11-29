@@ -534,7 +534,13 @@ func (n *OutputNode) addServerFeaturesLocked(address string, names []string) (st
 		if !ok {
 			return name, errOutputNode
 		}
-		if entity.FeatureOfTypeAndRole(featureType, spinemodel.RoleTypeServer) != nil {
+		existing := entity.FeatureOfTypeAndRole(featureType, spinemodel.RoleTypeServer)
+		// The serving leaf provides the Setpoint data and callbacks before
+		// registering it as a feature of its use case.
+		if featureType == spinemodel.FeatureTypeTypeSetpoint && existing != nil {
+			continue
+		}
+		if existing != nil {
 			if err := attachOutputServerFeature(entity, featureType); err != nil {
 				return name, err
 			}
@@ -543,6 +549,11 @@ func (n *OutputNode) addServerFeaturesLocked(address string, names []string) (st
 		if staged.FeatureOfTypeAndRole(featureType, spinemodel.RoleTypeServer) == nil {
 			feature := spine.NewFeatureLocal(entity.NextFeatureId(), entity, featureType, spinemodel.RoleTypeServer)
 			feature.SetDescriptionString(string(featureType) + " Server")
+			if entity.EntityType() == spinemodel.EntityTypeTypeInverter && featureType == spinemodel.FeatureTypeTypeDeviceConfiguration {
+				if err := n.installInverterConfigurationGuard(address, entity, feature); err != nil {
+					return name, err
+				}
+			}
 			staged.staged = append(staged.staged, feature)
 		}
 		if err := attachOutputServerFeature(staged, featureType); err != nil {
@@ -693,6 +704,8 @@ func serverFeatureType(name string) (spinemodel.FeatureTypeType, bool) {
 		return spinemodel.FeatureTypeTypeDeviceClassification, true
 	case "device configuration":
 		return spinemodel.FeatureTypeTypeDeviceConfiguration, true
+	case "setpoint":
+		return spinemodel.FeatureTypeTypeSetpoint, true
 	default:
 		return "", false
 	}
