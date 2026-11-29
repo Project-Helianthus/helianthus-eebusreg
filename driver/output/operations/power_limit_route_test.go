@@ -2,6 +2,7 @@ package operations
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -549,20 +550,22 @@ func TestPowerLimitConcurrentSameArgumentDispatchesOnce(t *testing.T) {
 func TestPowerLimitTimeoutOnlyBoundsTheWrite(t *testing.T) {
 	snapshot := publishEVSE(t, evseSpec{phases: threePhases("230", "231", "229")})
 	capture := measureCapture(snapshot, "1000")
-	timeout := 40 * time.Millisecond
+	// Leave time for SemReg request preparation under the race detector.
+	timeout := 2 * time.Second
 	ops := &recordingOps{}
 	started := time.Now()
 	if _, err := NewRelay().Consumption(context.Background(), ops, capture, plantEVSE, 11000, false, Budget{Timeout: timeout}); err != nil {
 		t.Fatal(err)
 	}
+	requireEqual(t, "calls", ops.count(), 1)
 	deadline, ok := ops.contextAt(0).Deadline()
-	if !ok || deadline.Before(started) || deadline.After(started.Add(timeout+200*time.Millisecond)) {
+	if !ok || deadline.Before(started.Add(timeout)) || deadline.After(started.Add(timeout+200*time.Millisecond)) {
 		t.Fatalf("deadline %s ok %v", deadline, ok)
 	}
 	requireEqual(t, "timeout", ops.last().Timeout, timeout)
 	blocked := &allowanceOps{}
 	_, err := NewRelay().Consumption(context.Background(), blocked, capture, plantEVSE, 11000, false, Budget{Timeout: timeout})
-	if err == nil || blocked.dispatches() != 0 {
+	if !errors.Is(err, context.DeadlineExceeded) || blocked.dispatches() != 0 {
 		t.Fatalf("err %v dispatches %d", err, blocked.dispatches())
 	}
 }
