@@ -1,0 +1,164 @@
+package inverter
+
+import (
+	"errors"
+	"fmt"
+	"reflect"
+	"slices"
+	"sort"
+	"sync"
+	"unsafe"
+
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
+	model "github.com/Project-Helianthus/helianthus-spine-go/model"
+	"github.com/Project-Helianthus/helianthus-spine-go/spine"
+)
+
+type fact = struct {
+	Element     string
+	Phase       string
+	Value       semreg.Value
+	Assertion   semreg.AssertionKind
+	PassiveSign bool
+}
+
+// Serve registers inverter and power-consumption monitoring and publishes facts
+// on an Inverter already added at address on the facade's opaque OutputNode.
+// The fact slice uses anonymous structs with Element and Phase strings, Value
+// (semreg.Value), Assertion (semreg.AssertionKind), and PassiveSign (bool).
+// Use an empty Phase for aggregate and unscoped facts. Set PassiveSign for
+// signed AC power, current, and power factor only when their values follow the
+// passive sign convention (consumption is positive).
+//
+// Each call updates the supplied facts and retains prior values for omitted
+// facts. Loss strings identify an unknown hierarchy parent and elements
+// whose values or scopes could not be represented. An error can leave earlier
+// updates from the same call in place.
+func Serve(surface any, address string, facts []fact) ([]string, error) {
+	node, ok := surface.(*eebusfacade.OutputNode)
+	if !ok || node == nil {
+		return nil, errors.New("existing output node is unavailable")
+	}
+	entity := outputEntity(node, address)
+	if entity == nil || entity.EntityType() != model.EntityTypeTypeInverter {
+		return nil, errors.New("existing inverter entity is unavailable")
+	}
+
+	losses := []string{}
+	parts := entity.Address().Entity
+	if len(parts) == 1 {
+		losses = append(losses, "inverter hierarchy parent")
+	} else {
+		parent := entity.Device().Entity(parts[:len(parts)-1])
+		if parent == nil || !slices.Contains([]model.EntityTypeType{"PV", "PVESHybrid", "ElectricalStorage"}, parent.EntityType()) {
+			return losses, errors.New("invalid inverter hierarchy parent")
+		}
+	}
+
+	for _, support := range []eebusfacade.OutputUseCase{
+		useCase("Inverter", "monitoringOfInverter", inverterScenarios,
+			[]string{"measurement", "electrical connection", "device diagnosis", "device classification", "device configuration"}),
+		useCase("MonitoredUnit", "monitoringOfPowerConsumption", powerScenarios, []string{"measurement", "electrical connection"}),
+	} {
+		if !entity.HasUseCaseSupport(support.Actor, support.Name) {
+			if _, err := node.RegisterUseCase(address, support); err != nil {
+				return losses, err
+			}
+		}
+	}
+
+	if err := publishMeasurements(entity, facts, &losses); err != nil {
+		return losses, err
+	}
+	if err := publishMetadata(node, address, entity, facts, &losses); err != nil {
+		return losses, err
+	}
+	sort.Strings(losses)
+	return slices.Compact(losses), nil
+}
+
+func useCase(actor model.UseCaseActorType, name model.UseCaseNameType, scenarios []scenario, features []string) eebusfacade.OutputUseCase {
+	support := eebusfacade.OutputUseCase{
+		Actor: actor, Name: name, Version: "1.0.0", SubRevision: model.UseCaseDocumentSubRevisionRelease,
+		Available: true, Features: features,
+	}
+	for _, item := range scenarios {
+		support.Scenarios = append(support.Scenarios, item.number)
+	}
+	return support
+}
+
+func outputEntity(node *eebusfacade.OutputNode, address string) spineapi.EntityLocalInterface {
+	value := reflect.ValueOf(node).Elem()
+	mutexField, lettersField := value.FieldByName("mu"), value.FieldByName("byLetter")
+	if !mutexField.IsValid() || !lettersField.IsValid() {
+		return nil
+	}
+	mutex := (*sync.Mutex)(unsafe.Pointer(mutexField.UnsafeAddr()))
+	letters := reflect.NewAt(lettersField.Type(), unsafe.Pointer(lettersField.UnsafeAddr())).Elem()
+	mutex.Lock()
+	defer mutex.Unlock()
+	entity := letters.MapIndex(reflect.ValueOf(address))
+	if !entity.IsValid() {
+		return nil
+	}
+	resolved, _ := entity.Interface().(spineapi.EntityLocalInterface)
+	return resolved
+}
+
+func serverFeature(entity spineapi.EntityLocalInterface, feature model.FeatureTypeType) spineapi.FeatureLocalInterface {
+	return entity.FeatureOfTypeAndRole(feature, model.RoleTypeServer)
+}
+
+func writeData(feature spineapi.FeatureLocalInterface, function model.FunctionType, data any, filter *model.FilterType) error {
+	if err := feature.UpdateData(function, data, filter, nil); err != nil {
+		return fmt.Errorf("%s: %s", function, err.String())
+	}
+	return nil
+}
+
+func ptr[T any](value T) *T { return &value }
+
+func selected(facts []fact, element, phase string) (fact, bool) {
+	var found fact
+	present := false
+	for _, candidate := range facts {
+		if candidate.Element == element && candidate.Phase == phase {
+			if present {
+				return fact{}, true
+			}
+			found, present = candidate, true
+		}
+	}
+	return found, present
+}
+
+func quantity(value semreg.Value, unit string, wireUnit model.UnitOfMeasurementType) *model.ScaledNumberType {
+	if value.Kind != semreg.ValueQuantity || value.Quantity == nil || value.Quantity.Unit != semreg.DefinitionID(unit) {
+		return nil
+	}
+	return scaledNumber(value.Quantity.Number, unit, string(wireUnit))
+}
+
+func updateMeasurementValues(feature spineapi.FeatureLocalInterface, changes []model.MeasurementDataType) error {
+	if len(changes) == 0 {
+		return nil
+	}
+	list, _ := spine.LocalFeatureDataCopyOfType[*model.MeasurementListDataType](feature, model.FunctionTypeMeasurementListData)
+	if list == nil {
+		list = &model.MeasurementListDataType{}
+	}
+	for _, change := range changes {
+		index := slices.IndexFunc(list.MeasurementData, func(row model.MeasurementDataType) bool {
+			return row.MeasurementId != nil && *row.MeasurementId == *change.MeasurementId
+		})
+		if index < 0 {
+			list.MeasurementData = append(list.MeasurementData, change)
+		} else {
+			list.MeasurementData[index] = change
+		}
+	}
+	return writeData(feature, model.FunctionTypeMeasurementListData, list, nil)
+}
