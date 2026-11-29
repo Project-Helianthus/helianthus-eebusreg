@@ -667,16 +667,27 @@ func writeSplicedFailsafePrefix(directory string, file *os.File, payload []byte)
 	return wrote, errors.New("interrupted while restoring")
 }
 
+type shortRestoreFault struct {
+	stallDirect    bool
+	stallExact     bool
+	failFirstExact bool
+	exactWrites    *int
+	onExactSync    func(*os.File)
+}
+
 func TestPowerLimitPersistentShortRestoreDoesNotLoadSplicedFailsafe(t *testing.T) {
 	t.Run("direct write restores", func(t *testing.T) {
-		persistentShortRestore(t, false)
+		persistentShortRestore(t, shortRestoreFault{})
 	})
 	t.Run("direct write stalls", func(t *testing.T) {
-		persistentShortRestore(t, true)
+		persistentShortRestore(t, shortRestoreFault{stallDirect: true})
+	})
+	t.Run("both final rewrites write nothing", func(t *testing.T) {
+		persistentShortRestore(t, shortRestoreFault{stallDirect: true, stallExact: true})
 	})
 }
 
-func persistentShortRestore(t *testing.T, stallDirect bool) {
+func persistentShortRestore(t *testing.T, fault shortRestoreFault) []byte {
 	t.Helper()
 	directory := t.TempDir()
 	at := baseTime()
@@ -714,7 +725,11 @@ func persistentShortRestore(t *testing.T, stallDirect bool) {
 	previousCommit := commitRestoredConfiguration
 	previousFinish := finishRestoredConfiguration
 	previousDirect := directRestoredConfiguration
+	previousExact := writeExactRestoredConfiguration
+	previousExactSync := syncExactRestoredConfiguration
 	directWrites := 0
+	exactWrites := 0
+	var exactImage []byte
 	syncDirectory = func(*os.File) error {
 		return errors.New("directory sync failed")
 	}
@@ -728,6 +743,9 @@ func persistentShortRestore(t *testing.T, stallDirect bool) {
 		return 0, errors.New("rewrite failed")
 	}
 	finishRestoredConfiguration = func(file *os.File, payload []byte, offset int64) (int, error) {
+		if fault.stallExact {
+			return 0, errors.New("continuation stalled")
+		}
 		if offset != 0 {
 			return 0, errors.New("short write persists")
 		}
@@ -735,10 +753,30 @@ func persistentShortRestore(t *testing.T, stallDirect bool) {
 	}
 	directRestoredConfiguration = func(file *os.File, payload []byte, offset int64) (int, error) {
 		directWrites++
-		if stallDirect {
+		if fault.stallDirect {
 			return 0, errors.New("direct write stalled")
 		}
 		return previousDirect(file, payload, offset)
+	}
+	writeExactRestoredConfiguration = func(file *os.File, payload []byte) (int, error) {
+		exactWrites++
+		if exactWrites == 1 && (fault.stallExact || fault.failFirstExact) {
+			image, readErr := os.ReadFile(file.Name())
+			if readErr != nil {
+				return 0, readErr
+			}
+			exactImage = append([]byte(nil), image...)
+		}
+		if fault.stallExact || (fault.failFirstExact && exactWrites == 1) {
+			return 0, errors.New("exact write stalled")
+		}
+		return previousExact(file, payload)
+	}
+	syncExactRestoredConfiguration = func(file *os.File) error {
+		if fault.onExactSync != nil {
+			fault.onExactSync(file)
+		}
+		return previousExactSync(file)
 	}
 	t.Cleanup(func() {
 		syncDirectory = previousSync
@@ -747,6 +785,8 @@ func persistentShortRestore(t *testing.T, stallDirect bool) {
 		commitRestoredConfiguration = previousCommit
 		finishRestoredConfiguration = previousFinish
 		directRestoredConfiguration = previousDirect
+		writeExactRestoredConfiguration = previousExact
+		syncExactRestoredConfiguration = previousExactSync
 	})
 	decision, err := service.WriteFailsafePower(later(at, 3*time.Second), 1100)
 	if !errors.Is(err, errConfiguration) {
@@ -758,6 +798,18 @@ func persistentShortRestore(t *testing.T, stallDirect bool) {
 	requireEqual(t, "live watts", service.Failsafe().Watts, int64(900))
 	if directWrites == 0 {
 		t.Fatal("short restore never reached the direct write")
+	}
+	if fault.exactWrites != nil {
+		*fault.exactWrites = exactWrites
+	}
+	if fault.stallExact && exactWrites != 2 {
+		t.Fatalf("final rewrites = %d, want both descriptors", exactWrites)
+	}
+	if fault.stallExact && !strings.Contains(string(exactImage), " 9100") {
+		t.Fatalf("interrupted rollback left %q, want 9100", exactImage)
+	}
+	if fault.failFirstExact && exactWrites != 2 {
+		t.Fatalf("final rewrites = %d, want the failed descriptor and its replacement", exactWrites)
 	}
 	payload, readErr := os.ReadFile(directory + "/power-limit-configuration")
 	if readErr != nil {
@@ -793,6 +845,58 @@ func persistentShortRestore(t *testing.T, stallDirect bool) {
 	requireEqual(t, "other power origin", other.Failsafe().PowerOrigin, OriginEnergyGuard)
 	requireEqual(t, "other duration origin", other.Failsafe().DurationOrigin, OriginEnergyGuard)
 	requireEqual(t, "other obligation", other.Obligation().Watts, int64(700))
+	return acknowledged
+}
+
+type exactSyncView struct {
+	size    int64
+	payload []byte
+}
+
+func TestPowerLimitExactRestoreSyncsAcknowledgedBytesBeforeTruncate(t *testing.T) {
+	cases := []struct {
+		name           string
+		failFirstExact bool
+		stallExact     bool
+		wantWrites     int
+	}{
+		{name: "first descriptor", wantWrites: 1},
+		{name: "replacement descriptor", failFirstExact: true, wantWrites: 2},
+		{name: "both rewrites write nothing", stallExact: true, wantWrites: 2},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			var views []exactSyncView
+			var exactWrites int
+			acknowledged := persistentShortRestore(t, shortRestoreFault{
+				stallDirect:    true,
+				stallExact:     testCase.stallExact,
+				failFirstExact: testCase.failFirstExact,
+				exactWrites:    &exactWrites,
+				onExactSync: func(file *os.File) {
+					info, err := file.Stat()
+					if err != nil {
+						t.Fatal(err)
+					}
+					payload, err := os.ReadFile(file.Name())
+					if err != nil {
+						t.Fatal(err)
+					}
+					views = append(views, exactSyncView{size: info.Size(), payload: append([]byte(nil), payload...)})
+				},
+			})
+			requireEqual(t, "exact writes", exactWrites, testCase.wantWrites)
+			if len(views) != 2 {
+				t.Fatalf("exact syncs = %d, want the restored bytes and the shortened length", len(views))
+			}
+			if views[0].size <= int64(len(acknowledged)) || !bytes.HasPrefix(views[0].payload, acknowledged) {
+				t.Fatalf("first sync size %d payload %q, want the longer file with acknowledged bytes", views[0].size, views[0].payload)
+			}
+			if views[1].size != int64(len(acknowledged)) || !bytes.Equal(views[1].payload, acknowledged) {
+				t.Fatalf("second sync size %d payload %q, want the acknowledged file", views[1].size, views[1].payload)
+			}
+		})
+	}
 }
 
 func TestPowerLimitSameWidthRollbackSurvivesStalledRestore(t *testing.T) {

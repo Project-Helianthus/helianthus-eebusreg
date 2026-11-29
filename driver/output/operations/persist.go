@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -58,6 +59,19 @@ var finishRestoredConfiguration = func(file *os.File, payload []byte, offset int
 // acknowledged bytes, and otherwise writes those bytes again from the start.
 var directRestoredConfiguration = func(file *os.File, payload []byte, offset int64) (int, error) {
 	return file.WriteAt(payload, offset)
+}
+
+// writeExactRestoredConfiguration rewrites the acknowledged image from the
+// start. A test replaces it to make both final positioned writes add nothing.
+var writeExactRestoredConfiguration = func(file *os.File, previous []byte) (int, error) {
+	return file.WriteAt(previous, 0)
+}
+
+// syncExactRestoredConfiguration commits an exact restore. The restored
+// bytes are committed before the file is shortened, and the acknowledged
+// length is committed afterward.
+var syncExactRestoredConfiguration = func(file *os.File) error {
+	return file.Sync()
 }
 
 type storedRecord struct {
@@ -269,8 +283,10 @@ func writeConfiguration(directory string, payload []byte) error {
 	// place. A copy that stops early continues from that offset. If it adds
 	// no further byte, the remaining acknowledged bytes are written on this
 	// file. If that write also adds nothing, the acknowledged bytes are
-	// written from the start. Emptying the shared file would drop every
-	// binding, and a failed truncate would leave the spliced power.
+	// written from the start. A positioned rewrite that adds nothing is
+	// followed by a sequential rewrite of those bytes. Emptying the shared
+	// file would drop every binding, and shortening it before the restored
+	// bytes are durable would leave the spliced power.
 	missing := errors.Is(readErr, os.ErrNotExist)
 	if restorePublishedConfiguration(directory, path, previous, missing) != nil {
 		if rewriteConfigurationInPlace(path, previous, missing) != nil {
@@ -390,37 +406,83 @@ func writeAcknowledgedBytes(file *os.File, previous []byte) error {
 // store to zero. A same-width rollback can already be the acknowledged
 // image; emptying it would drop every binding. A longer splice is overwritten
 // from the start. When this descriptor cannot finish that write, the same
-// path is opened again so a failed truncate cannot leave the splice to be
-// adopted in place of the acknowledged power.
+// path is opened again. When both positioned writes add nothing, a sequential
+// write on a new descriptor still installs the acknowledged bytes, so Open
+// cannot adopt the spliced power. Each successful rewrite syncs those bytes
+// before shortening the file and syncs the acknowledged length afterward, so
+// a shorter length cannot keep the unacknowledged power.
 func restoreExactImage(file *os.File, previous []byte) error {
-	image, err := os.ReadFile(file.Name())
-	if err == nil && bytes.Equal(image, previous) {
+	if configurationImageMatches(file.Name(), previous) {
 		return nil
 	}
 	if writeExactImage(file, previous) == nil {
 		return nil
 	}
 	replacement, openErr := os.OpenFile(file.Name(), os.O_WRONLY, 0)
+	if openErr == nil {
+		writeErr := writeExactImage(replacement, previous)
+		closeErr := replacement.Close()
+		if writeErr == nil && closeErr == nil {
+			return nil
+		}
+	}
+	if configurationImageMatches(file.Name(), previous) {
+		return nil
+	}
+	sequential, openErr := os.OpenFile(file.Name(), os.O_WRONLY, 0)
 	if openErr != nil {
 		return errConfiguration
 	}
-	writeErr := writeExactImage(replacement, previous)
-	closeErr := replacement.Close()
+	writeErr := writeExactSequential(sequential, previous)
+	closeErr := sequential.Close()
 	if writeErr != nil || closeErr != nil {
 		return errConfiguration
 	}
 	return nil
 }
 
+func configurationImageMatches(path string, previous []byte) bool {
+	image, err := os.ReadFile(path)
+	return err == nil && bytes.Equal(image, previous)
+}
+
 func writeExactImage(file *os.File, previous []byte) error {
-	n, err := file.WriteAt(previous, 0)
+	n, err := writeExactRestoredConfiguration(file, previous)
 	if err != nil || n != len(previous) {
+		return errConfiguration
+	}
+	return finishExactLength(file, previous)
+}
+
+// writeExactSequential installs previous when both positioned rewrites stop
+// short. It is not one of those rewrites.
+func writeExactSequential(file *os.File, previous []byte) error {
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return errConfiguration
+	}
+	written := 0
+	for written < len(previous) {
+		n, err := file.Write(previous[written:])
+		if n > 0 {
+			written += n
+		}
+		if err != nil || n == 0 {
+			return errConfiguration
+		}
+	}
+	return finishExactLength(file, previous)
+}
+
+// finishExactLength makes previous durable before the file is shortened.
+// Shortening first can leave a parseable prefix of the unacknowledged power.
+func finishExactLength(file *os.File, previous []byte) error {
+	if err := syncExactRestoredConfiguration(file); err != nil {
 		return errConfiguration
 	}
 	if err := file.Truncate(int64(len(previous))); err != nil {
 		return errConfiguration
 	}
-	if err := file.Sync(); err != nil {
+	if err := syncExactRestoredConfiguration(file); err != nil {
 		return errConfiguration
 	}
 	return nil
