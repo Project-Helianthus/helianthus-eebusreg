@@ -1,0 +1,106 @@
+package base
+
+import (
+	"context"
+	"sync/atomic"
+
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/operation"
+)
+
+type settingCut struct {
+	byResource map[string]operations.Capture
+}
+
+type settingWrite = func(context.Context, semreg.DefinitionRef, []semreg.TypedField, operations.Budget, string, string) (operations.Outcome, error)
+
+type outputSession struct {
+	port    semdriver.ScopedOperations
+	relay   *operations.Relay
+	current atomic.Pointer[settingCut]
+}
+
+const settingTargetReason = "setting target"
+
+type settingDispatch struct {
+	semdriver.ScopedOperations
+	session *outputSession
+	cut     *settingCut
+}
+
+// Invoke checks the cut after the relay has acquired the owner flight.
+func (d settingDispatch) Invoke(ctx context.Context, request semdriver.OperationRequest) (semdriver.OperationResult, error) {
+	if d.session.current.Load() != d.cut {
+		return semdriver.OperationResult{
+			Status:   semdriver.OperationStatus(operations.RouteResultUnknown),
+			Delivery: operation.DeliveryNotSent, Reason: settingTargetReason,
+		}, nil
+	}
+	return d.ScopedOperations.Invoke(ctx, request)
+}
+
+func newOutputSession(port semdriver.ScopedOperations) *outputSession {
+	return &outputSession{port: port, relay: operations.NewRelay()}
+}
+
+func (s *outputSession) retain(cut semdriver.SemanticCut, assets map[string]string) {
+	if s.port == nil {
+		return
+	}
+	snapshots := make(map[string]*semreg.Snapshot, len(cut.Snapshots))
+	for index := range cut.Snapshots {
+		snapshot := &cut.Snapshots[index]
+		asset := string(snapshot.AssetID)
+		if _, duplicate := snapshots[asset]; duplicate {
+			snapshots[asset] = nil
+		} else {
+			snapshots[asset] = snapshot
+		}
+	}
+	for _, omission := range cut.Ref.NotIncluded {
+		delete(snapshots, string(omission.AssetID))
+	}
+	current := &settingCut{byResource: map[string]operations.Capture{}}
+	for asset, snapshot := range snapshots {
+		if asset == "" || snapshot == nil {
+			continue
+		}
+		for _, resource := range snapshot.Resources {
+			id := string(resource.ResourceID)
+			if assets[id] != asset || resource.State != semreg.ResourceCurrent {
+				continue
+			}
+			current.byResource[id] = operations.Capture{
+				Snapshot: *snapshot,
+				Context: semreg.EvaluationContext{
+					EvaluatedAt: snapshot.EvaluatedAt, EvaluateMonotonic: snapshot.EvaluateMonotonic,
+				},
+			}
+		}
+	}
+	s.current.Store(current)
+}
+
+func (s *outputSession) settingFor(resource string) (semdriver.ScopedOperations, operations.Capture, settingWrite) {
+	current := s.current.Load()
+	if current == nil || resource == "" {
+		return s.port, operations.Capture{}, nil
+	}
+	capture, ok := current.byResource[resource]
+	if !ok {
+		return s.port, operations.Capture{}, nil
+	}
+	dispatch := settingDispatch{ScopedOperations: s.port, session: s, cut: current}
+	write := func(ctx context.Context, ref semreg.DefinitionRef, args []semreg.TypedField, budget operations.Budget, actor, scenario string) (operations.Outcome, error) {
+		if s.current.Load() != current {
+			return operations.Outcome{
+				Result: operations.RouteResultUnknown, Report: operations.ReportUnknown, Reply: operations.ReplyNACK,
+				Delivery: operation.DeliveryNotSent, Reason: settingTargetReason,
+			}, nil
+		}
+		return s.relay.PeerWrite(ctx, dispatch, capture, ref, args, resource, budget, actor, scenario)
+	}
+	return s.port, capture, write
+}

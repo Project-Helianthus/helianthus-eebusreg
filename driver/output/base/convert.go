@@ -50,13 +50,15 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 	if err != nil {
 		return preparedCut{}, err
 	}
-	if !sameCompleteness(ref, hierarchy.Cut, composition.Cut) {
+	if !sameCut(ref, hierarchy.Cut, composition.Cut) {
 		return preparedCut{omissions: omissionsOf(ref, hierarchy.Cut, composition.Cut)}, errCutMismatch
 	}
 	body := unionBodies(hierarchy, composition)
 	omissions := omissionsOf(ref, hierarchy.Cut, composition.Cut)
 	omitted := omissionSet(omissions)
 	kinds := resourceKinds(body.resources)
+	current := currentResources(body.resources, omitted)
+	parentKinds := resourceKinds(current)
 	partial := ref.Completeness == graph.CutPartial
 	prepared := preparedCut{
 		grouping:  map[string]string{},
@@ -66,34 +68,31 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 		partial:   partial,
 	}
 	var drafts []draft
-	for _, resource := range body.resources {
+	for _, resource := range current {
 		kind := string(resource.Resource.Kind)
-		family, output := outputFamilies[kind]
-		if !output {
-			continue
-		}
 		id := string(resource.Resource.ResourceID)
-		asset := string(resource.AssetID)
-		if resource.Resource.State == semreg.ResourceWithdrawn {
-			continue
-		}
-		if resource.Resource.State != semreg.ResourceCurrent {
-			continue
-		}
-		if _, skip := omitted[asset]; skip || id == "" {
+		facts := factsFor(body.facts, id, omitted)
+		family := familyFor(kind, id, facts)
+		if family == "" {
 			continue
 		}
 		drafts = append(drafts, draft{
 			id:       id,
 			kind:     kind,
 			family:   family,
-			asset:    asset,
-			facts:    factsFor(body.facts, id, omitted),
+			asset:    string(resource.AssetID),
+			facts:    facts,
 			services: body.services,
 			caps:     body.capabilities,
 		})
 	}
-	relations := body.relations
+	var relations []graph.LensRelation
+	for _, relation := range body.relations {
+		_, omittedAsset := omitted[string(relation.AssetID)]
+		if !omittedAsset && parentKinds[string(relation.From)] != "" && parentKinds[string(relation.To)] != "" {
+			relations = append(relations, relation)
+		}
+	}
 	for index := range drafts {
 		if drafts[index].kind != "resource.evse" {
 			continue
@@ -106,7 +105,7 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 		if err != nil {
 			return preparedCut{}, err
 		}
-		if !sameCompleteness(ref, energy.Cut) {
+		if !sameCut(ref, energy.Cut) {
 			return preparedCut{omissions: omissionsOf(ref, hierarchy.Cut, composition.Cut, energy.Cut)}, errCutMismatch
 		}
 		selected := energyFacts(energy, drafts[index].id, kinds, omitted)
@@ -125,7 +124,7 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 	}
 	results := make([]eebusruntime.LensResult, 0, len(drafts))
 	for _, item := range drafts {
-		result, grouping := convertDraft(item, relations, kinds, enabled)
+		result, grouping := convertDraft(item, relations, parentKinds, enabled)
 		prepared.grouping[result.ResourceID] = grouping
 		prepared.assets[result.ResourceID] = item.asset
 		prepared.seen[result.ResourceID] = struct{}{}
@@ -133,6 +132,35 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 	}
 	prepared.results = orderResults(results)
 	return prepared, nil
+}
+
+func familyFor(kind, id string, facts []graph.LensFact) string {
+	switch kind {
+	case "resource.thermal_system":
+		for _, fact := range facts {
+			if elementID(fact) == "thermal.measurement.outdoor_air_temperature" &&
+				dimensionText(fact.Key, "thermal.dimension.system") == id {
+				return "outdoor temperature"
+			}
+		}
+	case "resource.terminal_unit":
+		for _, fact := range facts {
+			if elementID(fact) != "thermal.configuration.ac_type" ||
+				dimensionText(fact.Key, "thermal.dimension.terminal_unit") != id {
+				continue
+			}
+			value, _, ok := promotedValue(fact)
+			if !ok || value.Kind != semreg.ValueSymbol || value.Symbol == nil || !value.Symbol.Known ||
+				value.Symbol.Namespace != fact.Definition.ID {
+				continue
+			}
+			switch value.Symbol.Token {
+			case "thermal.configuration.ac_type.heat_pump_fixed", "thermal.configuration.ac_type.heat_pump_inverter":
+				return "heat pump"
+			}
+		}
+	}
+	return outputFamilies[kind]
 }
 
 type draft struct {
@@ -169,6 +197,9 @@ func readLens(ctx context.Context, input semdriver.SemanticInput, ref graph.CutR
 			combined = page
 			first = false
 		} else {
+			if !sameCut(ref, page.Cut) {
+				return page, nil
+			}
 			combined.Resources = append(combined.Resources, page.Resources...)
 			combined.Relations = append(combined.Relations, page.Relations...)
 			combined.Facts = append(combined.Facts, page.Facts...)
@@ -243,12 +274,21 @@ func convertDraft(item draft, relations []graph.LensRelation, kinds map[string]s
 		ParentResourceID: parent,
 		LensAdmitted:     true,
 		RuntimeEnabled:   enabled,
+		InputDimension:   item.kind == "resource.dc_input",
 		ContainsCited:    cited,
 	}
 	promoted := map[string]struct{}{}
 	var missing []string
 	for _, fact := range item.facts {
+		if item.kind == "resource.pv_string" && (dimensionText(fact.Key, "pv.dimension.string") != item.id ||
+			hasDimension(fact.Key, "pv.dimension.input")) {
+			continue
+		}
 		element := elementID(fact)
+		if item.family == "outdoor temperature" && (element != "thermal.measurement.outdoor_air_temperature" ||
+			dimensionText(fact.Key, "thermal.dimension.system") != item.id) {
+			continue
+		}
 		value, quality, ok := promotedValue(fact)
 		if !ok {
 			if element != "" {
@@ -314,8 +354,12 @@ func parentOf(id, kind string, relations []graph.LensRelation, kinds map[string]
 		return oneParent(namedParents(id, relations, relationCircuitRoom, relationZoneRoom))
 	case "resource.zone":
 		return oneParent(namedParents(id, relations, relationCircuitZone))
+	case "resource.inverter":
+		return oneParent(inverterParents(id, relations, kinds))
+	case "resource.pv_string", "resource.dc_input", "resource.battery":
+		return oneParent(containsParents(id, relations, kinds, "resource.inverter"))
 	default:
-		parents := containsParents(id, relations, kinds)
+		parents := containsParents(id, relations, kinds, "")
 		if len(parents) > 1 {
 			return "", false, "ambiguous"
 		}
@@ -395,7 +439,25 @@ func namedParents(child string, relations []graph.LensRelation, ids ...string) [
 	return parents
 }
 
-func containsParents(child string, relations []graph.LensRelation, kinds map[string]string) []string {
+func inverterParents(child string, relations []graph.LensRelation, kinds map[string]string) []string {
+	var parents []string
+	for _, relation := range relations {
+		parent, hosted, ok := relationEnds(relation)
+		if !ok || hosted != child || parent == child {
+			continue
+		}
+		kind := kinds[parent]
+		contains := relation.CoreType == graph.CoreContains && (kind == "resource.pv_system" || kind == "resource.storage_system")
+		pvGroup := relation.CoreType == graph.CoreGroups && kind == "resource.pv_system" &&
+			definitionID(relation.Definition) == "pv.relation.system_inverter"
+		if (contains || pvGroup) && !containsString(parents, parent) {
+			parents = append(parents, parent)
+		}
+	}
+	return parents
+}
+
+func containsParents(child string, relations []graph.LensRelation, kinds map[string]string, parentKind string) []string {
 	var parents []string
 	seen := map[string]struct{}{}
 	for _, relation := range relations {
@@ -406,7 +468,7 @@ func containsParents(child string, relations []graph.LensRelation, kinds map[str
 		if !ok || hosted != child || parent == "" || parent == child {
 			continue
 		}
-		if _, output := outputFamilies[kinds[parent]]; !output {
+		if kind := kinds[parent]; outputFamilies[kind] == "" || (parentKind != "" && kind != parentKind) {
 			continue
 		}
 		if _, dup := seen[parent]; dup {
@@ -713,6 +775,15 @@ func slotPhase(slot string) (string, bool) {
 	}
 }
 
+func hasDimension(key semreg.FactKey, id string) bool {
+	for _, dimension := range key.Dimensions {
+		if string(dimension.ID) == id {
+			return true
+		}
+	}
+	return false
+}
+
 func dimensionText(key semreg.FactKey, id string) string {
 	for _, dimension := range key.Dimensions {
 		if string(dimension.ID) != id {
@@ -812,12 +883,12 @@ func lensRequest(lens string, depth int, entry graph.EntryPoint) graph.LensReque
 	}
 }
 
-func sameCompleteness(ref graph.CutRef, cuts ...graph.CutRef) bool {
+func sameCut(ref graph.CutRef, cuts ...graph.CutRef) bool {
 	if ref.Completeness != graph.CutComplete && ref.Completeness != graph.CutPartial {
 		return false
 	}
 	for _, cut := range cuts {
-		if cut.Completeness != "" && cut.Completeness != ref.Completeness {
+		if (cut.CutID != "" && cut.CutID != ref.CutID) || (cut.Completeness != "" && cut.Completeness != ref.Completeness) {
 			return false
 		}
 	}
@@ -851,6 +922,18 @@ func omissionSet(gaps []AssetGap) map[string]struct{} {
 	return set
 }
 
+func currentResources(resources []graph.LensResource, omitted map[string]struct{}) []graph.LensResource {
+	var current []graph.LensResource
+	for _, resource := range resources {
+		if _, skip := omitted[string(resource.AssetID)]; skip || resource.Resource.ResourceID == "" ||
+			resource.Resource.State != semreg.ResourceCurrent {
+			continue
+		}
+		current = append(current, resource)
+	}
+	return current
+}
+
 func resourceKinds(resources []graph.LensResource) map[string]string {
 	kinds := map[string]string{}
 	for _, resource := range resources {
@@ -880,18 +963,21 @@ func containsString(values []string, want string) bool {
 }
 
 var outputFamilies = map[string]string{
-	"resource.inverter":         "inverter",
-	"resource.pv_string":        "pv string",
-	"resource.dc_input":         "pv string",
-	"resource.evse":             "charger",
-	"resource.charging_station": "charger",
-	"resource.vehicle":          "ev",
-	"resource.meter":            "meter",
-	"resource.battery":          "battery",
-	"resource.thermal_circuit":  "heating circuit",
-	"resource.zone":             "heating zone",
-	"resource.room":             "room",
-	"resource.grid_connection":  "grid",
+	"resource.pv_system":          "pv",
+	"resource.storage_system":     "electrical storage",
+	"resource.domestic_hot_water": "dhw",
+	"resource.inverter":           "inverter",
+	"resource.pv_string":          "pv string",
+	"resource.dc_input":           "pv string",
+	"resource.evse":               "charger",
+	"resource.charging_station":   "charger",
+	"resource.vehicle":            "ev",
+	"resource.meter":              "meter",
+	"resource.battery":            "battery",
+	"resource.thermal_circuit":    "heating circuit",
+	"resource.zone":               "heating zone",
+	"resource.room":               "room",
+	"resource.grid_connection":    "grid",
 }
 
 // errRepeatedPage is a lens page that did not advance.

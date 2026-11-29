@@ -1,6 +1,7 @@
 package eebusruntime
 
 import (
+	"context"
 	"errors"
 	"go/ast"
 	"go/parser"
@@ -8,14 +9,17 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusservicebridge"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 )
 
 func TestOutputBinding(t *testing.T) {
@@ -475,6 +479,12 @@ func TestOutputBindingRetainsSession(t *testing.T) {
 	}
 }
 
+func (b *OutputBinding) noteAddress(resourceID, address string) error {
+	outputBindingGate.Lock()
+	defer outputBindingGate.Unlock()
+	return b.noteAddressLocked(resourceID, address)
+}
+
 func newOutputBinding(t *testing.T) *OutputBinding {
 	t.Helper()
 	return newOutputBindingAt(t, t.TempDir())
@@ -608,6 +618,9 @@ func TestOutputBindingFollowsReplacedNode(t *testing.T) {
 	if binding.AdvertisementCount() != 0 || binding.EntityAddress("north") != "" {
 		t.Fatal("binding reports the released node")
 	}
+	if addresses := binding.EntityAddresses(); !reflect.DeepEqual(addresses, []string{cemAddress}) {
+		t.Fatalf("released node addresses %v", addresses)
+	}
 	second := newOutputBindingFakeNode()
 	current = second
 	if types := binding.EntityTypes(); len(types) != 1 || types[0] != "CEM" {
@@ -618,6 +631,9 @@ func TestOutputBindingFollowsReplacedNode(t *testing.T) {
 	}
 	if len(second.added) != 1 || second.added[0].address != address || binding.EntityAddress("north") != address {
 		t.Fatalf("new node additions %v, want address %q", second.added, address)
+	}
+	if addresses := binding.EntityAddresses(); !reflect.DeepEqual(addresses, []string{cemAddress, address}) {
+		t.Fatalf("replacement node addresses %v, want CEM and %q once", addresses, address)
 	}
 	if len(first.added) != 1 {
 		t.Fatalf("released node gained entities %v", first.added)
@@ -927,4 +943,46 @@ func (n *outputBindingFakeNode) parentOf(address string) string {
 		return entity.parent
 	}
 	return ""
+}
+
+func TestOutputBindingAttachesSettingToAdmittedResource(t *testing.T) {
+	binding := newOutputBinding(t)
+	ref := routerRef("helianthus.pack.thermal", "thermal.room.operation_set_temperature")
+	argument := routerQuantity("thermal.room.setpoint_temperature_setpoint", "294", "unit.kelvin")
+	fixture := newPeerRouter(t, ref, argument, true)
+	room := LensResult{Family: "room", ResourceID: string(fixture.resource), LensAdmitted: true, RuntimeEnabled: true}
+	writes := 0
+	write := func(context.Context, semreg.DefinitionRef, []semreg.TypedField, operations.Budget, string, string) (operations.Outcome, error) {
+		writes++
+		return operations.Outcome{}, nil
+	}
+	var resourceCalls []string
+	feed := func(resource string) (semdriver.ScopedOperations, operations.Capture, settingWrite) {
+		if resource == "" {
+			return fixture.ops, operations.Capture{}, nil
+		}
+		resourceCalls = append(resourceCalls, resource)
+		if resource == room.ResourceID {
+			return fixture.ops, fixture.capture, write
+		}
+		return fixture.ops, operations.Capture{}, nil
+	}
+	binding.RetainSession(feed, nil)
+	other := room
+	other.ResourceID = "resource:other-room"
+	binding.ApplyCut([]LensResult{room, other})
+	setting, _ := binding.byResource[room.ResourceID].setting.(*outputSetting)
+	if binding.RetainedOperations() != fixture.ops || len(resourceCalls) != 2 ||
+		setting == nil || !reflect.DeepEqual(setting.Capture, fixture.capture) ||
+		setting.Write == nil || binding.byResource[other.ResourceID].setting != nil {
+		t.Fatal("setting did not follow the exact room and scoped port")
+	}
+	if _, err := setting.Write(context.Background(), ref, []semreg.TypedField{argument}, operations.Budget{}, "", ""); err != nil || writes != 1 {
+		t.Fatalf("setting writer called %d times with error %v", writes, err)
+	}
+	room.LensAdmitted = false
+	binding.ApplyCut([]LensResult{room})
+	if binding.byResource[room.ResourceID].setting != nil || len(resourceCalls) != 2 {
+		t.Fatal("unadmitted room retained the setting")
+	}
 }
