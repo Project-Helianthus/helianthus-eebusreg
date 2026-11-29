@@ -512,10 +512,155 @@ func TestOutputPowerLimitConcurrentRegistration(t *testing.T) {
 	if recorder.count() != 1 {
 		t.Fatalf("handler saw %d", recorder.count())
 	}
+
+	// Two first registrations at different addresses both stay announced.
+	if err := node.AddEntity("HeatPumpAppliance", "b", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := node.AddEntity("Inverter", "c", ""); err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{}, 2)
+	releaseBoth := make(chan struct{})
+	var releaseBothOnce sync.Once
+	var wg2 sync.WaitGroup
+	releaseAddresses := func() { releaseBothOnce.Do(func() { close(releaseBoth) }) }
+	t.Cleanup(func() {
+		releaseAddresses()
+		wg2.Wait()
+	})
+	powerLimitStartGate = func() {
+		entered <- struct{}{}
+		<-releaseBoth
+	}
+	powerLimitWaitGate = nil
+	errc2 := make(chan error, 2)
+	wg2.Add(2)
+	go func() {
+		defer wg2.Done()
+		errc2 <- node.ServePowerLimit("b", PowerLimitKindConsumption, &powerLimitRecorder{})
+	}()
+	go func() {
+		defer wg2.Done()
+		errc2 <- node.ServePowerLimit("c", PowerLimitKindProduction, &powerLimitRecorder{})
+	}()
+	for range 2 {
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			releaseAddresses()
+			t.Fatal("registration did not reach the gate")
+		}
+	}
+	releaseAddresses()
+	wg2.Wait()
+	for range 2 {
+		if err := <-errc2; err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertPowerLimitServed(t, node, "a", PowerLimitKindConsumption)
+	assertPowerLimitServed(t, node, "b", PowerLimitKindConsumption)
+	assertPowerLimitServed(t, node, "c", PowerLimitKindProduction)
+}
+
+func TestOutputPowerLimitWithdrawDuringRegistration(t *testing.T) {
+	// Removing the entity while registration is held leaves that address unannounced.
+	node := openPowerLimitNode(t)
+	if err := node.AddEntity("Inverter", "a", ""); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	releaseGate := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(releaseGate) }) }
+	t.Cleanup(func() {
+		release()
+		powerLimitStartGate = nil
+	})
+	powerLimitStartGate = func() {
+		close(started)
+		<-releaseGate
+	}
+	errc := make(chan error, 1)
+	go func() {
+		errc <- node.ServePowerLimit("a", PowerLimitKindProduction, &powerLimitRecorder{})
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("registration did not reach the gate")
+	}
+	if err := node.RemoveEntity("a"); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if err := <-errc; !errors.Is(err, errOutputNode) {
+		t.Fatalf("registration %v", err)
+	}
+	actor := spinemodel.UseCaseActorTypeControllableSystem
+	if node.HasUseCaseSupport("a", actor, spinemodel.UseCaseNameTypeLimitationOfPowerProduction) {
+		t.Fatal("withdrawn address still announces production")
+	}
+}
+
+func TestOutputPowerLimitSelector(t *testing.T) {
+	// A selector names the served limit when the data row omits the limit id.
+	// Denial keeps the stored limit.
+	harness, recorder := newPowerLimitHarness(t, "EVSE", PowerLimitKindConsumption)
+	seedPowerLimit(t, harness, 2500, true)
+	recorder.answer = PowerLimitAnswer{Answered: true, Approve: false}
+	before := harness.sink.count()
+	harness.writeSelected(t, spinemodel.LoadControlLimitDataType{
+		Value:         spinemodel.NewScaledNumberType(900),
+		IsLimitActive: spineutil.Ptr(true),
+	})
+	event := waitPowerLimitEvent(t, recorder, 1)
+	if event.Signal != PowerLimitSignalLimit || event.Watts != 900 || !event.Active {
+		t.Fatalf("event %+v", event)
+	}
+	waitPowerLimitReply(t, harness.sink, before)
+	assertPowerLimitValue(t, harness, 2500, true)
+}
+
+func TestOutputPowerLimitOverlappingPartial(t *testing.T) {
+	// Activation and a negative value are each legal against an inactive limit.
+	// Committing both must not leave an active consumption limit below 0 W.
+	harness, _ := newPowerLimitHarness(t, "EVSE", PowerLimitKindConsumption)
+	overlap := &powerLimitOverlap{release: make(chan struct{})}
+	if err := harness.node.ServePowerLimit("a", PowerLimitKindConsumption, overlap); err != nil {
+		t.Fatal(err)
+	}
+	seedPowerLimit(t, harness, 2500, false)
+	harness.feature.SetWriteApprovalTimeout(5 * time.Second)
+	before := harness.sink.count()
+	harness.writePartial(t, spinemodel.LoadControlLimitDataType{IsLimitActive: spineutil.Ptr(true)})
+	harness.writePartial(t, spinemodel.LoadControlLimitDataType{Value: spinemodel.NewScaledNumberType(-8)})
+	waitPowerLimitReplies(t, harness.sink, before, 2)
+	if overlap.count() != 2 {
+		t.Fatalf("handler saw %d", overlap.count())
+	}
+	load, err := server.NewLoadControl(harness.entity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value, err := load.GetLimitDataForId(harness.id)
+	if err != nil || value == nil || value.Value == nil || value.IsLimitActive == nil {
+		t.Fatalf("limit data %v", err)
+	}
+	watts := value.Value.GetValue()
+	active := *value.IsLimitActive
+	if active && watts < 0 {
+		t.Fatalf("stored %v active %v", watts, active)
+	}
+	if (active && watts != 2500) || (!active && watts != -8) {
+		t.Fatalf("stored %v active %v", watts, active)
+	}
 }
 
 func TestOutputPowerLimitFailsafeOrder(t *testing.T) {
 	// Two failsafe writes deliver the value each write carried, in order.
+	// A write changes only the key it carries.
 	harness, recorder := newPowerLimitHarness(t, "EVSE", PowerLimitKindConsumption)
 	entered := make(chan struct{})
 	releaseGate := make(chan struct{})
@@ -548,7 +693,24 @@ func TestOutputPowerLimitFailsafeOrder(t *testing.T) {
 	if events[0].Watts != 80 || events[1].Watts != 140 {
 		t.Fatalf("failsafe %+v", events)
 	}
-	waitPowerLimitSignals(t, recorder, PowerLimitSignalFailsafeDuration, 2)
+	time.Sleep(50 * time.Millisecond)
+	if got := powerLimitSignalCount(recorder, PowerLimitSignalFailsafeDuration); got != 0 {
+		t.Fatalf("duration callbacks %d", got)
+	}
+	durationBefore := harness.sink.count()
+	harness.writeDuration(t, 4*time.Hour)
+	waitPowerLimitReply(t, harness.sink, durationBefore)
+	durations := waitPowerLimitSignals(t, recorder, PowerLimitSignalFailsafeDuration, 1)
+	if durations[0].Duration != 4*time.Hour || durations[0].Signal != PowerLimitSignalFailsafeDuration {
+		t.Fatalf("duration %+v", durations)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := powerLimitSignalCount(recorder, PowerLimitSignalFailsafeLimit); got != 2 {
+		t.Fatalf("limit callbacks %d", got)
+	}
+	if got := powerLimitSignalCount(recorder, PowerLimitSignalFailsafeDuration); got != 1 {
+		t.Fatalf("duration callbacks %d", got)
+	}
 }
 
 func TestOutputPowerLimitNominalMax(t *testing.T) {
@@ -590,6 +752,35 @@ func TestOutputPowerLimitNominalMax(t *testing.T) {
 	if err != nil || len(found) != 1 || found[0].Value == nil || found[0].Value.GetValue() != 6400 {
 		t.Fatalf("nominal %v %+v", err, found)
 	}
+}
+
+type powerLimitOverlap struct {
+	mu      sync.Mutex
+	n       int
+	release chan struct{}
+	opened  sync.Once
+}
+
+func (o *powerLimitOverlap) HandlePowerLimit(PowerLimitEvent) PowerLimitAnswer {
+	o.mu.Lock()
+	o.n++
+	count := o.n
+	o.mu.Unlock()
+	if count == 1 {
+		select {
+		case <-o.release:
+		case <-time.After(time.Second):
+		}
+	} else {
+		o.opened.Do(func() { close(o.release) })
+	}
+	return PowerLimitAnswer{Answered: true, Approve: true}
+}
+
+func (o *powerLimitOverlap) count() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.n
 }
 
 type powerLimitChoice struct {
@@ -716,6 +907,40 @@ func (h *powerLimitHarness) write(t *testing.T, watts float64, active bool, dura
 	}
 }
 
+func (h *powerLimitHarness) writeSelected(t *testing.T, item spinemodel.LoadControlLimitDataType) {
+	t.Helper()
+	h.counter++
+	filter := spinemodel.NewFilterTypePartial()
+	filter.LoadControlLimitListDataSelectors = &spinemodel.LoadControlLimitListDataSelectorsType{
+		LimitId: spineutil.Ptr(h.id),
+	}
+	remoteFeature := h.remoteFeature
+	message := &spineapi.Message{
+		RequestHeader: &spinemodel.HeaderType{
+			AddressSource:      remoteFeature.Address(),
+			AddressDestination: h.feature.Address(),
+			MsgCounter:         spineutil.Ptr(h.counter),
+			AckRequest:         spineutil.Ptr(true),
+		},
+		CmdClassifier: spinemodel.CmdClassifierTypeWrite,
+		FeatureRemote: remoteFeature,
+		DeviceRemote:  h.remote,
+		EntityRemote:  h.guard,
+		FilterPartial: filter,
+		Cmd: spinemodel.CmdType{
+			LoadControlLimitListData: &spinemodel.LoadControlLimitListDataType{
+				LoadControlLimitData: []spinemodel.LoadControlLimitDataType{item},
+			},
+		},
+	}
+	if item.LimitId != nil {
+		t.Fatal("selector write carried a limit id")
+	}
+	if err := h.feature.HandleMessage(message); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func (h *powerLimitHarness) writePartial(t *testing.T, item spinemodel.LoadControlLimitDataType) {
 	t.Helper()
 	h.counter++
@@ -763,6 +988,45 @@ func (h *powerLimitHarness) writeConfiguration(t *testing.T, key spinemodel.Devi
 				DeviceConfigurationKeyValueData: []spinemodel.DeviceConfigurationKeyValueDataType{{
 					KeyId: spineutil.Ptr(key),
 					Value: &spinemodel.DeviceConfigurationKeyValueValueType{ScaledNumber: spinemodel.NewScaledNumberType(watts)},
+				}},
+			},
+		},
+	}
+	if err := feature.HandleMessage(message); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (h *powerLimitHarness) writeDuration(t *testing.T, duration time.Duration) {
+	t.Helper()
+	h.counter++
+	key := powerLimitKeyID(t, h.entity, spinemodel.DeviceConfigurationKeyNameTypeFailsafeDurationMinimum)
+	filter := spinemodel.NewFilterTypePartial()
+	filter.DeviceConfigurationKeyValueListDataSelectors = &spinemodel.DeviceConfigurationKeyValueListDataSelectorsType{
+		KeyId: spineutil.Ptr(key),
+	}
+	feature := h.entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeDeviceConfiguration, spinemodel.RoleTypeServer)
+	if feature == nil {
+		t.Fatal("missing device configuration")
+	}
+	remoteFeature := spine.NewFeatureRemote(2, h.guard, spinemodel.FeatureTypeTypeDeviceConfiguration, spinemodel.RoleTypeClient)
+	message := &spineapi.Message{
+		RequestHeader: &spinemodel.HeaderType{
+			AddressSource:      remoteFeature.Address(),
+			AddressDestination: feature.Address(),
+			MsgCounter:         spineutil.Ptr(h.counter),
+			AckRequest:         spineutil.Ptr(true),
+		},
+		CmdClassifier: spinemodel.CmdClassifierTypeWrite,
+		FeatureRemote: remoteFeature,
+		DeviceRemote:  h.remote,
+		EntityRemote:  h.guard,
+		FilterPartial: filter,
+		Cmd: spinemodel.CmdType{
+			DeviceConfigurationKeyValueListData: &spinemodel.DeviceConfigurationKeyValueListDataType{
+				DeviceConfigurationKeyValueData: []spinemodel.DeviceConfigurationKeyValueDataType{{
+					KeyId: spineutil.Ptr(key),
+					Value: &spinemodel.DeviceConfigurationKeyValueValueType{Duration: spinemodel.NewDurationType(duration)},
 				}},
 			},
 		},
@@ -849,14 +1113,19 @@ func waitPowerLimitEvent(t *testing.T, recorder *powerLimitRecorder, count int) 
 
 func waitPowerLimitReply(t *testing.T, sink *powerLimitSink, before int) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	waitPowerLimitReplies(t, sink, before, 1)
+}
+
+func waitPowerLimitReplies(t *testing.T, sink *powerLimitSink, before, extra int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if sink.count() > before {
+		if sink.count() >= before+extra {
 			return
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatal("write was not answered")
+	t.Fatalf("write replies %d, want %d", sink.count()-before, extra)
 }
 
 func assertPowerLimitServed(t *testing.T, node *OutputNode, address string, kind PowerLimitKind) {
@@ -1144,6 +1413,18 @@ func waitPowerLimitChoice(t *testing.T, choice *powerLimitChoice, count int) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("handler calls %d, want %d", choice.count(), count)
+}
+
+func powerLimitSignalCount(recorder *powerLimitRecorder, signal PowerLimitSignal) int {
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
+	matched := 0
+	for _, event := range recorder.events {
+		if event.Signal == signal {
+			matched++
+		}
+	}
+	return matched
 }
 
 func waitPowerLimitSignals(t *testing.T, recorder *powerLimitRecorder, signal PowerLimitSignal, count int) []PowerLimitEvent {

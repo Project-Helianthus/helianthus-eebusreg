@@ -82,6 +82,11 @@ var powerLimitWaitGate func()
 // reads its value. A test holds the first signal so a second write lands first.
 var powerLimitNotifyGate func()
 
+// powerLimitRegisterMu serializes registration. The stack appends its use-case
+// list and publishes node management by copying that list and writing it back,
+// so two registrations otherwise drop one announcement.
+var powerLimitRegisterMu sync.Mutex
+
 type powerLimitNodeState struct {
 	mu      sync.Mutex
 	wake    *sync.Cond
@@ -125,11 +130,13 @@ type powerLimitRecord struct {
 	production  *lpp.LPP
 	stopped     atomic.Bool
 
-	mu         sync.Mutex
-	failsafeMu sync.Mutex
-	notesMu    sync.Mutex
-	notes      []powerLimitNote
-	decisions  map[*spineapi.Message]*powerLimitSlot
+	mu                 sync.Mutex
+	commitMu           sync.Mutex
+	failsafeMu         sync.Mutex
+	notesMu            sync.Mutex
+	notes              []powerLimitNote
+	decisions          map[*spineapi.Message]*powerLimitSlot
+	configurationNoted atomic.Bool
 }
 
 func (record *powerLimitRecord) setHandler(handler PowerLimitHandler) {
@@ -213,23 +220,9 @@ func (n *OutputNode) startPowerLimit(address string, entity spineapi.EntityLocal
 	if powerLimitStartGate != nil {
 		powerLimitStartGate()
 	}
-	record := &powerLimitRecord{address: address, kind: kind, entity: entity}
-	record.setHandler(handler)
-	callback := func(_ string, _ spineapi.DeviceRemoteInterface, _ spineapi.EntityRemoteInterface, event eebusapi.EventType) {
-		n.deliverPowerLimit(record, event)
-	}
-	n.mu.Lock()
-	service := n.service
-	n.mu.Unlock()
-	if service == nil || service.Service == nil {
-		return nil, errOutputNode
-	}
-	if kind == PowerLimitKindProduction {
-		record.production = lpp.NewLPP(entity, callback)
-		service.AddUseCase(record.production)
-	} else {
-		record.consumption = lpc.NewLPC(entity, callback)
-		service.AddUseCase(record.consumption)
+	record, err := n.addPowerLimitUseCase(address, entity, kind, handler)
+	if err != nil {
+		return nil, err
 	}
 	if err := record.installGuards(n); err != nil {
 		record.stop()
@@ -245,6 +238,33 @@ func (n *OutputNode) startPowerLimit(address string, entity spineapi.EntityLocal
 	if !powerLimitReady(entity, kind) {
 		record.stop()
 		return nil, errOutputNode
+	}
+	return record, nil
+}
+
+func (n *OutputNode) addPowerLimitUseCase(address string, entity spineapi.EntityLocalInterface, kind PowerLimitKind, handler PowerLimitHandler) (*powerLimitRecord, error) {
+	powerLimitRegisterMu.Lock()
+	defer powerLimitRegisterMu.Unlock()
+	n.mu.Lock()
+	current := n.byLetter[address]
+	service := n.service
+	n.mu.Unlock()
+	// Removal wins once it has dropped the captured entity. Adding the use case
+	// after that writes the announcement back onto the withdrawn address.
+	if current != entity || service == nil || service.Service == nil {
+		return nil, errOutputNode
+	}
+	record := &powerLimitRecord{address: address, kind: kind, entity: entity}
+	record.setHandler(handler)
+	callback := func(_ string, _ spineapi.DeviceRemoteInterface, _ spineapi.EntityRemoteInterface, event eebusapi.EventType) {
+		n.deliverPowerLimit(record, event)
+	}
+	if kind == PowerLimitKindProduction {
+		record.production = lpp.NewLPP(entity, callback)
+		service.AddUseCase(record.production)
+	} else {
+		record.consumption = lpc.NewLPC(entity, callback)
+		service.AddUseCase(record.consumption)
 	}
 	return record, nil
 }
@@ -336,11 +356,28 @@ func (record *powerLimitRecord) onLimitWrite(n *OutputNode, msg *spineapi.Messag
 		record.vote(msg, false)
 		return
 	}
-	if _, ok := record.limitItem(msg); !ok {
+	if !record.targetsServedLimit(msg) {
 		record.vote(msg, true)
 		return
 	}
-	record.vote(msg, record.resolution(msg))
+	approve := record.resolution(msg)
+	// The stack applies each approved patch to the state at commit time.
+	// Two partial writes can both look legal against one snapshot, so the
+	// commit checks the merged limit again and refuses an active negative value.
+	record.commitMu.Lock()
+	defer record.commitMu.Unlock()
+	if approve && !record.admissible(msg) {
+		approve = false
+	}
+	record.vote(msg, approve)
+}
+
+func (record *powerLimitRecord) admissible(msg *spineapi.Message) bool {
+	limit, ok := record.effectiveLimit(msg)
+	if !ok {
+		return false
+	}
+	return record.kind != PowerLimitKindConsumption || !limit.active || limit.watts >= 0
 }
 
 func (record *powerLimitRecord) onConfigurationWrite(msg *spineapi.Message) {
@@ -375,6 +412,7 @@ func (record *powerLimitRecord) noteConfiguration(msg *spineapi.Message) {
 			note.changeable = *item.IsValueChangeable
 		}
 		record.pushNote(note)
+		record.configurationNoted.Store(true)
 	}
 }
 
@@ -475,11 +513,14 @@ func (record *powerLimitRecord) evaluate(msg *spineapi.Message) bool {
 // fields on the stored limit, so the decision uses that merged limit. A write
 // with no filter replaces the stored entry with the fields carried in the write.
 func (record *powerLimitRecord) effectiveLimit(msg *spineapi.Message) (powerLimitValue, bool) {
-	item, ok := record.limitItem(msg)
-	if !ok {
+	if !record.targetsServedLimit(msg) {
 		return powerLimitValue{}, false
 	}
 	if msg.FilterPartial == nil && msg.FilterDelete == nil {
+		item, ok := record.limitItem(msg)
+		if !ok {
+			return powerLimitValue{}, false
+		}
 		return limitFromItem(item), true
 	}
 	merged, ok := record.mergeLimit(msg)
@@ -487,6 +528,33 @@ func (record *powerLimitRecord) effectiveLimit(msg *spineapi.Message) (powerLimi
 		return powerLimitValue{}, false
 	}
 	return limitFromItem(merged), true
+}
+
+// A partial write can name the limit in the selector and leave the identifier
+// out of the data row. That write still targets the served limit.
+func (record *powerLimitRecord) targetsServedLimit(msg *spineapi.Message) bool {
+	if msg == nil || msg.Cmd.LoadControlLimitListData == nil || len(msg.Cmd.LoadControlLimitListData.LoadControlLimitData) == 0 {
+		return false
+	}
+	identifier, ok := record.limitID()
+	if !ok {
+		return false
+	}
+	if id, selected := selectedLimitID(msg.FilterPartial); selected {
+		return id == identifier
+	}
+	if id, selected := selectedLimitID(msg.FilterDelete); selected {
+		return id == identifier
+	}
+	_, found := record.limitItem(msg)
+	return found
+}
+
+func selectedLimitID(filter *spinemodel.FilterType) (spinemodel.LoadControlLimitIdType, bool) {
+	if filter == nil || filter.LoadControlLimitListDataSelectors == nil || filter.LoadControlLimitListDataSelectors.LimitId == nil {
+		return 0, false
+	}
+	return *filter.LoadControlLimitListDataSelectors.LimitId, true
 }
 
 func (record *powerLimitRecord) limitItem(msg *spineapi.Message) (spinemodel.LoadControlLimitDataType, bool) {
@@ -698,6 +766,11 @@ func notifyPowerLimit(record *powerLimitRecord, handler PowerLimitHandler, signa
 		event.Duration = note.duration
 		event.Changeable = note.changeable
 		handler.HandlePowerLimit(event)
+		return
+	}
+	// The stack reports both failsafe keys when the payload carries a value.
+	// Only a key that was in the write is a change.
+	if record.configurationNoted.Load() && (signal == PowerLimitSignalFailsafeLimit || signal == PowerLimitSignalFailsafeDuration) {
 		return
 	}
 	var err error
