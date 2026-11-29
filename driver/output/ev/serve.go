@@ -32,6 +32,11 @@ type scenarioKey struct {
 	number  model.UseCaseScenarioSupportType
 }
 
+const (
+	measurementFeature          = "measurement"
+	electricalConnectionFeature = "electrical connection"
+)
+
 // Serve publishes admitted facts on an existing EV directly nested under the
 // existing EVSE named by parent on the output node. Omitted facts retain their
 // published values. Explicitly unknown facts clear previously published values
@@ -89,6 +94,7 @@ func Serve(surface any, address, parent string, facts []fact) ([]string, error) 
 
 func publishUseCases(node reflect.Value, address string, entity spineapi.EntityLocalInterface, ready map[scenarioKey]bool) []string {
 	var losses []string
+	var withdrawMeasurement bool
 	for _, useCase := range useCases {
 		var available []model.UseCaseScenarioSupportType
 		mandatoryReady := true
@@ -104,8 +110,12 @@ func publishUseCases(node reflect.Value, address string, entity spineapi.EntityL
 			recordUseCaseFeatures(node, address, useCase.name, useCaseFeatures(useCase.name, ready))
 			entity.AddUseCaseSupport(model.UseCaseActorTypeEV, useCase.name, useCase.version, useCase.revision, true, available)
 		} else if useCase.name == evcem && entity.HasUseCaseSupport(model.UseCaseActorTypeEV, evcem) {
-			entity.RemoveUseCaseSupport(model.UseCaseActorTypeEV, evcem)
+			withdrawMeasurement = true
 		}
+	}
+	// EVSOC can acquire a shared feature in the same publication.
+	if withdrawMeasurement {
+		withdrawEVCEM(node, address, entity)
 	}
 	return losses
 }
@@ -122,12 +132,12 @@ func useCaseFeatures(name model.UseCaseNameType, ready map[scenarioKey]bool) []s
 		}
 		return features
 	case evcem:
-		return []string{"measurement", "electrical connection"}
+		return []string{measurementFeature, electricalConnectionFeature}
 	case evsoc:
 		if ready[scenarioKey{evsoc, 2}] {
-			return []string{"measurement", "electrical connection"}
+			return []string{measurementFeature, electricalConnectionFeature}
 		}
-		return []string{"measurement"}
+		return []string{measurementFeature}
 	}
 	return nil
 }
@@ -135,8 +145,7 @@ func useCaseFeatures(name model.UseCaseNameType, ready map[scenarioKey]bool) []s
 // recordUseCaseFeatures updates the facade's withdrawal bookkeeping under the
 // same node lock as publication. RegisterUseCase would acquire that lock again.
 func recordUseCaseFeatures(node reflect.Value, address string, name model.UseCaseNameType, features []string) {
-	field := node.FieldByName("useCases")
-	owners := reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem()
+	owners := useCaseOwners(node)
 	if owners.IsNil() {
 		owners.Set(reflect.MakeMap(owners.Type()))
 	}
@@ -146,12 +155,66 @@ func recordUseCaseFeatures(node reflect.Value, address string, name model.UseCas
 		entityOwners = reflect.MakeMap(owners.Type().Elem())
 		owners.SetMapIndex(entityKey, entityOwners)
 	}
+	entityOwners.SetMapIndex(useCaseOwnerKey(entityOwners, name), reflect.ValueOf(features))
+}
+
+func useCaseOwners(node reflect.Value) reflect.Value {
+	field := node.FieldByName("useCases")
+	return reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem()
+}
+
+func useCaseOwnerKey(entityOwners reflect.Value, name model.UseCaseNameType) reflect.Value {
 	useCaseKey := reflect.New(entityOwners.Type().Key()).Elem()
 	actorField := useCaseKey.FieldByName("actor")
 	nameField := useCaseKey.FieldByName("name")
 	reflect.NewAt(actorField.Type(), unsafe.Pointer(actorField.UnsafeAddr())).Elem().SetString(string(model.UseCaseActorTypeEV))
 	reflect.NewAt(nameField.Type(), unsafe.Pointer(nameField.UnsafeAddr())).Elem().SetString(string(name))
-	entityOwners.SetMapIndex(useCaseKey, reflect.ValueOf(features))
+	return useCaseKey
+}
+
+func withdrawEVCEM(node reflect.Value, address string, entity spineapi.EntityLocalInterface) {
+	entityOwners := useCaseOwners(node).MapIndex(reflect.ValueOf(address))
+	if entityOwners.IsValid() {
+		key := useCaseOwnerKey(entityOwners, evcem)
+		if previous := entityOwners.MapIndex(key); previous.IsValid() {
+			entityOwners.SetMapIndex(key, reflect.Value{})
+			unused := make(map[string]bool)
+			for _, feature := range previous.Interface().([]string) {
+				unused[feature] = true
+			}
+			for owners := entityOwners.MapRange(); owners.Next(); {
+				for _, feature := range owners.Value().Interface().([]string) {
+					delete(unused, feature)
+				}
+			}
+			if len(unused) != 0 {
+				removeEVCEMFeatures(entity, unused)
+			}
+		}
+	}
+	entity.RemoveUseCaseSupport(model.UseCaseActorTypeEV, evcem)
+}
+
+// The pinned SPINE entity has no feature removal method. Use its feature lock
+// and replace the slice so readers holding the previous slice can finish.
+func removeEVCEMFeatures(entity spineapi.EntityLocalInterface, unused map[string]bool) {
+	local := reflect.ValueOf(entity).Elem()
+	mutex := (*sync.Mutex)(unsafe.Pointer(local.FieldByName("mux").UnsafeAddr()))
+	mutex.Lock()
+	defer mutex.Unlock()
+	features := (*[]spineapi.FeatureLocalInterface)(unsafe.Pointer(local.FieldByName("features").UnsafeAddr()))
+	*features = slices.DeleteFunc(slices.Clone(*features), func(feature spineapi.FeatureLocalInterface) bool {
+		if feature.Role() != model.RoleTypeServer {
+			return false
+		}
+		switch feature.Type() {
+		case model.FeatureTypeTypeMeasurement:
+			return unused[measurementFeature]
+		case model.FeatureTypeTypeElectricalConnection:
+			return unused[electricalConnectionFeature]
+		}
+		return false
+	})
 }
 
 func serverFeature(entity spineapi.EntityLocalInterface, kind model.FeatureTypeType, functions ...model.FunctionType) spineapi.FeatureLocalInterface {

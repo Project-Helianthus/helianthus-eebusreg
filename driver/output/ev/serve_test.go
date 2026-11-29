@@ -140,6 +140,13 @@ func TestVehicleMeasurementsAndRetainedValues(t *testing.T) {
 
 func TestEVCEMScenarioOneRequiresConnectedPhases(t *testing.T) {
 	node, entity := preparedVehicle(t)
+	// EVSOC keeps both servers readable while EVCEM comes and goes.
+	if _, err := Serve(node, "b", "a", []fact{
+		quantity("evse.vehicle.state_of_charge", "", "5", -1, "unit.ratio"),
+		quantity(capacityElement, "", "36", 5, "unit.joule"),
+	}); err != nil {
+		t.Fatal(err)
+	}
 	current := quantity("evse.ac.current", "a", "7", 0, "unit.ampere")
 	connected := quantity("evse.ac.connected_phases", "", "3", 0, "unit.one")
 	for _, step := range []struct {
@@ -180,6 +187,65 @@ func TestEVCEMScenarioOneRequiresConnectedPhases(t *testing.T) {
 				return strings.Contains(loss, "scenario 1:") && strings.Contains(loss, connected.Element)
 			}) {
 				t.Fatalf("missing connected-phase mapping loss: %v", losses)
+			}
+		})
+	}
+}
+
+func TestAutomaticEVCEMWithdrawalRemovesExclusiveFeatures(t *testing.T) {
+	for _, test := range []struct {
+		name           string
+		stateOfCharge  bool
+		capacityUpdate bool
+	}{
+		{name: "exclusive servers"},
+		{name: "shared measurement", stateOfCharge: true},
+		{name: "newly shared electrical connection", stateOfCharge: true, capacityUpdate: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			node, entity := preparedVehicle(t)
+			facts := []fact{
+				quantity("evse.ac.current", "a", "7", 0, "unit.ampere"),
+				quantity(connectedPhasesElement, "", "3", 0, "unit.one"),
+			}
+			if test.stateOfCharge {
+				facts = append(facts, quantity("evse.vehicle.state_of_charge", "", "5", -1, "unit.ratio"))
+			}
+			if _, err := Serve(node, "b", "a", facts); err != nil {
+				t.Fatal(err)
+			}
+			assertSupport(t, entity, evcem, "1.0.1", []model.UseCaseScenarioSupportType{1})
+
+			update := []fact{{Element: connectedPhasesElement}}
+			if test.capacityUpdate {
+				update = append(update, quantity(capacityElement, "", "36", 5, "unit.joule"))
+			}
+			if _, err := Serve(node, "b", "a", update); err != nil {
+				t.Fatal(err)
+			}
+			if node.HasUseCaseSupport("b", model.UseCaseActorTypeEV, evcem) {
+				t.Fatal("EVCEM remains announced after its connected-phase count became unknown")
+			}
+			for _, feature := range []struct {
+				kind model.FeatureTypeType
+				keep bool
+			}{
+				{model.FeatureTypeTypeMeasurement, test.stateOfCharge},
+				{model.FeatureTypeTypeElectricalConnection, test.capacityUpdate},
+			} {
+				if got := entity.FeatureOfTypeAndRole(feature.kind, model.RoleTypeServer) != nil; got != feature.keep {
+					t.Errorf("%s server present after automatic EVCEM withdrawal = %t, want %t", feature.kind, got, feature.keep)
+				}
+			}
+			if test.stateOfCharge {
+				if err := node.WithdrawUseCase("b", model.UseCaseActorTypeEV, evsoc); err != nil {
+					t.Fatal(err)
+				}
+				for _, kind := range []model.FeatureTypeType{model.FeatureTypeTypeMeasurement, model.FeatureTypeTypeElectricalConnection} {
+					if entity.FeatureOfTypeAndRole(kind, model.RoleTypeServer) != nil {
+						t.Errorf("%s server remains after withdrawing EVSOC", kind)
+					}
+				}
 			}
 		})
 	}
