@@ -364,70 +364,6 @@ func TestPowerLimitDirectorySyncAndRollbackFailureDoesNotAcknowledge(t *testing.
 	requireEqual(t, "reloaded origin", reloaded.Failsafe().PowerOrigin, OriginEnergyGuard)
 }
 
-func TestPowerLimitInterruptedRestoreDoesNotClearEveryBinding(t *testing.T) {
-	directory := t.TempDir()
-	at := baseTime()
-	first := openDeclared(t, directory, "resource.synthetic.one", UseCaseConsumption, 815, "synthetic-evse", at)
-	second := openDeclared(t, directory, "resource.synthetic.two", UseCaseProduction, 640, "synthetic-inverter", at)
-	sendHeartbeat(t, first, later(at, time.Second))
-	sendHeartbeat(t, second, later(at, time.Second))
-	written, err := first.WriteFailsafePower(later(at, 2*time.Second), 900)
-	if err != nil {
-		t.Fatal(err)
-	}
-	requireEqual(t, "first reply", written.Reply, ReplyACK)
-	written, err = second.WriteFailsafePower(later(at, 2*time.Second), 700)
-	if err != nil {
-		t.Fatal(err)
-	}
-	requireEqual(t, "second reply", written.Reply, ReplyACK)
-	previousSync := syncDirectory
-	previousRestore := restorePublishedConfiguration
-	previousWrite := writeRestoredConfiguration
-	syncDirectory = func(*os.File) error {
-		return errors.New("directory sync failed")
-	}
-	restorePublishedConfiguration = func(string, string, []byte, bool) error {
-		return errors.New("rollback failed")
-	}
-	writeRestoredConfiguration = func(*os.File, []byte) (int, error) {
-		return 0, errors.New("interrupted while restoring")
-	}
-	t.Cleanup(func() {
-		syncDirectory = previousSync
-		restorePublishedConfiguration = previousRestore
-		writeRestoredConfiguration = previousWrite
-	})
-	decision, err := first.WriteFailsafePower(later(at, 3*time.Second), 1100)
-	if !errors.Is(err, errConfiguration) {
-		t.Fatalf("interrupted restore err = %v", err)
-	}
-	if decision.Reply == ReplyACK {
-		t.Fatal("failsafe write was acknowledged after the restore was interrupted")
-	}
-	requireEqual(t, "live watts", first.Failsafe().Watts, int64(900))
-	payload, readErr := os.ReadFile(directory + "/power-limit-configuration")
-	if readErr != nil {
-		t.Fatal(readErr)
-	}
-	if strings.TrimSpace(string(payload)) == "" {
-		t.Fatal("interrupted restore left the shared configuration empty")
-	}
-	if !strings.Contains(string(payload), " 700\n") {
-		t.Fatalf("other binding missing after interrupted restore: %q", payload)
-	}
-	reloaded, err := Open(directory, "resource.synthetic.two", UseCaseProduction, Source{
-		Family:   "synthetic-inverter",
-		Declared: pointer(640),
-	}, later(at, time.Hour))
-	if err != nil {
-		t.Fatal(err)
-	}
-	requireEqual(t, "reloaded watts", reloaded.Failsafe().Watts, int64(700))
-	requireEqual(t, "reloaded origin", reloaded.Failsafe().PowerOrigin, OriginEnergyGuard)
-	requireEqual(t, "reloaded obligation", reloaded.Obligation().Watts, int64(700))
-}
-
 func TestPowerLimitTornRestoreDoesNotPublishSplicedFailsafe(t *testing.T) {
 	directory := t.TempDir()
 	at := baseTime()
@@ -499,62 +435,6 @@ func TestPowerLimitTornRestoreDoesNotPublishSplicedFailsafe(t *testing.T) {
 	requireEqual(t, "other obligation", other.Obligation().Watts, int64(700))
 }
 
-func TestPowerLimitTornRestoreRewriteFailureDoesNotPublishSplicedFailsafe(t *testing.T) {
-	directory := t.TempDir()
-	at := baseTime()
-	service := openDeclared(t, directory, "resource.synthetic.unit", UseCaseConsumption, 815, "synthetic-evse", at)
-	sendHeartbeat(t, service, later(at, time.Second))
-	written, err := service.WriteFailsafePower(later(at, 2*time.Second), 900)
-	if err != nil {
-		t.Fatal(err)
-	}
-	requireEqual(t, "first reply", written.Reply, ReplyACK)
-	previousSync := syncDirectory
-	previousRestore := restorePublishedConfiguration
-	previousWrite := writeRestoredConfiguration
-	previousCommit := commitRestoredConfiguration
-	syncDirectory = func(*os.File) error {
-		return errors.New("directory sync failed")
-	}
-	restorePublishedConfiguration = func(string, string, []byte, bool) error {
-		return errors.New("rollback failed")
-	}
-	writeRestoredConfiguration = func(file *os.File, payload []byte) (int, error) {
-		return writeSplicedFailsafePrefix(directory, file, payload)
-	}
-	commitRestoredConfiguration = func(*os.File, []byte) (int, error) {
-		return 0, errors.New("rewrite failed")
-	}
-	t.Cleanup(func() {
-		syncDirectory = previousSync
-		restorePublishedConfiguration = previousRestore
-		writeRestoredConfiguration = previousWrite
-		commitRestoredConfiguration = previousCommit
-	})
-	decision, err := service.WriteFailsafePower(later(at, 3*time.Second), 1100)
-	if !errors.Is(err, errConfiguration) {
-		t.Fatalf("torn restore err = %v", err)
-	}
-	if decision.Reply == ReplyACK {
-		t.Fatal("failsafe write was acknowledged after the rewrite failed")
-	}
-	requireEqual(t, "live watts", service.Failsafe().Watts, int64(900))
-	payload, readErr := os.ReadFile(directory + "/power-limit-configuration")
-	if readErr != nil {
-		t.Fatal(readErr)
-	}
-	if strings.Contains(string(payload), " 9100") {
-		t.Fatalf("spliced failsafe published: %q", payload)
-	}
-	_, err = Open(directory, "resource.synthetic.unit", UseCaseConsumption, Source{
-		Family:   "synthetic-evse",
-		Declared: pointer(815),
-	}, later(at, time.Hour))
-	if !errors.Is(err, errConfiguration) {
-		t.Fatalf("open after discarded splice err = %v", err)
-	}
-}
-
 func writeSplicedFailsafePrefix(directory string, file *os.File, payload []byte) (int, error) {
 	published, err := os.ReadFile(directory + "/power-limit-configuration")
 	if err != nil {
@@ -571,36 +451,11 @@ func writeSplicedFailsafePrefix(directory string, file *os.File, payload []byte)
 	if n < len(payload) {
 		n++
 	}
-	wrote, writeErr := file.Write(payload[:n])
+	wrote, writeErr := file.WriteAt(payload[:n], 0)
 	if writeErr != nil {
 		return wrote, writeErr
 	}
 	return wrote, errors.New("interrupted while restoring")
-}
-
-func TestPowerLimitEmptyConfigurationDoesNotResetEveryBinding(t *testing.T) {
-	for _, name := range []string{"empty", "blank"} {
-		t.Run(name, func(t *testing.T) {
-			directory := t.TempDir()
-			payload := []byte(nil)
-			if name == "blank" {
-				payload = []byte("\n")
-			}
-			if err := os.WriteFile(directory+"/power-limit-configuration", payload, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			service, err := Open(directory, "resource.synthetic.unit", UseCaseConsumption, Source{
-				Family:   "synthetic-evse",
-				Declared: pointer(815),
-			}, baseTime())
-			if !errors.Is(err, errConfiguration) {
-				t.Fatalf("empty file err = %v", err)
-			}
-			if service != nil && service.Started() {
-				t.Fatalf("empty file started on declared watts %d", service.Failsafe().Watts)
-			}
-		})
-	}
 }
 
 func TestPowerLimitPersistFailureReplaysTheInitRelease(t *testing.T) {

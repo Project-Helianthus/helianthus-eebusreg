@@ -533,6 +533,79 @@ func TestPowerLimitUseCasesStayIndependent(t *testing.T) {
 	requireEqual(t, "consumption watts", consumption.Obligation().Watts, int64(1000))
 }
 
+func TestPowerLimitFailsafeEnteredAtTheZeroInstantExpiresAsConfigured(t *testing.T) {
+	entry := time.Time{}
+	acceptedAt := entry.Add(-heartbeatAbsence)
+	for _, use := range []UseCase{UseCaseConsumption, UseCaseProduction} {
+		watts := int64(815)
+		family := "synthetic-evse"
+		if use == UseCaseProduction {
+			watts = 640
+			family = "synthetic-inverter"
+		}
+		t.Run(string(use)+" default", func(t *testing.T) {
+			assertZeroFailsafeExpiry(t, use, watts, family, acceptedAt, entry, 0)
+		})
+		t.Run(string(use)+" configured", func(t *testing.T) {
+			assertZeroFailsafeExpiry(t, use, watts, family, acceptedAt, entry, 3*time.Hour)
+		})
+	}
+}
+
+func assertZeroFailsafeExpiry(t *testing.T, use UseCase, watts int64, family string, acceptedAt, entry time.Time, configured time.Duration) {
+	t.Helper()
+	service := openDeclared(t, t.TempDir(), "resource.synthetic.unit", use, watts, family, acceptedAt)
+	sendHeartbeat(t, service, acceptedAt)
+	if configured != 0 {
+		written, err := service.WriteFailsafeDuration(acceptedAt, configured)
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireEqual(t, "duration reply", written.Reply, ReplyACK)
+		requireEqual(t, "duration origin", service.Failsafe().DurationOrigin, OriginEnergyGuard)
+	}
+	acceptActive(t, service, acceptedAt, activeWire(use), 0)
+	entered, err := service.Observe(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireEqual(t, "entered state", entered.State, StateFailsafe)
+	requireEqual(t, "entered clause", entered.Clause, serviceClause(use, "912"))
+	requireEqual(t, "entered force", entered.Obligation.InForce, true)
+	requireEqual(t, "entered kind", entered.Obligation.Kind, ObligationKindFailsafe)
+	requireEqual(t, "entered watts", entered.Obligation.Watts, watts)
+	duration := service.Failsafe().Duration
+	if configured == 0 {
+		requireEqual(t, "default duration", duration, failsafeDurationMinimum)
+		requireEqual(t, "default origin", service.Failsafe().DurationOrigin, OriginRangeMinimum)
+	} else {
+		requireEqual(t, "configured duration", duration, configured)
+		held, err := service.Observe(entry.Add(2 * time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireEqual(t, "two hour state", held.State, StateFailsafe)
+		requireEqual(t, "two hour force", held.Obligation.InForce, true)
+		requireEqual(t, "two hour watts", held.Obligation.Watts, watts)
+	}
+	early, err := service.Observe(entry.Add(duration - time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireEqual(t, "early state", early.State, StateFailsafe)
+	requireEqual(t, "early force", early.Obligation.InForce, true)
+	requireEqual(t, "early watts", early.Obligation.Watts, watts)
+	due, err := service.Observe(entry.Add(duration))
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireEqual(t, "due state", due.State, StateUnlimitedAutonomous)
+	requireEqual(t, "due clause", due.Clause, serviceClause(use, "922"))
+	requireEqual(t, "due release", due.Release, true)
+	requireEqual(t, "due force", due.Obligation.InForce, false)
+	requireEqual(t, "due kind", due.Obligation.Kind, ObligationKindNone)
+}
+
 func TestPowerLimitActiveLimitAcceptedAtTheZeroInstantExpires(t *testing.T) {
 	at := time.Time{}
 	for _, use := range []UseCase{UseCaseConsumption, UseCaseProduction} {
