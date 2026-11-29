@@ -31,6 +31,35 @@ func TestServeHasGodoc(t *testing.T) {
 	t.Fatal("Serve needs a declaration comment")
 }
 
+func TestVehicleDiagnosisHeartbeatFollowsEVCC(t *testing.T) {
+	node, entity := preparedVehicle(t)
+	heartbeat := entity.HeartbeatManager()
+	facts := []fact{
+		symbolFact(standardElement, standardElement, "iec_61851", true),
+		{Element: asymmetryElement, Assertion: semreg.AssertionObserved,
+			Value: semreg.Value{Kind: semreg.ValueBoolean, Boolean: ptr(false)}},
+		symbolFact(sleepElement, sleepElement, "sleeping", true),
+	}
+	if _, err := Serve(node, "b", "a", facts); err != nil {
+		t.Fatal(err)
+	}
+	assertSupport(t, entity, evcc, "1.0.1", []model.UseCaseScenarioSupportType{1, 2, 3, 7, 8})
+	if !heartbeat.IsHeartbeatRunning() {
+		t.Fatal("EVCC scenario 7 announced without a running heartbeat")
+	}
+	diagnosis := entity.FeatureOfTypeAndRole(model.FeatureTypeTypeDeviceDiagnosis, model.RoleTypeServer)
+	if diagnosis == nil || !slices.Contains(diagnosis.Functions(), model.FunctionTypeDeviceDiagnosisHeartbeatData) {
+		t.Fatal("DeviceDiagnosis server has no heartbeat function")
+	}
+
+	if err := node.WithdrawUseCase("b", model.UseCaseActorTypeEV, evcc); err != nil {
+		t.Fatal(err)
+	}
+	if heartbeat.IsHeartbeatRunning() {
+		t.Fatal("heartbeat is still running after EVCC withdrawal")
+	}
+}
+
 func TestWithdrawVehicleUseCasesRemovesExclusiveFeatures(t *testing.T) {
 	node, entity := preparedVehicle(t)
 	facts := []fact{
@@ -333,7 +362,9 @@ func preparedVehicle(t *testing.T) (*eebusfacade.OutputNode, spineapi.EntityLoca
 	if err := node.AddEntity("EV", "b", "a"); err != nil {
 		t.Fatal(err)
 	}
-	return node, service.LocalDevice().Entity([]model.AddressEntityType{2, 3})
+	entity := service.LocalDevice().Entity([]model.AddressEntityType{2, 3})
+	t.Cleanup(entity.HeartbeatManager().StopHeartbeat)
+	return node, entity
 }
 
 func quantity(element, phase, coefficient string, exponent int32, unit semreg.DefinitionID) fact {
