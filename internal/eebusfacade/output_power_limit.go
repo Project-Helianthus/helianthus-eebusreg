@@ -10,6 +10,7 @@ import (
 	"github.com/Project-Helianthus/helianthus-spine-go/spine"
 	spineutil "github.com/Project-Helianthus/helianthus-spine-go/util"
 	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -197,6 +198,10 @@ func (n *OutputNode) startPowerLimit(address string, entity spineapi.EntityLocal
 	duration, hadDuration := readPowerLimitDuration(entity)
 	var useCase eebusapi.UseCaseInterface
 	if kind == PowerLimitKindProduction {
+		// Install the shared guard before the stack adds writable functions.
+		if _, err := n.addServerFeaturesLocked(address, []string{"device configuration"}); err != nil {
+			return nil, err
+		}
 		record.production = lpp.NewLPP(entity, record.onUseCase)
 		useCase = record.production
 	} else {
@@ -293,8 +298,84 @@ func (record *powerLimitRecord) installGuards() error {
 	if err := setApprovalCallback(load, record.onLimitWrite); err != nil {
 		return err
 	}
+	if record.kind == PowerLimitKindProduction {
+		return nil
+	}
 	return setApprovalCallback(configuration, record.onConfigurationWrite)
 }
+
+type batteryConfigurationApprover interface {
+	ApproveBatteryConfiguration(*spineapi.Message) (spinemodel.ErrorType, bool)
+}
+
+// SPINE runs callbacks concurrently on one message. Install one callback for
+// the shared inverter feature and keep it for the feature's lifetime.
+func (n *OutputNode) installInverterConfigurationGuard(address string, entity spineapi.EntityLocalInterface, feature spineapi.FeatureLocalInterface) error {
+	var writes sync.Mutex
+	return feature.AddWriteApprovalCallback(func(msg *spineapi.Message) {
+		writes.Lock()
+		defer writes.Unlock()
+		n.approveInverterConfiguration(address, entity, feature, msg)
+	})
+}
+
+func (n *OutputNode) approveInverterConfiguration(address string, entity spineapi.EntityLocalInterface, feature spineapi.FeatureLocalInterface, msg *spineapi.Message) {
+	const featureType = spinemodel.FeatureTypeTypeDeviceConfiguration
+	rejected := spinemodel.ErrorType{ErrorNumber: spinemodel.ErrorNumberTypeCommandRejected}
+	n.mu.Lock()
+	if n.byLetter[address] != entity || entity.FeatureOfTypeAndRole(featureType, spinemodel.RoleTypeServer) != feature {
+		n.mu.Unlock()
+		feature.ApproveOrDenyWrite(msg, rejected)
+		return
+	}
+	if !writeApprovalOpen(entity, featureType, msg) {
+		n.mu.Unlock()
+		return
+	}
+	setpoint := entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeSetpoint, spinemodel.RoleTypeServer)
+	n.mu.Unlock()
+
+	var batteryApproved bool
+	if battery, ok := setpoint.(batteryConfigurationApprover); ok {
+		if result, handled := battery.ApproveBatteryConfiguration(msg); handled {
+			if result.ErrorNumber != spinemodel.ErrorNumberTypeNoError {
+				feature.ApproveOrDenyWrite(msg, result)
+				return
+			}
+			batteryApproved = true
+		}
+	}
+
+	var production *powerLimitRecord
+	if value, ok := powerLimitNodes.Load(n); ok {
+		state := value.(*powerLimitNodeState)
+		state.mu.Lock()
+		production = state.records[address]
+		state.mu.Unlock()
+	}
+	if production != nil && production.entity == entity {
+		production.failsafeMu.Lock()
+		defer production.failsafeMu.Unlock()
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.byLetter[address] != entity || entity.FeatureOfTypeAndRole(featureType, spinemodel.RoleTypeServer) != feature ||
+		(batteryApproved && entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeSetpoint, spinemodel.RoleTypeServer) != setpoint) {
+		feature.ApproveOrDenyWrite(msg, rejected)
+		return
+	}
+	key := outputUseCaseKey{actor: spinemodel.UseCaseActorTypeControllableSystem, name: spinemodel.UseCaseNameTypeLimitationOfPowerProduction}
+	if _, active := n.useCases[address][key]; active && production != nil && production.entity == entity {
+		production.approveConfigurationLocked(msg, batteryApproved)
+		return
+	}
+	if batteryApproved {
+		feature.ApproveOrDenyWrite(msg, spinemodel.ErrorType{ErrorNumber: spinemodel.ErrorNumberTypeNoError})
+		return
+	}
+	feature.ApproveOrDenyWrite(msg, rejected)
+}
+
 func setApprovalCallback(feature spineapi.FeatureLocalInterface, callback spineapi.WriteApprovalCallbackFunc) error {
 	value := reflect.ValueOf(feature)
 	if value.Kind() != reflect.Ptr || value.IsNil() {
@@ -347,6 +428,9 @@ func (record *powerLimitRecord) onConfigurationWrite(msg *spineapi.Message) {
 	defer record.failsafeMu.Unlock()
 	record.node.mu.Lock()
 	defer record.node.mu.Unlock()
+	record.approveConfigurationLocked(msg, false)
+}
+func (record *powerLimitRecord) approveConfigurationLocked(msg *spineapi.Message, batteryApproved bool) {
 	const featureType = spinemodel.FeatureTypeTypeDeviceConfiguration
 	if !writeApprovalOpen(record.entity, featureType, msg) {
 		return
@@ -356,6 +440,9 @@ func (record *powerLimitRecord) onConfigurationWrite(msg *spineapi.Message) {
 		return
 	}
 	parsed, valid := record.configurationNotes(msg)
+	if valid && record.kind == PowerLimitKindProduction && !batteryApproved {
+		valid = record.productionConfigurationOnly(msg)
+	}
 	if !valid {
 		record.voteFeature(featureType, msg, false)
 		return
@@ -373,9 +460,38 @@ func (record *powerLimitRecord) onConfigurationWrite(msg *spineapi.Message) {
 		}
 		record.removeNote(note)
 	}
-	if !matched && !prior {
+	// The stack can emit a failsafe event for an unrelated battery key.
+	// For battery writes, deliver only the failsafe notes recorded here.
+	if !matched && !prior && !batteryApproved {
 		record.configurationNoted.Store(false)
 	}
+}
+
+// Compare the effective list so partial selectors and complete replacements
+// cannot use production approval to change keys owned by another use case.
+func (record *powerLimitRecord) productionConfigurationOnly(msg *spineapi.Message) bool {
+	feature := record.entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeDeviceConfiguration, spinemodel.RoleTypeServer)
+	stored, err := spine.LocalFeatureDataCopyOfType[*spinemodel.DeviceConfigurationKeyValueListDataType](feature, spinemodel.FunctionTypeDeviceConfigurationKeyValueListData)
+	if err != nil || stored == nil {
+		return false
+	}
+	previous := stored.DeviceConfigurationKeyValueData
+	result, ok := powerLimitWriteResult(msg, previous, msg.Cmd.DeviceConfigurationKeyValueListData.DeviceConfigurationKeyValueData)
+	if !ok {
+		return false
+	}
+	for _, row := range result {
+		if row.KeyId == nil {
+			return false
+		}
+		if _, power := record.signalForKey(*row.KeyId); power {
+			continue
+		}
+		if !slices.ContainsFunc(previous, func(old spinemodel.DeviceConfigurationKeyValueDataType) bool { return reflect.DeepEqual(old, row) }) {
+			return false
+		}
+	}
+	return true
 }
 func noteCommitted(record *powerLimitRecord, note powerLimitNote) bool {
 	switch note.signal {
