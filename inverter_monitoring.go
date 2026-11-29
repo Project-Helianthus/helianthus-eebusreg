@@ -28,6 +28,9 @@ type monitoringOutcome struct {
 // outputBindingGate, on the node that just received the entity.
 func (b *OutputBinding) serveInverterMonitoring(result LensResult) monitoringOutcome {
 	outcome := monitorInverterLens(result)
+	if result.Family == "inverter" {
+		outcome = b.applyInverterPowerLimit(result, outcome)
+	}
 	if b == nil || !monitoringHas(outcome.Announced, "Monitoring of PV String") {
 		return outcome
 	}
@@ -142,6 +145,64 @@ func monitoringWithdraw(outcome monitoringOutcome, gap string) monitoringOutcome
 	outcome.Announced = nil
 	outcome.Loss = append(outcome.Loss, gap)
 	return outcome
+}
+
+// applyInverterPowerLimit serves production limits on a real output node.
+// A fake node, a missing entity or a refused service leaves the recorded losses.
+func (b *OutputBinding) applyInverterPowerLimit(result LensResult, outcome monitoringOutcome) monitoringOutcome {
+	node, address, ok := inverterPowerLimitTarget(b, result)
+	if !ok {
+		return outcome
+	}
+	if err := node.ServePowerLimit(address, eebusfacade.PowerLimitKindProduction, inverterPowerLimitHandler); err != nil {
+		return outcome
+	}
+	outcome.Loss = monitoringClearNamed(outcome.Loss, inverterServedPowerLimitLosses())
+	return outcome
+}
+
+func inverterPowerLimitTarget(b *OutputBinding, result LensResult) (*eebusfacade.OutputNode, string, bool) {
+	if b == nil || result.Family != "inverter" {
+		return nil, "", false
+	}
+	node, ok := b.node.(*eebusfacade.OutputNode)
+	if !ok || node == nil {
+		return nil, "", false
+	}
+	entity, ok := b.byResource[result.ResourceID]
+	if !ok || entity.address == "" {
+		return nil, "", false
+	}
+	return node, entity.address, true
+}
+
+func inverterServedPowerLimitLosses() []string {
+	return []string{
+		"heartbeat",
+		"failsafe production active power limit",
+		"failsafe duration minimum",
+	}
+}
+
+// monitoringClearNamed drops each served loss and keeps every other loss.
+func monitoringClearNamed(loss []string, served []string) []string {
+	if len(served) == 0 || len(loss) == 0 {
+		return loss
+	}
+	cleared := make([]string, 0, len(loss))
+	for _, item := range loss {
+		if monitoringHas(served, item) {
+			continue
+		}
+		cleared = append(cleared, item)
+	}
+	return cleared
+}
+
+// inverterPowerLimitHandler leaves the limit write unanswered, so the use case
+// answers it with a negative acknowledgement and this driver sends no operation.
+func inverterPowerLimitHandler(eebusfacade.PowerLimitEvent) eebusfacade.PowerLimitAnswer {
+	return eebusfacade.PowerLimitAnswer{}
 }
 
 func monitoringBoundNode(node shipNode) shipNode {
