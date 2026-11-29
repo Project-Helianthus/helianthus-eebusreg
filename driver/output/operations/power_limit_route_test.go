@@ -279,7 +279,7 @@ func TestPowerLimitBudgetAndStatus(t *testing.T) {
 	requireEqual(t, "sign before budget", outcome.Reason, reasonWireSign)
 	requireEqual(t, "sign held", outcome.Held, false)
 
-	outcome, err = NewRelay().Consumption(nil, ops, capture, plantEVSE, 11000, false, Budget{Timeout: time.Second})
+	outcome, err = NewRelay().Consumption(nil, ops, capture, plantEVSE, 11000, false, Budget{Timeout: time.Second}) //nolint:staticcheck // Exercise the relay's explicit nil-context refusal.
 	if err != nil {
 		t.Fatal(err)
 	}
