@@ -161,8 +161,12 @@ func TestOutputFeedPartialCutKeepsLastKnown(t *testing.T) {
 	backRef, backPage := inverterPage("cut-back", graph.CutComplete, nil, "inv-keep", "inv-drop")
 	pushPage(script, backRef, backPage)
 	waitUntil(t, func() bool { return node.EntityOnDevice(drop) && run.output.Reason().Published == 2 })
-	if binding.EntityAddress("inv-drop") != drop || !node.EntityOnDevice(keep) || len(node.ServerFeatures(drop)) != 0 || node.HasUseCaseSupport(drop, spinemodel.UseCaseActorTypeInverter, spinemodel.UseCaseNameTypeMonitoringOfInverter) {
+	features := node.ServerFeatures(drop)
+	if binding.EntityAddress("inv-drop") != drop || !node.EntityOnDevice(keep) || node.HasUseCaseSupport(drop, spinemodel.UseCaseActorTypeInverter, spinemodel.UseCaseNameTypeMonitoringOfInverter) || hasText(features, "measurement") {
 		t.Fatal("returned inverter kept the withdrawn entity")
+	}
+	if len(features) != 4 || !hasText(features, "device configuration") || !hasText(features, "device diagnosis") || !hasText(features, "electrical connection") || !hasText(features, "load control") || !node.HasUseCaseSupport(drop, spinemodel.UseCaseActorTypeControllableSystem, spinemodel.UseCaseNameTypeLimitationOfPowerProduction) {
+		t.Fatalf("returned inverter features %v", features)
 	}
 }
 

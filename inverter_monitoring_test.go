@@ -1,6 +1,10 @@
 package eebusruntime
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+)
 
 func TestInverterMonitoring(t *testing.T) {
 	// An inverter lens with AC power and no string does not announce Monitoring of PV String.
@@ -325,6 +329,124 @@ func TestInverterMonitoringProductionLimit(t *testing.T) {
 	if !monitoringListed(outcome.Loss, "heartbeat") {
 		t.Fatalf("heartbeat loss %v", outcome.Loss)
 	}
+}
+
+func TestInverterMonitoringClearServedLoss(t *testing.T) {
+	// Each served name drops only that loss. Device classification stays.
+	// An empty served list drops nothing. Another loss in the same list stays.
+	loss := []string{
+		"heartbeat",
+		"failsafe production active power limit",
+		"failsafe duration minimum",
+		"device classification",
+	}
+	for _, served := range []string{
+		"heartbeat",
+		"failsafe production active power limit",
+		"failsafe duration minimum",
+	} {
+		t.Run(served, func(t *testing.T) {
+			cleared := monitoringClearNamed(loss, []string{served})
+			if monitoringListed(cleared, served) {
+				t.Fatalf("cleared %v", cleared)
+			}
+			for _, stay := range loss {
+				if stay != served && !monitoringListed(cleared, stay) {
+					t.Fatalf("missing %s in %v", stay, cleared)
+				}
+			}
+		})
+	}
+	if got := monitoringClearNamed(loss, nil); len(got) != len(loss) {
+		t.Fatalf("empty served %v", got)
+	}
+}
+
+func TestInverterMonitoringPowerLimitLossFake(t *testing.T) {
+	// A fake node does not serve the use case, so heartbeat and both failsafe losses stay.
+	binding := newOutputBinding(t)
+	result := outputBindingInverter("north")
+	if loss := binding.Apply(result); len(loss) != 0 {
+		t.Fatalf("apply loss %v", loss)
+	}
+	gaps := binding.MonitoringLoss("north")
+	for _, want := range []string{
+		"heartbeat", "failsafe production active power limit", "failsafe duration minimum", "device classification",
+	} {
+		if !monitoringListed(gaps, want) {
+			t.Fatalf("fake loss omits %s: %v", want, gaps)
+		}
+	}
+}
+
+func TestInverterMonitoringPowerLimitLossServed(t *testing.T) {
+	// A real output node serves the three features, so those losses leave.
+	// Device classification, device name and state information stay.
+	node := openMonitoringOutputNode(t)
+	binding, err := NewOutputBinding(&monitoringNodeRuntime{node: node}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := outputBindingInverter("north")
+	if loss := binding.Apply(result); len(loss) != 0 {
+		t.Fatalf("apply loss %v", loss)
+	}
+	gaps := binding.MonitoringLoss("north")
+	for _, gone := range []string{"heartbeat", "failsafe production active power limit", "failsafe duration minimum"} {
+		if monitoringListed(gaps, gone) {
+			t.Fatalf("%s still named %v", gone, gaps)
+		}
+	}
+	for _, stay := range []string{"device classification", "device name", "state information"} {
+		if !monitoringListed(gaps, stay) {
+			t.Fatalf("omits %s: %v", stay, gaps)
+		}
+	}
+	if err := node.RemoveEntity(binding.EntityAddress("north")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInverterMonitoringPowerLimitLossUnserved(t *testing.T) {
+	// A missing entity refuses the service and keeps each of the three losses.
+	node := openMonitoringOutputNode(t)
+	binding := &OutputBinding{
+		node:       node,
+		byResource: map[string]boundEntity{"north": {kind: "Inverter", address: "absent"}},
+	}
+	result := outputBindingInverter("north")
+	got := binding.applyInverterPowerLimit(result, monitorInverterLens(result))
+	for _, want := range []string{
+		"heartbeat", "failsafe production active power limit", "failsafe duration minimum", "device classification",
+	} {
+		if !monitoringListed(got.Loss, want) {
+			t.Fatalf("unserved omits %s: %v", want, got.Loss)
+		}
+	}
+}
+
+func openMonitoringOutputNode(t *testing.T) *eebusfacade.OutputNode {
+	t.Helper()
+	service := newConfiguredOutputService(t, 4711, "0123456789abcdef0123456789abcdef")
+	backend := eebusfacade.NewOutputServiceBackend(service)
+	t.Cleanup(func() { _ = backend.Close() })
+	node, err := eebusfacade.OpenOutputNode(backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return node
+}
+
+type monitoringNodeRuntime struct {
+	Runtime
+	node *eebusfacade.OutputNode
+}
+
+func (runtime *monitoringNodeRuntime) OutputNode() (*eebusfacade.OutputNode, error) {
+	if runtime == nil || runtime.node == nil {
+		return nil, errExistingNode
+	}
+	return runtime.node, nil
 }
 
 func TestInverterMonitoringUnadmitted(t *testing.T) {
