@@ -32,4 +32,10 @@
 // same resource and use case. Stored values do not start a service that has
 // no device failsafe, nominal maximum, or declared fallback, and they are not
 // applied to another resource or the other use case.
+// A configuration write is confirmed after the new image and removal of
+// the previous-image file have each been synced to the directory.
+// Open uses a remaining previous-image file as the configuration and
+// attempts to restore the main file from it.
+// A failure of the final directory sync leaves the write unconfirmed, and
+// the next Open loads whichever complete image is there.
 package operations
