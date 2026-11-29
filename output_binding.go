@@ -228,19 +228,19 @@ func NewOutputBinding(runtime Runtime, directory string) (*OutputBinding, error)
 	}, nil
 }
 
-// liveNodeLocked resolves this runtime's node on every call. When that runtime
-// replaced its service, the binding forgets the entities it added on the old
-// node, keeps the stored addresses, and adds each entity again when a lens
-// result names it. Without that service it has no node.
+// liveNodeLocked resolves this runtime's node on every call. A replaced service
+// releases the old node's charger publication cache, forgets entities added on
+// that node, and keeps stored addresses. A failed lookup leaves the held node.
 func (b *OutputBinding) liveNodeLocked() shipNode {
 	if b == nil {
 		return nil
 	}
 	node, err := openShipNode(b.runtime)
 	if err != nil || node == nil {
-		node = nil
+		return nil
 	}
 	if node != b.node {
+		releaseReplacedChargerNode(b.node)
 		b.byResource = map[string]boundEntity{}
 		b.order = nil
 		b.gaps = map[string][]string{}

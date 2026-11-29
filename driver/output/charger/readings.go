@@ -1,17 +1,10 @@
 package charger
 
 import (
-	"errors"
-	"reflect"
 	"strconv"
 	"strings"
-	"sync"
-	"unsafe"
 
-	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
-	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	spinemodel "github.com/Project-Helianthus/helianthus-spine-go/model"
-	"github.com/Project-Helianthus/helianthus-spine-go/spine"
 )
 
 const (
@@ -42,8 +35,6 @@ const (
 	electricalConnectionID = 1
 )
 
-var errMeasurementRewrite = errors.New("measurement row")
-
 type wireRow struct {
 	key        string
 	scope      spinemodel.ScopeTypeType
@@ -57,415 +48,10 @@ type wireRow struct {
 	hasRef     bool
 	hasType    bool
 	hasVariant bool
+	connector  string
 	number     int64
 	scale      int8
 	calculated bool
-}
-
-type publishedIDs struct {
-	measurement spinemodel.MeasurementIdType
-	parameter   spinemodel.ElectricalConnectionParameterIdType
-}
-
-type publishedEntity struct {
-	connection bool
-	diagnosis  bool
-	rows       map[string]publishedIDs
-}
-
-var (
-	publicationMu sync.Mutex
-	publications  = map[*eebusfacade.OutputNode]map[string]*publishedEntity{}
-)
-
-func publishCharger(node *eebusfacade.OutputNode, address string, result Result, announced []string) (string, error) {
-	if node == nil || !letterAddress(address) {
-		return "", nil
-	}
-	if listed(announced, useCasePowerMonitoring) {
-		if err := publishMeasurements(node, address, result); err != nil {
-			return featureMeasurement, err
-		}
-	} else if err := retireUnannouncedMeasurements(node, address, result); err != nil {
-		return featureMeasurement, err
-	}
-	if listed(announced, useCaseEVSECommissioning) {
-		if err := publishDiagnosis(node, address, result); err != nil {
-			return featureDiagnosis, err
-		}
-		noteDiagnosis(node, address)
-		return "", nil
-	}
-	if err := publishUnknownDiagnosis(node, address, result); err != nil {
-		return featureDiagnosis, err
-	}
-	return "", nil
-}
-
-func publishMeasurements(node *eebusfacade.OutputNode, address string, result Result) error {
-	rows := chargerRows(result)
-	publicationMu.Lock()
-	defer publicationMu.Unlock()
-	entity := entityPublication(node, address)
-	if publicationStale(node, address, entity, rows) {
-		if keepMeasurementFeature(node, address, rows) {
-			if err := dropOmittedRows(node, address, entity, rows); err != nil {
-				return err
-			}
-		} else if err := retireMeasurementTable(node, address, entity); err != nil {
-			return err
-		} else if err := restoreOperationFeatures(node, address, result); err != nil {
-			return err
-		}
-	}
-	if len(rows) == 0 {
-		return nil
-	}
-	if err := replaceDeadMeasurementCache(node, address, entity, rows); err != nil {
-		return err
-	}
-	if err := registerChargerUseCase(node, address, powerSupport()); err != nil {
-		return err
-	}
-	if err := ensureConnection(node, address, entity); err != nil {
-		return err
-	}
-	for _, row := range rows {
-		if err := writeRow(node, address, entity, row); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// retireUnannouncedMeasurements withdraws a measurement table when this cut
-// does not announce power monitoring. The previous total would otherwise stay
-// readable.
-func retireUnannouncedMeasurements(node *eebusfacade.OutputNode, address string, result Result) error {
-	publicationMu.Lock()
-	defer publicationMu.Unlock()
-	byAddress := publications[node]
-	if byAddress == nil {
-		return restoreOperationFeatures(node, address, result)
-	}
-	entity := byAddress[address]
-	if entity == nil || (len(entity.rows) == 0 && !entity.connection) {
-		return restoreOperationFeatures(node, address, result)
-	}
-	if err := retireMeasurementTable(node, address, entity); err != nil {
-		return err
-	}
-	return restoreOperationFeatures(node, address, result)
-}
-
-// replaceDeadMeasurementCache rebuilds ids after the entity at this address
-// was removed. A cached id that the new measurement server does not hold is
-// not a row that can be updated.
-func replaceDeadMeasurementCache(node *eebusfacade.OutputNode, address string, entity *publishedEntity, rows []wireRow) error {
-	if len(entity.rows) == 0 {
-		return nil
-	}
-	for _, row := range rows {
-		ids, ok := entity.rows[row.key]
-		if !ok {
-			continue
-		}
-		if node.UpdateMeasurementValue(address, ids.measurement, row.measurementValue(ids.measurement), row.clearSource()) == nil {
-			return nil
-		}
-		return retireMeasurementTable(node, address, entity)
-	}
-	return nil
-}
-
-func publicationStale(node *eebusfacade.OutputNode, address string, entity *publishedEntity, rows []wireRow) bool {
-	if len(entity.rows) == 0 && !entity.connection {
-		return false
-	}
-	support := powerSupport()
-	if !node.HasUseCaseSupport(address, support.Actor, support.Name) {
-		return true
-	}
-	present := make(map[string]struct{}, len(rows))
-	for _, row := range rows {
-		present[row.key] = struct{}{}
-	}
-	for key := range entity.rows {
-		if _, ok := present[key]; !ok {
-			return true
-		}
-	}
-	return false
-}
-
-// retireMeasurementTable removes a published measurement table when this cut
-// no longer serves power monitoring. A cut that still serves some rows keeps
-// the measurement feature and drops only the omitted rows.
-func retireMeasurementTable(node *eebusfacade.OutputNode, address string, entity *publishedEntity) error {
-	support := powerSupport()
-	if node.HasUseCaseSupport(address, support.Actor, support.Name) {
-		if err := node.WithdrawUseCase(address, support.Actor, support.Name); err != nil {
-			return err
-		}
-	}
-	entity.connection = false
-	entity.rows = map[string]publishedIDs{}
-	return nil
-}
-
-// keepMeasurementFeature reports that this cut still serves rows on the
-// measurement feature peers are already subscribed to.
-func keepMeasurementFeature(node *eebusfacade.OutputNode, address string, rows []wireRow) bool {
-	if len(rows) == 0 {
-		return false
-	}
-	support := powerSupport()
-	if !node.HasUseCaseSupport(address, support.Actor, support.Name) {
-		return false
-	}
-	entity := chargerEntity(node, address)
-	return entity != nil && entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeServer) != nil
-}
-
-// dropOmittedRows removes measurement rows this cut no longer serves. The
-// measurement feature stays, so a subscription to it still receives the rows
-// that remain.
-func dropOmittedRows(node *eebusfacade.OutputNode, address string, entity *publishedEntity, rows []wireRow) error {
-	keep := map[string]struct{}{}
-	for _, row := range rows {
-		keep[row.key] = struct{}{}
-	}
-	gone := map[spinemodel.MeasurementIdType]struct{}{}
-	for key, ids := range entity.rows {
-		if _, ok := keep[key]; ok {
-			continue
-		}
-		gone[ids.measurement] = struct{}{}
-	}
-	if len(gone) == 0 {
-		return nil
-	}
-	local := chargerEntity(node, address)
-	if local == nil {
-		return errMeasurementRewrite
-	}
-	measurement := local.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeServer)
-	if measurement == nil {
-		return errMeasurementRewrite
-	}
-	if err := rewriteMeasurements(measurement, gone); err != nil {
-		return err
-	}
-	if electrical := local.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeElectricalConnection, spinemodel.RoleTypeServer); electrical != nil {
-		if err := rewriteParameters(electrical, gone); err != nil {
-			return err
-		}
-	}
-	for key := range entity.rows {
-		if _, ok := keep[key]; !ok {
-			delete(entity.rows, key)
-		}
-	}
-	return nil
-}
-
-func rewriteMeasurements(feature spineapi.FeatureLocalInterface, gone map[spinemodel.MeasurementIdType]struct{}) error {
-	descriptions, err := spine.LocalFeatureDataCopyOfType[*spinemodel.MeasurementDescriptionListDataType](feature, spinemodel.FunctionTypeMeasurementDescriptionListData)
-	if err != nil || descriptions == nil {
-		return errMeasurementRewrite
-	}
-	descriptions.MeasurementDescriptionData = omitMeasurementIDs(descriptions.MeasurementDescriptionData, func(item spinemodel.MeasurementDescriptionDataType) (spinemodel.MeasurementIdType, bool) {
-		if item.MeasurementId == nil {
-			return 0, false
-		}
-		return *item.MeasurementId, true
-	}, gone)
-	if feature.UpdateData(spinemodel.FunctionTypeMeasurementDescriptionListData, descriptions, nil, nil) != nil {
-		return errMeasurementRewrite
-	}
-	values, err := spine.LocalFeatureDataCopyOfType[*spinemodel.MeasurementListDataType](feature, spinemodel.FunctionTypeMeasurementListData)
-	if err != nil || values == nil {
-		return errMeasurementRewrite
-	}
-	values.MeasurementData = omitMeasurementIDs(values.MeasurementData, func(item spinemodel.MeasurementDataType) (spinemodel.MeasurementIdType, bool) {
-		if item.MeasurementId == nil {
-			return 0, false
-		}
-		return *item.MeasurementId, true
-	}, gone)
-	if feature.UpdateData(spinemodel.FunctionTypeMeasurementListData, values, nil, nil) != nil {
-		return errMeasurementRewrite
-	}
-	return nil
-}
-
-func rewriteParameters(feature spineapi.FeatureLocalInterface, gone map[spinemodel.MeasurementIdType]struct{}) error {
-	parameters, err := spine.LocalFeatureDataCopyOfType[*spinemodel.ElectricalConnectionParameterDescriptionListDataType](feature, spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData)
-	if err != nil || parameters == nil {
-		return errMeasurementRewrite
-	}
-	parameters.ElectricalConnectionParameterDescriptionData = omitMeasurementIDs(parameters.ElectricalConnectionParameterDescriptionData, func(item spinemodel.ElectricalConnectionParameterDescriptionDataType) (spinemodel.MeasurementIdType, bool) {
-		if item.MeasurementId == nil {
-			return 0, false
-		}
-		return *item.MeasurementId, true
-	}, gone)
-	if feature.UpdateData(spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData, parameters, nil, nil) != nil {
-		return errMeasurementRewrite
-	}
-	return nil
-}
-
-func omitMeasurementIDs[T any](items []T, identifier func(T) (spinemodel.MeasurementIdType, bool), gone map[spinemodel.MeasurementIdType]struct{}) []T {
-	kept := make([]T, 0, len(items))
-	for _, item := range items {
-		measurement, ok := identifier(item)
-		if ok {
-			if _, drop := gone[measurement]; drop {
-				continue
-			}
-		}
-		kept = append(kept, item)
-	}
-	return kept
-}
-
-// chargerEntity is the entity the node stored at address. The node does not
-// export that entity, and the measurement lists can be rewritten only on it.
-func chargerEntity(node *eebusfacade.OutputNode, address string) spineapi.EntityLocalInterface {
-	if node == nil || address == "" {
-		return nil
-	}
-	nodeValue := reflect.ValueOf(node).Elem()
-	mutexField := nodeValue.FieldByName("mu")
-	lettersField := nodeValue.FieldByName("byLetter")
-	if !mutexField.IsValid() || !lettersField.IsValid() {
-		return nil
-	}
-	mutex := (*sync.Mutex)(unsafe.Pointer(mutexField.UnsafeAddr()))
-	letters := reflect.NewAt(lettersField.Type(), unsafe.Pointer(lettersField.UnsafeAddr())).Elem()
-	mutex.Lock()
-	defer mutex.Unlock()
-	entity := letters.MapIndex(reflect.ValueOf(address))
-	if !entity.IsValid() || entity.IsNil() {
-		return nil
-	}
-	found, _ := entity.Interface().(spineapi.EntityLocalInterface)
-	return found
-}
-
-func noteDiagnosis(node *eebusfacade.OutputNode, address string) {
-	publicationMu.Lock()
-	defer publicationMu.Unlock()
-	entityPublication(node, address).diagnosis = true
-}
-
-func diagnosisNoted(node *eebusfacade.OutputNode, address string) bool {
-	publicationMu.Lock()
-	defer publicationMu.Unlock()
-	byAddress := publications[node]
-	if byAddress == nil || byAddress[address] == nil {
-		return false
-	}
-	return byAddress[address].diagnosis
-}
-
-func publishUnknownDiagnosis(node *eebusfacade.OutputNode, address string, result Result) error {
-	if _, known := commissioningState(result); known || !diagnosisNoted(node, address) {
-		return nil
-	}
-	return node.SetDeviceDiagnosisState(address, &spinemodel.DeviceDiagnosisStateDataType{})
-}
-
-func publishDiagnosis(node *eebusfacade.OutputNode, address string, result Result) error {
-	if err := registerChargerUseCase(node, address, commissioningSupport()); err != nil {
-		return err
-	}
-	state := &spinemodel.DeviceDiagnosisStateDataType{}
-	if operating, ok := commissioningState(result); ok {
-		state.OperatingState = &operating
-	}
-	return node.SetDeviceDiagnosisState(address, state)
-}
-
-func registerChargerUseCase(node *eebusfacade.OutputNode, address string, support eebusfacade.OutputUseCase) error {
-	if node.HasUseCaseSupport(address, support.Actor, support.Name) {
-		return nil
-	}
-	_, err := node.RegisterUseCase(address, support)
-	return err
-}
-
-func powerSupport() eebusfacade.OutputUseCase {
-	return eebusfacade.OutputUseCase{
-		Actor:       spinemodel.UseCaseActorTypeMonitoredUnit,
-		Name:        spinemodel.UseCaseNameTypeMonitoringOfPowerConsumption,
-		Version:     "1.0.0",
-		SubRevision: spinemodel.UseCaseDocumentSubRevisionRelease,
-		Available:   true,
-		Scenarios:   []spinemodel.UseCaseScenarioSupportType{1, 2, 3, 4, 5},
-		Features:    []string{featureMeasurement, featureElectrical},
-	}
-}
-
-func commissioningSupport() eebusfacade.OutputUseCase {
-	return eebusfacade.OutputUseCase{
-		Actor:       spinemodel.UseCaseActorTypeEVSE,
-		Name:        spinemodel.UseCaseNameTypeEVSECommissioningAndConfiguration,
-		Version:     "1.0.1",
-		SubRevision: spinemodel.UseCaseDocumentSubRevisionRelease,
-		Available:   true,
-		Scenarios:   []spinemodel.UseCaseScenarioSupportType{1, 2},
-		Features:    []string{featureDiagnosis},
-	}
-}
-
-func entityPublication(node *eebusfacade.OutputNode, address string) *publishedEntity {
-	byAddress := publications[node]
-	if byAddress == nil {
-		byAddress = map[string]*publishedEntity{}
-		publications[node] = byAddress
-	}
-	entity := byAddress[address]
-	if entity == nil {
-		entity = &publishedEntity{rows: map[string]publishedIDs{}}
-		byAddress[address] = entity
-	}
-	return entity
-}
-
-func ensureConnection(node *eebusfacade.OutputNode, address string, entity *publishedEntity) error {
-	if entity.connection {
-		return nil
-	}
-	identifier := spinemodel.ElectricalConnectionIdType(electricalConnectionID)
-	err := node.AddElectricalDescription(address, spinemodel.ElectricalConnectionDescriptionDataType{
-		ElectricalConnectionId:  &identifier,
-		PowerSupplyType:         spinePtr(spinemodel.ElectricalConnectionVoltageTypeTypeAc),
-		PositiveEnergyDirection: spinePtr(spinemodel.EnergyDirectionTypeConsume),
-	})
-	if err != nil {
-		return err
-	}
-	entity.connection = true
-	return nil
-}
-
-func writeRow(node *eebusfacade.OutputNode, address string, entity *publishedEntity, row wireRow) error {
-	ids, ok := entity.rows[row.key]
-	if !ok {
-		measurementID, err := node.AddMeasurementDescription(address, row.description())
-		if err != nil {
-			return err
-		}
-		parameterID, err := node.AddElectricalParameter(address, row.parameter(measurementID))
-		if err != nil {
-			return err
-		}
-		ids = publishedIDs{measurement: measurementID, parameter: parameterID}
-		entity.rows[row.key] = ids
-	}
-	return node.UpdateMeasurementValue(address, ids.measurement, row.measurementValue(ids.measurement), row.clearSource())
 }
 
 func (row wireRow) description() spinemodel.MeasurementDescriptionDataType {
@@ -519,7 +105,7 @@ func (row wireRow) clearSource() *spinemodel.MeasurementDataElementsType {
 }
 
 func chargerRows(result Result) []wireRow {
-	measured := measurementRows(result)
+	measured := distinctMeasurements(measurementRows(result))
 	varied := variedMeasurementKeys(measured)
 	var rows []wireRow
 	if row, ok := totalReading(result); ok {
@@ -529,12 +115,9 @@ func chargerRows(result Result) []wireRow {
 	for _, row := range rows {
 		seen[row.key] = struct{}{}
 	}
+	ordinal := map[string]int{}
 	for _, row := range measured {
-		// Same scope and phase from two connectors are different readings.
-		// A value suffix keeps both, so fact order cannot choose one.
-		if _, clash := varied[row.key]; clash {
-			row.key += "/" + strconv.FormatInt(row.number, 10) + "/" + strconv.FormatInt(int64(row.scale), 10)
-		}
+		row.key = measurementKey(row, varied, ordinal)
 		if _, dup := seen[row.key]; dup {
 			continue
 		}
@@ -544,6 +127,80 @@ func chargerRows(result Result) []wireRow {
 	return rows
 }
 
+// distinctMeasurements keeps one copy of each equal sample inside an identity.
+// A repeated value beside a different value does not become its own row.
+func distinctMeasurements(rows []wireRow) []wireRow {
+	type sample struct {
+		number int64
+		scale  int8
+	}
+	seen := map[string]map[sample]struct{}{}
+	kept := make([]wireRow, 0, len(rows))
+	for _, row := range rows {
+		key := identityKey(row)
+		samples := seen[key]
+		if samples == nil {
+			samples = map[sample]struct{}{}
+			seen[key] = samples
+		}
+		item := sample{number: row.number, scale: row.scale}
+		if _, dup := samples[item]; dup {
+			continue
+		}
+		samples[item] = struct{}{}
+		kept = append(kept, row)
+	}
+	return kept
+}
+
+// measurementKey is scope, phase and connector. Number and scale stay out of
+// that identity. The first reading of an identity keeps the bare key, including
+// when a later cut adds a different value, so subscribers are not told to
+// delete a measurement the cut still contains. Each further distinct reading
+// takes the next ordinal. The connector is escaped so that ordinal cannot
+// spell another connector. A tagged reading is a different identity and does
+// not change the key of an untagged reading.
+func measurementKey(row wireRow, varied map[string]struct{}, ordinal map[string]int) string {
+	key := identityKey(row)
+	if _, clash := varied[key]; !clash {
+		return key
+	}
+	index := ordinal[key]
+	ordinal[key] = index + 1
+	if index == 0 {
+		return key
+	}
+	return key + "/" + strconv.Itoa(index-1)
+}
+
+func identityKey(row wireRow) string {
+	if row.connector == "" {
+		return row.key
+	}
+	return row.key + "/connector/" + escapeConnector(row.connector)
+}
+
+// escapeConnector keeps '/' out of the connector so a value suffix cannot
+// match a connector whose name is another connector plus that value.
+func escapeConnector(value string) string {
+	if !strings.ContainsAny(value, "%/") {
+		return value
+	}
+	var encoded strings.Builder
+	encoded.Grow(len(value))
+	for index := 0; index < len(value); index++ {
+		switch value[index] {
+		case '%':
+			encoded.WriteString("%25")
+		case '/':
+			encoded.WriteString("%2F")
+		default:
+			encoded.WriteByte(value[index])
+		}
+	}
+	return encoded.String()
+}
+
 func measurementRows(result Result) []wireRow {
 	rows := make([]wireRow, 0, len(result.Facts))
 	for _, fact := range result.Facts {
@@ -551,6 +208,7 @@ func measurementRows(result Result) []wireRow {
 		if !ok {
 			continue
 		}
+		row.connector = fact.Connector
 		rows = append(rows, row)
 	}
 	return rows
@@ -564,13 +222,14 @@ func variedMeasurementKeys(rows []wireRow) map[string]struct{} {
 	first := map[string]sample{}
 	varied := map[string]struct{}{}
 	for _, row := range rows {
-		previous, seen := first[row.key]
+		key := identityKey(row)
+		previous, seen := first[key]
 		if !seen {
-			first[row.key] = sample{number: row.number, scale: row.scale}
+			first[key] = sample{number: row.number, scale: row.scale}
 			continue
 		}
 		if previous.number != row.number || previous.scale != row.scale {
-			varied[row.key] = struct{}{}
+			varied[key] = struct{}{}
 		}
 	}
 	return varied
