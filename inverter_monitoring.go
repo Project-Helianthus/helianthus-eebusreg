@@ -35,6 +35,20 @@ type monitoringOutcome struct {
 	Operations []string
 }
 
+func (b *OutputBinding) applyInverterMonitoring(result LensResult, relay powerLimitRelay) error {
+	if err := b.bindFeatures(result); err != nil {
+		return err
+	}
+	outcome := b.serveInverterMonitoring(withExtensionElements(result), relay)
+	outcome.Loss = append(outcome.Loss, extensionLoss(result)...)
+	sort.Strings(outcome.Loss)
+	b.recordGaps(result.ResourceID, outcome.Loss)
+	if monitoringFeatureGap(outcome) {
+		return errExistingNode
+	}
+	return nil
+}
+
 // serveInverterMonitoring admits the lens result and attaches the PV-string
 // server features when that use case is announced. Apply calls it while holding
 // outputBindingGate, on the node that just received the entity.

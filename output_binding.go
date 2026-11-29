@@ -282,23 +282,16 @@ func (b *OutputBinding) apply(result LensResult, relay powerLimitRelay) []string
 		return applyLoss(err)
 	}
 	if !result.Overlapping {
-		served := withExtensionElements(result)
 		switch result.Family {
 		case "charger":
 			// A rejected feature withdraws its use case or operation.
 			// The entity stays applied and MonitoringLoss names the feature.
+			served := withExtensionElements(result)
 			b.recordGaps(result.ResourceID, holdChargerConsumption(relay, served, b.serveChargerOutput(served).Loss))
 			return announcementLoss(result)
 		case "inverter", "pv string":
-			if err := b.bindFeatures(result); err != nil {
+			if err := b.applyInverterMonitoring(result, relay); err != nil {
 				return applyLoss(err)
-			}
-			outcome := b.serveInverterMonitoring(served, relay)
-			outcome.Loss = append(outcome.Loss, extensionLoss(result)...)
-			sort.Strings(outcome.Loss)
-			b.recordGaps(result.ResourceID, outcome.Loss)
-			if monitoringFeatureGap(outcome) {
-				return applyLoss(errExistingNode)
 			}
 		default:
 			return announcementLoss(result)
