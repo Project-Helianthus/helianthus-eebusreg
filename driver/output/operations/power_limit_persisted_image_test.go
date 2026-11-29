@@ -382,29 +382,40 @@ func TestPowerLimitFailedTruncationDoesNotAdoptSplicedFailsafe(t *testing.T) {
 	previousCommit := commitRestoredConfiguration
 	previousFinish := finishRestoredConfiguration
 	previousDirect := directRestoredConfiguration
+	previousTruncate := truncateRestoredConfiguration
+	sawStaleSuffix := false
+	truncateCalls := 0
 	syncDirectory = func(*os.File) error {
 		return errors.New("directory sync failed")
 	}
 	restorePublishedConfiguration = func(string, string, []byte, bool) error {
 		return errors.New("rollback failed")
 	}
-	writeRestoredConfiguration = func(file *os.File, payload []byte) (int, error) {
-		return writeSplicedFailsafePrefix(directory, file, payload)
+	writeRestoredConfiguration = func(*os.File, []byte) (int, error) {
+		return 0, errors.New("copy failed")
 	}
 	commitRestoredConfiguration = func(*os.File, []byte) (int, error) {
 		return 0, errors.New("rewrite failed")
 	}
-	finishRestoredConfiguration = func(file *os.File, payload []byte, offset int64) (int, error) {
-		if offset != 0 {
-			return 0, errors.New("short write persists")
-		}
-		return writeSplicedFailsafePrefix(directory, file, payload)
+	finishRestoredConfiguration = func(*os.File, []byte, int64) (int, error) {
+		return 0, errors.New("continuation failed")
 	}
-	directRestoredConfiguration = func(file *os.File, payload []byte, offset int64) (int, error) {
-		if err := file.Close(); err != nil {
-			return 0, err
+	directRestoredConfiguration = func(*os.File, []byte, int64) (int, error) {
+		return 0, errors.New("direct write failed")
+	}
+	truncateRestoredConfiguration = func(file *os.File, size int64) error {
+		truncateCalls++
+		image, readErr := os.ReadFile(file.Name())
+		if readErr != nil {
+			t.Fatal(readErr)
 		}
-		return 0, errors.New("direct write stalled")
+		if bytes.HasPrefix(image, acknowledged) && bytes.HasSuffix(image, []byte("0\n")) && len(image) == len(acknowledged)+2 {
+			sawStaleSuffix = true
+		}
+		if size != int64(len(acknowledged)) {
+			t.Fatalf("truncate size = %d, acknowledged length %d", size, len(acknowledged))
+		}
+		return errors.New("truncate failed")
 	}
 	t.Cleanup(func() {
 		syncDirectory = previousSync
@@ -413,31 +424,35 @@ func TestPowerLimitFailedTruncationDoesNotAdoptSplicedFailsafe(t *testing.T) {
 		commitRestoredConfiguration = previousCommit
 		finishRestoredConfiguration = previousFinish
 		directRestoredConfiguration = previousDirect
+		truncateRestoredConfiguration = previousTruncate
 	})
-	decision, err := service.WriteFailsafePower(later(at, 3*time.Second), 1100)
+	decision, err := service.WriteFailsafePower(later(at, 3*time.Second), 11000)
 	if !errors.Is(err, errConfiguration) {
 		t.Fatalf("failed truncation err = %v", err)
 	}
 	if decision.Reply == ReplyACK {
 		t.Fatal("failsafe write was acknowledged after truncation failed")
 	}
+	if truncateCalls == 0 || !sawStaleSuffix {
+		t.Fatalf("truncate calls = %d, stale suffix seen %v", truncateCalls, sawStaleSuffix)
+	}
 	requireEqual(t, "live watts", service.Failsafe().Watts, int64(900))
+	requireEqual(t, "live duration", service.Failsafe().Duration, 3*time.Hour)
+	requireEqual(t, "live power origin", service.Failsafe().PowerOrigin, OriginEnergyGuard)
+	requireEqual(t, "live duration origin", service.Failsafe().DurationOrigin, OriginEnergyGuard)
 	payload, readErr := os.ReadFile(directory + "/power-limit-configuration")
 	if readErr != nil {
 		t.Fatal(readErr)
 	}
-	if strings.Contains(string(payload), " 9100") || strings.Contains(string(payload), " 9000") || strings.Contains(string(payload), " 1100\n") {
+	if strings.Contains(string(payload), " 11000") || strings.Contains(string(payload), " 9100") || strings.Contains(string(payload), " 9000") {
 		t.Fatalf("spliced failsafe published: %q", payload)
-	}
-	if !bytes.Equal(payload, acknowledged) {
-		t.Fatalf("restored configuration = %q, acknowledged %q", payload, acknowledged)
 	}
 	reloaded, err := Open(directory, "resource.synthetic.unit", UseCaseConsumption, Source{
 		Family:   "synthetic-evse",
 		Declared: pointer(815),
 	}, later(at, time.Hour))
 	if err != nil {
-		t.Fatalf("open after failed truncation err = %v", err)
+		t.Fatalf("open after failed truncation err = %v, payload %q", err, payload)
 	}
 	requireEqual(t, "reloaded watts", reloaded.Failsafe().Watts, int64(900))
 	requireEqual(t, "reloaded duration", reloaded.Failsafe().Duration, 3*time.Hour)
@@ -449,13 +464,64 @@ func TestPowerLimitFailedTruncationDoesNotAdoptSplicedFailsafe(t *testing.T) {
 		Declared: pointer(640),
 	}, later(at, time.Hour))
 	if err != nil {
-		t.Fatalf("open other after failed truncation err = %v", err)
+		t.Fatalf("open other after failed truncation err = %v, payload %q", err, payload)
 	}
 	requireEqual(t, "other watts", other.Failsafe().Watts, int64(700))
 	requireEqual(t, "other duration", other.Failsafe().Duration, 4*time.Hour)
 	requireEqual(t, "other power origin", other.Failsafe().PowerOrigin, OriginEnergyGuard)
 	requireEqual(t, "other duration origin", other.Failsafe().DurationOrigin, OriginEnergyGuard)
 	requireEqual(t, "other obligation", other.Obligation().Watts, int64(700))
+}
+
+func TestPowerLimitEmptyOrWhitespaceConfigurationDoesNotStartFromFallback(t *testing.T) {
+	cases := []struct {
+		name     string
+		payload  []byte
+		resource string
+		use      UseCase
+		declared int64
+		family   string
+	}{
+		{
+			name:     "zero-byte",
+			payload:  []byte{},
+			resource: "resource.synthetic.unit",
+			use:      UseCaseConsumption,
+			declared: 815,
+			family:   "synthetic-evse",
+		},
+		{
+			name:     "whitespace",
+			payload:  []byte(" \n\t\r\n"),
+			resource: "resource.synthetic.other",
+			use:      UseCaseProduction,
+			declared: 640,
+			family:   "synthetic-inverter",
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			directory := t.TempDir()
+			if err := os.WriteFile(directory+"/power-limit-configuration", testCase.payload, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			info, err := os.Stat(directory + "/power-limit-configuration")
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireEqual(t, "store size", info.Size(), int64(len(testCase.payload)))
+			service, err := Open(directory, testCase.resource, testCase.use, Source{
+				Family:   testCase.family,
+				Declared: pointer(testCase.declared),
+			}, baseTime())
+			if !errors.Is(err, errConfiguration) {
+				t.Fatalf("%s store err = %v", testCase.name, err)
+			}
+			if service != nil && service.Started() {
+				t.Fatalf("%s store started from fallback watts %d origin %s", testCase.name, service.Failsafe().Watts, service.Failsafe().PowerOrigin)
+			}
+		})
+	}
 }
 
 func TestPowerLimitHeaderOnlyConfigurationDoesNotStartFromFallback(t *testing.T) {

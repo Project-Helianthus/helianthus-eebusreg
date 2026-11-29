@@ -12,9 +12,11 @@
 // rules are specified in the canonical helianthus-docs-eebus repository:
 // https://github.com/Project-Helianthus/helianthus-docs-eebus
 //
-// A write outside the 60s window is not evaluated and changes nothing. The
-// NACK for that write is the documented interpretation of this row and not a
-// prescribed protocol reply.
+// A write outside the 60s window is not evaluated and does not apply a limit.
+// The call still advances a timer that is already due, so a late limit write
+// at the init deadline returns a negative acknowledgement and releases the
+// failsafe obligation in that same call. The negative acknowledgement is the
+// documented interpretation of this row and not a prescribed protocol reply.
 //
 // The route function is the setting-owner result. It runs only for a
 // well-formed limit write inside the window, and it must not call the service.
