@@ -215,7 +215,7 @@ func TestPowerLimitLeadingSpliceCleanupFailureDoesNotOpenSplicedPower(t *testing
 	t.Run("intact lines are published again", func(t *testing.T) {
 		assertLeadingSpliceCleanup(t, false)
 	})
-	t.Run("publication failure removes the splice", func(t *testing.T) {
+	t.Run("publication failure keeps the intact binding", func(t *testing.T) {
 		assertLeadingSpliceCleanup(t, true)
 	})
 }
@@ -277,14 +277,14 @@ func assertLeadingSpliceCleanup(t *testing.T, failPublication bool) {
 	}
 	requireEqual(t, "live watts", service.Failsafe().Watts, int64(900))
 	payload, readErr := os.ReadFile(directory + "/power-limit-configuration")
-	if failPublication {
-		if !errors.Is(readErr, os.ErrNotExist) {
-			t.Fatalf("spliced configuration remained %q, stat %v", payload, readErr)
-		}
-	} else if readErr != nil {
-		t.Fatal(readErr)
-	} else if stringsContainsPower(payload, "9100") || stringsContainsPower(payload, "1100") {
+	if readErr != nil {
+		t.Fatalf("shared store after cleanup err = %v, payload %q", readErr, payload)
+	}
+	if stringsContainsPower(payload, "9100") || stringsContainsPower(payload, "1100") {
 		t.Fatalf("spliced failsafe published: %q", payload)
+	}
+	if !bytes.Contains(payload, []byte(" 700\n")) {
+		t.Fatalf("intact production record missing: %q", payload)
 	}
 	reloaded, err := Open(directory, "resource.synthetic.first", UseCaseConsumption, Source{
 		Family:   "synthetic-evse",
@@ -307,13 +307,6 @@ func assertLeadingSpliceCleanup(t *testing.T, failPublication bool) {
 	if err != nil {
 		t.Fatalf("open other binding err = %v, payload %q", err, payload)
 	}
-	if failPublication {
-		requireEqual(t, "other watts", other.Failsafe().Watts, int64(640))
-		requireEqual(t, "other power origin", other.Failsafe().PowerOrigin, OriginDeclared)
-		requireEqual(t, "other duration", other.Failsafe().Duration, failsafeDurationMinimum)
-		requireEqual(t, "other duration origin", other.Failsafe().DurationOrigin, OriginRangeMinimum)
-		return
-	}
 	requireEqual(t, "other watts", other.Failsafe().Watts, int64(700))
 	requireEqual(t, "other duration", other.Failsafe().Duration, 4*time.Hour)
 	requireEqual(t, "other power origin", other.Failsafe().PowerOrigin, OriginEnergyGuard)
@@ -323,4 +316,78 @@ func assertLeadingSpliceCleanup(t *testing.T, failPublication bool) {
 
 func stringsContainsPower(payload []byte, watts string) bool {
 	return bytes.Contains(payload, []byte(" "+watts+"\n")) || bytes.Contains(payload, []byte(" "+watts))
+}
+
+func TestPowerLimitFinalRecordWithoutNewlineStaysAcknowledged(t *testing.T) {
+	directory := t.TempDir()
+	at := baseTime()
+	service := openDeclared(t, directory, "resource.synthetic.first", UseCaseConsumption, 815, "synthetic-evse", at)
+	otherService := openDeclared(t, directory, "resource.synthetic.other", UseCaseProduction, 640, "synthetic-inverter", at)
+	sendHeartbeat(t, service, later(at, time.Second))
+	sendHeartbeat(t, otherService, later(at, time.Second))
+	acknowledgeFailsafe(t, service, at, 900, 3*time.Hour)
+	acknowledgeFailsafe(t, otherService, at, 700, 4*time.Hour)
+	acknowledged, err := os.ReadFile(directory + "/power-limit-configuration")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(acknowledged) == 0 || acknowledged[len(acknowledged)-1] != '\n' {
+		t.Fatalf("acknowledged image = %q", acknowledged)
+	}
+	body := acknowledged[:len(acknowledged)-1]
+	lastBreak := bytes.LastIndexByte(body, '\n')
+	if lastBreak < 0 || !bytes.Contains(body[lastBreak+1:], []byte(" production duration ")) {
+		t.Fatalf("final record = %q", body[lastBreak+1:])
+	}
+	if err := os.WriteFile(directory+"/power-limit-configuration", body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := Open(directory, "resource.synthetic.other", UseCaseProduction, Source{
+		Family:   "synthetic-inverter",
+		Declared: pointer(640),
+	}, later(at, time.Hour))
+	if err != nil {
+		t.Fatalf("open without a final newline err = %v", err)
+	}
+	requireEqual(t, "opened watts", opened.Failsafe().Watts, int64(700))
+	requireEqual(t, "opened duration", opened.Failsafe().Duration, 4*time.Hour)
+	requireEqual(t, "opened duration origin", opened.Failsafe().DurationOrigin, OriginEnergyGuard)
+	installTornRestoreFault(t, tornRestoreFault{restore: writeOneDifferingByte})
+	decision, err := service.WriteFailsafePower(later(at, 3*time.Second), 1100)
+	if !errors.Is(err, errConfiguration) {
+		t.Fatalf("torn write err = %v", err)
+	}
+	if decision.Reply == ReplyACK {
+		t.Fatal("failsafe write was acknowledged after the final record tore")
+	}
+	requireEqual(t, "live watts", otherService.Failsafe().Watts, int64(700))
+	payload, readErr := os.ReadFile(directory + "/power-limit-configuration")
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if stringsContainsPower(payload, "9100") || stringsContainsPower(payload, "1100") {
+		t.Fatalf("spliced failsafe published: %q", payload)
+	}
+	other, err := Open(directory, "resource.synthetic.other", UseCaseProduction, Source{
+		Family:   "synthetic-inverter",
+		Declared: pointer(640),
+	}, later(at, time.Hour))
+	if err != nil {
+		t.Fatalf("open final record err = %v, payload %q", err, payload)
+	}
+	requireEqual(t, "other watts", other.Failsafe().Watts, int64(700))
+	requireEqual(t, "other duration", other.Failsafe().Duration, 4*time.Hour)
+	requireEqual(t, "other power origin", other.Failsafe().PowerOrigin, OriginEnergyGuard)
+	requireEqual(t, "other duration origin", other.Failsafe().DurationOrigin, OriginEnergyGuard)
+	requireEqual(t, "other obligation", other.Obligation().Watts, int64(700))
+	reloaded, err := Open(directory, "resource.synthetic.first", UseCaseConsumption, Source{
+		Family:   "synthetic-evse",
+		Declared: pointer(815),
+	}, later(at, time.Hour))
+	if err != nil {
+		t.Fatalf("open torn binding err = %v, payload %q", err, payload)
+	}
+	if reloaded.Failsafe().Watts == 9100 {
+		t.Fatalf("open returned 9100 W from %q", payload)
+	}
 }

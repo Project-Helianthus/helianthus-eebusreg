@@ -349,3 +349,85 @@ func TestPowerLimitSoleTornRecordOpensFromDeclaredFallback(t *testing.T) {
 	requireEqual(t, "reloaded duration origin", reloaded.Failsafe().DurationOrigin, OriginRangeMinimum)
 	requireEqual(t, "reloaded obligation", reloaded.Obligation().Watts, int64(815))
 }
+
+func TestPowerLimitFailedCleanupTruncationDoesNotOpenSplicedPower(t *testing.T) {
+	directory := t.TempDir()
+	at := baseTime()
+	service := openDeclared(t, directory, "resource.synthetic.unit", UseCaseConsumption, 815, "synthetic-evse", at)
+	otherService := openDeclared(t, directory, "resource.synthetic.other", UseCaseProduction, 640, "synthetic-inverter", at)
+	sendHeartbeat(t, service, later(at, time.Second))
+	sendHeartbeat(t, otherService, later(at, time.Second))
+	acknowledgeFailsafe(t, service, at, 900, 3*time.Hour)
+	acknowledgeFailsafe(t, otherService, at, 700, 4*time.Hour)
+	acknowledged, readErr := os.ReadFile(directory + "/power-limit-configuration")
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	_, afterHeader, found := bytes.Cut(acknowledged, []byte{'\n'})
+	firstRecord, _, _ := bytes.Cut(afterHeader, []byte{'\n'})
+	if !found || bytes.HasPrefix(firstRecord, []byte("resource.synthetic.unit ")) {
+		t.Fatalf("affected binding does not sort last: %q", firstRecord)
+	}
+	installTornRestoreFault(t, tornRestoreFault{restore: writeOneDifferingByte})
+	previousTruncate := truncateRestoredConfiguration
+	truncateCalls := 0
+	sawTrailingSplice := false
+	truncateRestoredConfiguration = func(file *os.File, size int64) error {
+		truncateCalls++
+		image, err := os.ReadFile(file.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		power := bytes.Index(image, []byte(" 700\n"))
+		splice := bytes.Index(image, []byte(" 9100"))
+		if power >= 0 && splice > power && int64(len(image)) > size {
+			sawTrailingSplice = true
+		}
+		return errors.New("truncate failed")
+	}
+	t.Cleanup(func() { truncateRestoredConfiguration = previousTruncate })
+	decision, err := service.WriteFailsafePower(later(at, 3*time.Second), 1100)
+	if !errors.Is(err, errConfiguration) {
+		t.Fatalf("cleanup truncation err = %v", err)
+	}
+	if decision.Reply == ReplyACK {
+		t.Fatal("failsafe write was acknowledged after cleanup truncation failed")
+	}
+	if truncateCalls < 1 || !sawTrailingSplice {
+		t.Fatalf("truncate calls = %d, trailing splice seen %v", truncateCalls, sawTrailingSplice)
+	}
+	requireEqual(t, "live watts", service.Failsafe().Watts, int64(900))
+	payload, readErr := os.ReadFile(directory + "/power-limit-configuration")
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if strings.Contains(string(payload), " 9100") || strings.Contains(string(payload), " 1100\n") {
+		t.Fatalf("spliced failsafe published: %q", payload)
+	}
+	reloaded, err := Open(directory, "resource.synthetic.unit", UseCaseConsumption, Source{
+		Family:   "synthetic-evse",
+		Declared: pointer(815),
+	}, later(at, time.Hour))
+	if err != nil {
+		t.Fatalf("open after failed cleanup truncation err = %v, payload %q", err, payload)
+	}
+	if reloaded.Failsafe().Watts == 9100 {
+		t.Fatalf("open returned 9100 W from %q", payload)
+	}
+	requireEqual(t, "reloaded watts", reloaded.Failsafe().Watts, int64(815))
+	requireEqual(t, "reloaded duration", reloaded.Failsafe().Duration, failsafeDurationMinimum)
+	requireEqual(t, "reloaded power origin", reloaded.Failsafe().PowerOrigin, OriginDeclared)
+	requireEqual(t, "reloaded duration origin", reloaded.Failsafe().DurationOrigin, OriginRangeMinimum)
+	other, err := Open(directory, "resource.synthetic.other", UseCaseProduction, Source{
+		Family:   "synthetic-inverter",
+		Declared: pointer(640),
+	}, later(at, time.Hour))
+	if err != nil {
+		t.Fatalf("open other after failed cleanup truncation err = %v, payload %q", err, payload)
+	}
+	requireEqual(t, "other watts", other.Failsafe().Watts, int64(700))
+	requireEqual(t, "other duration", other.Failsafe().Duration, 4*time.Hour)
+	requireEqual(t, "other power origin", other.Failsafe().PowerOrigin, OriginEnergyGuard)
+	requireEqual(t, "other duration origin", other.Failsafe().DurationOrigin, OriginEnergyGuard)
+	requireEqual(t, "other obligation", other.Obligation().Watts, int64(700))
+}

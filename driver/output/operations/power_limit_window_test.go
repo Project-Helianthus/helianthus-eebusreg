@@ -35,7 +35,7 @@ func TestPowerLimitLateWriteNACKIsTheRowInterpretation(t *testing.T) {
 	if strings.Contains(interpretation, "changes nothing") {
 		t.Fatal("late write at the init deadline is described as changing nothing")
 	}
-	if !strings.Contains(interpretation, "init deadline") || !strings.Contains(interpretation, "failsafe obligation") {
+	if !strings.Contains(interpretation, "init deadline") || !strings.Contains(interpretation, "releases the failsafe obligation") {
 		t.Fatal("late write at the init deadline does not say that the call releases the failsafe obligation")
 	}
 }

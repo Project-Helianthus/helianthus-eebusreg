@@ -76,14 +76,16 @@ var writeSequentialRestoredConfiguration = func(file *os.File, payload []byte) (
 // writeKeptConfiguration writes the intact lines over a torn image.
 // A test replaces it to fail that cleanup. Truncation still drops a torn
 // binding that sorts last, because those intact lines are already a prefix.
+// A failed truncation blanks that tail so the splice is not what the next
+// open loads.
 var writeKeptConfiguration = func(file *os.File, payload []byte) (int, error) {
 	return file.WriteAt(payload, 0)
 }
 
 // republishKeptConfiguration publishes intact lines as a new file when the
 // in-place cleanup cannot replace a leading splice. A test replaces it to
-// fail that publication. The torn file is then removed so the spliced power
-// is not what the next open loads.
+// fail that publication. The torn lines are then blanked so the spliced power
+// is not what the next open loads, and the intact records stay in the file.
 var republishKeptConfiguration = restoreConfiguration
 
 // truncateRestoredConfiguration shortens a restored file to the acknowledged
@@ -164,6 +166,11 @@ func loadConfiguration(directory string) (map[string]storedRecord, error) {
 	}
 	records := map[string]storedRecord{}
 	for _, line := range lines[1:] {
+		if strings.TrimSpace(line) == "" {
+			// Salvage blanks a torn binding in place. Those lines are not
+			// records. A whitespace-only file is already rejected above.
+			continue
+		}
 		record, key, err := parseConfigurationLine(line)
 		if err != nil {
 			return nil, err
@@ -437,8 +444,10 @@ func writeAcknowledgedBytes(file *os.File, previous []byte) error {
 // each intact acknowledged field once. A spliced power drops that binding.
 // An inserted record that shifts a later copy does not. Truncation still
 // removes a torn binding that sorts last when the cleanup write fails. A
+// failed truncation blanks the tail that follows the intact prefix. A
 // leading splice that the cleanup write does not replace is published again
-// as a new file, or the file is removed, so the next open does not load it.
+// as a new file. If that publication fails, the torn lines are blanked so
+// the next open does not load the splice and the intact records stay.
 // When no acknowledged binding remains, the file is removed so the next open
 // uses the declared fallback instead of rejecting a header. Each successful
 // rewrite syncs those bytes before
@@ -528,10 +537,12 @@ func writeExactSequential(file *os.File, previous []byte) error {
 // A copy that stops on the first differing digit leaves that digit in front of
 // a longer power. Removing that binding drops the spliced power. A failed
 // cleanup write still truncates when those lines are a prefix, which is the
-// case when the torn binding sorts last. A leading splice is not a prefix:
-// truncation would keep it, so the intact lines are published as a new file
-// or the torn file is removed. A header with no remaining binding is removed:
-// Open rejects that file and would not start on the declared fallback.
+// case when the torn binding sorts last. A failed truncation blanks the
+// tail after that prefix. A leading splice is not a prefix: truncation would
+// keep it, so the intact lines are published as a new file. If that
+// publication fails, the torn lines are blanked and the intact records stay.
+// A header with no remaining binding is removed: Open rejects that file and
+// would not start on the declared fallback.
 func dropTornConfigurationTail(file *os.File, previous []byte) error {
 	image, err := os.ReadFile(file.Name())
 	if err != nil {
@@ -565,7 +576,10 @@ func dropTornConfigurationTail(file *os.File, previous []byte) error {
 // crash cannot keep a shortened copy of the spliced power. When that write
 // does not land and the intact lines are not already a prefix, truncation
 // would leave the splice, so the intact lines are published as a new file.
-// If that publication fails, the torn file is removed.
+// If that publication fails, the torn lines are blanked in place. The intact
+// records stay, and the next open does not load the splice. Shortening uses
+// the same fallback as an exact restore: a failed truncation blanks the tail
+// after the intact prefix instead of leaving a parseable splice there.
 func finishKeptConfiguration(file *os.File, image, kept []byte, written int) error {
 	prefix := bytes.HasPrefix(image, kept)
 	landed := written == len(kept)
@@ -573,20 +587,78 @@ func finishKeptConfiguration(file *os.File, image, kept []byte, written int) err
 		if republishKeptConfiguration(filepath.Dir(file.Name()), file.Name(), kept, false) == nil {
 			return nil
 		}
-		return removeConfigurationFile(file.Name())
+		return blankUnkeptConfigurationLines(file, kept)
 	}
 	if landed && !prefix {
 		if err := syncExactRestoredConfiguration(file); err != nil {
 			return errConfiguration
 		}
 	}
-	if err := file.Truncate(int64(len(kept))); err != nil {
+	if err := shortenRestoredConfiguration(file, int64(len(kept))); err != nil {
 		return errConfiguration
 	}
 	if err := syncExactRestoredConfiguration(file); err != nil {
 		return errConfiguration
 	}
 	return nil
+}
+
+// blankUnkeptConfigurationLines overwrites every line that is not one of the
+// intact records. The intact lines stay where they are, so a failed rewrite
+// and a failed publication do not have to delete the shared store. Blank
+// lines are not records. The spans are chosen before any byte is written, so
+// a line that cannot be accounted for is left untouched.
+func blankUnkeptConfigurationLines(file *os.File, kept []byte) error {
+	image, err := os.ReadFile(file.Name())
+	if err != nil {
+		return errConfiguration
+	}
+	spans, ok := unkeptConfigurationSpans(image, kept)
+	if !ok {
+		return errConfiguration
+	}
+	for _, span := range spans {
+		blank := bytes.Repeat([]byte{' '}, span.length)
+		n, writeErr := file.WriteAt(blank, int64(span.offset))
+		if writeErr != nil || n != span.length {
+			return errConfiguration
+		}
+	}
+	if err := syncExactRestoredConfiguration(file); err != nil {
+		return errConfiguration
+	}
+	return nil
+}
+
+type configurationSpan struct {
+	offset int
+	length int
+}
+
+func unkeptConfigurationSpans(image, kept []byte) ([]configurationSpan, bool) {
+	keptLines := configurationLines(kept)
+	spans := make([]configurationSpan, 0)
+	matched := 0
+	offset := 0
+	rest := image
+	for len(rest) > 0 {
+		line, remain, hasNewline := bytes.Cut(rest, []byte{'\n'})
+		if matched < len(keptLines) && bytes.Equal(line, keptLines[matched]) {
+			matched++
+		} else if len(line) > 0 {
+			spans = append(spans, configurationSpan{offset: offset, length: len(line)})
+		}
+		offset += len(line)
+		if !hasNewline {
+			break
+		}
+		offset++
+		rest = remain
+	}
+	if matched != len(keptLines) {
+		return nil, false
+	}
+	return spans, true
 }
 
 func removeConfigurationFile(path string) error {
@@ -701,14 +773,19 @@ func lineAcknowledged(previous, line []byte) bool {
 	if len(line) == 0 {
 		return false
 	}
-	if len(previous) > len(line) && bytes.HasPrefix(previous, line) && previous[len(line)] == '\n' {
+	if bytes.HasPrefix(previous, line) && (len(previous) == len(line) || (len(previous) > len(line) && previous[len(line)] == '\n')) {
 		return true
 	}
 	bounded := make([]byte, len(line)+2)
 	bounded[0] = '\n'
 	copy(bounded[1:], line)
 	bounded[len(bounded)-1] = '\n'
-	return bytes.Contains(previous, bounded)
+	if bytes.Contains(previous, bounded) {
+		return true
+	}
+	// Open accepts a final record that has no trailing newline. Requiring
+	// that newline here would drop the record when a later write is torn.
+	return len(previous) > len(line) && previous[len(previous)-len(line)-1] == '\n' && bytes.HasSuffix(previous, line)
 }
 
 func recordBinding(line []byte) (string, bool) {
