@@ -154,7 +154,7 @@ func (b *OutputBinding) applyInverterPowerLimit(result LensResult, outcome monit
 	if !ok {
 		return outcome
 	}
-	if err := node.ServePowerLimit(address, eebusfacade.PowerLimitKindProduction, inverterPowerLimitHandler{}); err != nil {
+	if err := node.ServePowerLimit(address, eebusfacade.PowerLimitKindProduction, inverterPowerLimitHandler); err != nil {
 		return outcome
 	}
 	outcome.Loss = monitoringClearNamed(outcome.Loss, inverterServedPowerLimitLosses())
@@ -199,13 +199,11 @@ func monitoringClearNamed(loss []string, served []string) []string {
 	return cleared
 }
 
-// HandlePowerLimit leaves the limit write unanswered, so the use case answers
-// it with a negative acknowledgement and this driver sends no operation.
-func (inverterPowerLimitHandler) HandlePowerLimit(eebusfacade.PowerLimitEvent) eebusfacade.PowerLimitAnswer {
+// inverterPowerLimitHandler leaves the limit write unanswered, so the use case
+// answers it with a negative acknowledgement and this driver sends no operation.
+func inverterPowerLimitHandler(eebusfacade.PowerLimitEvent) eebusfacade.PowerLimitAnswer {
 	return eebusfacade.PowerLimitAnswer{}
 }
-
-type inverterPowerLimitHandler struct{}
 
 func monitoringBoundNode(node shipNode) shipNode {
 	if _, ok := node.(*eebusfacade.OutputNode); ok {

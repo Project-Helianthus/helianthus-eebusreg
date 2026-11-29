@@ -59,9 +59,7 @@ type PowerLimitAnswer struct {
 }
 
 // PowerLimitHandler receives limit, failsafe and heartbeat signals.
-type PowerLimitHandler interface {
-	HandlePowerLimit(PowerLimitEvent) PowerLimitAnswer
-}
+type PowerLimitHandler func(PowerLimitEvent) PowerLimitAnswer
 
 var powerLimitNodes sync.Map
 var powerLimitStartGate func()
@@ -529,7 +527,7 @@ func (record *powerLimitRecord) evaluate(msg *spineapi.Message) (bool, powerLimi
 	if handler == nil {
 		return false, limit, true
 	}
-	answer := handler.HandlePowerLimit(PowerLimitEvent{
+	answer := handler(PowerLimitEvent{
 		Address: record.address, Kind: record.kind, Signal: PowerLimitSignalLimit,
 		Active: limit.active, Watts: limit.watts, Duration: limit.duration,
 	})
@@ -763,7 +761,7 @@ func notifyPowerLimit(record *powerLimitRecord, handler PowerLimitHandler, signa
 	event := PowerLimitEvent{Address: record.address, Kind: record.kind, Signal: signal}
 	if note, ok := record.popNote(signal); ok {
 		event.Watts, event.Duration, event.Changeable = note.watts, note.duration, note.changeable
-		handler.HandlePowerLimit(event)
+		handler(event)
 		return
 	}
 	if record.configurationNoted.Load() && (signal == PowerLimitSignalFailsafeLimit || signal == PowerLimitSignalFailsafeDuration) {
@@ -779,7 +777,7 @@ func notifyPowerLimit(record *powerLimitRecord, handler PowerLimitHandler, signa
 	if err != nil {
 		return
 	}
-	handler.HandlePowerLimit(event)
+	handler(event)
 }
 func (record *powerLimitRecord) decide(counter spinemodel.MsgCounterType, approve bool) {
 	if record.consumption != nil {

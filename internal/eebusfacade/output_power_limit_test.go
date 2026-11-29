@@ -71,7 +71,7 @@ func TestOutputPowerLimitRegistration(t *testing.T) {
 	// Address, entity type and kind each decide whether the controllable system is announced.
 	// A second serve of the same entity replaces nothing in the limit description.
 	node := openPowerLimitNode(t)
-	handler := &powerLimitRecorder{answer: PowerLimitAnswer{Answered: true, Approve: true}}
+	handler := (&powerLimitRecorder{answer: PowerLimitAnswer{Answered: true, Approve: true}}).HandlePowerLimit
 	if err := node.AddEntity("EVSE", "a", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +120,7 @@ func TestOutputPowerLimitRegistration(t *testing.T) {
 	assertPowerLimitServed(t, node, "b", PowerLimitKindConsumption)
 	assertPowerLimitServed(t, node, "c", PowerLimitKindProduction)
 	before := powerLimitDescriptionCount(t, node, "a", PowerLimitKindConsumption)
-	if err := node.ServePowerLimit("a", PowerLimitKindConsumption, &powerLimitRecorder{}); err != nil {
+	if err := node.ServePowerLimit("a", PowerLimitKindConsumption, (&powerLimitRecorder{}).HandlePowerLimit); err != nil {
 		t.Fatal(err)
 	}
 	if got := powerLimitDescriptionCount(t, node, "a", PowerLimitKindConsumption); got != before || got != 1 {
@@ -252,7 +252,7 @@ func TestOutputPowerLimitHandlerReplacement(t *testing.T) {
 	// The address and kind stay. The next write is delivered only to the replacement handler.
 	harness, first := newPowerLimitHarness(t, "EVSE", PowerLimitKindConsumption)
 	second := &powerLimitRecorder{answer: PowerLimitAnswer{Answered: true, Approve: true}}
-	if err := harness.node.ServePowerLimit("a", PowerLimitKindConsumption, second); err != nil {
+	if err := harness.node.ServePowerLimit("a", PowerLimitKindConsumption, second.HandlePowerLimit); err != nil {
 		t.Fatal(err)
 	}
 	before := harness.sink.count()
@@ -277,10 +277,10 @@ func TestOutputPowerLimitSignals(t *testing.T) {
 	}
 	first := &powerLimitRecorder{}
 	second := &powerLimitRecorder{}
-	if err := node.ServePowerLimit("a", PowerLimitKindConsumption, first); err != nil {
+	if err := node.ServePowerLimit("a", PowerLimitKindConsumption, first.HandlePowerLimit); err != nil {
 		t.Fatal(err)
 	}
-	if err := node.ServePowerLimit("b", PowerLimitKindConsumption, second); err != nil {
+	if err := node.ServePowerLimit("b", PowerLimitKindConsumption, second.HandlePowerLimit); err != nil {
 		t.Fatal(err)
 	}
 	service := node.service
@@ -346,7 +346,7 @@ func TestOutputPowerLimitServiceReplacement(t *testing.T) {
 	if err := node.AddEntity("Inverter", "a", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := node.ServePowerLimit("a", PowerLimitKindProduction, &powerLimitRecorder{}); err != nil {
+	if err := node.ServePowerLimit("a", PowerLimitKindProduction, (&powerLimitRecorder{}).HandlePowerLimit); err != nil {
 		t.Fatal(err)
 	}
 	actor := spinemodel.UseCaseActorTypeControllableSystem
@@ -411,7 +411,7 @@ func TestOutputPowerLimitOverlappingPeers(t *testing.T) {
 	// Two bound peers can reuse one message counter. Each write is decided on its own.
 	harness, _ := newPowerLimitHarness(t, "EVSE", PowerLimitKindConsumption)
 	choice := &powerLimitChoice{ready: make(chan struct{})}
-	if err := harness.node.ServePowerLimit("a", PowerLimitKindConsumption, choice); err != nil {
+	if err := harness.node.ServePowerLimit("a", PowerLimitKindConsumption, choice.HandlePowerLimit); err != nil {
 		t.Fatal(err)
 	}
 	seedPowerLimit(t, harness, 2500, true)
@@ -461,7 +461,7 @@ func TestOutputPowerLimitConcurrentRegistration(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		errc <- node.ServePowerLimit("a", PowerLimitKindConsumption, &powerLimitRecorder{})
+		errc <- node.ServePowerLimit("a", PowerLimitKindConsumption, (&powerLimitRecorder{}).HandlePowerLimit)
 	}()
 	select {
 	case <-started:
@@ -471,7 +471,7 @@ func TestOutputPowerLimitConcurrentRegistration(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		errc <- node.ServePowerLimit("a", PowerLimitKindConsumption, &powerLimitRecorder{})
+		errc <- node.ServePowerLimit("a", PowerLimitKindConsumption, (&powerLimitRecorder{}).HandlePowerLimit)
 	}()
 	select {
 	case <-waiting:
@@ -502,7 +502,7 @@ func TestOutputPowerLimitConcurrentRegistration(t *testing.T) {
 	harness.remoteFeature = spine.NewFeatureRemote(1, harness.guard, spinemodel.FeatureTypeTypeLoadControl, spinemodel.RoleTypeClient)
 	feature.SetWriteApprovalTimeout(2 * time.Second)
 	recorder := &powerLimitRecorder{answer: PowerLimitAnswer{Answered: true, Approve: true}}
-	if err := node.ServePowerLimit("a", PowerLimitKindConsumption, recorder); err != nil {
+	if err := node.ServePowerLimit("a", PowerLimitKindConsumption, recorder.HandlePowerLimit); err != nil {
 		t.Fatal(err)
 	}
 	before := sink.count()
@@ -523,26 +523,26 @@ func TestOutputPowerLimitConcurrentRegistration(t *testing.T) {
 	entered := make(chan struct{}, 2)
 	releaseBoth := make(chan struct{})
 	var releaseBothOnce sync.Once
-	var wg2 sync.WaitGroup
+	var serveGroup sync.WaitGroup
 	releaseAddresses := func() { releaseBothOnce.Do(func() { close(releaseBoth) }) }
 	t.Cleanup(func() {
 		releaseAddresses()
-		wg2.Wait()
+		serveGroup.Wait()
 	})
 	powerLimitStartGate = func() {
 		entered <- struct{}{}
 		<-releaseBoth
 	}
 	powerLimitWaitGate = nil
-	errc2 := make(chan error, 2)
-	wg2.Add(2)
+	serveErrors := make(chan error, 2)
+	serveGroup.Add(2)
 	go func() {
-		defer wg2.Done()
-		errc2 <- node.ServePowerLimit("b", PowerLimitKindConsumption, &powerLimitRecorder{})
+		defer serveGroup.Done()
+		serveErrors <- node.ServePowerLimit("b", PowerLimitKindConsumption, (&powerLimitRecorder{}).HandlePowerLimit)
 	}()
 	go func() {
-		defer wg2.Done()
-		errc2 <- node.ServePowerLimit("c", PowerLimitKindProduction, &powerLimitRecorder{})
+		defer serveGroup.Done()
+		serveErrors <- node.ServePowerLimit("c", PowerLimitKindProduction, (&powerLimitRecorder{}).HandlePowerLimit)
 	}()
 	for range 2 {
 		select {
@@ -553,9 +553,9 @@ func TestOutputPowerLimitConcurrentRegistration(t *testing.T) {
 		}
 	}
 	releaseAddresses()
-	wg2.Wait()
+	serveGroup.Wait()
 	for range 2 {
-		if err := <-errc2; err != nil {
+		if err := <-serveErrors; err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -584,7 +584,7 @@ func TestOutputPowerLimitWithdrawDuringRegistration(t *testing.T) {
 	}
 	errc := make(chan error, 1)
 	go func() {
-		errc <- node.ServePowerLimit("a", PowerLimitKindProduction, &powerLimitRecorder{})
+		errc <- node.ServePowerLimit("a", PowerLimitKindProduction, (&powerLimitRecorder{}).HandlePowerLimit)
 	}()
 	select {
 	case <-started:
@@ -628,7 +628,7 @@ func TestOutputPowerLimitOverlappingPartial(t *testing.T) {
 	// Committing both must not leave an active consumption limit below 0 W.
 	harness, _ := newPowerLimitHarness(t, "EVSE", PowerLimitKindConsumption)
 	overlap := &powerLimitOverlap{release: make(chan struct{})}
-	if err := harness.node.ServePowerLimit("a", PowerLimitKindConsumption, overlap); err != nil {
+	if err := harness.node.ServePowerLimit("a", PowerLimitKindConsumption, overlap.HandlePowerLimit); err != nil {
 		t.Fatal(err)
 	}
 	seedPowerLimit(t, harness, 2500, false)
@@ -734,7 +734,7 @@ func TestOutputPowerLimitNominalMax(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := node.ServePowerLimit("a", PowerLimitKindProduction, &powerLimitRecorder{}); err != nil {
+	if err := node.ServePowerLimit("a", PowerLimitKindProduction, (&powerLimitRecorder{}).HandlePowerLimit); err != nil {
 		t.Fatal(err)
 	}
 	assertPowerLimitServed(t, node, "a", PowerLimitKindProduction)
@@ -853,7 +853,7 @@ func newPowerLimitHarness(t *testing.T, entityKind string, kind PowerLimitKind) 
 		t.Fatal(err)
 	}
 	recorder := &powerLimitRecorder{answer: PowerLimitAnswer{Answered: true, Approve: true}}
-	if err := node.ServePowerLimit("a", kind, recorder); err != nil {
+	if err := node.ServePowerLimit("a", kind, recorder.HandlePowerLimit); err != nil {
 		t.Fatal(err)
 	}
 	entity := powerLimitEntity(t, node, "a")

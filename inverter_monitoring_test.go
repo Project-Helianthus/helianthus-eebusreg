@@ -407,6 +407,16 @@ func TestInverterMonitoringPowerLimitLossServed(t *testing.T) {
 	}
 }
 
+func TestInverterMonitoringPowerLimitUnanswered(t *testing.T) {
+	// The inverter handler leaves the write unanswered, so nothing is approved.
+	answer := inverterPowerLimitHandler(eebusfacade.PowerLimitEvent{
+		Signal: eebusfacade.PowerLimitSignalLimit, Active: true, Watts: 100,
+	})
+	if answer.Answered || answer.Approve {
+		t.Fatalf("answer %+v", answer)
+	}
+}
+
 func TestInverterMonitoringPowerLimitLossUnserved(t *testing.T) {
 	// A missing entity refuses the service and keeps each of the three losses.
 	node := openMonitoringOutputNode(t)
@@ -442,7 +452,7 @@ type monitoringNodeRuntime struct {
 	node *eebusfacade.OutputNode
 }
 
-func (runtime *monitoringNodeRuntime) OutputNode() (*eebusfacade.OutputNode, error) {
+func (runtime *monitoringNodeRuntime) outputNode() (*eebusfacade.OutputNode, error) {
 	if runtime == nil || runtime.node == nil {
 		return nil, errExistingNode
 	}
