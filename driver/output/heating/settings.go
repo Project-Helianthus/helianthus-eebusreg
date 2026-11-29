@@ -75,11 +75,11 @@ func (state *settings) publish(current map[string]fact, owner route) ([]string, 
 			continue
 		}
 		item, present := state.facts[row.setpoint.element]
-		changeable := state.advertised(row.setpoint)
-		if present || changeable {
+		setpointChangeable := state.advertised(row.setpoint)
+		if present || setpointChangeable {
 			losses = append(losses, row.setpoint.element+" mode relation")
 			entry := model.SetpointDataType{
-				SetpointId: ptr(model.SetpointIdType(row.id)), Value: inCelsius(item.Value), IsSetpointChangeable: &changeable,
+				SetpointId: ptr(model.SetpointIdType(row.id)), Value: inCelsius(item.Value), IsSetpointChangeable: &setpointChangeable,
 			}
 			if entry.Value == nil {
 				losses = append(losses, row.setpoint.element)
@@ -95,8 +95,8 @@ func (state *settings) publish(current map[string]fact, owner route) ([]string, 
 		}
 
 		item, present = state.facts[row.mode.element]
-		changeable = state.advertised(row.mode)
-		if !present && !changeable {
+		modeChangeable := state.advertised(row.mode)
+		if !present && !modeChangeable {
 			continue
 		}
 		modes := state.modes(row)
@@ -122,7 +122,7 @@ func (state *settings) publish(current map[string]fact, owner route) ([]string, 
 			losses = append(losses, row.mode.element+" supported modes")
 		}
 		functions.HvacSystemFunctionData = append(functions.HvacSystemFunctionData, model.HvacSystemFunctionDataType{
-			SystemFunctionId: &row.id, CurrentOperationModeId: currentMode, IsOperationModeIdChangeable: &changeable,
+			SystemFunctionId: &row.id, CurrentOperationModeId: currentMode, IsOperationModeIdChangeable: &modeChangeable,
 		})
 		functionDescriptions.HvacSystemFunctionDescriptionData = append(functionDescriptions.HvacSystemFunctionDescriptionData,
 			model.HvacSystemFunctionDescriptionDataType{SystemFunctionId: &row.id, SystemFunctionType: &row.systemFunction})
@@ -203,15 +203,15 @@ func modeID(row systemRow, index int) model.HvacOperationModeIdType {
 }
 
 func tokenMatches(symbol *semreg.Symbol, element string, mode model.HvacOperationModeTypeType) bool {
-	return symbol != nil && symbol.Known && symbol.Namespace == semreg.DefinitionID(element) && symbol.Token == element+"."+string(mode)
+	return symbol != nil && symbol.Known && symbol.Namespace == semreg.DefinitionID(element) && symbol.Token == string(mode)
 }
 
 func modeLoss(row systemRow, value semreg.Value) string {
 	if row.entity == dhw && value.Kind == semreg.ValueSymbol && value.Symbol != nil && value.Symbol.Known &&
 		value.Symbol.Namespace == semreg.DefinitionID(row.mode.element) {
 		switch value.Symbol.Token {
-		case "thermal.mode.dhw.manual", "thermal.mode.dhw.timed", "thermal.mode.dhw.vacation":
-			return value.Symbol.Token
+		case "manual", "timed", "vacation":
+			return row.mode.element + "." + value.Symbol.Token
 		}
 	}
 	return row.mode.element

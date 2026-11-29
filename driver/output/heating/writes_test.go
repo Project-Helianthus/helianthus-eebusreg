@@ -155,6 +155,68 @@ func checkAcceptedValue(t *testing.T, peer *offlinePeer, row writeFixture) {
 	t.Fatal("accepted mode missing from peer read")
 }
 
+func TestHeatingPeerWritesSetpointWithOmittedScale(t *testing.T) {
+	for _, index := range []int{0, 5} {
+		row := writeFixtures[index]
+		t.Run(row.scenario, func(t *testing.T) {
+			node := preparedNode(t)
+			row.value = temperature("29315", -2)
+			snapshot, expected := captureFixture([]writeFixture{row})
+			ops := &scopedFixture{result: semdriver.OperationResult{Status: "accepted", Delivery: operation.DeliverySent}}
+			serveHeating(t, node, row.address, []fact{{Element: row.element, Value: temperature("29815", -2)}}, relayFixture(t, ops, snapshot, row))
+			peer, cmd := settingPeer(t, node, row)
+			cmd.SetpointListData.SetpointData[0].Value = &model.ScaledNumberType{Number: ptr(model.NumberType(20))}
+			if result := peer.write(t, cmd); result.ErrorNumber != model.ErrorNumberTypeNoError {
+				t.Fatal(result.String())
+			}
+			if len(ops.requests) != 1 || !reflect.DeepEqual(ops.requests[0].Arguments, expected[0].Arguments) {
+				t.Fatalf("owner requests %+v, want one with arguments %+v", ops.requests, expected[0].Arguments)
+			}
+			peer.read(t, model.CmdType{SetpointListData: &model.SetpointListDataType{}})
+			points := peer.reply.SetpointListData.SetpointData
+			if len(points) != 1 || points[0].Value == nil || points[0].Value.GetValue() != 20 {
+				t.Fatalf("peer setpoints %+v, want 20 °C", points)
+			}
+		})
+	}
+}
+
+func TestHeatingPeerReadsIndependentChangeability(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		writable         writeFixture
+		setpointWritable bool
+	}{
+		{"setpoint_only", writeFixtures[0], true},
+		{"mode_only", writeFixtures[3], false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := preparedNode(t)
+			const mode = "thermal.room.mode_zone"
+			facts := []fact{
+				{Element: "thermal.room.setpoint_temperature_setpoint", Value: temperature("29315", -2)},
+				{Element: mode, Value: symbol(mode, "on")},
+			}
+			snapshot, _ := captureFixture([]writeFixture{tc.writable})
+			owner := route{Snapshot: snapshot, Resource: "resource:" + tc.writable.address}
+			serveHeating(t, node, tc.writable.address, facts, owner)
+
+			setpoint := featurePeer(t, node, tc.writable.address, model.FeatureTypeTypeSetpoint)
+			setpoint.read(t, model.CmdType{SetpointListData: &model.SetpointListDataType{}})
+			points := setpoint.reply.SetpointListData.SetpointData
+			if len(points) != 1 || points[0].IsSetpointChangeable == nil || *points[0].IsSetpointChangeable != tc.setpointWritable {
+				t.Errorf("peer setpoints %+v, want changeable %t", points, tc.setpointWritable)
+			}
+			hvac := featurePeer(t, node, tc.writable.address, model.FeatureTypeTypeHvac)
+			hvac.read(t, model.CmdType{HvacSystemFunctionListData: &model.HvacSystemFunctionListDataType{}})
+			functions := hvac.reply.HvacSystemFunctionListData.HvacSystemFunctionData
+			if len(functions) != 1 || functions[0].IsOperationModeIdChangeable == nil || *functions[0].IsOperationModeIdChangeable == tc.setpointWritable {
+				t.Errorf("peer HVAC functions %+v, want changeable %t", functions, !tc.setpointWritable)
+			}
+		})
+	}
+}
+
 func TestHeatingPeerWritePreservesLocalAndScopedRejection(t *testing.T) {
 	const missingRoute = "operation route missing"
 	const missingExecutor = "setting executor absent"

@@ -67,7 +67,7 @@ func (state *settings) writeSetpoint(msg *spineapi.Message) model.ErrorType {
 			result := state.dispatch(msg, row.setpoint, value)
 			if result.ErrorNumber == model.ErrorNumberTypeNoError {
 				rows := append([]model.SetpointDataType(nil), stored.SetpointData...)
-				rows[index].Value = scaled(int64(*item.Value.Number), int32(*item.Value.Scale))
+				rows[index].Value = scaled(int64(*item.Value.Number), scaleOrZero(item.Value))
 				msg.Cmd.SetpointListData = &model.SetpointListDataType{SetpointData: rows}
 				msg.FilterPartial = nil
 				state.facts[row.setpoint.element] = fact{Element: row.setpoint.element, Value: value}
@@ -121,7 +121,7 @@ func (state *settings) applyMode(msg *spineapi.Message, row systemRow, mode mode
 			continue
 		}
 		value := semreg.Value{Kind: semreg.ValueSymbol, Symbol: &semreg.Symbol{
-			Namespace: semreg.DefinitionID(row.mode.element), Known: true, Token: row.mode.element + "." + string(mode),
+			Namespace: semreg.DefinitionID(row.mode.element), Known: true, Token: string(mode),
 		}}
 		result := state.dispatch(msg, row.mode, value)
 		if result.ErrorNumber == model.ErrorNumberTypeNoError {

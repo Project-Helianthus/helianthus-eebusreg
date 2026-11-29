@@ -123,6 +123,35 @@ func TestHeatingDiscoveryUsesRoomAndSensorActors(t *testing.T) {
 	}
 }
 
+func TestHeatingPeerReadsThermalModes(t *testing.T) {
+	for _, tc := range []struct {
+		name, address, element, token string
+		modeID                        model.HvacOperationModeIdType
+	}{
+		{"room_heating", "c", "thermal.room.mode_zone", "on", 2},
+		{"room_cooling", "d", "thermal.room.mode_zone_cooling", "eco", 8},
+		{"dhw", "e", "thermal.mode.dhw", "on", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := preparedNode(t)
+			serveHeating(t, node, tc.address, []fact{{Element: tc.element, Value: symbol(tc.element, tc.token)}}, route{})
+			peer := featurePeer(t, node, tc.address, model.FeatureTypeTypeHvac)
+			peer.read(t, model.CmdType{HvacSystemFunctionListData: &model.HvacSystemFunctionListDataType{}})
+			data := peer.reply.HvacSystemFunctionListData.HvacSystemFunctionData
+			if len(data) != 1 || data[0].CurrentOperationModeId == nil || *data[0].CurrentOperationModeId != tc.modeID {
+				t.Errorf("peer mode %+v, want ID %d", data, tc.modeID)
+			}
+			if tc.address == "e" {
+				peer.read(t, model.CmdType{HvacSystemFunctionOperationModeRelationListData: &model.HvacSystemFunctionOperationModeRelationListDataType{}})
+				relations := peer.reply.HvacSystemFunctionOperationModeRelationListData.HvacSystemFunctionOperationModeRelationData
+				if len(relations) != 1 || !slices.Equal(relations[0].OperationModeId, []model.HvacOperationModeIdType{tc.modeID}) {
+					t.Errorf("DHW supported modes %+v, want ID %d from the current mode", relations, tc.modeID)
+				}
+			}
+		})
+	}
+}
+
 func TestUnmappedHotWaterModesRemainUnknown(t *testing.T) {
 	node := preparedNode(t)
 	const element = "thermal.mode.dhw"
@@ -168,6 +197,6 @@ func serveHeating(t *testing.T, node *eebusfacade.OutputNode, address string, fa
 
 func symbol(element, token string) semreg.Value {
 	return semreg.Value{Kind: semreg.ValueSymbol, Symbol: &semreg.Symbol{
-		Namespace: semreg.DefinitionID(element), Token: element + "." + token, Known: true,
+		Namespace: semreg.DefinitionID(element), Token: token, Known: true,
 	}}
 }

@@ -29,15 +29,22 @@ func inCelsius(value semreg.Value) *model.ScaledNumberType {
 }
 
 func inKelvin(value *model.ScaledNumberType) semreg.Value {
-	if value == nil || value.Number == nil || value.Scale == nil {
+	if value == nil || value.Number == nil {
 		return semreg.Value{}
 	}
-	coefficient, exponent := shiftTemperature(strconv.FormatInt(int64(*value.Number), 10), int32(*value.Scale), 27315)
+	coefficient, exponent := shiftTemperature(strconv.FormatInt(int64(*value.Number), 10), scaleOrZero(value), 27315)
 	number := semreg.Decimal{Coefficient: coefficient, Exponent10: exponent}
 	if number.Validate() != nil {
 		return semreg.Value{}
 	}
 	return semreg.Value{Kind: semreg.ValueQuantity, Quantity: &semreg.Quantity{Unit: kelvin, Number: number}}
+}
+
+func scaleOrZero(value *model.ScaledNumberType) int32 {
+	if value.Scale == nil {
+		return 0
+	}
+	return int32(*value.Scale)
 }
 
 func shiftTemperature(coefficient string, exponent int32, offset int64) (string, int32) {
