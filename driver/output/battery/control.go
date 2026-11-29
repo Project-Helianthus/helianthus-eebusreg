@@ -1,3 +1,5 @@
+// Package battery publishes battery monitoring and routes inverter control
+// writes to the SemReg operations for the scoped storage resource.
 package battery
 
 import (
