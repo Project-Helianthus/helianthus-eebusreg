@@ -12,7 +12,9 @@ import (
 )
 
 func requestFor(capture Capture, call relayCall, timeout time.Duration) (semdriver.OperationRequest, Outcome, bool) {
-	capability, ok := admittedCapability(capture.Snapshot, call.operation.Pack, call.capability, call.target)
+	capability, ok := admittedCapability(capture.Snapshot, semreg.DefinitionRef{
+		Pack: call.operation.Pack, ID: semreg.DefinitionID(call.capability), Version: call.operation.Version,
+	}, call.target)
 	if !ok {
 		return semdriver.OperationRequest{}, unknownOutcome(reasonCapability), true
 	}
@@ -36,7 +38,7 @@ func requestFor(capture Capture, call relayCall, timeout time.Duration) (semdriv
 	}, Outcome{}, false
 }
 
-func admittedCapability(snapshot semreg.Snapshot, pack semreg.PackRef, capabilityID, resource string) (semreg.CapabilityInstance, bool) {
+func admittedCapability(snapshot semreg.Snapshot, definition semreg.DefinitionRef, resource string) (semreg.CapabilityInstance, bool) {
 	services := map[semreg.ServiceInstanceID]semreg.ServiceInstance{}
 	for _, service := range snapshot.Services {
 		services[service.InstanceID] = service
@@ -44,7 +46,7 @@ func admittedCapability(snapshot semreg.Snapshot, pack semreg.PackRef, capabilit
 	var found semreg.CapabilityInstance
 	count := 0
 	for _, capability := range snapshot.Capabilities {
-		if capability.Definition.Pack != pack || string(capability.Definition.ID) != capabilityID || capability.Definition.Version != packVersion {
+		if capability.Definition != definition {
 			continue
 		}
 		if capability.Qualification != semreg.QualificationQualified || capability.Availability != semreg.AvailabilityAvailable {
