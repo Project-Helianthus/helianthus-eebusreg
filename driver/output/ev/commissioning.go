@@ -1,3 +1,5 @@
+// Package ev publishes SemReg vehicle facts and announces supported use cases
+// on SPINE EV entities nested under their EVSE.
 package ev
 
 import (
