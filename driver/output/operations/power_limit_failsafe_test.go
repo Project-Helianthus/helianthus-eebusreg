@@ -668,6 +668,16 @@ func writeSplicedFailsafePrefix(directory string, file *os.File, payload []byte)
 }
 
 func TestPowerLimitPersistentShortRestoreDoesNotLoadSplicedFailsafe(t *testing.T) {
+	t.Run("direct write restores", func(t *testing.T) {
+		persistentShortRestore(t, false)
+	})
+	t.Run("direct write stalls", func(t *testing.T) {
+		persistentShortRestore(t, true)
+	})
+}
+
+func persistentShortRestore(t *testing.T, stallDirect bool) {
+	t.Helper()
 	directory := t.TempDir()
 	at := baseTime()
 	service := openDeclared(t, directory, "resource.synthetic.unit", UseCaseConsumption, 815, "synthetic-evse", at)
@@ -703,6 +713,8 @@ func TestPowerLimitPersistentShortRestoreDoesNotLoadSplicedFailsafe(t *testing.T
 	previousWrite := writeRestoredConfiguration
 	previousCommit := commitRestoredConfiguration
 	previousFinish := finishRestoredConfiguration
+	previousDirect := directRestoredConfiguration
+	directWrites := 0
 	syncDirectory = func(*os.File) error {
 		return errors.New("directory sync failed")
 	}
@@ -721,12 +733,20 @@ func TestPowerLimitPersistentShortRestoreDoesNotLoadSplicedFailsafe(t *testing.T
 		}
 		return writeSplicedFailsafePrefix(directory, file, payload)
 	}
+	directRestoredConfiguration = func(file *os.File, payload []byte, offset int64) (int, error) {
+		directWrites++
+		if stallDirect {
+			return 0, errors.New("direct write stalled")
+		}
+		return previousDirect(file, payload, offset)
+	}
 	t.Cleanup(func() {
 		syncDirectory = previousSync
 		restorePublishedConfiguration = previousRestore
 		writeRestoredConfiguration = previousWrite
 		commitRestoredConfiguration = previousCommit
 		finishRestoredConfiguration = previousFinish
+		directRestoredConfiguration = previousDirect
 	})
 	decision, err := service.WriteFailsafePower(later(at, 3*time.Second), 1100)
 	if !errors.Is(err, errConfiguration) {
@@ -736,6 +756,9 @@ func TestPowerLimitPersistentShortRestoreDoesNotLoadSplicedFailsafe(t *testing.T
 		t.Fatal("failsafe write was acknowledged after the short restore persisted")
 	}
 	requireEqual(t, "live watts", service.Failsafe().Watts, int64(900))
+	if directWrites == 0 {
+		t.Fatal("short restore never reached the direct write")
+	}
 	payload, readErr := os.ReadFile(directory + "/power-limit-configuration")
 	if readErr != nil {
 		t.Fatal(readErr)
@@ -743,33 +766,59 @@ func TestPowerLimitPersistentShortRestoreDoesNotLoadSplicedFailsafe(t *testing.T
 	if strings.Contains(string(payload), " 9100") || strings.Contains(string(payload), " 9000") || strings.Contains(string(payload), " 1100\n") {
 		t.Fatalf("spliced failsafe published: %q", payload)
 	}
-	if !bytes.Equal(payload, acknowledged) {
-		t.Fatalf("restored configuration = %q, acknowledged %q", payload, acknowledged)
+	if !stallDirect {
+		if !bytes.Equal(payload, acknowledged) {
+			t.Fatalf("restored configuration = %q, acknowledged %q", payload, acknowledged)
+		}
+		reloaded, err := Open(directory, "resource.synthetic.unit", UseCaseConsumption, Source{
+			Family:   "synthetic-evse",
+			Declared: pointer(815),
+		}, later(at, time.Hour))
+		if err != nil {
+			t.Fatalf("open after persistent short restore err = %v", err)
+		}
+		requireEqual(t, "reloaded watts", reloaded.Failsafe().Watts, int64(900))
+		requireEqual(t, "reloaded duration", reloaded.Failsafe().Duration, 3*time.Hour)
+		requireEqual(t, "reloaded power origin", reloaded.Failsafe().PowerOrigin, OriginEnergyGuard)
+		requireEqual(t, "reloaded duration origin", reloaded.Failsafe().DurationOrigin, OriginEnergyGuard)
+		requireEqual(t, "reloaded obligation", reloaded.Obligation().Watts, int64(900))
+		other, err := Open(directory, "resource.synthetic.other", UseCaseProduction, Source{
+			Family:   "synthetic-inverter",
+			Declared: pointer(640),
+		}, later(at, time.Hour))
+		if err != nil {
+			t.Fatalf("open other after persistent short restore err = %v", err)
+		}
+		requireEqual(t, "other watts", other.Failsafe().Watts, int64(700))
+		requireEqual(t, "other duration", other.Failsafe().Duration, 4*time.Hour)
+		requireEqual(t, "other power origin", other.Failsafe().PowerOrigin, OriginEnergyGuard)
+		requireEqual(t, "other duration origin", other.Failsafe().DurationOrigin, OriginEnergyGuard)
+		requireEqual(t, "other obligation", other.Obligation().Watts, int64(700))
+		return
+	}
+	if strings.TrimSpace(string(payload)) != "" {
+		t.Fatalf("stalled direct write left a readable configuration: %q", payload)
 	}
 	reloaded, err := Open(directory, "resource.synthetic.unit", UseCaseConsumption, Source{
 		Family:   "synthetic-evse",
 		Declared: pointer(815),
 	}, later(at, time.Hour))
-	if err != nil {
-		t.Fatalf("open after persistent short restore err = %v", err)
+	if !errors.Is(err, errConfiguration) {
+		t.Fatalf("open after stalled direct write err = %v", err)
 	}
-	requireEqual(t, "reloaded watts", reloaded.Failsafe().Watts, int64(900))
-	requireEqual(t, "reloaded duration", reloaded.Failsafe().Duration, 3*time.Hour)
-	requireEqual(t, "reloaded power origin", reloaded.Failsafe().PowerOrigin, OriginEnergyGuard)
-	requireEqual(t, "reloaded duration origin", reloaded.Failsafe().DurationOrigin, OriginEnergyGuard)
-	requireEqual(t, "reloaded obligation", reloaded.Obligation().Watts, int64(900))
+	if reloaded != nil && reloaded.Started() {
+		t.Fatalf("stalled direct write started on watts %d", reloaded.Failsafe().Watts)
+	}
 	other, err := Open(directory, "resource.synthetic.other", UseCaseProduction, Source{
 		Family:   "synthetic-inverter",
 		Declared: pointer(640),
 	}, later(at, time.Hour))
-	if err != nil {
-		t.Fatalf("open other after persistent short restore err = %v", err)
+	if !errors.Is(err, errConfiguration) {
+		t.Fatalf("open other after stalled direct write err = %v", err)
 	}
-	requireEqual(t, "other watts", other.Failsafe().Watts, int64(700))
-	requireEqual(t, "other duration", other.Failsafe().Duration, 4*time.Hour)
-	requireEqual(t, "other power origin", other.Failsafe().PowerOrigin, OriginEnergyGuard)
-	requireEqual(t, "other duration origin", other.Failsafe().DurationOrigin, OriginEnergyGuard)
-	requireEqual(t, "other obligation", other.Obligation().Watts, int64(700))
+	if other != nil && other.Started() {
+		t.Fatalf("stalled direct write started the other binding on watts %d", other.Failsafe().Watts)
+	}
 }
 
 func TestPowerLimitHeaderOnlyConfigurationDoesNotStartFromFallback(t *testing.T) {
