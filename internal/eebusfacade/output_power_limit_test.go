@@ -151,13 +151,12 @@ func TestOutputPowerLimitDeny(t *testing.T) {
 	harness, recorder := newPowerLimitHarness(t, "EVSE", PowerLimitKindConsumption)
 	seedPowerLimit(t, harness, 2500, true)
 	recorder.answer = PowerLimitAnswer{Answered: true, Approve: false}
-	before := harness.sink.count()
 	harness.write(t, 900, true, 0)
 	event := waitPowerLimitEvent(t, recorder, 1)
 	if event.Watts != 900 || !event.Active {
 		t.Fatalf("event %+v", event)
 	}
-	waitPowerLimitReply(t, harness.sink, before)
+	assertPowerLimitResult(t, harness.sink, harness.counter, spinemodel.ErrorNumberTypeCommandRejected)
 	assertPowerLimitValue(t, harness, 2500, true)
 }
 
@@ -165,9 +164,8 @@ func TestOutputPowerLimitNegativeConsumption(t *testing.T) {
 	// An active negative consumption value is denied before the handler and keeps the prior limit.
 	harness, recorder := newPowerLimitHarness(t, "EVSE", PowerLimitKindConsumption)
 	seedPowerLimit(t, harness, 2500, true)
-	before := harness.sink.count()
 	harness.write(t, -8, true, 0)
-	waitPowerLimitReply(t, harness.sink, before)
+	assertPowerLimitResult(t, harness.sink, harness.counter, spinemodel.ErrorNumberTypeCommandRejected)
 	if recorder.count() != 0 {
 		t.Fatalf("handler saw %d", recorder.count())
 	}
@@ -193,10 +191,9 @@ func TestOutputPowerLimitUnanswered(t *testing.T) {
 	harness, recorder := newPowerLimitHarness(t, "EVSE", PowerLimitKindConsumption)
 	seedPowerLimit(t, harness, 2500, true)
 	recorder.answer = PowerLimitAnswer{}
-	before := harness.sink.count()
 	harness.write(t, 900, true, 0)
 	waitPowerLimitEvent(t, recorder, 1)
-	waitPowerLimitReply(t, harness.sink, before)
+	assertPowerLimitResult(t, harness.sink, harness.counter, spinemodel.ErrorNumberTypeCommandRejected)
 	assertPowerLimitValue(t, harness, 2500, true)
 }
 
@@ -479,7 +476,6 @@ func TestOutputPowerLimitSelector(t *testing.T) {
 	harness, recorder := newPowerLimitHarness(t, "EVSE", PowerLimitKindConsumption)
 	seedPowerLimit(t, harness, 2500, true)
 	recorder.answer = PowerLimitAnswer{Answered: true, Approve: false}
-	before := harness.sink.count()
 	harness.writeSelected(t, spinemodel.LoadControlLimitDataType{
 		Value:         spinemodel.NewScaledNumberType(900),
 		IsLimitActive: spineutil.Ptr(true),
@@ -488,7 +484,7 @@ func TestOutputPowerLimitSelector(t *testing.T) {
 	if event.Signal != PowerLimitSignalLimit || event.Watts != 900 || !event.Active {
 		t.Fatalf("event %+v", event)
 	}
-	waitPowerLimitReply(t, harness.sink, before)
+	assertPowerLimitResult(t, harness.sink, harness.counter, spinemodel.ErrorNumberTypeCommandRejected)
 	assertPowerLimitValue(t, harness, 2500, true)
 }
 
@@ -603,6 +599,16 @@ func TestOutputPowerLimitNominalMax(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := node.AddElectricalCharacteristic("a", spinemodel.ElectricalConnectionCharacteristicDataType{
+		ElectricalConnectionId: &connectionID,
+		ParameterId:            &parameterID,
+		CharacteristicContext:  spineutil.Ptr(spinemodel.ElectricalConnectionCharacteristicContextTypeEntity),
+		CharacteristicType:     spineutil.Ptr(spinemodel.ElectricalConnectionCharacteristicTypeTypeContractualProductionNominalMax),
+		Unit:                   spineutil.Ptr(spinemodel.UnitOfMeasurementTypeW),
+		Value:                  spinemodel.NewScaledNumberType(5200),
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := node.ServePowerLimit("a", PowerLimitKindProduction, (&powerLimitRecorder{}).HandlePowerLimit); err != nil {
 		t.Fatal(err)
 	}
@@ -618,9 +624,21 @@ func TestOutputPowerLimitNominalMax(t *testing.T) {
 		CharacteristicContext:  spineutil.Ptr(spinemodel.ElectricalConnectionCharacteristicContextTypeEntity),
 		CharacteristicType:     spineutil.Ptr(spinemodel.ElectricalConnectionCharacteristicTypeTypeContractualProductionNominalMax),
 	})
-	if err != nil || len(found) != 1 || found[0].Value == nil || found[0].Value.GetValue() != 6400 {
+	if err != nil || len(found) != 1 || found[0].Value == nil || found[0].Value.GetValue() != 5200 {
 		t.Fatalf("nominal %v %+v", err, found)
 	}
+	for characteristic, watts := range map[spinemodel.ElectricalConnectionCharacteristicTypeType]float64{
+		spinemodel.ElectricalConnectionCharacteristicTypeTypePowerProductionNominalMax:       6400,
+		spinemodel.ElectricalConnectionCharacteristicTypeTypeContractualProductionNominalMax: 5200,
+	} {
+		rows, err := connection.GetCharacteristicsForFilter(spinemodel.ElectricalConnectionCharacteristicDataType{
+			ElectricalConnectionId: &connectionID, ParameterId: &parameterID, CharacteristicType: spineutil.Ptr(characteristic),
+		})
+		if err != nil || len(rows) != 1 || rows[0].Value == nil || rows[0].Value.GetValue() != watts {
+			t.Fatalf("characteristic %s: %v %+v", characteristic, err, rows)
+		}
+	}
+
 }
 
 func TestOutputPowerLimitShutdownDuringRegistration(t *testing.T) {
@@ -642,10 +660,10 @@ func TestOutputPowerLimitShutdownDuringRegistration(t *testing.T) {
 	release := func() { once.Do(func() { close(releaseGate) }) }
 	t.Cleanup(func() {
 		release()
-		powerLimitStartGate = nil
+		powerLimitPublishGate = nil
 		releasePowerLimits(node)
 	})
-	powerLimitStartGate = func() {
+	powerLimitPublishGate = func() {
 		close(started)
 		<-releaseGate
 	}
@@ -658,6 +676,7 @@ func TestOutputPowerLimitShutdownDuringRegistration(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("registration did not reach the gate")
 	}
+	state := powerLimitState(node)
 	if err := backend.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -665,6 +684,12 @@ func TestOutputPowerLimitShutdownDuringRegistration(t *testing.T) {
 	if err := <-errc; !errors.Is(err, errOutputNode) {
 		t.Fatalf("registration %v", err)
 	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if len(state.records) != 0 || powerLimitAnnounced(powerLimitEntity(t, node, "a"), PowerLimitKindConsumption) {
+		t.Fatal("closing the backend left the registration published")
+	}
+
 }
 
 type powerLimitHold struct {
@@ -863,33 +888,39 @@ func writePowerLimitConfiguration(t *testing.T, h *powerLimitHarness, key spinem
 	}
 }
 
+func assertPowerLimitResult(t *testing.T, sink *powerLimitSink, counter spinemodel.MsgCounterType, want spinemodel.ErrorNumberType) {
+	t.Helper()
+	if got := powerLimitResultCode(t, sink, counter); got != want {
+		t.Fatalf("result for counter %d: got %d, want %d", counter, got, want)
+	}
+}
+
 func powerLimitResultCode(t *testing.T, sink *powerLimitSink, counter spinemodel.MsgCounterType) spinemodel.ErrorNumberType {
 	t.Helper()
-	sink.mu.Lock()
-	messages := append([][]byte(nil), sink.messages...)
-	sink.mu.Unlock()
-	var found bool
-	var number spinemodel.ErrorNumberType
-	for _, payload := range messages {
-		var datagram spinemodel.Datagram
-		if err := json.Unmarshal(payload, &datagram); err != nil {
-			continue
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		sink.mu.Lock()
+		messages := append([][]byte(nil), sink.messages...)
+		sink.mu.Unlock()
+		for _, payload := range messages {
+			var datagram spinemodel.Datagram
+			if err := json.Unmarshal(payload, &datagram); err != nil {
+				continue
+			}
+			header := datagram.Datagram.Header
+			if header.MsgCounterReference == nil || *header.MsgCounterReference != counter {
+				continue
+			}
+			for _, cmd := range datagram.Datagram.Payload.Cmd {
+				if result := cmd.ResultData; result != nil && result.ErrorNumber != nil {
+					return *result.ErrorNumber
+				}
+			}
 		}
-		header := datagram.Datagram.Header
-		if header.MsgCounterReference == nil || *header.MsgCounterReference != counter || len(datagram.Datagram.Payload.Cmd) == 0 {
-			continue
-		}
-		result := datagram.Datagram.Payload.Cmd[0].ResultData
-		if result == nil || result.ErrorNumber == nil {
-			continue
-		}
-		number = *result.ErrorNumber
-		found = true
+		time.Sleep(time.Millisecond)
 	}
-	if !found {
-		t.Fatalf("missing result %d", counter)
-	}
-	return number
+	t.Fatalf("missing result for counter %d", counter)
+	return 0
 }
 
 func powerLimitStoredNumber(t *testing.T, entity spineapi.EntityLocalInterface, name spinemodel.DeviceConfigurationKeyNameType) float64 {
