@@ -1,0 +1,337 @@
+package operations
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const configurationFileName = "power-limit-configuration"
+
+const configurationHeader = "power-limit-configuration 1"
+
+const configurationTempPattern = configurationFileName + ".*.tmp"
+
+var persistGate sync.Mutex
+
+// syncDirectory commits the directory entry after a configuration rename.
+var syncDirectory = func(file *os.File) error {
+	return file.Sync()
+}
+
+// restorePublishedConfiguration puts the previous bytes back when that commit
+// fails. A test replaces it to force a rollback failure without directory modes.
+var restorePublishedConfiguration = restoreConfiguration
+
+// writeRestoredConfiguration copies acknowledged bytes into the published file.
+// A test replaces it to interrupt that copy. The copy is synced before the
+// file is shortened, so an interruption that writes nothing leaves the
+// published bytes in place.
+var writeRestoredConfiguration = func(file *os.File, payload []byte) (int, error) {
+	return file.Write(payload)
+}
+
+// commitRestoredConfiguration writes the acknowledged bytes again from the
+// start after a torn copy. A test replaces it to stop that rewrite.
+var commitRestoredConfiguration = func(file *os.File, previous []byte) (int, error) {
+	return file.WriteAt(previous, 0)
+}
+
+type storedRecord struct {
+	hasPower    bool
+	power       int64
+	hasDuration bool
+	duration    time.Duration
+}
+
+func configurationKey(resource string, use UseCase) string {
+	return resource + "\n" + string(use)
+}
+
+func (s *Service) persistPower() error {
+	return s.persistRecord(func(record *storedRecord) {
+		record.hasPower = true
+		record.power = s.failsafeWatts
+	})
+}
+
+func (s *Service) persistDuration() error {
+	return s.persistRecord(func(record *storedRecord) {
+		record.hasDuration = true
+		record.duration = s.failsafeDuration
+	})
+}
+
+func (s *Service) persistRecord(update func(*storedRecord)) error {
+	persistGate.Lock()
+	defer persistGate.Unlock()
+	records, err := loadConfiguration(s.directory)
+	if err != nil {
+		return err
+	}
+	key := configurationKey(s.resource, s.use)
+	record := records[key]
+	update(&record)
+	if record.hasPower || record.hasDuration {
+		records[key] = record
+	} else {
+		delete(records, key)
+	}
+	return storeConfiguration(s.directory, records)
+}
+
+func loadConfiguration(directory string) (map[string]storedRecord, error) {
+	payload, err := os.ReadFile(filepath.Join(directory, configurationFileName))
+	if errors.Is(err, os.ErrNotExist) {
+		return map[string]storedRecord{}, nil
+	}
+	if err != nil {
+		return nil, errConfiguration
+	}
+	text := strings.TrimSpace(string(payload))
+	if text == "" {
+		// A missing file is the empty store. An empty file is a truncated
+		// write, and treating it as no records would replace every binding.
+		return nil, errConfiguration
+	}
+	lines := strings.Split(text, "\n")
+	if lines[0] != configurationHeader {
+		return nil, errConfiguration
+	}
+	records := map[string]storedRecord{}
+	for _, line := range lines[1:] {
+		record, key, err := parseConfigurationLine(line)
+		if err != nil {
+			return nil, err
+		}
+		current := records[key]
+		if record.hasPower {
+			if current.hasPower {
+				return nil, errConfiguration
+			}
+			current.hasPower = true
+			current.power = record.power
+		}
+		if record.hasDuration {
+			if current.hasDuration {
+				return nil, errConfiguration
+			}
+			current.hasDuration = true
+			current.duration = record.duration
+		}
+		records[key] = current
+	}
+	return records, nil
+}
+
+func parseConfigurationLine(line string) (storedRecord, string, error) {
+	fields := strings.Fields(line)
+	if len(fields) != 4 {
+		return storedRecord{}, "", errConfiguration
+	}
+	resource, useName, kind, value := fields[0], fields[1], fields[2], fields[3]
+	use := UseCase(useName)
+	if !knownUse(use) || containsWhitespace(resource) {
+		return storedRecord{}, "", errConfiguration
+	}
+	key := configurationKey(resource, use)
+	switch kind {
+	case "power":
+		watts, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || watts < 0 {
+			return storedRecord{}, "", errConfiguration
+		}
+		return storedRecord{hasPower: true, power: watts}, key, nil
+	case "duration":
+		nanoseconds, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || nanoseconds < 0 {
+			return storedRecord{}, "", errConfiguration
+		}
+		duration := time.Duration(nanoseconds)
+		if !durationInRange(duration) {
+			return storedRecord{}, "", errConfiguration
+		}
+		return storedRecord{hasDuration: true, duration: duration}, key, nil
+	default:
+		return storedRecord{}, "", errConfiguration
+	}
+}
+
+func storeConfiguration(directory string, records map[string]storedRecord) error {
+	if len(storedKeys(records)) == 0 {
+		err := os.Remove(filepath.Join(directory, configurationFileName))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return errConfiguration
+		}
+		return nil
+	}
+	return writeConfiguration(directory, renderConfiguration(records))
+}
+
+func storedKeys(records map[string]storedRecord) []string {
+	keys := make([]string, 0, len(records))
+	for key, record := range records {
+		if record.hasPower || record.hasDuration {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func renderConfiguration(records map[string]storedRecord) []byte {
+	var builder strings.Builder
+	builder.WriteString(configurationHeader)
+	builder.WriteByte('\n')
+	for _, key := range storedKeys(records) {
+		resource, use, _ := strings.Cut(key, "\n")
+		record := records[key]
+		if record.hasPower {
+			fmt.Fprintf(&builder, "%s %s power %d\n", resource, use, record.power)
+		}
+		if record.hasDuration {
+			fmt.Fprintf(&builder, "%s %s duration %d\n", resource, use, record.duration.Nanoseconds())
+		}
+	}
+	return []byte(builder.String())
+}
+
+func writeConfiguration(directory string, payload []byte) error {
+	handle, err := os.Open(directory)
+	if err != nil {
+		return errConfiguration
+	}
+	info, err := handle.Stat()
+	if err != nil || !info.IsDir() {
+		_ = handle.Close()
+		return errConfiguration
+	}
+	path := filepath.Join(directory, configurationFileName)
+	previous, readErr := os.ReadFile(path)
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		_ = handle.Close()
+		return errConfiguration
+	}
+	file, err := os.CreateTemp(directory, configurationTempPattern)
+	if err != nil {
+		_ = handle.Close()
+		return errConfiguration
+	}
+	temporary := file.Name()
+	_, writeErr := file.Write(payload)
+	syncErr := file.Sync()
+	closeErr := file.Close()
+	if writeErr != nil || syncErr != nil || closeErr != nil {
+		_ = os.Remove(temporary)
+		_ = handle.Close()
+		return errConfiguration
+	}
+	if err := os.Rename(temporary, path); err != nil {
+		_ = os.Remove(temporary)
+		_ = handle.Close()
+		return errConfiguration
+	}
+	dirSyncErr := syncDirectory(handle)
+	dirCloseErr := handle.Close()
+	if dirSyncErr == nil && dirCloseErr == nil {
+		return nil
+	}
+	// Open reads this path. The directory entry is not durable until the sync
+	// succeeds, so put the previous bytes back. Creating a rollback file can
+	// fail while the existing file is still writable. The fallback copies the
+	// acknowledged bytes back and shortens the file only after they are
+	// synced, so an interruption cannot leave the shared file empty.
+	missing := errors.Is(readErr, os.ErrNotExist)
+	if restorePublishedConfiguration(directory, path, previous, missing) != nil {
+		if rewriteConfigurationInPlace(path, previous, missing) != nil {
+			return errConfiguration
+		}
+	}
+	return errConfiguration
+}
+
+// rewriteConfigurationInPlace restores acknowledged bytes without creating a
+// directory entry. The rename rollback needs a new file; this path does not.
+// Shortening happens only after the restored bytes are synced. Truncating
+// first would leave the shared file empty if the copy were interrupted.
+// A copy that stops on the first differing digit leaves that digit in front
+// of the longer published power. The acknowledged bytes are written again
+// from the start. If that rewrite does not finish, the torn image is
+// discarded so the next open cannot apply the spliced value.
+func rewriteConfigurationInPlace(path string, previous []byte, missing bool) error {
+	if missing {
+		err := os.Remove(path)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return errConfiguration
+		}
+		return nil
+	}
+	file, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return errConfiguration
+	}
+	written, writeErr := writeRestoredConfiguration(file, previous)
+	if writeErr != nil || written != len(previous) {
+		repaired := false
+		if written > 0 {
+			n, commitErr := commitRestoredConfiguration(file, previous)
+			repaired = commitErr == nil && n == len(previous)
+		}
+		if !repaired {
+			if written > 0 {
+				if truncErr := file.Truncate(0); truncErr == nil {
+					_ = file.Sync()
+				}
+			}
+			_ = file.Close()
+			return errConfiguration
+		}
+	}
+	syncErr := file.Sync()
+	var truncErr error
+	var trailErr error
+	if syncErr == nil {
+		truncErr = file.Truncate(int64(len(previous)))
+	}
+	if syncErr == nil && truncErr == nil {
+		trailErr = file.Sync()
+	}
+	closeErr := file.Close()
+	if syncErr != nil || truncErr != nil || trailErr != nil || closeErr != nil {
+		return errConfiguration
+	}
+	return nil
+}
+
+func restoreConfiguration(directory, path string, previous []byte, missing bool) error {
+	if missing {
+		err := os.Remove(path)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return errConfiguration
+		}
+		return nil
+	}
+	file, err := os.CreateTemp(directory, configurationTempPattern)
+	if err != nil {
+		return errConfiguration
+	}
+	temporary := file.Name()
+	_, writeErr := file.Write(previous)
+	syncErr := file.Sync()
+	closeErr := file.Close()
+	if writeErr != nil || syncErr != nil || closeErr != nil {
+		_ = os.Remove(temporary)
+		return errConfiguration
+	}
+	if err := os.Rename(temporary, path); err != nil {
+		_ = os.Remove(temporary)
+		return errConfiguration
+	}
+	return nil
+}

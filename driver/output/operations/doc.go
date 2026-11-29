@@ -1,0 +1,31 @@
+// Package operations is the controllable-system state machine for Limitation
+// of Power Consumption and Limitation of Power Production.
+//
+// Each service is one use case on one resource. The two use cases do not share
+// state. A service starts in init and obliges its failsafe power limit. Callers
+// pass every instant; the package does not read the wall clock.
+//
+// A limit write in init, failsafe, or unlimited/autonomous is evaluated only
+// after a heartbeat and within 60s of that heartbeat. The 120s timers are the
+// init window, the heartbeat absence of limited and unlimited/controlled, and
+// the failsafe heartbeat that is not followed by a limit write. A write outside
+// the 60s window is not evaluated, changes nothing, and is answered NACK.
+// Those timer and acknowledgement rules are specified in the canonical
+// helianthus-docs-eebus repository:
+// https://github.com/Project-Helianthus/helianthus-docs-eebus
+//
+// The route function is the setting-owner result. It runs only for a
+// well-formed limit write inside the window, and it must not call the service.
+// Accepted and protocol-ack results are acknowledged and reported accepted,
+// not applied. Readback-confirmed is acknowledged and applied. Failed and
+// refused results are negative acknowledgements and keep the previous limit.
+// Unknown, including a missing route, is a negative acknowledgement and is
+// not reported as success.
+//
+// The package adds no confirmation step. Failsafe power and failsafe duration
+// minimum values accepted from the energy guard are stored in the binding
+// directory and loaded by the next service opened on that directory for the
+// same resource and use case. Stored values do not start a service that has
+// no device failsafe, nominal maximum, or declared fallback, and they are not
+// applied to another resource or the other use case.
+package operations
