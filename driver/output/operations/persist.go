@@ -571,11 +571,12 @@ func dropTornConfigurationTail(file *os.File, previous []byte) error {
 	return finishKeptConfiguration(file, image, kept, n)
 }
 
-// finishKeptConfiguration makes kept the durable image. A full in-place write
-// that replaced a leading splice is synced before the file is shortened, so a
-// crash cannot keep a shortened copy of the spliced power. When that write
-// does not land and the intact lines are not already a prefix, truncation
-// would leave the splice, so the intact lines are published as a new file.
+// finishKeptConfiguration makes kept the durable image. Those bytes are synced
+// before the file is shortened, including when they are already a prefix. The
+// prefix can be an unsynced rollback, and shortening first can persist the
+// unacknowledged binding that had the same width. When the in-place write does
+// not land and the intact lines are not already a prefix, truncation would
+// leave the splice, so the intact lines are published as a new file.
 // If that publication fails, the torn lines are blanked in the image captured
 // before the cleanup write. A short write is not read back: it can cover the
 // only intact copy of a later record. The intact records stay, and the next
@@ -591,10 +592,8 @@ func finishKeptConfiguration(file *os.File, image, kept []byte, written int) err
 		}
 		return blankUnkeptConfigurationLines(file, image, kept)
 	}
-	if landed && !prefix {
-		if err := syncExactRestoredConfiguration(file); err != nil {
-			return errConfiguration
-		}
+	if err := syncExactRestoredConfiguration(file); err != nil {
+		return errConfiguration
 	}
 	if err := shortenRestoredConfiguration(file, int64(len(kept))); err != nil {
 		return errConfiguration
@@ -750,12 +749,19 @@ func configurationField(line []byte) (string, string, bool) {
 	return string(fields[0]) + " " + string(fields[1]), string(fields[2]), true
 }
 
+// configurationLines returns the records in payload. A final record with no
+// trailing newline is included: a rollback can stop before that byte, and a
+// later read still accepts the record. The caller rejects a torn tail that is
+// not the acknowledged record.
 func configurationLines(payload []byte) [][]byte {
 	var lines [][]byte
 	rest := payload
 	for len(rest) > 0 {
 		line, remain, ok := bytes.Cut(rest, []byte{'\n'})
 		if !ok {
+			if len(line) > 0 {
+				lines = append(lines, line)
+			}
 			break
 		}
 		rest = remain
@@ -775,9 +781,9 @@ func configurationHasRecord(payload []byte) bool {
 
 // lineAcknowledged reports whether line is an acknowledged configuration
 // record. The same four fields are that record when only the spacing differs,
-// which is how a later read accepts them, including a final record that has
-// no trailing newline. A different field is a different record, so a spliced
-// power value is not acknowledged.
+// or when the value spelling is one a later read accepts, including a leading
+// sign and a final record that has no trailing newline. A different magnitude
+// is a different record, so a spliced power value is not acknowledged.
 func lineAcknowledged(previous, line []byte) bool {
 	if len(bytes.Fields(line)) != 4 {
 		return false
@@ -803,11 +809,27 @@ func sameConfigurationRecord(left, right []byte) bool {
 		return false
 	}
 	for i := range leftFields {
-		if !bytes.Equal(leftFields[i], rightFields[i]) {
-			return false
+		if bytes.Equal(leftFields[i], rightFields[i]) {
+			continue
 		}
+		if i == 3 && sameConfigurationValue(leftFields[i], rightFields[i]) {
+			continue
+		}
+		return false
 	}
 	return true
+}
+
+// sameConfigurationValue reports whether both spellings are the value a later
+// read accepts. Rendering omits a leading sign that the stored power can
+// carry. The parsed value is the record, so a spliced magnitude still differs.
+func sameConfigurationValue(left, right []byte) bool {
+	leftValue, leftErr := strconv.ParseInt(string(left), 10, 64)
+	rightValue, rightErr := strconv.ParseInt(string(right), 10, 64)
+	if leftErr != nil || rightErr != nil || leftValue < 0 || rightValue < 0 {
+		return false
+	}
+	return leftValue == rightValue
 }
 
 func recordBinding(line []byte) (string, bool) {
