@@ -618,6 +618,9 @@ func TestOutputBindingFollowsReplacedNode(t *testing.T) {
 	if binding.AdvertisementCount() != 0 || binding.EntityAddress("north") != "" {
 		t.Fatal("binding reports the released node")
 	}
+	if addresses := binding.EntityAddresses(); !reflect.DeepEqual(addresses, []string{cemAddress}) {
+		t.Fatalf("released node addresses %v", addresses)
+	}
 	second := newOutputBindingFakeNode()
 	current = second
 	if types := binding.EntityTypes(); len(types) != 1 || types[0] != "CEM" {
@@ -628,6 +631,9 @@ func TestOutputBindingFollowsReplacedNode(t *testing.T) {
 	}
 	if len(second.added) != 1 || second.added[0].address != address || binding.EntityAddress("north") != address {
 		t.Fatalf("new node additions %v, want address %q", second.added, address)
+	}
+	if addresses := binding.EntityAddresses(); !reflect.DeepEqual(addresses, []string{cemAddress, address}) {
+		t.Fatalf("replacement node addresses %v, want CEM and %q once", addresses, address)
 	}
 	if len(first.added) != 1 {
 		t.Fatalf("released node gained entities %v", first.added)

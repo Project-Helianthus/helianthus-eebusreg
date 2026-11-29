@@ -111,6 +111,7 @@ type OutputBinding struct {
 	directory  string
 	addresses  map[string]string
 	byResource map[string]boundEntity
+	order      []string
 	node       shipNode
 	gaps       map[string][]string
 	runtime    Runtime
@@ -246,6 +247,7 @@ func (b *OutputBinding) liveNodeLocked() shipNode {
 	if node != b.node {
 		releaseReplacedChargerNode(b.node)
 		b.byResource = map[string]boundEntity{}
+		b.order = nil
 		b.gaps = map[string][]string{}
 		b.node = node
 	}
@@ -400,9 +402,6 @@ func (b *OutputBinding) removeEntity(node shipNode, resource string) error {
 
 // EntityPresent reports whether the resource's entity is on the node.
 func (b *OutputBinding) EntityPresent(resourceID string) bool {
-	if b == nil {
-		return false
-	}
 	return readOutputNode(b, func(shipNode) bool {
 		entity := b.byResource[resourceID]
 		return !entity.withdrawn && entity.address != ""
@@ -517,8 +516,8 @@ func (b *OutputBinding) EntityAddresses() []string {
 	if b.liveNodeLocked() == nil {
 		return addresses
 	}
-	for _, entity := range b.byResource {
-		addresses = append(addresses, entity.address)
+	for _, resource := range b.order {
+		addresses = append(addresses, b.byResource[resource].address)
 	}
 	sort.Strings(addresses[1:])
 	return addresses
@@ -570,16 +569,11 @@ func (b *OutputBinding) prohibitedDeviceType(result LensResult) []string {
 
 func textForbidsDeviceType(text, actor, deviceType string) bool {
 	for text != "" {
-		sentence := text
-		if cut := strings.IndexByte(text, '.'); cut >= 0 {
-			sentence = text[:cut]
-			text = text[cut+1:]
-		} else {
-			text = ""
-		}
+		sentence, rest, _ := strings.Cut(text, ".")
 		if sentenceForbidsDeviceType(sentence, actor, deviceType) {
 			return true
 		}
+		text = rest
 	}
 	return false
 }
@@ -629,10 +623,8 @@ func (b *OutputBinding) ensureEntity(result LensResult) error {
 		return errMergedResources
 	}
 	parent := ""
-	if result.Family != "meter" && result.ParentResourceID != "" {
-		if cited, ok := b.byResource[result.ParentResourceID]; ok && !cited.withdrawn {
-			parent = result.ParentResourceID
-		}
+	if cited, ok := b.byResource[result.ParentResourceID]; result.Family != "meter" && ok && !cited.withdrawn {
+		parent = result.ParentResourceID
 	}
 	if exists && !existing.withdrawn {
 		if existing.parent == parent {
@@ -652,6 +644,9 @@ func (b *OutputBinding) addEntity(resource string, entity boundEntity) error {
 	if parent.withdrawn || b.node.AddEntity(entity.kind, entity.address, parent.address) != nil {
 		return errExistingNode
 	}
+	if _, known := b.byResource[resource]; !known {
+		b.order = append(b.order, resource)
+	}
 	entity.withdrawn = false
 	b.byResource[resource] = entity
 	return nil
@@ -662,7 +657,8 @@ func (b *OutputBinding) addEntity(resource string, entity boundEntity) error {
 func (b *OutputBinding) reparentEntity(resource, parent string) error {
 	branch := []string{resource}
 	for index := 0; index < len(branch); index++ {
-		for id, entity := range b.byResource {
+		for _, id := range b.order {
+			entity := b.byResource[id]
 			if !entity.withdrawn && entity.parent == branch[index] {
 				branch = append(branch, id)
 			}
