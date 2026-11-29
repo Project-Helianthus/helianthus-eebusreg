@@ -2,6 +2,7 @@ package battery
 
 import (
 	"context"
+	"go/build"
 	"reflect"
 	"slices"
 	"strconv"
@@ -15,6 +16,18 @@ import (
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/operation"
 	model "github.com/Project-Helianthus/helianthus-spine-go/model"
 )
+
+func TestControlDoesNotImportSiblingDrivers(t *testing.T) {
+	pkg, err := build.ImportDir(".", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range pkg.Imports {
+		if strings.HasPrefix(path, "github.com/Project-Helianthus/helianthus-eebusreg/driver/") {
+			t.Errorf("battery production code imports sibling driver %s", path)
+		}
+	}
+}
 
 type scopedFixture struct {
 	requests []semdriver.OperationRequest
@@ -49,10 +62,15 @@ func controlRoute(ops *scopedFixture, names ...string) route {
 			Qualification: semreg.QualificationQualified, Availability: semreg.AvailabilityAvailable,
 		})
 	}
+	relay := operations.NewRelay()
 	return route{
-		Context: context.Background(), Relay: operations.NewRelay(), Operations: ops,
-		Capture: operations.Capture{Snapshot: snapshot}, Resource: string(resource),
-		Budget: operations.Budget{Timeout: time.Second},
+		Snapshot: snapshot,
+		Resource: string(resource),
+		PeerWrite: func(snapshot semreg.Snapshot, resource string, ref semreg.DefinitionRef, args []semreg.TypedField, actor, scenario string) (bool, string) {
+			outcome, err := relay.PeerWrite(context.Background(), ops, operations.Capture{Snapshot: snapshot},
+				ref, args, resource, operations.Budget{Timeout: time.Second}, actor, scenario)
+			return err == nil && outcome.Reply == operations.ReplyACK, outcome.Reason
+		},
 	}
 }
 

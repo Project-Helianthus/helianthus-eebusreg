@@ -1,26 +1,20 @@
 package battery
 
 import (
-	"context"
 	"errors"
 	"slices"
 	"sync"
 
-	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
-	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	model "github.com/Project-Helianthus/helianthus-spine-go/model"
 	"github.com/Project-Helianthus/helianthus-spine-go/spine"
 )
 
 type route = struct {
-	Context    context.Context
-	Relay      *operations.Relay
-	Operations semdriver.ScopedOperations
-	Capture    operations.Capture
-	Resource   string
-	Budget     operations.Budget
+	Snapshot  semreg.Snapshot
+	Resource  string
+	PeerWrite func(snapshot semreg.Snapshot, resource string, operation semreg.DefinitionRef, arguments []semreg.TypedField, actor, scenario string) (approved bool, reason string)
 }
 
 type controlFeature struct {
@@ -32,6 +26,8 @@ type controlFeature struct {
 	keys      map[model.DeviceConfigurationKeyIdType]controlRow
 }
 
+// ServeControl publishes Control of Battery on a storage inverter. PeerWrite
+// routes writes using the same snapshot and resource used to advertise them.
 func ServeControl(surface any, address string, facts []fact, modeChangeable bool, owner route) ([]string, error) {
 	node, entity := resolveEntity(surface, address)
 	variant := inverterVariant(entity)
@@ -120,7 +116,7 @@ func operationRef(prefix, name string) semreg.DefinitionRef {
 
 func advertised(owner route, row controlRow) bool {
 	ref := operationRef("capability", row.operation)
-	snapshot := owner.Capture.Snapshot
+	snapshot := owner.Snapshot
 	for _, capability := range snapshot.Capabilities {
 		if capability.Definition != ref || capability.Qualification != semreg.QualificationQualified || capability.Availability != semreg.AvailabilityAvailable {
 			continue

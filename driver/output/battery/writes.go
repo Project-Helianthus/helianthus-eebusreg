@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	model "github.com/Project-Helianthus/helianthus-spine-go/model"
@@ -212,13 +211,15 @@ func configFilters(msg *spineapi.Message, id model.DeviceConfigurationKeyIdType)
 func (control *controlFeature) dispatch(row controlRow, args []semreg.TypedField) model.ErrorType {
 	owner := control.route
 	ref := operationRef("operation", row.operation)
-	outcome, err := owner.Relay.PeerWrite(owner.Context, owner.Operations, owner.Capture, ref, args, owner.Resource, owner.Budget, "CEM", row.clause)
-	if err == nil && outcome.Reply == operations.ReplyACK {
-		return model.ErrorType{ErrorNumber: model.ErrorNumberTypeNoError}
-	}
 	reason := string(ref.ID)
-	if outcome.Reason != "" {
-		reason += ": " + outcome.Reason
+	if owner.PeerWrite != nil {
+		approved, detail := owner.PeerWrite(owner.Snapshot, owner.Resource, ref, args, "CEM", row.clause)
+		if approved {
+			return model.ErrorType{ErrorNumber: model.ErrorNumberTypeNoError}
+		}
+		if detail != "" {
+			reason += ": " + detail
+		}
 	}
 	return rejected(reason)
 }
