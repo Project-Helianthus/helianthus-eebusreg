@@ -7,9 +7,11 @@ import (
 	"strconv"
 	"sync"
 
+	"testing"
+
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
-	"testing"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/operation"
 )
 
 const (
@@ -34,16 +36,18 @@ const (
 )
 
 type phaseInput struct {
-	slot                string
-	voltage             string
-	voltageFresh        string
-	voltageValidity     semreg.Validity
-	voltageAvailability semreg.Availability
-	current             string
-	currentFresh        string
-	currentValidity     semreg.Validity
-	currentAvailability semreg.Availability
-	vehicleMinimum      string
+	slot                 string
+	voltage              string
+	voltageFresh         string
+	voltageValidity      semreg.Validity
+	voltageAvailability  semreg.Availability
+	voltageQualification semreg.Qualification
+	voltagePromotion     semreg.Promotion
+	current              string
+	currentFresh         string
+	currentValidity      semreg.Validity
+	currentAvailability  semreg.Availability
+	vehicleMinimum       string
 }
 
 type evseSpec struct {
@@ -80,10 +84,11 @@ type pvSpec struct {
 }
 
 type recordingOps struct {
-	mu     sync.Mutex
-	calls  []recordedCall
-	status string
-	err    error
+	mu       sync.Mutex
+	calls    []recordedCall
+	status   string
+	delivery operation.DeliveryState
+	err      error
 }
 
 type recordedCall struct {
@@ -102,7 +107,7 @@ func (o *recordingOps) Invoke(ctx context.Context, request semdriver.OperationRe
 	if status == "" {
 		status = string(RouteResultAccepted)
 	}
-	return semdriver.OperationResult{Status: semdriver.OperationStatus(status)}, nil
+	return semdriver.OperationResult{Status: semdriver.OperationStatus(status), Delivery: o.delivery}, nil
 }
 
 func (o *recordingOps) InvokeCallBound(context.Context, semdriver.OperationRequest) (semdriver.OperationResult, error) {
@@ -404,7 +409,14 @@ func phaseFacts(phases []phaseInput, spec evseSpec) []semreg.FactCandidate {
 	for _, phase := range phases {
 		text := "resource:phase:" + phase.slot
 		if phase.voltage != "" {
-			facts = append(facts, quantityFact("candidate:voltage:"+phase.slot, factVoltage, dimensionPhase, text, phase.voltage, unitVolt, phase.voltageFresh, phase.voltageValidity, phase.voltageAvailability, spec))
+			voltage := quantityFact("candidate:voltage:"+phase.slot, factVoltage, dimensionPhase, text, phase.voltage, unitVolt, phase.voltageFresh, phase.voltageValidity, phase.voltageAvailability, spec)
+			if phase.voltageQualification != "" {
+				voltage.Quality.Qualification = phase.voltageQualification
+			}
+			if phase.voltagePromotion != "" {
+				voltage.Quality.Promotion = phase.voltagePromotion
+			}
+			facts = append(facts, voltage)
 		}
 		if phase.current != "" {
 			facts = append(facts, quantityFact("candidate:current:"+phase.slot, factCurrent, dimensionPhase, text, phase.current, unitAmpere, phase.currentFresh, phase.currentValidity, phase.currentAvailability, spec))

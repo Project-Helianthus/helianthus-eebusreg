@@ -205,21 +205,35 @@ func (r *Relay) sendPeer(ctx context.Context, ops semdriver.ScopedOperations, ca
 	if ops == nil {
 		return unknownOutcome(reasonOperations), nil
 	}
-	if ctx.Err() != nil {
-		return heldOutcome(), nil
+	key := ownerKey(request)
+	arg := argumentKey(request.Arguments)
+	for {
+		// A peer write always dispatches. It still joins the owner flight so its
+		// acknowledgement cannot be overwritten by an owned call that started earlier.
+		_, flight, owned := r.claim(key, arg, false)
+		if !owned {
+			select {
+			case <-flight.done:
+				continue
+			case <-ctx.Done():
+				return heldOutcome(), nil
+			}
+		}
+		if ctx.Err() != nil {
+			r.finish(key, flight, arg, argumentKeep)
+			return heldOutcome(), nil
+		}
+		result, err := ops.Invoke(ctx, request)
+		r.finish(key, flight, arg, argumentMemoryFor(result, err))
+		return finishOutcome(call, result, err), err
 	}
-	result, err := ops.Invoke(ctx, request)
-	if err == nil && admittedStatus(string(result.Status)) {
-		r.remember(ownerKey(request), argumentKey(request.Arguments))
-	}
-	return finishOutcome(call, result, err), err
 }
 
 func (r *Relay) sendOwned(ctx context.Context, ops semdriver.ScopedOperations, call relayCall, request semdriver.OperationRequest) (Outcome, error) {
 	key := ownerKey(request)
 	arg := argumentKey(request.Arguments)
 	for {
-		unchanged, flight, owned := r.claim(key, arg)
+		unchanged, flight, owned := r.claim(key, arg, true)
 		if unchanged {
 			return unchangedOutcome(call.declared, call.inputs), nil
 		}
@@ -232,14 +246,14 @@ func (r *Relay) sendOwned(ctx context.Context, ops semdriver.ScopedOperations, c
 			}
 		}
 		if ops == nil || ctx.Err() != nil {
-			r.finish(key, flight, arg, false)
+			r.finish(key, flight, arg, argumentKeep)
 			if ops == nil {
 				return unknownOutcome(reasonOperations), nil
 			}
 			return heldOutcome(), nil
 		}
 		result, err := ops.Invoke(ctx, request)
-		r.finish(key, flight, arg, err == nil && admittedStatus(string(result.Status)))
+		r.finish(key, flight, arg, argumentMemoryFor(result, err))
 		return finishOutcome(call, result, err), err
 	}
 }
@@ -301,7 +315,7 @@ func prepareConsumption(capture Capture, call *relayCall) (Outcome, bool) {
 	return Outcome{}, false
 }
 
-func (r *Relay) claim(key, arg string) (bool, *relayFlight, bool) {
+func (r *Relay) claim(key, arg string, suppressDuplicate bool) (bool, *relayFlight, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.inflight == nil {
@@ -310,7 +324,7 @@ func (r *Relay) claim(key, arg string) (bool, *relayFlight, bool) {
 	if flight := r.inflight[key]; flight != nil {
 		return false, flight, false
 	}
-	if r.last != nil && r.last[key] == arg {
+	if suppressDuplicate && r.last != nil && r.last[key] == arg {
 		return true, nil, false
 	}
 	flight := &relayFlight{done: make(chan struct{})}
@@ -318,22 +332,19 @@ func (r *Relay) claim(key, arg string) (bool, *relayFlight, bool) {
 	return false, flight, true
 }
 
-func (r *Relay) finish(key string, flight *relayFlight, arg string, admitted bool) {
+func (r *Relay) finish(key string, flight *relayFlight, arg string, memory argumentMemory) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if admitted {
+	switch memory {
+	case argumentStore:
 		r.rememberLocked(key, arg)
+	case argumentDrop:
+		delete(r.last, key)
 	}
 	if r.inflight[key] == flight {
 		delete(r.inflight, key)
 	}
 	close(flight.done)
-}
-
-func (r *Relay) remember(key, arg string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.rememberLocked(key, arg)
 }
 
 func (r *Relay) rememberLocked(key, arg string) {
@@ -393,22 +404,32 @@ func bindBudget(ctx context.Context, budget Budget) (context.Context, time.Durat
 		ctx, done = context.WithDeadline(ctx, budget.Absolute)
 		cancel = done
 	}
-	if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
+	// An existing deadline only shortens the allowance when it is earlier.
+	// A later parent deadline must not leave the context open past Timeout:
+	// the pinned router checks that context before it dispatches.
+	bounded := false
+	if deadline, ok := ctx.Deadline(); ok {
 		if remain := time.Until(deadline); remain < timeout {
 			timeout = remain
+			bounded = true
 		}
-	} else {
-		// Timeout alone is still the allowance. An unbounded context lets the
-		// pinned router's capture consume it and still dispatch the write.
-		var done context.CancelFunc
-		ctx, done = context.WithTimeout(ctx, timeout)
-		cancel = done
 	}
 	if timeout <= 0 {
 		cancel()
 		return ctx, 0, func() {}, false
 	}
+	if !bounded {
+		ctx, cancel = withAllowance(ctx, timeout, cancel)
+	}
 	return ctx, timeout, cancel, true
+}
+
+func withAllowance(ctx context.Context, timeout time.Duration, cancel func()) (context.Context, func()) {
+	bound, stop := context.WithTimeout(ctx, timeout)
+	return bound, func() {
+		stop()
+		cancel()
+	}
 }
 
 func knownCapability(operation semreg.DefinitionRef) (string, bool) {

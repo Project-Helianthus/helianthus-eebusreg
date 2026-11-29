@@ -117,11 +117,19 @@ func phaseFact(key semreg.FactKey) (string, string, bool) {
 	return text, string(key.FactID), true
 }
 
+// measuredQuality is the candidate SemReg has selected. Stored freshness and
+// availability are not used; evaluation supplies those separately.
+func measuredQuality(quality semreg.Quality) bool {
+	return quality.Validity == semreg.ValidityGood &&
+		quality.Qualification == semreg.QualificationQualified &&
+		quality.Promotion == semreg.PromotionPromoted
+}
+
 func oneQuantity(envelope semreg.FactEnvelope, view map[semreg.CandidateID]semreg.EvaluatedFact, fact, unit string) (*big.Rat, bool) {
 	var found *big.Rat
 	count := 0
 	for _, candidate := range envelope.Candidates {
-		if string(candidate.Key.FactID) != fact || candidate.Value == nil || candidate.Quality.Validity != semreg.ValidityGood {
+		if string(candidate.Key.FactID) != fact || candidate.Value == nil || !measuredQuality(candidate.Quality) {
 			continue
 		}
 		evaluated, ok := view[candidate.CandidateID]

@@ -139,3 +139,25 @@ func admittedStatus(status string) bool {
 		return false
 	}
 }
+
+type argumentMemory int
+
+const (
+	argumentKeep argumentMemory = iota
+	argumentStore
+	argumentDrop
+)
+
+func argumentMemoryFor(result semdriver.OperationResult, err error) argumentMemory {
+	if err != nil {
+		return argumentKeep
+	}
+	if admittedStatus(string(result.Status)) {
+		return argumentStore
+	}
+	// The write may have reached the device, so the remembered argument is no longer known.
+	if result.Delivery == operation.DeliveryUnknown {
+		return argumentDrop
+	}
+	return argumentKeep
+}
