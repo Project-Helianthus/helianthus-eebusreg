@@ -1,6 +1,7 @@
 package operations
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -53,7 +54,8 @@ var finishRestoredConfiguration = func(file *os.File, payload []byte, offset int
 
 // directRestoredConfiguration writes the remaining acknowledged bytes when
 // the offset copy adds nothing. A test replaces it to stop that write. A
-// write that also adds nothing must not leave the spliced power in place.
+// write that also adds nothing keeps an image that already matches the
+// acknowledged bytes, and otherwise writes those bytes again from the start.
 var directRestoredConfiguration = func(file *os.File, payload []byte, offset int64) (int, error) {
 	return file.WriteAt(payload, offset)
 }
@@ -266,8 +268,9 @@ func writeConfiguration(directory string, payload []byte) error {
 	// synced. An interruption must not leave the unacknowledged bytes in
 	// place. A copy that stops early continues from that offset. If it adds
 	// no further byte, the remaining acknowledged bytes are written on this
-	// file. If that write also adds nothing, the torn image is discarded so
-	// the next open cannot adopt a spliced power.
+	// file. If that write also adds nothing, the acknowledged bytes are
+	// written from the start. Emptying the shared file would drop every
+	// binding, and a failed truncate would leave the spliced power.
 	missing := errors.Is(readErr, os.ErrNotExist)
 	if restorePublishedConfiguration(directory, path, previous, missing) != nil {
 		if rewriteConfigurationInPlace(path, previous, missing) != nil {
@@ -286,8 +289,8 @@ func writeConfiguration(directory string, payload []byte) error {
 // of the longer published power. The acknowledged bytes continue from that
 // offset, so both bindings stay in the acknowledged image. If a later copy
 // adds no byte, the remaining acknowledged bytes are written on this file.
-// If that write also adds nothing, the torn image is discarded. An empty
-// file is refused, so the spliced power is not adopted and is not a fallback.
+// If that write also adds nothing, a same-width repair already on the file
+// is kept and the acknowledged bytes are written from the start otherwise.
 func rewriteConfigurationInPlace(path string, previous []byte, missing bool) error {
 	if missing {
 		err := os.Remove(path)
@@ -330,8 +333,9 @@ func rewriteConfigurationInPlace(path string, previous []byte, missing bool) err
 // copy continues at the returned offset. Stopping on the first differing
 // digit would leave that digit in front of a longer published power. When a
 // copy adds no further byte, the remaining acknowledged bytes are written
-// on this file. When that write also adds nothing, the torn image is
-// discarded so it cannot be read back as a different power.
+// on this file. When that write also adds nothing, the acknowledged image
+// stays when it is already restored and is written again from the start
+// otherwise. Emptying the file would drop every binding.
 func writeAcknowledgedBytes(file *os.File, previous []byte) error {
 	offset := 0
 	for offset < len(previous) {
@@ -366,17 +370,58 @@ func writeAcknowledgedBytes(file *os.File, previous []byte) error {
 			n = remain
 		}
 		if n == 0 {
-			// The prefix already copied can parse as a different power.
-			// Drop that image. An empty file is not a store of records.
-			if truncErr := file.Truncate(0); truncErr == nil {
-				_ = file.Sync()
+			// The prefix already copied can be a same-width repair or a
+			// spliced power. Do not empty the shared file: that drops every
+			// binding, and ignoring a failed truncate leaves the splice.
+			if err := restoreExactImage(file, previous); err != nil {
+				return err
 			}
-			return errConfiguration
+			return nil
 		}
 		offset += n
 		if writeErr != nil {
 			continue
 		}
+	}
+	return nil
+}
+
+// restoreExactImage puts previous onto file without shortening the shared
+// store to zero. A same-width rollback can already be the acknowledged
+// image; emptying it would drop every binding. A longer splice is overwritten
+// from the start. When this descriptor cannot finish that write, the same
+// path is opened again so a failed truncate cannot leave the splice to be
+// adopted in place of the acknowledged power.
+func restoreExactImage(file *os.File, previous []byte) error {
+	image, err := os.ReadFile(file.Name())
+	if err == nil && bytes.Equal(image, previous) {
+		return nil
+	}
+	if writeExactImage(file, previous) == nil {
+		return nil
+	}
+	replacement, openErr := os.OpenFile(file.Name(), os.O_WRONLY, 0)
+	if openErr != nil {
+		return errConfiguration
+	}
+	writeErr := writeExactImage(replacement, previous)
+	closeErr := replacement.Close()
+	if writeErr != nil || closeErr != nil {
+		return errConfiguration
+	}
+	return nil
+}
+
+func writeExactImage(file *os.File, previous []byte) error {
+	n, err := file.WriteAt(previous, 0)
+	if err != nil || n != len(previous) {
+		return errConfiguration
+	}
+	if err := file.Truncate(int64(len(previous))); err != nil {
+		return errConfiguration
+	}
+	if err := file.Sync(); err != nil {
+		return errConfiguration
 	}
 	return nil
 }
