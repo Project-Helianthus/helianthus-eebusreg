@@ -53,7 +53,7 @@ func TestChargerOutputEVActor(t *testing.T) {
 func TestChargerOutputConsumptionLimitWrite(t *testing.T) {
 	// Operation fields are name, unit, own capability and converted.
 	// admitted: the allocated current operation is recognized. The refusal strings are absent.
-	// name: recognizedCurrent compares the operation name. The unit stays A, so dropping the name comparison recognizes it.
+	// name: recognizedCurrent compares the operation name. The unit stays A, so dropping the name comparison returns active power. The rejected case has an empty operation list.
 	// unit: recognizedCurrent compares the unit, so watts are not recognized.
 	// own capability: recognizedCurrent requires it, so visibility alone is not recognized.
 	// converted: recognizedCurrent rejects it, so a converted value is not recognized.
@@ -88,8 +88,12 @@ func TestChargerOutputConsumptionLimitWrite(t *testing.T) {
 					t.Fatalf("loss still names %s: %v", refused, outcome.Loss)
 				}
 			}
-			if listed(outcome.Operations, "evse.operation.set_allocated_current") != tc.recognized {
-				t.Fatalf("recognized=%v operations %v", tc.recognized, outcome.Operations)
+			if tc.recognized {
+				if len(outcome.Operations) != 1 || outcome.Operations[0] != "evse.operation.set_allocated_current" {
+					t.Fatalf("operations %v", outcome.Operations)
+				}
+			} else if len(outcome.Operations) != 0 {
+				t.Fatalf("operations %v", outcome.Operations)
 			}
 		})
 	}

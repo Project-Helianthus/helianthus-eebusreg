@@ -11,7 +11,8 @@
 // loss when no total row is served. A later cut drops a measurement it does
 // not serve and keeps the measurement feature. A failed delete notify is
 // reported and retried, and the readings that remain are refreshed on that
-// cut. A measurement added while that delete is pending does not reuse its id.
+// cut. A measurement added while that delete is pending does not reuse its id or
+// the omitted row's electrical parameter id.
 // A cut that no longer announces
 // power monitoring withdraws that table and leaves an admitted current
 // operation's electrical connection and load control in place. An unknown or
