@@ -25,7 +25,11 @@ const StateUnlimitedAutonomous
 const StateUnlimitedControlled
 const UseCaseConsumption
 const UseCaseProduction
+func NewRelay
 func Open
+func Relay.Consumption
+func Relay.PeerWrite
+func Relay.Production
 func Service.Failsafe
 func Service.Heartbeat
 func Service.Limit
@@ -37,6 +41,8 @@ func Service.State
 func Service.WriteFailsafeDuration
 func Service.WriteFailsafePower
 func Service.WriteLimit
+type Budget
+type Capture
 type Decision
 type Failsafe
 type LimitData
@@ -44,6 +50,8 @@ type LimitWrite
 type Obligation
 type ObligationKind
 type Origin
+type Outcome
+type Relay
 type Reply
 type Report
 type Route

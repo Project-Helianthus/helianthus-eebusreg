@@ -1,9 +1,11 @@
 package eebusruntime
 
 import (
+	"context"
 	"sort"
 	"strings"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 )
 
@@ -154,7 +156,7 @@ func (b *OutputBinding) applyInverterPowerLimit(result LensResult, outcome monit
 	if !ok {
 		return outcome
 	}
-	if err := node.ServePowerLimit(address, eebusfacade.PowerLimitKindProduction, inverterPowerLimitHandler); err != nil {
+	if err := node.ServePowerLimit(address, eebusfacade.PowerLimitKindProduction, b.answerInverterPowerLimit); err != nil {
 		return outcome
 	}
 	outcome.Loss = monitoringClearNamed(outcome.Loss, inverterServedPowerLimitLosses())
@@ -203,6 +205,21 @@ func monitoringClearNamed(loss []string, served []string) []string {
 // answers it with a negative acknowledgement and this driver sends no operation.
 func inverterPowerLimitHandler(eebusfacade.PowerLimitEvent) eebusfacade.PowerLimitAnswer {
 	return eebusfacade.PowerLimitAnswer{}
+}
+
+// answerInverterPowerLimit enters the production route and stays unanswered.
+// This path has no execution budget, so the route holds and sends nothing.
+func (b *OutputBinding) answerInverterPowerLimit(event eebusfacade.PowerLimitEvent) eebusfacade.PowerLimitAnswer {
+	limit := event.Signal == eebusfacade.PowerLimitSignalLimit
+	_, _ = operations.NewRelay().Production(context.Background(), nil, operations.Capture{}, "", int64(event.Watts), limit && event.Active, !limit || !event.Active, operations.Budget{})
+	return eebusfacade.PowerLimitAnswer{}
+}
+
+// holdChargerConsumption enters the consumption route for an admitted charger.
+// This path has no execution budget, so the route holds and the loss is unchanged.
+func (b *OutputBinding) holdChargerConsumption(served LensResult, loss []string) []string {
+	_, _ = operations.NewRelay().Consumption(context.Background(), nil, operations.Capture{}, served.ResourceID, 0, false, operations.Budget{})
+	return loss
 }
 
 func monitoringBoundNode(node shipNode) shipNode {

@@ -407,6 +407,26 @@ func TestInverterMonitoringPowerLimitLossServed(t *testing.T) {
 	}
 }
 
+func TestInverterMonitoringPowerLimitHeld(t *testing.T) {
+	binding := &OutputBinding{}
+	answer := binding.answerInverterPowerLimit(eebusfacade.PowerLimitEvent{
+		Signal: eebusfacade.PowerLimitSignalLimit, Active: true, Watts: -5000,
+	})
+	if answer.Answered || answer.Approve {
+		t.Fatalf("limit answer %+v", answer)
+	}
+	heartbeat := binding.answerInverterPowerLimit(eebusfacade.PowerLimitEvent{
+		Signal: eebusfacade.PowerLimitSignalHeartbeat, Watts: 100,
+	})
+	if heartbeat.Answered || heartbeat.Approve {
+		t.Fatalf("heartbeat answer %+v", heartbeat)
+	}
+	loss := binding.holdChargerConsumption(LensResult{ResourceID: "charger-1"}, []string{"kept"})
+	if len(loss) != 1 || loss[0] != "kept" {
+		t.Fatalf("loss %v", loss)
+	}
+}
+
 func TestInverterMonitoringPowerLimitUnanswered(t *testing.T) {
 	// The inverter handler leaves the write unanswered, so nothing is approved.
 	answer := inverterPowerLimitHandler(eebusfacade.PowerLimitEvent{

@@ -282,7 +282,7 @@ func (b *OutputBinding) Apply(result LensResult) []string {
 			// A rejected charger feature withdraws only the use case or the
 			// operation that needs it, so the entity stays applied and
 			// MonitoringLoss names that feature.
-			b.recordGaps(result.ResourceID, b.serveChargerOutput(served).Loss)
+			b.recordGaps(result.ResourceID, b.holdChargerConsumption(served, b.serveChargerOutput(served).Loss))
 			return announcementLoss(result)
 		case "inverter", "pv string":
 			if err := b.bindFeatures(result); err != nil {
