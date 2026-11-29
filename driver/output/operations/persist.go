@@ -80,6 +80,12 @@ var writeKeptConfiguration = func(file *os.File, payload []byte) (int, error) {
 	return file.WriteAt(payload, 0)
 }
 
+// republishKeptConfiguration publishes intact lines as a new file when the
+// in-place cleanup cannot replace a leading splice. A test replaces it to
+// fail that publication. The torn file is then removed so the spliced power
+// is not what the next open loads.
+var republishKeptConfiguration = restoreConfiguration
+
 // truncateRestoredConfiguration shortens a restored file to the acknowledged
 // length. A test replaces it so the truncation call itself fails.
 var truncateRestoredConfiguration = func(file *os.File, size int64) error {
@@ -428,8 +434,11 @@ func writeAcknowledgedBytes(file *os.File, previous []byte) error {
 // path is opened again. When both positioned writes add nothing, a sequential
 // write on a new descriptor still installs the acknowledged bytes, so Open
 // cannot adopt the spliced power. A sequential copy that stops early keeps
-// acknowledged lines and drops a spliced or inserted binding. Truncation
-// still removes that binding when it sorts last and the cleanup write fails.
+// each intact acknowledged field once. A spliced power drops that binding.
+// An inserted record that shifts a later copy does not. Truncation still
+// removes a torn binding that sorts last when the cleanup write fails. A
+// leading splice that the cleanup write does not replace is published again
+// as a new file, or the file is removed, so the next open does not load it.
 // When no acknowledged binding remains, the file is removed so the next open
 // uses the declared fallback instead of rejecting a header. Each successful
 // rewrite syncs those bytes before
@@ -517,9 +526,11 @@ func writeExactSequential(file *os.File, previous []byte) error {
 
 // dropTornConfigurationTail keeps the acknowledged lines that are still whole.
 // A copy that stops on the first differing digit leaves that digit in front of
-// a longer power. Removing that line drops the spliced power. A failed cleanup
-// write still truncates when those lines are a prefix, which is the case when
-// the torn binding sorts last. A header with no remaining binding is removed:
+// a longer power. Removing that binding drops the spliced power. A failed
+// cleanup write still truncates when those lines are a prefix, which is the
+// case when the torn binding sorts last. A leading splice is not a prefix:
+// truncation would keep it, so the intact lines are published as a new file
+// or the torn file is removed. A header with no remaining binding is removed:
 // Open rejects that file and would not start on the declared fallback.
 func dropTornConfigurationTail(file *os.File, previous []byte) error {
 	image, err := os.ReadFile(file.Name())
@@ -531,11 +542,7 @@ func dropTornConfigurationTail(file *os.File, previous []byte) error {
 	}
 	kept := intactConfiguration(image, previous)
 	if !configurationHasRecord(kept) {
-		err := os.Remove(file.Name())
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return errConfiguration
-		}
-		return nil
+		return removeConfigurationFile(file.Name())
 	}
 	n, writeErr := writeKeptConfiguration(file, kept)
 	if n < 0 {
@@ -544,11 +551,34 @@ func dropTornConfigurationTail(file *os.File, previous []byte) error {
 	if n > len(kept) {
 		n = len(kept)
 	}
-	// A torn binding that sorts last leaves the intact lines as a prefix, so
-	// truncation removes the splice even when this write fails. A short write
-	// that is not a prefix would cut through a later binding, so it stops.
-	if (writeErr != nil || n != len(kept)) && !bytes.HasPrefix(image, kept) {
-		return errConfiguration
+	if writeErr != nil && n != len(kept) {
+		// A short failed write mixes the spliced image with part of the
+		// intact lines. Ignore that partial copy. A full count still
+		// shortens, and a prefix still truncates.
+		n = 0
+	}
+	return finishKeptConfiguration(file, image, kept, n)
+}
+
+// finishKeptConfiguration makes kept the durable image. A full in-place write
+// that replaced a leading splice is synced before the file is shortened, so a
+// crash cannot keep a shortened copy of the spliced power. When that write
+// does not land and the intact lines are not already a prefix, truncation
+// would leave the splice, so the intact lines are published as a new file.
+// If that publication fails, the torn file is removed.
+func finishKeptConfiguration(file *os.File, image, kept []byte, written int) error {
+	prefix := bytes.HasPrefix(image, kept)
+	landed := written == len(kept)
+	if !landed && !prefix {
+		if republishKeptConfiguration(filepath.Dir(file.Name()), file.Name(), kept, false) == nil {
+			return nil
+		}
+		return removeConfigurationFile(file.Name())
+	}
+	if landed && !prefix {
+		if err := syncExactRestoredConfiguration(file); err != nil {
+			return errConfiguration
+		}
 	}
 	if err := file.Truncate(int64(len(kept))); err != nil {
 		return errConfiguration
@@ -559,26 +589,27 @@ func dropTornConfigurationTail(file *os.File, previous []byte) error {
 	return nil
 }
 
-// intactConfiguration keeps acknowledged lines. A published line the
-// acknowledged image does not contain marks that binding from that line on,
-// so a spliced power and the later lines of the same binding are omitted.
-// Lines of the binding before the splice stay. An inserted binding is that
-// unpublished line: the acknowledged binding that used to occupy the same
-// offset is kept when its own line is still intact.
+func removeConfigurationFile(path string) error {
+	err := os.Remove(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return errConfiguration
+	}
+	return nil
+}
+
+// intactConfiguration keeps acknowledged lines that still match the previous
+// image. A binding whose power line is no longer intact is omitted with its
+// later lines, so a spliced power is not reopened. An earlier impostor left
+// when an inserted record shifts the file does not discard a later exact copy.
+// Each binding field is kept once, so a repeated acknowledged line is not
+// published again.
 func intactConfiguration(image, previous []byte) []byte {
 	lines := configurationLines(image)
-	spliceAt := map[string]int{}
-	for index, line := range lines {
-		binding, parsed := recordBinding(line)
-		if parsed && !lineAcknowledged(previous, line) {
-			if _, seen := spliceAt[binding]; !seen {
-				spliceAt[binding] = index
-			}
-		}
-	}
+	torn := tornConfigurationBindings(lines, previous)
+	seen := map[string]struct{}{}
 	var kept []byte
-	for index, line := range lines {
-		if !keepConfigurationLine(line, previous, spliceAt, index) {
+	for _, line := range lines {
+		if !keepIntactConfigurationLine(line, previous, torn, seen) {
 			continue
 		}
 		kept = append(kept, line...)
@@ -587,16 +618,60 @@ func intactConfiguration(image, previous []byte) []byte {
 	return kept
 }
 
-func keepConfigurationLine(line, previous []byte, spliceAt map[string]int, index int) bool {
+func keepIntactConfigurationLine(line, previous []byte, torn map[string]bool, seen map[string]struct{}) bool {
 	if string(line) == configurationHeader {
+		if _, already := seen[configurationHeader]; already {
+			return false
+		}
+		seen[configurationHeader] = struct{}{}
 		return true
 	}
-	binding, parsed := recordBinding(line)
-	if !parsed || !lineAcknowledged(previous, line) {
+	binding, field, parsed := configurationField(line)
+	if !parsed || torn[binding] || !lineAcknowledged(previous, line) {
 		return false
 	}
-	start, spliced := spliceAt[binding]
-	return !spliced || index < start
+	key := binding + "\n" + field
+	if _, already := seen[key]; already {
+		return false
+	}
+	seen[key] = struct{}{}
+	return true
+}
+
+// tornConfigurationBindings marks a binding whose acknowledged power line is
+// not still a whole line. Later lines of that binding belong to the spliced
+// record. A binding whose power line remains, including one copied further
+// down by an insertion, is not torn.
+func tornConfigurationBindings(lines [][]byte, previous []byte) map[string]bool {
+	wanted := map[string]struct{}{}
+	for _, line := range configurationLines(previous) {
+		binding, field, parsed := configurationField(line)
+		if parsed && field == "power" {
+			wanted[binding] = struct{}{}
+		}
+	}
+	found := map[string]bool{}
+	for _, line := range lines {
+		binding, field, parsed := configurationField(line)
+		if parsed && field == "power" && lineAcknowledged(previous, line) {
+			found[binding] = true
+		}
+	}
+	torn := map[string]bool{}
+	for binding := range wanted {
+		if !found[binding] {
+			torn[binding] = true
+		}
+	}
+	return torn
+}
+
+func configurationField(line []byte) (string, string, bool) {
+	fields := bytes.Fields(line)
+	if len(fields) != 4 {
+		return "", "", false
+	}
+	return string(fields[0]) + " " + string(fields[1]), string(fields[2]), true
 }
 
 func configurationLines(payload []byte) [][]byte {
@@ -637,11 +712,8 @@ func lineAcknowledged(previous, line []byte) bool {
 }
 
 func recordBinding(line []byte) (string, bool) {
-	fields := bytes.Fields(line)
-	if len(fields) != 4 {
-		return "", false
-	}
-	return string(fields[0]) + " " + string(fields[1]), true
+	binding, _, parsed := configurationField(line)
+	return binding, parsed
 }
 
 // finishExactLength makes previous durable before the file is shortened.
