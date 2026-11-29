@@ -20,7 +20,7 @@ var (
 	errConfiguration = errors.New("power limit configuration cannot be read")
 )
 
-// serviceLock is the per-service lock. The exported service cannot carry a
+// serviceLock is the lock of an exported value. That value cannot carry a
 // sync type, so the lock is stored as this interface.
 type serviceLock interface {
 	Lock()
