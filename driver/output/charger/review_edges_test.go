@@ -129,22 +129,21 @@ func TestChargerOutputCommissioningScenarioTracksClassification(t *testing.T) {
 
 func TestChargerOutputMeasurementIdentity(t *testing.T) {
 	// Identity fields are element, phase and connector. The number is not part of the key.
-	// connector: swapping the phase-a currents of two connectors keeps each measurement id.
-	// Dropping the connector makes the id follow the number.
-	// phase: swapping phase-a and phase-b currents of one connector keeps each id with its phase.
-	// Dropping the phase makes the ids exchange.
-	// element: swapping current and power on one connector and phase keeps each id with its element.
-	// Dropping the element makes the ids exchange.
+	// The second cut gives each identity the other reading of its pair and reverses that pair,
+	// so an ordinal fallback cannot keep the id with the first fact.
+	// connector: left and right keep their measurement ids. Dropping the connector makes the id follow the first fact.
+	// phase: phase a and phase b keep their ids. Dropping the phase makes the id follow the first fact.
+	// element: voltage and power on one connector and phase keep their ids. Dropping the element makes the id follow the first fact.
 	left := connectorCurrent("left", "a", "11")
 	right := connectorCurrent("right", "a", "17")
 	phaseA := connectorCurrent("phasepair", "a", "4")
 	phaseB := connectorCurrent("phasepair", "b", "8")
-	elementCurrent := connectorCurrent("elementpair", "a", "30")
+	elementVoltage := connectorVoltage("elementpair", "a", "30")
 	elementPower := connectorPower("elementpair", "a", "20")
 	binding, _, service := newChargerBinding(t)
 	result := eebusruntime.LensResult{
 		Family: "charger", ResourceID: "bay", LensAdmitted: true, RuntimeEnabled: true,
-		Facts: []eebusruntime.LensFact{left, right, phaseA, phaseB, elementCurrent, elementPower},
+		Facts: []eebusruntime.LensFact{left, right, phaseA, phaseB, elementVoltage, elementPower},
 	}
 	if loss := binding.Apply(result); len(loss) != 0 {
 		t.Fatalf("apply loss %v", loss)
@@ -155,38 +154,38 @@ func TestChargerOutputMeasurementIdentity(t *testing.T) {
 	rightID := idByNumber(t, before, "acCurrent", "a", 17)
 	phaseAID := idByNumber(t, before, "acCurrent", "a", 4)
 	phaseBID := idByNumber(t, before, "acCurrent", "b", 8)
-	currentID := idByNumber(t, before, "acCurrent", "a", 30)
+	voltageID := idByNumber(t, before, "acVoltage", "a", 30)
 	powerID := idByNumber(t, before, "acPower", "a", 20)
 
 	result.Facts = []eebusruntime.LensFact{
-		connectorCurrent("left", "a", "17"),
 		connectorCurrent("right", "a", "11"),
-		connectorCurrent("phasepair", "a", "8"),
+		connectorCurrent("left", "a", "17"),
 		connectorCurrent("phasepair", "b", "4"),
-		connectorCurrent("elementpair", "a", "20"),
+		connectorCurrent("phasepair", "a", "8"),
 		connectorPower("elementpair", "a", "30"),
+		connectorVoltage("elementpair", "a", "20"),
 	}
 	if loss := binding.Apply(result); len(loss) != 0 {
 		t.Fatalf("swap loss %v", loss)
 	}
 	after := identityRows(t, entity)
 	if got := rowByID(t, after, leftID); got.number != 17 || got.scope != "acCurrent" || got.phase != "a" {
-		t.Fatalf("left connector id followed the number: %+v", got)
+		t.Fatalf("left connector id followed the first fact: %+v", got)
 	}
 	if got := rowByID(t, after, rightID); got.number != 11 || got.scope != "acCurrent" || got.phase != "a" {
-		t.Fatalf("right connector id followed the number: %+v", got)
+		t.Fatalf("right connector id followed the first fact: %+v", got)
 	}
 	if got := rowByID(t, after, phaseAID); got.number != 8 || got.scope != "acCurrent" || got.phase != "a" {
-		t.Fatalf("phase-a id moved: %+v", got)
+		t.Fatalf("phase-a id followed the first fact: %+v", got)
 	}
 	if got := rowByID(t, after, phaseBID); got.number != 4 || got.scope != "acCurrent" || got.phase != "b" {
-		t.Fatalf("phase-b id moved: %+v", got)
+		t.Fatalf("phase-b id followed the first fact: %+v", got)
 	}
-	if got := rowByID(t, after, currentID); got.number != 20 || got.scope != "acCurrent" || got.phase != "a" {
-		t.Fatalf("current id moved to power: %+v", got)
+	if got := rowByID(t, after, voltageID); got.number != 20 || got.scope != "acVoltage" || got.phase != "a" {
+		t.Fatalf("voltage id followed the first fact: %+v", got)
 	}
 	if got := rowByID(t, after, powerID); got.number != 30 || got.scope != "acPower" || got.phase != "a" {
-		t.Fatalf("power id moved to current: %+v", got)
+		t.Fatalf("power id followed the first fact: %+v", got)
 	}
 }
 
@@ -401,13 +400,14 @@ func TestChargerOutputReplacedNodeReleasesPublication(t *testing.T) {
 }
 
 func TestChargerOutputConnectorSuffixIsDistinct(t *testing.T) {
-	// Connector bay carries 11 A and 17 A beside connector bay/11/0 carrying 23 A.
-	// That connector name is a value suffix. All three phase-a currents are
-	// served, and reversing the facts does not drop one.
+	// Connector bay carries 11 A and 17 A beside connector bay/0 carrying 23 A.
+	// The second bay reading takes the /0 suffix. Without connector escaping that
+	// suffix spells connector bay/0, and one of the three currents is dropped.
+	// Reversing the facts does not drop one.
 	base := []eebusruntime.LensFact{
 		connectorCurrent("bay", "a", "11"),
 		connectorCurrent("bay", "a", "17"),
-		connectorCurrent("bay/11/0", "a", "23"),
+		connectorCurrent("bay/0", "a", "23"),
 	}
 	for _, reverse := range []bool{false, true} {
 		facts := append([]eebusruntime.LensFact{}, base...)
@@ -536,9 +536,12 @@ func TestChargerOutputFailedTotalDeleteIsRetried(t *testing.T) {
 func TestChargerOutputPendingDeleteDoesNotReuseMeasurementID(t *testing.T) {
 	// Frequency is measurement 0 and phase power is measurement 1. The next
 	// cut keeps frequency, replaces power with current, and the first delete
-	// of measurement 1 fails. Current must not take that pending id. Repeating
-	// the cut deletes the power id, leaves the current id in place, and does
-	// not tell the subscriber to delete the current.
+	// of measurement 1 fails. Current must not take that pending measurement
+	// id or its electrical parameter id. Bringing power back while current
+	// stays keeps distinct parameter ids in the local table and in the
+	// subscriber cache. Repeating the current cut deletes the power id, leaves
+	// the current id in place, and does not tell the subscriber to delete the
+	// current.
 	binding, _, service := newChargerBinding(t)
 	frequency := lensQuantity("evse.ac.frequency", "", "50", 0, "unit.hertz")
 	power := lensQuantity("evse.ac.active_power", "a", "15", 0, "unit.watt")
@@ -600,6 +603,36 @@ func TestChargerOutputPendingDeleteDoesNotReuseMeasurementID(t *testing.T) {
 		t.Fatalf("current row %+v", got)
 	}
 
+	result.Facts = []eebusruntime.LensFact{frequency, current, power}
+	if loss := binding.Apply(result); len(loss) != 0 {
+		t.Fatalf("restore power loss %v", loss)
+	}
+	measurement = entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeServer)
+	electrical = entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeElectricalConnection, spinemodel.RoleTypeServer)
+	if measurement == nil || electrical == nil {
+		t.Fatal("restore replaced the measurement features")
+	}
+	if got, still := descriptionID(t, measurement, "acPower"); !still || got != powerID {
+		t.Fatalf("restored power id %d present %v", got, still)
+	}
+	if got, still := descriptionID(t, measurement, "acCurrent"); !still || got != currentID {
+		t.Fatalf("restore recreated current as %d present %v", got, still)
+	}
+	localParameters := localFeatureData(t, electrical, spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData)
+	cachedParameters := remoteElectrical.DataCopy(spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData)
+	powerParameter := parameterIDFor(t, localParameters, powerID)
+	currentParameter := parameterIDFor(t, localParameters, currentID)
+	if powerParameter == currentParameter {
+		t.Fatalf("power and current share parameter %d", powerParameter)
+	}
+	if got := parameterIDFor(t, cachedParameters, powerID); got != powerParameter {
+		t.Fatalf("subscriber power parameter %d local %d", got, powerParameter)
+	}
+	if got := parameterIDFor(t, cachedParameters, currentID); got != currentParameter {
+		t.Fatalf("subscriber current parameter %d local %d", got, currentParameter)
+	}
+
+	result.Facts = []eebusruntime.LensFact{frequency, current}
 	marked := len(sender.deleted)
 	if loss := binding.Apply(result); len(loss) != 0 {
 		t.Fatalf("repeat loss %v", loss)
@@ -799,6 +832,12 @@ func connectorCurrent(connector, phase, coefficient string) eebusruntime.LensFac
 
 func connectorPower(connector, phase, coefficient string) eebusruntime.LensFact {
 	fact := lensQuantity("evse.ac.active_power", phase, coefficient, 0, "unit.watt")
+	fact.Connector = connector
+	return fact
+}
+
+func connectorVoltage(connector, phase, coefficient string) eebusruntime.LensFact {
+	fact := lensQuantity("evse.ac.voltage", phase, coefficient, 0, "unit.volt")
 	fact.Connector = connector
 	return fact
 }
@@ -1198,6 +1237,27 @@ func valueIDs(data any) []spinemodel.MeasurementIdType {
 		}
 		return *item.MeasurementId, true
 	})
+}
+
+func parameterIDFor(t *testing.T, data any, measurement spinemodel.MeasurementIdType) spinemodel.ElectricalConnectionParameterIdType {
+	t.Helper()
+	list, _ := data.(*spinemodel.ElectricalConnectionParameterDescriptionListDataType)
+	if list == nil {
+		t.Fatal("parameter list is absent")
+	}
+	var found spinemodel.ElectricalConnectionParameterIdType
+	count := 0
+	for _, item := range list.ElectricalConnectionParameterDescriptionData {
+		if item.MeasurementId == nil || *item.MeasurementId != measurement || item.ParameterId == nil {
+			continue
+		}
+		found = *item.ParameterId
+		count++
+	}
+	if count != 1 {
+		t.Fatalf("measurement %d has %d parameters", measurement, count)
+	}
+	return found
 }
 
 func parameterIDs(data any) []spinemodel.MeasurementIdType {

@@ -613,7 +613,7 @@ func writeRow(node *eebusfacade.OutputNode, address string, entity *publishedEnt
 		if err != nil {
 			return err
 		}
-		parameterID, err := node.AddElectricalParameter(address, row.parameter(measurementID))
+		parameterID, err := addChargerParameter(node, address, entity, row, measurementID)
 		if err != nil {
 			return err
 		}
@@ -648,6 +648,61 @@ func addChargerMeasurement(node *eebusfacade.OutputNode, address string, entity 
 		return 0, errMeasurementRewrite
 	}
 	return identifier, nil
+}
+
+// addChargerParameter stores a new parameter under an id that is still free.
+// A failed delete has already dropped that parameter from the local list
+// while the publication cache keeps the id, and the library allocator would
+// hand that id to this row. Restoring the omitted row would then overwrite it.
+func addChargerParameter(node *eebusfacade.OutputNode, address string, entity *publishedEntity, row wireRow, measurementID spinemodel.MeasurementIdType) (spinemodel.ElectricalConnectionParameterIdType, error) {
+	local := chargerEntity(node, address)
+	if local == nil {
+		return 0, errMeasurementRewrite
+	}
+	electrical := local.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeElectricalConnection, spinemodel.RoleTypeServer)
+	if electrical == nil {
+		return 0, errMeasurementRewrite
+	}
+	identifier := nextParameterID(electrical, entity)
+	parameter := row.parameter(measurementID)
+	parameter.ParameterId = &identifier
+	list := &spinemodel.ElectricalConnectionParameterDescriptionListDataType{
+		ElectricalConnectionParameterDescriptionData: []spinemodel.ElectricalConnectionParameterDescriptionDataType{parameter},
+	}
+	if electrical.UpdateData(spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData, list, spinemodel.NewFilterTypePartial(), nil) != nil {
+		return 0, errMeasurementRewrite
+	}
+	return identifier, nil
+}
+
+// nextParameterID is the next id above every parameter still stored and every
+// id the publication cache still holds. The cache holds an id whose delete
+// notify has not succeeded.
+func nextParameterID(feature spineapi.FeatureLocalInterface, entity *publishedEntity) spinemodel.ElectricalConnectionParameterIdType {
+	var highest spinemodel.ElectricalConnectionParameterIdType
+	seen := false
+	consider := func(id spinemodel.ElectricalConnectionParameterIdType) {
+		if !seen || id > highest {
+			highest = id
+			seen = true
+		}
+	}
+	if list, err := spine.LocalFeatureDataCopyOfType[*spinemodel.ElectricalConnectionParameterDescriptionListDataType](feature, spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData); err == nil && list != nil {
+		for _, item := range list.ElectricalConnectionParameterDescriptionData {
+			if item.ParameterId != nil {
+				consider(*item.ParameterId)
+			}
+		}
+	}
+	if entity != nil {
+		for _, ids := range entity.rows {
+			consider(ids.parameter)
+		}
+	}
+	if !seen {
+		return 0
+	}
+	return highest + 1
 }
 
 // nextMeasurementID is the next id above every description still stored and
