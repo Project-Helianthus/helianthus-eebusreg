@@ -32,6 +32,15 @@ type scenarioKey struct {
 	number  model.UseCaseScenarioSupportType
 }
 
+// Serve publishes admitted facts on an existing EV directly nested under the
+// existing EVSE named by parent on the output node. Omitted facts retain their
+// published values. Explicitly unknown facts clear previously published values
+// at their supplied scope. Losses report facts or scenarios the leaf could not
+// serve and can accompany successful publication.
+//
+// See the [eeBUS output publication contract] for protocol semantics.
+//
+// [eeBUS output publication contract]: https://github.com/Project-Helianthus/helianthus-docs-eebus/blob/main/api/_candidate/eebus-output-publication-v1.md
 func Serve(surface any, address, parent string, facts []fact) ([]string, error) {
 	node, ok := surface.(*eebusfacade.OutputNode)
 	if !ok || node == nil {
@@ -72,13 +81,13 @@ func Serve(surface any, address, parent string, facts []fact) ([]string, error) 
 	if err != nil {
 		return losses, err
 	}
-	discoveryLosses := publishUseCases(vehicle, ready)
+	discoveryLosses := publishUseCases(value, address, vehicle, ready)
 	losses = append(losses, discoveryLosses...)
 	slices.Sort(losses)
 	return slices.Compact(losses), nil
 }
 
-func publishUseCases(entity spineapi.EntityLocalInterface, ready map[scenarioKey]bool) []string {
+func publishUseCases(node reflect.Value, address string, entity spineapi.EntityLocalInterface, ready map[scenarioKey]bool) []string {
 	var losses []string
 	for _, useCase := range useCases {
 		var available []model.UseCaseScenarioSupportType
@@ -92,12 +101,57 @@ func publishUseCases(entity spineapi.EntityLocalInterface, ready map[scenarioKey
 			losses = append(losses, fmt.Sprintf("%s scenario %d: %s", useCase.name, scenario.number, scenario.loss))
 		}
 		if mandatoryReady && (!useCase.atLeastOne || len(available) != 0) {
+			recordUseCaseFeatures(node, address, useCase.name, useCaseFeatures(useCase.name, ready))
 			entity.AddUseCaseSupport(model.UseCaseActorTypeEV, useCase.name, useCase.version, useCase.revision, true, available)
 		} else if useCase.name == evcem && entity.HasUseCaseSupport(model.UseCaseActorTypeEV, evcem) {
 			entity.RemoveUseCaseSupport(model.UseCaseActorTypeEV, evcem)
 		}
 	}
 	return losses
+}
+
+func useCaseFeatures(name model.UseCaseNameType, ready map[scenarioKey]bool) []string {
+	switch name {
+	case evcc:
+		features := []string{"device configuration"}
+		if ready[scenarioKey{evcc, 5}] {
+			features = append(features, "device classification")
+		}
+		if ready[scenarioKey{evcc, 7}] {
+			features = append(features, "device diagnosis")
+		}
+		return features
+	case evcem:
+		return []string{"measurement", "electrical connection"}
+	case evsoc:
+		if ready[scenarioKey{evsoc, 2}] {
+			return []string{"measurement", "electrical connection"}
+		}
+		return []string{"measurement"}
+	}
+	return nil
+}
+
+// recordUseCaseFeatures updates the facade's withdrawal bookkeeping under the
+// same node lock as publication. RegisterUseCase would acquire that lock again.
+func recordUseCaseFeatures(node reflect.Value, address string, name model.UseCaseNameType, features []string) {
+	field := node.FieldByName("useCases")
+	owners := reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem()
+	if owners.IsNil() {
+		owners.Set(reflect.MakeMap(owners.Type()))
+	}
+	entityKey := reflect.ValueOf(address)
+	entityOwners := owners.MapIndex(entityKey)
+	if !entityOwners.IsValid() {
+		entityOwners = reflect.MakeMap(owners.Type().Elem())
+		owners.SetMapIndex(entityKey, entityOwners)
+	}
+	useCaseKey := reflect.New(entityOwners.Type().Key()).Elem()
+	actorField := useCaseKey.FieldByName("actor")
+	nameField := useCaseKey.FieldByName("name")
+	reflect.NewAt(actorField.Type(), unsafe.Pointer(actorField.UnsafeAddr())).Elem().SetString(string(model.UseCaseActorTypeEV))
+	reflect.NewAt(nameField.Type(), unsafe.Pointer(nameField.UnsafeAddr())).Elem().SetString(string(name))
+	entityOwners.SetMapIndex(useCaseKey, reflect.ValueOf(features))
 }
 
 func serverFeature(entity spineapi.EntityLocalInterface, kind model.FeatureTypeType, functions ...model.FunctionType) spineapi.FeatureLocalInterface {

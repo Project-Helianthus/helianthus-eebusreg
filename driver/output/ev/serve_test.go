@@ -1,6 +1,9 @@
 package ev
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"math"
 	"net/netip"
 	"slices"
@@ -13,6 +16,75 @@ import (
 	model "github.com/Project-Helianthus/helianthus-spine-go/model"
 	"github.com/Project-Helianthus/helianthus-spine-go/spine"
 )
+
+func TestServeHasGodoc(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "serve.go", nil, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == "Serve" &&
+			strings.HasPrefix(fn.Doc.Text(), "Serve ") {
+			return
+		}
+	}
+	t.Fatal("Serve needs a declaration comment")
+}
+
+func TestWithdrawVehicleUseCasesRemovesExclusiveFeatures(t *testing.T) {
+	node, entity := preparedVehicle(t)
+	facts := []fact{
+		symbolFact(standardElement, standardElement, "iec_61851", true),
+		{Element: asymmetryElement, Assertion: semreg.AssertionObserved,
+			Value: semreg.Value{Kind: semreg.ValueBoolean, Boolean: ptr(false)}},
+		symbolFact(sleepElement, sleepElement, "sleeping", true),
+		{Element: "evse.evcc.device_name", Assertion: semreg.AssertionObserved,
+			Value: semreg.Value{Kind: semreg.ValueText, Text: ptr("Synthetic EV")}},
+		quantity("evse.vehicle.state_of_charge", "", "5", -1, "unit.ratio"),
+		quantity(capacityElement, "", "36", 5, "unit.joule"),
+		quantity("evse.ac.active_power", "a", "15", 2, "unit.watt"),
+	}
+	if _, err := Serve(node, "b", "a", facts); err != nil {
+		t.Fatal(err)
+	}
+	withdraw := func(name model.UseCaseNameType, exclusive ...model.FeatureTypeType) {
+		t.Helper()
+		if !node.HasUseCaseSupport("b", model.UseCaseActorTypeEV, name) {
+			t.Fatalf("use case %s is missing before withdrawal", name)
+		}
+		for _, kind := range exclusive {
+			if entity.FeatureOfTypeAndRole(kind, model.RoleTypeServer) == nil {
+				t.Fatalf("%s server is missing before withdrawal", kind)
+			}
+		}
+		if err := node.WithdrawUseCase("b", model.UseCaseActorTypeEV, name); err != nil {
+			t.Fatal(err)
+		}
+		if node.HasUseCaseSupport("b", model.UseCaseActorTypeEV, name) {
+			t.Errorf("withdrawn use case %s is still announced", name)
+		}
+		for _, kind := range exclusive {
+			if entity.FeatureOfTypeAndRole(kind, model.RoleTypeServer) != nil {
+				t.Errorf("%s server remains after withdrawing %s", kind, name)
+			}
+		}
+	}
+	withdraw(evcc, model.FeatureTypeTypeDeviceConfiguration, model.FeatureTypeTypeDeviceDiagnosis, model.FeatureTypeTypeDeviceClassification)
+	withdraw(evcem)
+	assertSupport(t, entity, evsoc, "1.0.0", []model.UseCaseScenarioSupportType{1, 2})
+	measurements := readFeature(t, entity, model.FeatureTypeTypeMeasurement,
+		model.CmdType{MeasurementListData: &model.MeasurementListDataType{}}).MeasurementListData.MeasurementData
+	if len(measurements) == 0 || number(measurements[0].Value) != 50 {
+		t.Fatalf("shared measurement server lost the state of charge: %+v", measurements)
+	}
+	capacity := readFeature(t, entity, model.FeatureTypeTypeElectricalConnection,
+		model.CmdType{ElectricalConnectionCharacteristicListData: &model.ElectricalConnectionCharacteristicListDataType{}}).
+		ElectricalConnectionCharacteristicListData.ElectricalConnectionCharacteristicData
+	if len(capacity) != 1 || number(capacity[0].Value) != 1000 {
+		t.Fatalf("shared electrical connection server lost the capacity: %+v", capacity)
+	}
+	withdraw(evsoc, model.FeatureTypeTypeMeasurement, model.FeatureTypeTypeElectricalConnection)
+}
 
 func TestVehicleMeasurementsAndRetainedValues(t *testing.T) {
 	node, entity := preparedVehicle(t)
