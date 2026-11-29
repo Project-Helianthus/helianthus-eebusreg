@@ -162,3 +162,15 @@ func chargerOutcome(outcome charger.Outcome) monitoringOutcome {
 		Operations: append([]string(nil), outcome.Operations...),
 	}
 }
+
+// releaseReplacedChargerNode drops the publication cache of a node this binding
+// stopped serving. A failed lookup does not call it, so the held cache stays.
+func releaseReplacedChargerNode(node shipNode) {
+	old, ok := node.(*eebusfacade.OutputNode)
+	if !ok || old == nil {
+		return
+	}
+	charger.Serve(charger.Result{}, charger.Placement{Retired: old}, func([]string) (string, error) {
+		return "", nil
+	})
+}

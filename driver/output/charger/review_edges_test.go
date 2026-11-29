@@ -359,6 +359,13 @@ func TestChargerOutputReplacedNodeReleasesPublication(t *testing.T) {
 	// Replacing the runtime node releases the previous node from the publication
 	// map. Repeating the replacement leaves only the current node of this
 	// binding and a second node that was not replaced.
+	parameter := reflect.TypeOf(charger.PublicationHas).In(0)
+	if parameter.Kind() == reflect.Pointer {
+		parameter = parameter.Elem()
+	}
+	if parameter.PkgPath() == "github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade" {
+		t.Fatal("PublicationHas names an internal node type")
+	}
 	held := &chargerRuntime{}
 	binding, current := newSwappableBinding(t, held)
 	otherBinding, other := newSwappableBinding(t, &chargerRuntime{})
