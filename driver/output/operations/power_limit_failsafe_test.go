@@ -694,6 +694,10 @@ func TestPowerLimitPersistentShortRestoreDoesNotLoadSplicedFailsafe(t *testing.T
 		t.Fatal(err)
 	}
 	requireEqual(t, "other duration", written.Reply, ReplyACK)
+	acknowledged, readErr := os.ReadFile(directory + "/power-limit-configuration")
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
 	previousSync := syncDirectory
 	previousRestore := restorePublishedConfiguration
 	previousWrite := writeRestoredConfiguration
@@ -739,26 +743,33 @@ func TestPowerLimitPersistentShortRestoreDoesNotLoadSplicedFailsafe(t *testing.T
 	if strings.Contains(string(payload), " 9100") || strings.Contains(string(payload), " 9000") || strings.Contains(string(payload), " 1100\n") {
 		t.Fatalf("spliced failsafe published: %q", payload)
 	}
+	if !bytes.Equal(payload, acknowledged) {
+		t.Fatalf("restored configuration = %q, acknowledged %q", payload, acknowledged)
+	}
 	reloaded, err := Open(directory, "resource.synthetic.unit", UseCaseConsumption, Source{
 		Family:   "synthetic-evse",
 		Declared: pointer(815),
 	}, later(at, time.Hour))
-	if !errors.Is(err, errConfiguration) {
+	if err != nil {
 		t.Fatalf("open after persistent short restore err = %v", err)
 	}
-	if reloaded != nil && reloaded.Started() {
-		t.Fatalf("persistent short restore started on watts %d", reloaded.Failsafe().Watts)
-	}
+	requireEqual(t, "reloaded watts", reloaded.Failsafe().Watts, int64(900))
+	requireEqual(t, "reloaded duration", reloaded.Failsafe().Duration, 3*time.Hour)
+	requireEqual(t, "reloaded power origin", reloaded.Failsafe().PowerOrigin, OriginEnergyGuard)
+	requireEqual(t, "reloaded duration origin", reloaded.Failsafe().DurationOrigin, OriginEnergyGuard)
+	requireEqual(t, "reloaded obligation", reloaded.Obligation().Watts, int64(900))
 	other, err := Open(directory, "resource.synthetic.other", UseCaseProduction, Source{
 		Family:   "synthetic-inverter",
 		Declared: pointer(640),
 	}, later(at, time.Hour))
-	if !errors.Is(err, errConfiguration) {
+	if err != nil {
 		t.Fatalf("open other after persistent short restore err = %v", err)
 	}
-	if other != nil && other.Started() {
-		t.Fatalf("persistent short restore started the other binding on watts %d", other.Failsafe().Watts)
-	}
+	requireEqual(t, "other watts", other.Failsafe().Watts, int64(700))
+	requireEqual(t, "other duration", other.Failsafe().Duration, 4*time.Hour)
+	requireEqual(t, "other power origin", other.Failsafe().PowerOrigin, OriginEnergyGuard)
+	requireEqual(t, "other duration origin", other.Failsafe().DurationOrigin, OriginEnergyGuard)
+	requireEqual(t, "other obligation", other.Obligation().Watts, int64(700))
 }
 
 func TestPowerLimitHeaderOnlyConfigurationDoesNotStartFromFallback(t *testing.T) {
