@@ -30,9 +30,9 @@ var syncDirectory = func(file *os.File) error {
 var restorePublishedConfiguration = restoreConfiguration
 
 // writeRestoredConfiguration copies acknowledged bytes into the published file.
-// A test replaces it to interrupt that copy. The copy is synced before the
-// file is shortened, so an interruption that writes nothing leaves the
-// published bytes in place.
+// A test replaces it to interrupt that copy. A copy that writes nothing is
+// retried from the start, because the renamed file already holds the
+// unacknowledged bytes.
 var writeRestoredConfiguration = func(file *os.File, payload []byte) (int, error) {
 	return file.Write(payload)
 }
@@ -101,7 +101,9 @@ func loadConfiguration(directory string) (map[string]storedRecord, error) {
 		return nil, errConfiguration
 	}
 	lines := strings.Split(text, "\n")
-	if lines[0] != configurationHeader {
+	if lines[0] != configurationHeader || len(lines) < 2 {
+		// A header without a record is not an empty store. The writer removes
+		// the file when nothing is stored, so a header alone is truncated.
 		return nil, errConfiguration
 	}
 	records := map[string]storedRecord{}
@@ -246,7 +248,8 @@ func writeConfiguration(directory string, payload []byte) error {
 	// succeeds, so put the previous bytes back. Creating a rollback file can
 	// fail while the existing file is still writable. The fallback copies the
 	// acknowledged bytes back and shortens the file only after they are
-	// synced, so an interruption cannot leave the shared file empty.
+	// synced. An interruption must not leave the unacknowledged bytes in
+	// place, and it must not shorten the shared file to empty.
 	missing := errors.Is(readErr, os.ErrNotExist)
 	if restorePublishedConfiguration(directory, path, previous, missing) != nil {
 		if rewriteConfigurationInPlace(path, previous, missing) != nil {
@@ -262,8 +265,9 @@ func writeConfiguration(directory string, payload []byte) error {
 // first would leave the shared file empty if the copy were interrupted.
 // A copy that stops on the first differing digit leaves that digit in front
 // of the longer published power. The acknowledged bytes are written again
-// from the start. If that rewrite does not finish, the torn image is
-// discarded so the next open cannot apply the spliced value.
+// from the start. If that rewrite does not finish, they are written once
+// more. The shared file is not shortened to empty, so another binding stays
+// readable.
 func rewriteConfigurationInPlace(path string, previous []byte, missing bool) error {
 	if missing {
 		err := os.Remove(path)
@@ -278,19 +282,13 @@ func rewriteConfigurationInPlace(path string, previous []byte, missing bool) err
 	}
 	written, writeErr := writeRestoredConfiguration(file, previous)
 	if writeErr != nil || written != len(previous) {
-		repaired := false
-		if written > 0 {
-			n, commitErr := commitRestoredConfiguration(file, previous)
-			repaired = commitErr == nil && n == len(previous)
-		}
-		if !repaired {
-			if written > 0 {
-				if truncErr := file.Truncate(0); truncErr == nil {
-					_ = file.Sync()
-				}
+		n, commitErr := commitRestoredConfiguration(file, previous)
+		if commitErr != nil || n != len(previous) {
+			n, commitErr = file.WriteAt(previous, 0)
+			if commitErr != nil || n != len(previous) {
+				_ = file.Close()
+				return errConfiguration
 			}
-			_ = file.Close()
-			return errConfiguration
 		}
 	}
 	syncErr := file.Sync()

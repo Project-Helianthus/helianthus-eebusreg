@@ -46,7 +46,9 @@ func (s *Service) limitDeadline(at time.Time) bool {
 }
 
 func (s *Service) failsafeDeadline(at time.Time) bool {
-	if s.state != StateFailsafe || s.failsafeEntered.IsZero() {
+	// Entry may be the zero time. Presence in failsafe is the deadline;
+	// that instant is not a sentinel.
+	if s.state != StateFailsafe {
 		return false
 	}
 	return !at.Before(s.failsafeEntered.Add(s.failsafeDuration))

@@ -1,9 +1,61 @@
 package operations
 
 import (
+	"os"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestPowerLimitLateWriteNACKIsTheRowInterpretation(t *testing.T) {
+	payload, err := os.ReadFile("doc.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var canonical string
+	var interpretation string
+	for _, paragraph := range packageCommentParagraphs(string(payload)) {
+		if strings.Contains(paragraph, "helianthus-docs-eebus") {
+			canonical = paragraph
+		}
+		if strings.Contains(paragraph, "documented interpretation of this row") {
+			interpretation = paragraph
+		}
+	}
+	if canonical == "" {
+		t.Fatal("package documentation does not cite the canonical timer rules")
+	}
+	lower := strings.ToLower(canonical)
+	if strings.Contains(lower, "acknowledg") || strings.Contains(canonical, "NACK") {
+		t.Fatalf("canonical timer paragraph attributes a reply the specification does not state: %s", canonical)
+	}
+	if interpretation == "" || !strings.Contains(interpretation, "not a prescribed protocol reply") {
+		t.Fatal("late-write negative acknowledgement is not recorded as this row's interpretation")
+	}
+}
+
+func packageCommentParagraphs(payload string) []string {
+	var paragraphs []string
+	var current []string
+	for _, line := range strings.Split(payload, "\n") {
+		if !strings.HasPrefix(line, "//") {
+			break
+		}
+		body := strings.TrimSpace(strings.TrimPrefix(line, "//"))
+		if body == "" {
+			if len(current) > 0 {
+				paragraphs = append(paragraphs, strings.Join(current, " "))
+				current = nil
+			}
+			continue
+		}
+		current = append(current, body)
+	}
+	if len(current) > 0 {
+		paragraphs = append(paragraphs, strings.Join(current, " "))
+	}
+	return paragraphs
+}
 
 func TestPowerLimitHeartbeatAtTheZeroInstantOpensTheWindow(t *testing.T) {
 	at := time.Time{}
