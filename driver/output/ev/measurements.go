@@ -1,0 +1,225 @@
+package ev
+
+import (
+	"errors"
+	"slices"
+
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
+	model "github.com/Project-Helianthus/helianthus-spine-go/model"
+)
+
+var phaseNames = []model.ElectricalConnectionPhaseNameType{"", "a", "b", "c"}
+
+const connectionID model.ElectricalConnectionIdType = 1
+
+func publishMeasurements(entity spineapi.EntityLocalInterface, selected map[factKey]fact, ready map[scenarioKey]bool) ([]string, error) {
+	var losses []string
+	feature := entity.FeatureOfTypeAndRole(model.FeatureTypeTypeMeasurement, model.RoleTypeServer)
+	values := localData[*model.MeasurementListDataType](feature, model.FunctionTypeMeasurementListData)
+	if values == nil {
+		values = &model.MeasurementListDataType{}
+	}
+	descriptions := &model.MeasurementDescriptionListDataType{}
+	parameters := &model.ElectricalConnectionParameterDescriptionListDataType{}
+	changed := false
+	newParameters := false
+	for index, row := range measurements {
+		useCase := evsoc
+		if row.phases || row.scope == model.ScopeTypeTypeCharge {
+			useCase = evcem
+		}
+		for phaseIndex, phase := range phaseNames {
+			if (phase != "") != row.phases {
+				continue
+			}
+			id := model.MeasurementIdType(index*len(phaseNames) + phaseIndex + 1)
+			slot := slices.IndexFunc(values.MeasurementData, func(data model.MeasurementDataType) bool {
+				return data.MeasurementId != nil && *data.MeasurementId == id
+			})
+			input, present := selected[factKey{row.element, string(phase)}]
+			if present {
+				reading := measurementValue(id, row, input)
+				if reading.Value == nil {
+					losses = append(losses, row.element)
+				}
+				if slot >= 0 {
+					values.MeasurementData[slot] = reading
+					changed = true
+				} else if reading.Value != nil {
+					values.MeasurementData = append(values.MeasurementData, reading)
+					descriptions.MeasurementDescriptionData = append(descriptions.MeasurementDescriptionData, measureDescription(id, row, useCase))
+					newParameters = newParameters || useCase == evcem
+					slot = len(values.MeasurementData) - 1
+					changed = true
+				}
+			}
+			if slot < 0 {
+				continue
+			}
+			if useCase == evcem {
+				parameters.ElectricalConnectionParameterDescriptionData = append(parameters.ElectricalConnectionParameterDescriptionData, measureParameter(id, row, phase))
+			}
+			if row.scope != model.ScopeTypeTypeCharge {
+				ready[scenarioKey{useCase, row.scenario}] = true
+			}
+		}
+	}
+
+	if changed {
+		feature = serverFeature(entity, model.FeatureTypeTypeMeasurement,
+			model.FunctionTypeMeasurementDescriptionListData, model.FunctionTypeMeasurementListData, model.FunctionTypeMeasurementConstraintsListData)
+		if len(descriptions.MeasurementDescriptionData) != 0 {
+			if err := feature.UpdateData(model.FunctionTypeMeasurementDescriptionListData, descriptions, model.NewFilterTypePartial(), nil); err != nil {
+				return losses, errors.New(err.String())
+			}
+		}
+	}
+	phaseFact, present := selected[factKey{element: connectedPhasesElement}]
+	phases, err := publishConnection(entity, parameters, newParameters, phaseFact, present)
+	if err != nil {
+		return losses, err
+	}
+	if changed {
+		if err := writeData(feature, model.FunctionTypeMeasurementListData, values); err != nil {
+			return losses, err
+		}
+	}
+	currentScenario := scenarioKey{evcem, 1}
+	ready[currentScenario] = ready[currentScenario] && phases != nil
+
+	capacity, err := publishCapacity(entity, selected, ready)
+	return append(losses, capacity...), err
+}
+
+func measureDescription(id model.MeasurementIdType, row measurementRow, useCase model.UseCaseNameType) model.MeasurementDescriptionDataType {
+	result := model.MeasurementDescriptionDataType{
+		MeasurementId: &id, MeasurementType: ptr(row.kind), ScopeType: ptr(row.scope), Unit: ptr(row.wireUnit),
+	}
+	if useCase == evcem || row.scope == model.ScopeTypeTypeStateOfCharge {
+		result.CommodityType = ptr(model.CommodityTypeTypeElectricity)
+	}
+	return result
+}
+
+func measurementValue(id model.MeasurementIdType, row measurementRow, input fact) model.MeasurementDataType {
+	result := model.MeasurementDataType{MeasurementId: &id, ValueType: ptr(model.MeasurementValueTypeTypeValue)}
+	if input.Assertion == semreg.AssertionObserved || input.Assertion == semreg.AssertionInferred {
+		result.Value = scaled(input.Value, row.quantity)
+	}
+	if result.Value != nil {
+		switch {
+		case row.scope == model.ScopeTypeTypeStateOfCharge, input.Assertion == semreg.AssertionInferred:
+			result.ValueSource = ptr(model.MeasurementValueSourceTypeCalculatedValue)
+		case row.scope == model.ScopeTypeTypeStateOfHealth, row.scope == model.ScopeTypeTypeTravelRange, row.scope == model.ScopeTypeTypeCharge:
+			result.ValueSource = ptr(model.MeasurementValueSourceTypeMeasuredValue)
+		}
+	} else if row.scope == model.ScopeTypeTypeStateOfHealth || row.scope == model.ScopeTypeTypeTravelRange {
+		result.ValueState = ptr(model.MeasurementValueStateTypeError)
+	}
+	return result
+}
+
+func measureParameter(id model.MeasurementIdType, row measurementRow, phase model.ElectricalConnectionPhaseNameType) model.ElectricalConnectionParameterDescriptionDataType {
+	parameter := model.ElectricalConnectionParameterDescriptionDataType{
+		ElectricalConnectionId: ptr(connectionID), ParameterId: ptr(model.ElectricalConnectionParameterIdType(id)), MeasurementId: &id,
+	}
+	if phase != "" {
+		parameter.AcMeasuredPhases = &phase
+	}
+	switch row.kind {
+	case model.MeasurementTypeTypeCurrent:
+		parameter.AcMeasurementVariant = ptr(model.ElectricalConnectionMeasurandVariantTypeRms)
+	case model.MeasurementTypeTypeEnergy:
+		parameter.VoltageType = ptr(model.ElectricalConnectionVoltageTypeTypeAc)
+		parameter.AcMeasurementType = ptr(model.ElectricalConnectionAcMeasurementTypeTypeReal)
+	}
+	return parameter
+}
+
+func publishConnection(entity spineapi.EntityLocalInterface, parameters *model.ElectricalConnectionParameterDescriptionListDataType, newParameters bool, input fact, present bool) (*uint, error) {
+	function := model.FunctionTypeElectricalConnectionDescriptionListData
+	electrical := entity.FeatureOfTypeAndRole(model.FeatureTypeTypeElectricalConnection, model.RoleTypeServer)
+	prior := localData[*model.ElectricalConnectionDescriptionListDataType](electrical, function)
+	var previous *uint
+	if prior != nil {
+		for _, connection := range prior.ElectricalConnectionDescriptionData {
+			if connection.ElectricalConnectionId != nil && *connection.ElectricalConnectionId == connectionID {
+				previous = connection.AcConnectedPhases
+				break
+			}
+		}
+	}
+	phases := previous
+	if present {
+		phases = connectedPhaseCount(input)
+	}
+	if !newParameters && (!present || phases == nil && previous == nil) {
+		return phases, nil
+	}
+
+	electrical = serverFeature(entity, model.FeatureTypeTypeElectricalConnection, function,
+		model.FunctionTypeElectricalConnectionParameterDescriptionListData)
+	description := &model.ElectricalConnectionDescriptionListDataType{
+		ElectricalConnectionDescriptionData: []model.ElectricalConnectionDescriptionDataType{{
+			ElectricalConnectionId: ptr(connectionID), PowerSupplyType: ptr(model.ElectricalConnectionVoltageTypeTypeAc),
+			PositiveEnergyDirection: ptr(model.EnergyDirectionTypeConsume), AcConnectedPhases: phases,
+		}},
+	}
+	if err := writeData(electrical, function, description); err != nil {
+		return nil, err
+	}
+	// Withdrawal can remove these parameters while EVSOC retains the measurements.
+	if len(parameters.ElectricalConnectionParameterDescriptionData) != 0 && (newParameters || previous == nil && phases != nil) {
+		if err := electrical.UpdateData(model.FunctionTypeElectricalConnectionParameterDescriptionListData, parameters, model.NewFilterTypePartial(), nil); err != nil {
+			return nil, errors.New(err.String())
+		}
+	}
+	return phases, nil
+}
+
+func connectedPhaseCount(input fact) *uint {
+	if input.Assertion != semreg.AssertionObserved {
+		return nil
+	}
+	value := scaled(input.Value, quantityRow{"unit.one", identity})
+	// SemReg decimals are canonical. Counts of one to three have exponent zero.
+	if value == nil || *value.Scale != 0 || *value.Number < 1 || *value.Number > 3 {
+		return nil
+	}
+	return ptr(uint(*value.Number))
+}
+
+func publishCapacity(entity spineapi.EntityLocalInterface, selected map[factKey]fact, ready map[scenarioKey]bool) ([]string, error) {
+	function := model.FunctionTypeElectricalConnectionCharacteristicListData
+	feature := entity.FeatureOfTypeAndRole(model.FeatureTypeTypeElectricalConnection, model.RoleTypeServer)
+	prior := localData[*model.ElectricalConnectionCharacteristicListDataType](feature, function)
+	ready[scenarioKey{evsoc, 2}] = prior != nil && len(prior.ElectricalConnectionCharacteristicData) != 0
+	input, present := selected[factKey{element: capacityElement}]
+	if !present {
+		return nil, nil
+	}
+	value := scaled(input.Value, quantityRow{"unit.joule", jouleToWattHour})
+	if input.Assertion != semreg.AssertionObserved {
+		value = nil
+	}
+	var losses []string
+	if value == nil {
+		losses = append(losses, capacityElement)
+		if !ready[scenarioKey{evsoc, 2}] {
+			return losses, nil
+		}
+	}
+	feature = serverFeature(entity, model.FeatureTypeTypeElectricalConnection, function)
+	data := &model.ElectricalConnectionCharacteristicListDataType{
+		ElectricalConnectionCharacteristicData: []model.ElectricalConnectionCharacteristicDataType{{
+			ElectricalConnectionId: ptr(connectionID), ParameterId: ptr(model.ElectricalConnectionParameterIdType(1)),
+			CharacteristicId:      ptr(model.ElectricalConnectionCharacteristicIdType(1)),
+			CharacteristicContext: ptr(model.ElectricalConnectionCharacteristicContextTypeEntity),
+			CharacteristicType:    ptr(model.ElectricalConnectionCharacteristicTypeTypeEnergyCapacityNominalMax),
+			Unit:                  ptr(model.UnitOfMeasurementTypeWh), Value: value,
+		}},
+	}
+	ready[scenarioKey{evsoc, 2}] = true
+	return losses, writeData(feature, function, data)
+}
