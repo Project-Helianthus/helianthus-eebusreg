@@ -84,9 +84,18 @@ var writeKeptConfiguration = func(file *os.File, payload []byte) (int, error) {
 
 // republishKeptConfiguration publishes intact lines as a new file when the
 // in-place cleanup cannot replace a leading splice. A test replaces it to
-// fail that publication. The torn lines are then blanked so the spliced power
-// is not what the next open loads, and the intact records stay in the file.
-var republishKeptConfiguration = restoreConfiguration
+// fail that publication. The replacement is committed in its parent directory
+// before publication succeeds. If that commit fails, the torn lines are
+// blanked on the file that was open before the rename, so a directory entry
+// that still names it cannot return the spliced power. If that write also
+// fails, a linked splice is removed.
+var republishKeptConfiguration = publishKeptConfiguration
+
+// writeBlankedConfiguration writes the torn image with unkept lines blanked.
+// A test replaces it to fail that write.
+var writeBlankedConfiguration = func(file *os.File, payload []byte) (int, error) {
+	return file.WriteAt(payload, 0)
+}
 
 // truncateRestoredConfiguration shortens a restored file to the acknowledged
 // length. A test replaces it so the truncation call itself fails.
@@ -539,8 +548,10 @@ func writeExactSequential(file *os.File, previous []byte) error {
 // cleanup write still truncates when those lines are a prefix, which is the
 // case when the torn binding sorts last. A failed truncation blanks the
 // tail after that prefix. A leading splice is not a prefix: truncation would
-// keep it, so the intact lines are published as a new file. If that
-// publication fails, the torn lines are blanked and the intact records stay.
+// keep it, so the intact lines are published as a new file and the parent
+// directory is synced. If that publication fails, the torn lines are blanked
+// and the intact records stay. If the blank cannot be written, a linked
+// splice is removed so the next open cannot return it.
 // A header with no remaining binding is removed: Open rejects that file and
 // would not start on the declared fallback.
 func dropTornConfigurationTail(file *os.File, previous []byte) error {
@@ -578,11 +589,13 @@ func dropTornConfigurationTail(file *os.File, previous []byte) error {
 // not land and the intact lines are not already a prefix, truncation would
 // leave the splice, so the intact lines are published as a new file.
 // If that publication fails, the torn lines are blanked in the image captured
-// before the cleanup write. A short write is not read back: it can cover the
-// only intact copy of a later record. The intact records stay, and the next
-// open does not load the splice. Shortening uses the same fallback as an exact
-// restore: a failed truncation blanks the tail after the intact prefix instead
-// of leaving a parseable splice there.
+// before the cleanup write. Publication syncs the parent directory after the
+// rename; without that sync a crash can bring the spliced file back. A short
+// write is not read back: it can cover the only intact copy of a later record.
+// The intact records stay, and the next open does not load the splice. When
+// the blank cannot be written, a linked splice is removed. Shortening uses the
+// same fallback as an exact restore: a failed truncation blanks the tail after
+// the intact prefix instead of leaving a parseable splice there.
 func finishKeptConfiguration(file *os.File, image, kept []byte, written int) error {
 	prefix := bytes.HasPrefix(image, kept)
 	landed := written == len(kept)
@@ -623,14 +636,59 @@ func blankUnkeptConfigurationLines(file *os.File, image, kept []byte) error {
 		blank := bytes.Repeat([]byte{' '}, span.length)
 		copy(repaired[span.offset:], blank)
 	}
-	n, writeErr := file.WriteAt(repaired, 0)
+	n, writeErr := writeBlankedConfiguration(file, repaired)
 	if writeErr != nil || n != len(repaired) {
-		return errConfiguration
+		return discardTornConfiguration(file.Name(), kept, repaired)
 	}
 	if err := syncExactRestoredConfiguration(file); err != nil {
 		return errConfiguration
 	}
 	return nil
+}
+
+// publishKeptConfiguration writes the intact lines and commits the directory
+// entry that names them. The file sync inside the restore is not enough: a
+// crash before the parent directory is synced can restore the spliced file.
+func publishKeptConfiguration(directory, path string, payload []byte, missing bool) error {
+	if err := restoreConfiguration(directory, path, payload, missing); err != nil {
+		return err
+	}
+	return syncParentDirectory(directory)
+}
+
+func syncParentDirectory(directory string) error {
+	handle, err := os.Open(directory)
+	if err != nil {
+		return errConfiguration
+	}
+	info, err := handle.Stat()
+	if err != nil || !info.IsDir() {
+		_ = handle.Close()
+		return errConfiguration
+	}
+	syncErr := syncDirectory(handle)
+	closeErr := handle.Close()
+	if syncErr != nil || closeErr != nil {
+		return errConfiguration
+	}
+	return nil
+}
+
+// discardTornConfiguration removes a linked splice that could not be blanked.
+// A replacement that is already the intact image, or the repaired bytes, stays.
+func discardTornConfiguration(path string, kept, repaired []byte) error {
+	current, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return errConfiguration
+	}
+	if err == nil && (bytes.Equal(current, kept) || bytes.Equal(current, repaired)) {
+		return errConfiguration
+	}
+	if removeConfigurationFile(path) != nil {
+		return errConfiguration
+	}
+	_ = syncParentDirectory(filepath.Dir(path))
+	return errConfiguration
 }
 
 type configurationSpan struct {
@@ -677,18 +735,32 @@ func removeConfigurationFile(path string) error {
 // later lines, so a spliced power is not reopened. An earlier impostor left
 // when an inserted record shifts the file does not discard a later exact copy.
 // Each binding field is kept once, so a repeated acknowledged line is not
-// published again.
+// published again. A header Open accepts with different spacing is emitted in
+// canonical form. A rollback that damages the header still publishes one, so
+// the intact records are not opened without it.
 func intactConfiguration(image, previous []byte) []byte {
 	lines := configurationLines(image)
 	torn := tornConfigurationBindings(lines, previous)
 	seen := map[string]struct{}{}
 	var kept []byte
 	for _, line := range lines {
+		if strings.TrimSpace(string(line)) == configurationHeader {
+			if _, already := seen[configurationHeader]; already {
+				continue
+			}
+			seen[configurationHeader] = struct{}{}
+			kept = append(kept, configurationHeader...)
+			kept = append(kept, '\n')
+			continue
+		}
 		if !keepIntactConfigurationLine(line, previous, torn, seen) {
 			continue
 		}
 		kept = append(kept, line...)
 		kept = append(kept, '\n')
+	}
+	if configurationHasRecord(kept) && !bytes.HasPrefix(kept, []byte(configurationHeader+"\n")) {
+		kept = append([]byte(configurationHeader+"\n"), kept...)
 	}
 	return kept
 }

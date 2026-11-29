@@ -13,6 +13,7 @@ type tornRestoreFault struct {
 	restore    func(*os.File, []byte) (int, error)
 	sequential func(*os.File, []byte) (int, error)
 	kept       func(*os.File, []byte) (int, error)
+	sync       func(*os.File) error
 }
 
 func installTornRestoreFault(t *testing.T, fault tornRestoreFault) {
@@ -26,7 +27,10 @@ func installTornRestoreFault(t *testing.T, fault tornRestoreFault) {
 	previousExact := writeExactRestoredConfiguration
 	previousSequential := writeSequentialRestoredConfiguration
 	previousKept := writeKeptConfiguration
-	syncDirectory = func(*os.File) error {
+	syncDirectory = func(file *os.File) error {
+		if fault.sync != nil {
+			return fault.sync(file)
+		}
 		return errors.New("directory sync failed")
 	}
 	restorePublishedConfiguration = func(string, string, []byte, bool) error {
