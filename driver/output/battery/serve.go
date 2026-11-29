@@ -22,6 +22,14 @@ type fact = struct {
 	Assertion semreg.AssertionKind
 }
 
+// Serve publishes Monitoring of Battery for resource.battery on a non-nil
+// *eebusfacade.OutputNode. The address must name an existing Battery under an
+// Inverter whose parent is PVESHybrid or ElectricalStorage.
+//
+// A point omitted from facts keeps any previously published value. A point
+// supplied as unknown replaces its previous value with an unknown, using the
+// error state for measurements. The returned losses are SemReg element IDs for
+// supplied facts that could not be published as known values.
 func Serve(surface any, address, resourceKind string, facts []fact) ([]string, error) {
 	node, entity := resolveEntity(surface, address)
 	if resourceKind != "resource.battery" || entity == nil || entity.EntityType() != model.EntityTypeTypeBattery || inverterVariant(parentOf(entity)) == "" {
