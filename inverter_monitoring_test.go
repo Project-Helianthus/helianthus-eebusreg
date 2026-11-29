@@ -419,8 +419,7 @@ func TestInverterMonitoringPowerLimitHeld(t *testing.T) {
 		t.Fatal(err)
 	}
 	relay := &monitoringLimitRelay{}
-	binding.limitRelay = relay
-	if loss := binding.Apply(outputBindingInverter("north")); len(loss) != 0 {
+	if loss := binding.apply(outputBindingInverter("north"), relay); len(loss) != 0 {
 		t.Fatalf("inverter apply loss %v", loss)
 	}
 	if node.handler == nil || node.address != binding.EntityAddress("north") || node.kind != eebusfacade.PowerLimitKindProduction {
@@ -439,7 +438,7 @@ func TestInverterMonitoringPowerLimitHeld(t *testing.T) {
 		t.Fatalf("heartbeat answer %+v", heartbeat)
 	}
 	charger := LensResult{Family: "charger", ResourceID: "charger-1", LensAdmitted: true, RuntimeEnabled: true}
-	if loss := binding.Apply(charger); len(loss) != 0 {
+	if loss := binding.apply(charger, relay); len(loss) != 0 {
 		t.Fatalf("charger apply loss %v", loss)
 	}
 	want := []monitoringLimitCall{
@@ -450,20 +449,26 @@ func TestInverterMonitoringPowerLimitHeld(t *testing.T) {
 	if !reflect.DeepEqual(relay.calls, want) {
 		t.Fatalf("relay calls %+v, want %+v with empty budgets", relay.calls, want)
 	}
-	loss := binding.holdChargerConsumption(LensResult{ResourceID: "charger-1"}, []string{"kept"})
+	loss := holdChargerConsumption(relay, LensResult{ResourceID: "charger-1"}, []string{"kept"})
 	if len(loss) != 1 || loss[0] != "kept" {
 		t.Fatalf("loss %v", loss)
 	}
 }
 
+// These aliases keep the facade types local to the test double's interface implementation.
+type (
+	monitoringLimitKind    = eebusfacade.PowerLimitKind
+	monitoringLimitHandler = eebusfacade.PowerLimitHandler
+)
+
 type monitoringLimitNode struct {
 	*outputBindingFakeNode
 	address string
-	kind    eebusfacade.PowerLimitKind
-	handler eebusfacade.PowerLimitHandler
+	kind    monitoringLimitKind
+	handler monitoringLimitHandler
 }
 
-func (n *monitoringLimitNode) ServePowerLimit(address string, kind eebusfacade.PowerLimitKind, handler eebusfacade.PowerLimitHandler) error {
+func (n *monitoringLimitNode) ServePowerLimit(address string, kind monitoringLimitKind, handler monitoringLimitHandler) error {
 	n.address, n.kind, n.handler = address, kind, handler
 	return nil
 }
@@ -511,7 +516,7 @@ func TestInverterMonitoringPowerLimitLossUnserved(t *testing.T) {
 		byResource: map[string]boundEntity{"north": {kind: "Inverter", address: "absent"}},
 	}
 	result := outputBindingInverter("north")
-	got := binding.applyInverterPowerLimit(result, monitorInverterLens(result))
+	got := binding.applyInverterPowerLimit(result, monitorInverterLens(result), heldPowerLimitRelay)
 	for _, want := range []string{
 		"heartbeat", "failsafe production active power limit", "failsafe duration minimum", "device classification",
 	} {

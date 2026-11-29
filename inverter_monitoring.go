@@ -38,10 +38,10 @@ type monitoringOutcome struct {
 // serveInverterMonitoring admits the lens result and attaches the PV-string
 // server features when that use case is announced. Apply calls it while holding
 // outputBindingGate, on the node that just received the entity.
-func (b *OutputBinding) serveInverterMonitoring(result LensResult) monitoringOutcome {
+func (b *OutputBinding) serveInverterMonitoring(result LensResult, relay powerLimitRelay) monitoringOutcome {
 	outcome := monitorInverterLens(result)
 	if result.Family == "inverter" {
-		outcome = b.applyInverterPowerLimit(result, outcome)
+		outcome = b.applyInverterPowerLimit(result, outcome, relay)
 	}
 	if b == nil || !monitoringHas(outcome.Announced, "Monitoring of PV String") {
 		return outcome
@@ -161,12 +161,14 @@ func monitoringWithdraw(outcome monitoringOutcome, gap string) monitoringOutcome
 
 // applyInverterPowerLimit serves production limits on a real output node.
 // A fake node, a missing entity or a refused service leaves the recorded losses.
-func (b *OutputBinding) applyInverterPowerLimit(result LensResult, outcome monitoringOutcome) monitoringOutcome {
+func (b *OutputBinding) applyInverterPowerLimit(result LensResult, outcome monitoringOutcome, relay powerLimitRelay) monitoringOutcome {
 	node, address, ok := inverterPowerLimitTarget(b, result)
 	if !ok {
 		return outcome
 	}
-	if err := node.ServePowerLimit(address, eebusfacade.PowerLimitKindProduction, b.answerInverterPowerLimit); err != nil {
+	if err := node.ServePowerLimit(address, eebusfacade.PowerLimitKindProduction, func(event eebusfacade.PowerLimitEvent) eebusfacade.PowerLimitAnswer {
+		return answerInverterPowerLimit(relay, event)
+	}); err != nil {
 		return outcome
 	}
 	outcome.Loss = monitoringClearNamed(outcome.Loss, inverterServedPowerLimitLosses())
@@ -219,16 +221,16 @@ func inverterPowerLimitHandler(eebusfacade.PowerLimitEvent) eebusfacade.PowerLim
 
 // answerInverterPowerLimit enters the production route and stays unanswered.
 // This path has no execution budget, so the route holds and sends nothing.
-func (b *OutputBinding) answerInverterPowerLimit(event eebusfacade.PowerLimitEvent) eebusfacade.PowerLimitAnswer {
+func answerInverterPowerLimit(relay powerLimitRelay, event eebusfacade.PowerLimitEvent) eebusfacade.PowerLimitAnswer {
 	limit := event.Signal == eebusfacade.PowerLimitSignalLimit
-	_, _ = b.limitRelay.Production(context.Background(), nil, operations.Capture{}, "", int64(event.Watts), limit && event.Active, !limit || !event.Active, operations.Budget{})
+	_, _ = relay.Production(context.Background(), nil, operations.Capture{}, "", int64(event.Watts), limit && event.Active, !limit || !event.Active, operations.Budget{})
 	return eebusfacade.PowerLimitAnswer{}
 }
 
 // holdChargerConsumption enters the consumption route for an admitted charger.
 // This path has no execution budget, so the route holds and the loss is unchanged.
-func (b *OutputBinding) holdChargerConsumption(served LensResult, loss []string) []string {
-	_, _ = b.limitRelay.Consumption(context.Background(), nil, operations.Capture{}, served.ResourceID, 0, false, operations.Budget{})
+func holdChargerConsumption(relay powerLimitRelay, served LensResult, loss []string) []string {
+	_, _ = relay.Consumption(context.Background(), nil, operations.Capture{}, served.ResourceID, 0, false, operations.Budget{})
 	return loss
 }
 

@@ -115,7 +115,6 @@ type OutputBinding struct {
 	runtime    Runtime
 	operations interface{}
 	fallbacks  []OutputPowerLimitFallback
-	limitRelay powerLimitRelay
 }
 
 type boundEntity struct {
@@ -227,7 +226,6 @@ func NewOutputBinding(runtime Runtime, directory string) (*OutputBinding, error)
 		node:       node,
 		gaps:       map[string][]string{},
 		runtime:    runtime,
-		limitRelay: operations.NewRelay(),
 	}, nil
 }
 
@@ -257,6 +255,13 @@ func (b *OutputBinding) liveNodeLocked() shipNode {
 // EnergyManagementSystem prevents the addition and names the prohibition.
 // MonitoringLoss reports features that could not be served.
 func (b *OutputBinding) Apply(result LensResult) []string {
+	return b.apply(result, heldPowerLimitRelay)
+}
+
+// Only zero-budget calls use this relay, so no call reaches its per-owner state.
+var heldPowerLimitRelay = operations.NewRelay()
+
+func (b *OutputBinding) apply(result LensResult, relay powerLimitRelay) []string {
 	if b == nil {
 		return applyLoss(errExistingNode)
 	}
@@ -282,13 +287,13 @@ func (b *OutputBinding) Apply(result LensResult) []string {
 		case "charger":
 			// A rejected feature withdraws its use case or operation.
 			// The entity stays applied and MonitoringLoss names the feature.
-			b.recordGaps(result.ResourceID, b.holdChargerConsumption(served, b.serveChargerOutput(served).Loss))
+			b.recordGaps(result.ResourceID, holdChargerConsumption(relay, served, b.serveChargerOutput(served).Loss))
 			return announcementLoss(result)
 		case "inverter", "pv string":
 			if err := b.bindFeatures(result); err != nil {
 				return applyLoss(err)
 			}
-			outcome := b.serveInverterMonitoring(served)
+			outcome := b.serveInverterMonitoring(served, relay)
 			outcome.Loss = append(outcome.Loss, extensionLoss(result)...)
 			sort.Strings(outcome.Loss)
 			b.recordGaps(result.ResourceID, outcome.Loss)
