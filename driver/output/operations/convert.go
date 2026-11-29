@@ -29,7 +29,7 @@ func convertConsumption(capture Capture, evse, connector string, watts int64) (c
 	if err != nil {
 		return convertedCurrent{}, unknownOutcome(reasonEvaluation), true
 	}
-	phases := phaseRecords(capture.Snapshot, view)
+	phases := phaseRecords(capture.Snapshot, view, connector)
 	active, declared, inputs, ok := activeVoltages(phases)
 	if !ok {
 		return convertedCurrent{}, refusedOutcome(reasonPhases), true

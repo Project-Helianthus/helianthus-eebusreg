@@ -326,6 +326,7 @@ func publishRouterEVSE(t *testing.T, generation string) routerPlant {
 		Basis: []semreg.EvidenceRef{routerEvidence("link-" + binding)}, Revision: "1", Resource: &linked,
 	}}
 	driver.FactUpserts = routerPhaseFacts(binding, driverSource, driverEpoch, generation)
+	driver.RelationUpserts = routerPhaseRelations(connector, binding, driverSource, driverEpoch)
 	subject := semreg.ResourceID(connector)
 	driver.ServiceUpserts = []semreg.ServiceInstance{{
 		InstanceID: serviceID, AssetID: asset, Definition: routerRef(packID, "evse.service.connector"),
@@ -492,6 +493,29 @@ func routerConnectorRelation(evseID, connector string) semreg.RelationInstance {
 		Origin:   semreg.OriginRef{OriginID: semreg.OriginID("origin:operator:relation-" + connector), Kind: semreg.OriginOperator, Evidence: []semreg.EvidenceRef{routerEvidence("origin-relation-" + connector)}},
 		Revision: "1",
 	}
+}
+
+func routerPhaseRelations(connector, binding, source, epoch string) []semreg.RelationInstance {
+	slots := []string{"a", "b", "c"}
+	relations := make([]semreg.RelationInstance, 0, len(slots))
+	sourceID := semreg.SourceID(source)
+	epochID := semreg.SourceEpochID(epoch)
+	bindingID := semreg.NativeBindingID(binding)
+	for _, slot := range slots {
+		phase := "resource:phase:" + slot
+		proof := routerEvidence("phase-" + connector + "-" + phase)
+		relations = append(relations, semreg.RelationInstance{
+			Definition: routerRef("helianthus.pack.evse", "evse.relation.connector_phase"),
+			From:       semreg.ResourceID(connector), To: semreg.ResourceID(phase),
+			State: semreg.LinkQualified, BasisClass: semreg.RelationGateRule, Basis: []semreg.EvidenceRef{proof},
+			Origin: semreg.OriginRef{
+				OriginID: semreg.OriginID("origin:phase:" + connector + ":" + phase), Kind: semreg.OriginNativeObservation,
+				SourceID: &sourceID, SourceEpochID: &epochID, BindingID: &bindingID, Evidence: []semreg.EvidenceRef{proof},
+			},
+			Revision: "1",
+		})
+	}
+	return relations
 }
 
 func routerPhaseFacts(binding, source, epoch, generation string) []semreg.FactCandidate {

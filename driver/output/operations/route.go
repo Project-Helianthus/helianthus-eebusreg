@@ -30,6 +30,7 @@ const (
 	dimensionEVSE              = "evse.dimension.evse"
 	dimensionConnector         = "evse.dimension.connector"
 	relationEVSEConnector      = "evse.relation.evse_connector"
+	relationConnectorPhase     = "evse.relation.connector_phase"
 	unitAmpere                 = "unit.ampere"
 	unitVolt                   = "unit.volt"
 	unitWatt                   = "unit.watt"
@@ -87,15 +88,25 @@ type Outcome struct {
 
 // Relay sends one setting-owner request for a consumption limit, a production
 // limit, or one peer write. The caller owns the relay. It remembers an admitted
-// consumption or production argument so an unchanged value is not sent again.
+// consumption or production argument for one setting owner so an unchanged
+// value is not sent again.
 type Relay struct {
-	mu   serviceLock
-	last map[string]string
+	mu       serviceLock
+	last     map[string]string
+	inflight map[string]*relayFlight
+}
+
+type relayFlight struct {
+	done chan struct{}
 }
 
 // NewRelay returns a relay with no remembered argument.
 func NewRelay() *Relay {
-	return &Relay{mu: new(sync.Mutex), last: map[string]string{}}
+	return &Relay{
+		mu:       new(sync.Mutex),
+		last:     map[string]string{},
+		inflight: map[string]*relayFlight{},
+	}
 }
 
 type relayCall struct {
@@ -184,21 +195,61 @@ func (r *Relay) relay(ctx context.Context, ops semdriver.ScopedOperations, captu
 	if stop {
 		return outcome, nil
 	}
-	if !call.peer && r.remembered(call.resource, request) {
-		return unchangedOutcome(call.declared, call.inputs), nil
+	if call.peer {
+		return r.sendPeer(bound, ops, call, request)
 	}
+	return r.sendOwned(bound, ops, call, request)
+}
+
+func (r *Relay) sendPeer(ctx context.Context, ops semdriver.ScopedOperations, call relayCall, request semdriver.OperationRequest) (Outcome, error) {
 	if ops == nil {
 		return unknownOutcome(reasonOperations), nil
 	}
-	result, err := ops.Invoke(bound, request)
-	if err == nil && admittedStatus(string(result.Status)) && !call.peer {
-		r.remember(call.resource, request)
+	if ctx.Err() != nil {
+		return heldOutcome(), nil
 	}
+	result, err := ops.Invoke(ctx, request)
+	if err == nil && admittedStatus(string(result.Status)) {
+		r.remember(ownerKey(request), argumentKey(request.Arguments))
+	}
+	return finishOutcome(call, result, err), err
+}
+
+func (r *Relay) sendOwned(ctx context.Context, ops semdriver.ScopedOperations, call relayCall, request semdriver.OperationRequest) (Outcome, error) {
+	key := ownerKey(request)
+	arg := argumentKey(request.Arguments)
+	for {
+		unchanged, flight, owned := r.claim(key, arg)
+		if unchanged {
+			return unchangedOutcome(call.declared, call.inputs), nil
+		}
+		if !owned {
+			select {
+			case <-flight.done:
+				continue
+			case <-ctx.Done():
+				return heldOutcome(), nil
+			}
+		}
+		if ops == nil || ctx.Err() != nil {
+			r.finish(key, flight, arg, false)
+			if ops == nil {
+				return unknownOutcome(reasonOperations), nil
+			}
+			return heldOutcome(), nil
+		}
+		result, err := ops.Invoke(ctx, request)
+		r.finish(key, flight, arg, err == nil && admittedStatus(string(result.Status)))
+		return finishOutcome(call, result, err), err
+	}
+}
+
+func finishOutcome(call relayCall, result semdriver.OperationResult, err error) Outcome {
 	mapped := mapResult(result, err)
 	mapped.Declared = call.declared
 	mapped.inputs = call.inputs
 	mapped.Sent = err == nil
-	return mapped, err
+	return mapped
 }
 
 func prepareCall(capture Capture, call *relayCall) (Outcome, bool) {
@@ -250,28 +301,56 @@ func prepareConsumption(capture Capture, call *relayCall) (Outcome, bool) {
 	return Outcome{}, false
 }
 
-func (r *Relay) remembered(resource string, request semdriver.OperationRequest) bool {
-	key := requestKey(resource, request)
+func (r *Relay) claim(key, arg string) (bool, *relayFlight, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.inflight == nil {
+		r.inflight = map[string]*relayFlight{}
+	}
+	if flight := r.inflight[key]; flight != nil {
+		return false, flight, false
+	}
+	if r.last != nil && r.last[key] == arg {
+		return true, nil, false
+	}
+	flight := &relayFlight{done: make(chan struct{})}
+	r.inflight[key] = flight
+	return false, flight, true
+}
+
+func (r *Relay) finish(key string, flight *relayFlight, arg string, admitted bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if admitted {
+		r.rememberLocked(key, arg)
+	}
+	if r.inflight[key] == flight {
+		delete(r.inflight, key)
+	}
+	close(flight.done)
+}
+
+func (r *Relay) remember(key, arg string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.rememberLocked(key, arg)
+}
+
+func (r *Relay) rememberLocked(key, arg string) {
 	if r.last == nil {
 		r.last = map[string]string{}
 	}
-	return r.last[key] == argumentKey(request.Arguments)
+	r.last[key] = arg
 }
 
-func (r *Relay) remember(resource string, request semdriver.OperationRequest) {
-	key := requestKey(resource, request)
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.last == nil {
-		r.last = map[string]string{}
-	}
-	r.last[key] = argumentKey(request.Arguments)
-}
-
-func requestKey(resource string, request semdriver.OperationRequest) string {
-	return resource + "\x00" + string(request.Operation.Pack.ID) + "\x00" + string(request.Operation.ID)
+func ownerKey(request semdriver.OperationRequest) string {
+	return string(request.AssetID) + "\x00" +
+		string(request.BindingID) + "\x00" +
+		string(request.CapabilityInstanceID) + "\x00" +
+		string(request.ExpectedSourceEpochID) + "\x00" +
+		string(request.ExpectedDriverGeneration) + "\x00" +
+		string(request.Operation.Pack.ID) + "\x00" +
+		string(request.Operation.ID)
 }
 
 func refusedSign(call relayCall) (Outcome, bool) {
@@ -318,6 +397,12 @@ func bindBudget(ctx context.Context, budget Budget) (context.Context, time.Durat
 		if remain := time.Until(deadline); remain < timeout {
 			timeout = remain
 		}
+	} else {
+		// Timeout alone is still the allowance. An unbounded context lets the
+		// pinned router's capture consume it and still dispatch the write.
+		var done context.CancelFunc
+		ctx, done = context.WithTimeout(ctx, timeout)
+		cancel = done
 	}
 	if timeout <= 0 {
 		cancel()

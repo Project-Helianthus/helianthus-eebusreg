@@ -49,11 +49,15 @@ func oneConnector(snapshot semreg.Snapshot, evse string) (string, Outcome, bool)
 	return connectors[0], Outcome{}, false
 }
 
-func phaseRecords(snapshot semreg.Snapshot, view map[semreg.CandidateID]semreg.EvaluatedFact) []phaseRecord {
+func phaseRecords(snapshot semreg.Snapshot, view map[semreg.CandidateID]semreg.EvaluatedFact, connector string) []phaseRecord {
+	allowed := connectorPhases(snapshot, connector)
 	byID := map[string]*phaseRecord{}
 	for _, envelope := range snapshot.Facts {
 		phaseID, kind, ok := phaseFact(envelope.Key)
 		if !ok {
+			continue
+		}
+		if _, keep := allowed[phaseID]; !keep {
 			continue
 		}
 		phase := byID[phaseID]
@@ -65,7 +69,8 @@ func phaseRecords(snapshot semreg.Snapshot, view map[semreg.CandidateID]semreg.E
 		case factVoltage:
 			phase.voltagePresent = true
 			voltage, usable := oneQuantity(envelope, view, factVoltage, unitVolt)
-			if !usable {
+			// A non-positive reading is present, but it is not a usable measurement.
+			if !usable || voltage.Sign() <= 0 {
 				break
 			}
 			phase.voltageChoices++
@@ -170,12 +175,27 @@ func publishedFloor(snapshot semreg.Snapshot, view map[semreg.CandidateID]semreg
 			continue
 		}
 		for _, minimum := range phase.vehicleMinimums {
-			if floor == nil || minimum.Cmp(floor) < 0 {
+			// One current is sent for every active phase, so the highest minimum is the floor.
+			if floor == nil || minimum.Cmp(floor) > 0 {
 				floor = minimum
 			}
 		}
 	}
 	return floor
+}
+
+func connectorPhases(snapshot semreg.Snapshot, connector string) map[string]struct{} {
+	allowed := map[string]struct{}{}
+	for _, relation := range snapshot.Relations {
+		if relation.State != semreg.LinkQualified || relation.Definition.Pack != packRef(packEVSE) {
+			continue
+		}
+		if string(relation.Definition.ID) != relationConnectorPhase || string(relation.From) != connector {
+			continue
+		}
+		allowed[string(relation.To)] = struct{}{}
+	}
+	return allowed
 }
 
 func factOn(key semreg.FactKey, fact, dimension, text string) bool {

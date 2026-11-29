@@ -2,6 +2,7 @@ package operations
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -397,6 +398,209 @@ func TestPowerLimitPublishedFloor(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireAmpere(t, outcome, ops, "7")
+}
+
+func TestPowerLimitConversionUsesTheSelectedConnector(t *testing.T) {
+	// Two three-phase EVSEs share the capture. 11000/(230+231+229) is 15 A.
+	// Both voltage sets would send 7 A.
+	other := threePhases("230", "231", "229")
+	other[0].slot = "d"
+	other[1].slot = "e"
+	other[2].slot = "f"
+	snapshot := publishEVSE(t, evseSpec{
+		phases:           threePhases("230", "231", "229"),
+		foreignEVSE:      "resource:evse:other",
+		foreignConnector: "resource:connector:other",
+		foreignPhases:    other,
+	})
+	ops := &recordingOps{}
+	outcome, err := NewRelay().Consumption(context.Background(), ops, measureCapture(snapshot, "1000"), plantEVSE, 11000, false, Budget{Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireAmpere(t, outcome, ops, "15")
+	requireInputs(t, outcome, []int64{230, 231, 229})
+}
+
+func TestPowerLimitConversionZeroVoltageUsesNominal(t *testing.T) {
+	// 11000 W on 230 V, 0 V and 230 V is 15 A from the declared nominal voltage.
+	// Keeping the zero reading would send 23 A.
+	snapshot := publishEVSE(t, evseSpec{phases: threePhases("230", "0", "230")})
+	ops := &recordingOps{}
+	outcome, err := NewRelay().Consumption(context.Background(), ops, measureCapture(snapshot, "1000"), plantEVSE, 11000, false, Budget{Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireAmpere(t, outcome, ops, "15")
+	requireInputs(t, outcome, []int64{230, 230, 230})
+	requireEqual(t, "declared", outcome.Declared, true)
+}
+
+func TestPowerLimitConversionVehicleMinimumFloor(t *testing.T) {
+	// 5000/(230+231+229) is 7 A. Active-phase minima of 6 A and 10 A, and no
+	// connector minimum, take the 0 A set case because one phase requires 10 A.
+	phases := threePhases("230", "231", "229")
+	phases[0].vehicleMinimum = "6"
+	phases[1].vehicleMinimum = "10"
+	snapshot := publishEVSE(t, evseSpec{phases: phases})
+	ops := &recordingOps{}
+	outcome, err := NewRelay().Consumption(context.Background(), ops, measureCapture(snapshot, "1000"), plantEVSE, 5000, false, Budget{Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireAmpere(t, outcome, ops, "0")
+}
+
+func TestPowerLimitOwnerChangeResends(t *testing.T) {
+	relay := NewRelay()
+	budget := Budget{Timeout: time.Second}
+	first := publishEVSE(t, evseSpec{phases: threePhases("230", "231", "229"), generation: "1"})
+	ops := &recordingOps{}
+	if _, err := relay.Consumption(context.Background(), ops, measureCapture(first, "1000"), plantEVSE, 11000, false, budget); err != nil {
+		t.Fatal(err)
+	}
+	second := publishEVSE(t, evseSpec{phases: threePhases("230", "231", "229"), generation: "2"})
+	ops = &recordingOps{}
+	outcome, err := relay.Consumption(context.Background(), ops, measureCapture(second, "1000"), plantEVSE, 11000, false, budget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireAmpere(t, outcome, ops, "15")
+	requireEqual(t, "generation", string(ops.last().ExpectedDriverGeneration), "2")
+	requireEqual(t, "resent", outcome.Reason == reasonUnchanged, false)
+}
+
+func TestPowerLimitPeerWriteRestoresAllocatedCurrent(t *testing.T) {
+	snapshot := publishEVSE(t, evseSpec{phases: threePhases("230", "231", "229")})
+	capture := measureCapture(snapshot, "1000")
+	budget := Budget{Timeout: time.Second}
+	relay := NewRelay()
+	ops := &recordingOps{}
+	if _, err := relay.Consumption(context.Background(), ops, capture, plantEVSE, 11000, false, budget); err != nil {
+		t.Fatal(err)
+	}
+	peer, err := relay.PeerWrite(context.Background(), ops, capture, definitionRef(packEVSE, operationAllocatedCurrent), []semreg.TypedField{quantityArgument(argumentAllocatedCurrent, 10, unitAmpere)}, plantConnector, budget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireEqual(t, "peer reply", peer.Reply, ReplyACK)
+	requireEqual(t, "peer calls", ops.count(), 2)
+	outcome, err := relay.Consumption(context.Background(), ops, capture, plantEVSE, 11000, false, budget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireAmpere(t, outcome, ops, "15")
+	requireEqual(t, "restored calls", ops.count(), 3)
+	requireEqual(t, "restored", outcome.Reason == reasonUnchanged, false)
+}
+
+func TestPowerLimitConcurrentSameArgumentDispatchesOnce(t *testing.T) {
+	snapshot := publishEVSE(t, evseSpec{phases: threePhases("230", "231", "229")})
+	capture := measureCapture(snapshot, "1000")
+	budget := Budget{Timeout: 5 * time.Second}
+	ops := &gatingOps{entered: make(chan struct{}), release: make(chan struct{})}
+	relay := NewRelay()
+	firstDone := make(chan Outcome, 1)
+	go func() {
+		outcome, err := relay.Consumption(context.Background(), ops, capture, plantEVSE, 11000, false, budget)
+		if err != nil {
+			t.Error(err)
+		}
+		firstDone <- outcome
+	}()
+	<-ops.entered
+	secondDone := make(chan Outcome, 1)
+	go func() {
+		outcome, err := relay.Consumption(context.Background(), ops, capture, plantEVSE, 11000, false, budget)
+		if err != nil {
+			t.Error(err)
+		}
+		secondDone <- outcome
+	}()
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if ops.entries() != 1 {
+			t.Fatalf("entries %d", ops.entries())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(ops.release)
+	first := <-firstDone
+	second := <-secondDone
+	requireEqual(t, "calls", ops.count(), 1)
+	requireEqual(t, "first unchanged", first.Reason == reasonUnchanged, false)
+	requireEqual(t, "second unchanged", second.Reason, reasonUnchanged)
+}
+
+func TestPowerLimitTimeoutOnlyBoundsTheWrite(t *testing.T) {
+	snapshot := publishEVSE(t, evseSpec{phases: threePhases("230", "231", "229")})
+	capture := measureCapture(snapshot, "1000")
+	timeout := 40 * time.Millisecond
+	ops := &recordingOps{}
+	started := time.Now()
+	if _, err := NewRelay().Consumption(context.Background(), ops, capture, plantEVSE, 11000, false, Budget{Timeout: timeout}); err != nil {
+		t.Fatal(err)
+	}
+	deadline, ok := ops.contextAt(0).Deadline()
+	if !ok || deadline.Before(started) || deadline.After(started.Add(timeout+200*time.Millisecond)) {
+		t.Fatalf("deadline %s ok %v", deadline, ok)
+	}
+	requireEqual(t, "timeout", ops.last().Timeout, timeout)
+	blocked := &allowanceOps{}
+	_, err := NewRelay().Consumption(context.Background(), blocked, capture, plantEVSE, 11000, false, Budget{Timeout: timeout})
+	if err == nil || blocked.dispatches() != 0 {
+		t.Fatalf("err %v dispatches %d", err, blocked.dispatches())
+	}
+}
+
+type gatingOps struct {
+	recordingOps
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+	entryMu sync.Mutex
+	seen    int
+}
+
+func (o *gatingOps) Invoke(ctx context.Context, request semdriver.OperationRequest) (semdriver.OperationResult, error) {
+	o.entryMu.Lock()
+	o.seen++
+	o.entryMu.Unlock()
+	o.once.Do(func() { close(o.entered) })
+	<-o.release
+	return o.recordingOps.Invoke(ctx, request)
+}
+
+func (o *gatingOps) entries() int {
+	o.entryMu.Lock()
+	defer o.entryMu.Unlock()
+	return o.seen
+}
+
+type allowanceOps struct {
+	mu         sync.Mutex
+	dispatched int
+}
+
+func (o *allowanceOps) Invoke(ctx context.Context, request semdriver.OperationRequest) (semdriver.OperationResult, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		o.mu.Lock()
+		o.dispatched++
+		o.mu.Unlock()
+		return semdriver.OperationResult{Status: semdriver.OperationStatus(RouteResultAccepted)}, nil
+	}
+	<-ctx.Done()
+	return semdriver.OperationResult{}, ctx.Err()
+}
+
+func (o *allowanceOps) InvokeCallBound(context.Context, semdriver.OperationRequest) (semdriver.OperationResult, error) {
+	return semdriver.OperationResult{}, context.Canceled
+}
+
+func (o *allowanceOps) dispatches() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.dispatched
 }
 
 func requireConsumptionRequest(t *testing.T, snapshot semreg.Snapshot, spec evseSpec, timeout time.Duration) {

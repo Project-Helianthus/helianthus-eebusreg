@@ -62,6 +62,10 @@ type evseSpec struct {
 	minimum            string
 	semanticBumps      int
 	laterUnqualified   bool
+	foreignEVSE        string
+	foreignConnector   string
+	foreignBinding     string
+	foreignPhases      []phaseInput
 }
 
 type pvSpec struct {
@@ -198,14 +202,13 @@ func publishEVSE(t *testing.T, spec evseSpec) semreg.Snapshot {
 		config.RelationUpserts = relations
 	}
 	snapshot := applyBatch(t, kernel, config)
+	if spec.foreignEVSE != "" && spec.foreignBinding == "" {
+		spec.foreignBinding = "binding:foreign:evse"
+	}
 	driver := emptyBatch(spec.asset, plantDriverSrc, spec.epoch, spec.generation, "1", string(snapshot.Revisions.Semantic))
 	driver.SourceUpserts = []semreg.SourceDescriptor{sourceDescriptor(plantDriverSrc, spec.epoch)}
-	driver.BindingUpserts = []semreg.NativeBinding{plantBindingRecord(spec.asset, spec.binding, plantDriverSrc, spec.epoch, spec.generation)}
-	evseID := semreg.ResourceID(spec.evse)
-	driver.IdentityLinkUpserts = []semreg.IdentityLink{{
-		AssetID: semreg.AssetID(spec.asset), BindingID: semreg.NativeBindingID(spec.binding), State: semreg.LinkQualified,
-		Basis: []semreg.EvidenceRef{evidence("link-" + spec.binding)}, Revision: "1", Resource: &evseID,
-	}}
+	driver.BindingUpserts = evseBindings(spec)
+	driver.IdentityLinkUpserts = evseIdentityLinks(spec)
 	driver.FactUpserts = evseFacts(spec)
 	if driver.FactUpserts == nil {
 		driver.FactUpserts = []semreg.FactCandidate{}
@@ -213,6 +216,9 @@ func publishEVSE(t *testing.T, spec evseSpec) semreg.Snapshot {
 	if len(spec.connectors) > 0 {
 		driver.ServiceUpserts = []semreg.ServiceInstance{evseService(spec)}
 		driver.CapabilityUpserts = []semreg.CapabilityInstance{evseCapability(spec)}
+	}
+	if relations := connectorPhaseRelations(spec); len(relations) > 0 {
+		driver.RelationUpserts = relations
 	}
 	snapshot = applyBatch(t, kernel, driver)
 	for i := 0; i < spec.semanticBumps; i++ {
@@ -276,31 +282,126 @@ func evseResources(spec evseSpec) []semreg.Resource {
 	for _, phase := range spec.phases {
 		resources = append(resources, componentResource("resource:phase:"+phase.slot, "resource.phase", "phase-"+phase.slot, spec.evse))
 	}
+	if spec.foreignEVSE != "" {
+		resources = append(resources, componentResource(spec.foreignEVSE, "resource.evse", "evse-"+spec.foreignEVSE, plantStation))
+		resources = append(resources, componentResource(spec.foreignConnector, "resource.connector", "connector-"+spec.foreignConnector, spec.foreignEVSE))
+		for _, phase := range spec.foreignPhases {
+			resources = append(resources, componentResource("resource:phase:"+phase.slot, "resource.phase", "phase-"+phase.slot, spec.foreignEVSE))
+		}
+	}
 	sort.Slice(resources, func(i, j int) bool { return resources[i].ResourceID < resources[j].ResourceID })
 	return resources
 }
 
 func evseRelations(spec evseSpec) []semreg.RelationInstance {
-	relations := make([]semreg.RelationInstance, 0, len(spec.connectors))
+	relations := make([]semreg.RelationInstance, 0, len(spec.connectors)+1)
 	for _, connector := range spec.connectors {
-		relations = append(relations, semreg.RelationInstance{
-			Definition: definitionRef(packEVSE, relationEVSEConnector), From: semreg.ResourceID(spec.evse), To: semreg.ResourceID(connector),
-			State: semreg.LinkQualified, BasisClass: semreg.RelationConfiguration, Basis: []semreg.EvidenceRef{evidence("relation-" + connector)},
-			Origin: operatorOrigin("relation-" + connector), Revision: "1",
-		})
+		relations = append(relations, evseConnectorRelation(spec.evse, connector))
 	}
+	if spec.foreignEVSE != "" && spec.foreignConnector != "" {
+		relations = append(relations, evseConnectorRelation(spec.foreignEVSE, spec.foreignConnector))
+	}
+	sortRelations(relations)
+	return relations
+}
+
+func evseConnectorRelation(evse, connector string) semreg.RelationInstance {
+	return semreg.RelationInstance{
+		Definition: definitionRef(packEVSE, relationEVSEConnector), From: semreg.ResourceID(evse), To: semreg.ResourceID(connector),
+		State: semreg.LinkQualified, BasisClass: semreg.RelationConfiguration, Basis: []semreg.EvidenceRef{evidence("relation-" + connector)},
+		Origin: operatorOrigin("relation-" + connector), Revision: "1",
+	}
+}
+
+func connectorPhaseRelations(spec evseSpec) []semreg.RelationInstance {
+	var relations []semreg.RelationInstance
+	if len(spec.connectors) == 1 {
+		for _, phase := range spec.phases {
+			relations = append(relations, connectorPhaseRelation(spec, spec.connectors[0], "resource:phase:"+phase.slot))
+		}
+	}
+	for _, phase := range spec.foreignPhases {
+		relations = append(relations, connectorPhaseRelation(spec, spec.foreignConnector, "resource:phase:"+phase.slot))
+	}
+	sortRelations(relations)
+	return relations
+}
+
+func connectorPhaseRelation(spec evseSpec, connector, phase string) semreg.RelationInstance {
+	proof := evidence("phase-" + connector + "-" + phase)
+	source := semreg.SourceID(plantDriverSrc)
+	epoch := semreg.SourceEpochID(spec.epoch)
+	binding := semreg.NativeBindingID(spec.binding)
+	return semreg.RelationInstance{
+		Definition: definitionRef(packEVSE, relationConnectorPhase), From: semreg.ResourceID(connector), To: semreg.ResourceID(phase),
+		State: semreg.LinkQualified, BasisClass: semreg.RelationGateRule, Basis: []semreg.EvidenceRef{proof},
+		Origin: semreg.OriginRef{
+			OriginID: semreg.OriginID("origin:phase:" + connector + ":" + phase), Kind: semreg.OriginNativeObservation,
+			SourceID: &source, SourceEpochID: &epoch, BindingID: &binding, Evidence: []semreg.EvidenceRef{proof},
+		},
+		Revision: "1",
+	}
+}
+
+func sortRelations(relations []semreg.RelationInstance) {
 	sort.Slice(relations, func(i, j int) bool {
+		if relations[i].Definition.ID != relations[j].Definition.ID {
+			return relations[i].Definition.ID < relations[j].Definition.ID
+		}
 		if relations[i].From == relations[j].From {
 			return relations[i].To < relations[j].To
 		}
 		return relations[i].From < relations[j].From
 	})
-	return relations
+}
+
+func evseBindings(spec evseSpec) []semreg.NativeBinding {
+	bindings := []semreg.NativeBinding{plantBindingRecord(spec.asset, spec.binding, plantDriverSrc, spec.epoch, spec.generation)}
+	if spec.foreignEVSE != "" {
+		bindings = append(bindings, plantBindingRecord(spec.asset, spec.foreignBinding, plantDriverSrc, spec.epoch, spec.generation))
+	}
+	sort.Slice(bindings, func(i, j int) bool { return bindings[i].BindingID < bindings[j].BindingID })
+	return bindings
+}
+
+func evseIdentityLinks(spec evseSpec) []semreg.IdentityLink {
+	evseID := semreg.ResourceID(spec.evse)
+	links := []semreg.IdentityLink{{
+		AssetID: semreg.AssetID(spec.asset), BindingID: semreg.NativeBindingID(spec.binding), State: semreg.LinkQualified,
+		Basis: []semreg.EvidenceRef{evidence("link-" + spec.binding)}, Revision: "1", Resource: &evseID,
+	}}
+	if spec.foreignEVSE != "" {
+		foreignID := semreg.ResourceID(spec.foreignEVSE)
+		links = append(links, semreg.IdentityLink{
+			AssetID: semreg.AssetID(spec.asset), BindingID: semreg.NativeBindingID(spec.foreignBinding), State: semreg.LinkQualified,
+			Basis: []semreg.EvidenceRef{evidence("link-" + spec.foreignBinding)}, Revision: "1", Resource: &foreignID,
+		})
+	}
+	sort.Slice(links, func(i, j int) bool { return links[i].BindingID < links[j].BindingID })
+	return links
 }
 
 func evseFacts(spec evseSpec) []semreg.FactCandidate {
 	var facts []semreg.FactCandidate
-	for _, phase := range spec.phases {
+	facts = append(facts, phaseFacts(spec.phases, spec)...)
+	if len(spec.foreignPhases) > 0 {
+		foreign := spec
+		foreign.binding = spec.foreignBinding
+		facts = append(facts, phaseFacts(spec.foreignPhases, foreign)...)
+	}
+	if spec.configured != "" {
+		facts = append(facts, quantityFact("candidate:configured", factConfiguredCurrent, dimensionEVSE, spec.evse, spec.configured, unitAmpere, spec.configuredFresh, "", "", spec))
+	}
+	if spec.minimum != "" && len(spec.connectors) > 0 {
+		facts = append(facts, quantityFact("candidate:minimum", factMinimumChargeCurrent, dimensionConnector, spec.connectors[0], spec.minimum, unitAmpere, "", "", "", spec))
+	}
+	sort.Slice(facts, func(i, j int) bool { return facts[i].CandidateID < facts[j].CandidateID })
+	return facts
+}
+
+func phaseFacts(phases []phaseInput, spec evseSpec) []semreg.FactCandidate {
+	var facts []semreg.FactCandidate
+	for _, phase := range phases {
 		text := "resource:phase:" + phase.slot
 		if phase.voltage != "" {
 			facts = append(facts, quantityFact("candidate:voltage:"+phase.slot, factVoltage, dimensionPhase, text, phase.voltage, unitVolt, phase.voltageFresh, phase.voltageValidity, phase.voltageAvailability, spec))
@@ -312,13 +413,6 @@ func evseFacts(spec evseSpec) []semreg.FactCandidate {
 			facts = append(facts, quantityFact("candidate:vehicle:"+phase.slot, factVehicleMinimumCurrent, dimensionPhase, text, phase.vehicleMinimum, unitAmpere, "", "", "", spec))
 		}
 	}
-	if spec.configured != "" {
-		facts = append(facts, quantityFact("candidate:configured", factConfiguredCurrent, dimensionEVSE, spec.evse, spec.configured, unitAmpere, spec.configuredFresh, "", "", spec))
-	}
-	if spec.minimum != "" && len(spec.connectors) > 0 {
-		facts = append(facts, quantityFact("candidate:minimum", factMinimumChargeCurrent, dimensionConnector, spec.connectors[0], spec.minimum, unitAmpere, "", "", "", spec))
-	}
-	sort.Slice(facts, func(i, j int) bool { return facts[i].CandidateID < facts[j].CandidateID })
 	return facts
 }
 
