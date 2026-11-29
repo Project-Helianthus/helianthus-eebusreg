@@ -1,6 +1,7 @@
 package eebusruntime
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 )
 
 const (
@@ -122,6 +125,7 @@ type boundEntity struct {
 	address   string
 	parent    string
 	withdrawn bool
+	setting   any
 }
 
 // LensResult is an admitted lens result. It carries no SPINE type.
@@ -269,6 +273,10 @@ func (b *OutputBinding) apply(result LensResult, relay powerLimitRelay) []string
 	defer outputBindingGate.Unlock()
 	node := b.liveNodeLocked()
 	delete(b.gaps, result.ResourceID)
+	if entity := b.byResource[result.ResourceID]; entity.setting != nil {
+		entity.setting = nil
+		b.byResource[result.ResourceID] = entity
+	}
 	if !b.admitted(result) {
 		return announcementLoss(result)
 	}
@@ -280,6 +288,13 @@ func (b *OutputBinding) apply(result LensResult, relay powerLimitRelay) []string
 	}
 	if err := b.ensureEntity(result); err != nil {
 		return applyLoss(err)
+	}
+	if feed, ok := b.operations.(outputSettingFeed); ok && !result.Overlapping {
+		if _, setting := feed(result.ResourceID); setting != nil {
+			entity := b.byResource[result.ResourceID]
+			entity.setting = setting
+			b.byResource[result.ResourceID] = entity
+		}
 	}
 	if !result.Overlapping {
 		switch result.Family {
@@ -311,6 +326,13 @@ func (b *OutputBinding) ApplyCut(results []LensResult) [][]string {
 	}
 	return losses
 }
+
+type outputSetting = struct {
+	Capture operations.Capture
+	Write   func(context.Context, semreg.DefinitionRef, []semreg.TypedField, operations.Budget, string, string) (operations.Outcome, error)
+}
+
+type outputSettingFeed = func(string) (semdriver.ScopedOperations, *outputSetting)
 
 // RetainSession keeps the scoped operation port and the detached power-limit
 // fallbacks of this instance. A later handler of this binding reads this port.
@@ -374,6 +396,10 @@ func (b *OutputBinding) RetainedOperations() interface{} {
 	}
 	outputBindingGate.Lock()
 	defer outputBindingGate.Unlock()
+	if feed, ok := b.operations.(outputSettingFeed); ok {
+		port, _ := feed("")
+		return port
+	}
 	return b.operations
 }
 
@@ -534,17 +560,8 @@ func (b *OutputBinding) admitted(result LensResult) bool {
 }
 
 func publishedFamily(result LensResult) bool {
-	if !result.LensAdmitted || !result.RuntimeEnabled {
-		return false
-	}
-	switch result.Family {
-	case "inverter", "charger", "ev", "meter", "battery", "heating circuit", "heating zone", "room", "grid":
-		return true
-	case "pv string":
-		return !result.InputDimension
-	default:
-		return false
-	}
+	return result.LensAdmitted && result.RuntimeEnabled && entityKind(result.Family) != "" &&
+		(result.Family != "pv string" || !result.InputDimension)
 }
 
 func (b *OutputBinding) stringParentAdmitted(result LensResult) bool {
@@ -552,7 +569,7 @@ func (b *OutputBinding) stringParentAdmitted(result LensResult) bool {
 		return false
 	}
 	parent, ok := b.byResource[result.ParentResourceID]
-	return ok && parent.kind == "Inverter"
+	return ok && !parent.withdrawn && parent.kind == "Inverter"
 }
 
 func (b *OutputBinding) prohibitedDeviceType(result LensResult) []string {
@@ -638,7 +655,7 @@ func (b *OutputBinding) ensureEntity(result LensResult) error {
 	}
 	parent := ""
 	if result.Family != "meter" && result.ParentResourceID != "" {
-		if cited, ok := b.byResource[result.ParentResourceID]; ok {
+		if cited, ok := b.byResource[result.ParentResourceID]; ok && !cited.withdrawn {
 			parent = cited.address
 		}
 	}
@@ -655,31 +672,14 @@ func (b *OutputBinding) ensureEntity(result LensResult) error {
 	return nil
 }
 
-func entityKind(family string) string {
-	switch family {
-	case "inverter":
-		return "Inverter"
-	case "pv string":
-		return "PV String"
-	case "charger":
-		return "EVSE"
-	case "ev":
-		return "EV"
-	case "meter":
-		return "SubMeterElectricity"
-	case "battery":
-		return "Battery"
-	case "heating circuit":
-		return "HeatingCircuit"
-	case "heating zone":
-		return "HeatingZone"
-	case "room":
-		return "HVACRoom"
-	case "grid":
-		return "GridConnectionPointOfPremises"
-	default:
-		return ""
-	}
+func entityKind(family string) string { return outputEntityKinds[family] }
+
+var outputEntityKinds = map[string]string{
+	"pv": "PV", "electrical storage": "ElectricalStorage", "inverter": "Inverter",
+	"pv string": "PV String", "battery": "Battery", "grid": "GridConnectionPointOfPremises",
+	"charger": "EVSE", "ev": "EV", "meter": "SubMeterElectricity",
+	"heating circuit": "HeatingCircuit", "heating zone": "HeatingZone", "room": "HVACRoom",
+	"dhw": "DHWCircuit", "outdoor temperature": "TemperatureSensor", "heat pump": "HeatPumpAppliance",
 }
 
 func (b *OutputBinding) allocate(resourceID string) (string, error) {

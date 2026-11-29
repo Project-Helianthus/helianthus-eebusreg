@@ -112,8 +112,10 @@ func (o *Output) StartOutput(ctx context.Context, input semdriver.SemanticInput,
 		return errors.New("output is unavailable")
 	}
 	defer o.dropState()
+	session := newOutputSession(operations)
 	if o.binding != nil {
-		o.binding.RetainSession(operations, o.fallbacks)
+		o.binding.RetainSession(session.settingFor, o.fallbacks)
+		defer session.current.Store(nil)
 	}
 	if input == nil {
 		<-ctx.Done()
@@ -126,7 +128,7 @@ func (o *Output) StartOutput(ctx context.Context, input semdriver.SemanticInput,
 		}
 		return err
 	}
-	if err := o.applyCut(ctx, input, cut); err != nil {
+	if err := o.applyCut(ctx, input, cut, session); err != nil {
 		return err
 	}
 	var cursor semdriver.Cursor
@@ -150,20 +152,21 @@ func (o *Output) StartOutput(ctx context.Context, input semdriver.SemanticInput,
 				}
 				return err
 			}
-			if err := o.applyCut(ctx, input, cut); err != nil {
+			if err := o.applyCut(ctx, input, cut, session); err != nil {
 				return err
 			}
 			continue
 		}
 		for _, commit := range changes.Commits {
-			if err := o.applyCut(ctx, input, commit); err != nil {
+			if err := o.applyCut(ctx, input, commit, session); err != nil {
 				return err
 			}
 		}
 	}
 }
 
-func (o *Output) applyCut(ctx context.Context, input semdriver.SemanticInput, cut semdriver.SemanticCut) error {
+func (o *Output) applyCut(ctx context.Context, input semdriver.SemanticInput, cut semdriver.SemanticCut, session *outputSession) error {
+	session.current.Store(nil)
 	prepared, err := prepareCut(ctx, input, cut.Ref, o.enabled)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -179,6 +182,7 @@ func (o *Output) applyCut(ctx context.Context, input semdriver.SemanticInput, cu
 	o.record(prepared, nil, false)
 	losses := [][]string(nil)
 	if o.binding != nil {
+		session.retain(cut, prepared.assets)
 		losses = o.binding.ApplyCut(prepared.results)
 	}
 	if blockBeforeRecord != nil {

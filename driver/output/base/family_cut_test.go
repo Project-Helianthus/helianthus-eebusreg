@@ -1,0 +1,131 @@
+package base
+
+import (
+	"testing"
+
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
+)
+
+func TestOutputCutRetainsFamilyHierarchy(t *testing.T) {
+	ref := cutRef("family-hierarchy", graph.CutPartial)
+	ref.NotIncluded = []graph.NotIncludedAsset{{AssetID: "asset-omitted", Reason: graph.NotIncludedSourceUnavailable}}
+	outdoor := powerFact("outdoor-system", "a", "283", "1.0.0")
+	outdoor.Definition.ID = "thermal.measurement.outdoor_air_temperature"
+	outdoor.Key.FactID = outdoor.Definition.ID
+	outdoor.Key.Dimensions = []semreg.Dimension{{ID: "thermal.dimension.system", Value: textValue("outdoor-system")}}
+	outdoor.Candidates[0].Value = quantityPointer("283", 0, "unit.kelvin")
+	stringEnergy := powerFact("pv-string", "a", "7200", "1.0.0")
+	stringEnergy.Definition.ID = "pv.dc.energy"
+	stringEnergy.Key.FactID = stringEnergy.Definition.ID
+	stringEnergy.Key.Dimensions = []semreg.Dimension{{ID: "pv.dimension.string", Value: textValue("pv-string")}}
+	stringEnergy.Candidates[0].Value = quantityPointer("7200", 0, "unit.joule")
+	inputPower := powerFact("pv-string", "a", "700", "1.0.0")
+	inputPower.Definition.ID = "pv.dc.power"
+	inputPower.Key.FactID = inputPower.Definition.ID
+	inputPower.Key.Dimensions = []semreg.Dimension{{ID: "pv.dimension.input", Value: textValue("dc-input")}}
+
+	acType := func(id, token string) graph.LensFact {
+		fact := powerFact(id, "a", "0", "1.0.0")
+		fact.Definition.ID = "thermal.configuration.ac_type"
+		fact.Key.FactID = fact.Definition.ID
+		fact.Key.Dimensions = []semreg.Dimension{{ID: "thermal.dimension.terminal_unit", Value: textValue(id)}}
+		fact.Candidates[0].Value = &semreg.Value{Kind: semreg.ValueSymbol, Symbol: &semreg.Symbol{
+			Namespace: fact.Definition.ID, Token: token, Known: true,
+		}}
+		return fact
+	}
+
+	page := graph.LensResult{
+		Cut: ref,
+		Resources: []graph.LensResource{
+			lensResource("pv-string", "resource.pv_string", "asset-pv-string"),
+			lensResource("pv-inverter", "resource.inverter", "asset-inverter"),
+			lensResource("pv-system", "resource.pv_system", "asset-pv"),
+			lensResource("storage-battery", "resource.battery", "asset-battery"),
+			lensResource("storage-inverter", "resource.inverter", "asset-storage-inverter"),
+			lensResource("storage-system", "resource.storage_system", "asset-storage"),
+			lensResource("unknown-inverter", "resource.inverter", "asset-unknown-inverter"),
+			lensResource("omitted-inverter", "resource.inverter", "asset-omitted-inverter"),
+			lensResource("omitted-system", "resource.pv_system", "asset-omitted"),
+			lensResource("other-system", "resource.system", "asset-other"),
+			lensResource("dhw", "resource.domestic_hot_water", "asset-dhw"),
+			lensResource("outdoor-system", "resource.thermal_system", "asset-outdoor-system"),
+			lensResource("other-thermal", "resource.thermal_system", "asset-thermal"),
+			lensResource("heat-pump", "resource.terminal_unit", "asset-heat-pump"),
+			lensResource("cooling-unit", "resource.terminal_unit", "asset-cooling"),
+			lensResource("untyped-generator", "resource.heat_generator", "asset-generator"),
+		},
+		Relations: []graph.LensRelation{
+			qualifiedRelation("pv.relation.system_inverter", "pv-system", "pv-inverter", "asset-pv", graph.CoreGroups),
+			containsRelation("pv-inverter", "pv-string", "asset-inverter"),
+			containsRelation("storage-system", "storage-inverter", "asset-storage"),
+			containsRelation("storage-inverter", "storage-battery", "asset-storage-inverter"),
+			containsRelation("other-system", "unknown-inverter", "asset-other"),
+			containsRelation("omitted-system", "omitted-inverter", "asset-omitted"),
+		},
+		Facts: []graph.LensFact{outdoor, stringEnergy, inputPower,
+			acType("heat-pump", "thermal.configuration.ac_type.heat_pump_inverter"),
+			acType("cooling-unit", "thermal.configuration.ac_type.cooling_inverter"),
+		},
+	}
+	script := newFeedScript(ref)
+	script.setLens(ref, lensHierarchy, page)
+	script.setLens(ref, lensComposition, page)
+	prepared := mustPrepare(t, script, ref, true)
+	for _, tc := range []struct{ id, family, parent string }{
+		{"pv-system", "pv", ""},
+		{"pv-inverter", "inverter", "pv-system"},
+		{"pv-string", "pv string", "pv-inverter"},
+		{"storage-system", "electrical storage", ""},
+		{"storage-inverter", "inverter", "storage-system"},
+		{"storage-battery", "battery", "storage-inverter"},
+		{"unknown-inverter", "inverter", ""},
+		{"omitted-inverter", "inverter", ""},
+		{"dhw", "dhw", ""},
+		{"outdoor-system", "outdoor temperature", ""},
+		{"heat-pump", "heat pump", ""},
+	} {
+		got, ok := resultByID(prepared.results, tc.id)
+		if !ok || got.Family != tc.family || got.ParentResourceID != tc.parent || got.ContainsCited != (tc.parent != "") {
+			t.Errorf("%s family %q, parent %q, cited %t", tc.id, got.Family, got.ParentResourceID, got.ContainsCited)
+		}
+	}
+	node := openFeedNode(t, 4781, feedTokenB)
+	binding := newFeedBinding(t, t.TempDir(), node)
+	run := startFeed(t, binding, true, script)
+	for _, pair := range [][2]string{{"pv-inverter", "pv-system"}, {"pv-string", "pv-inverter"},
+		{"storage-inverter", "storage-system"}, {"storage-battery", "storage-inverter"}} {
+		child := waitAddress(t, binding, pair[0])
+		parent := waitAddress(t, binding, pair[1])
+		if binding.ParentAddress(pair[0]) != parent || !node.NestedUnder(child, parent) {
+			t.Errorf("%s was not placed under %s", pair[0], pair[1])
+		}
+	}
+	for _, id := range []string{"dhw", "outdoor-system", "heat-pump", "unknown-inverter", "omitted-inverter"} {
+		waitAddress(t, binding, id)
+		if binding.ParentAddress(id) != "" {
+			t.Errorf("%s received a parent", id)
+		}
+	}
+	for _, kind := range []string{"PV", "ElectricalStorage", "DHWCircuit", "TemperatureSensor", "HeatPumpAppliance"} {
+		if !hasText(node.EntityTypes(), kind) {
+			t.Errorf("missing %s in %v", kind, node.EntityTypes())
+		}
+	}
+	run.stop()
+
+	for _, id := range []string{"omitted-system", "other-system", "other-thermal", "cooling-unit", "untyped-generator"} {
+		if _, present := resultByID(prepared.results, id); present {
+			t.Errorf("%s was projected as an output entity", id)
+		}
+	}
+	pvString, _ := resultByID(prepared.results, "pv-string")
+	if pvString.InputDimension || len(pvString.Facts) != 1 || pvString.Facts[0].Element != "pv.dc.energy" {
+		t.Errorf("string facts %+v", pvString)
+	}
+	outdoorResult, _ := resultByID(prepared.results, "outdoor-system")
+	if len(outdoorResult.Facts) != 1 || outdoorResult.Facts[0].Element != string(outdoor.Definition.ID) {
+		t.Errorf("outdoor facts %+v", outdoorResult.Facts)
+	}
+}

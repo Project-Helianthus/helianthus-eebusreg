@@ -16,6 +16,7 @@ import (
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusservicebridge"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 )
 
 func TestOutputBinding(t *testing.T) {
@@ -927,4 +928,37 @@ func (n *outputBindingFakeNode) parentOf(address string) string {
 		return entity.parent
 	}
 	return ""
+}
+
+func TestOutputBindingAttachesSettingToAdmittedResource(t *testing.T) {
+	binding := newOutputBinding(t)
+	ref := routerRef("helianthus.pack.thermal", "thermal.room.operation_set_temperature")
+	argument := routerQuantity("thermal.room.setpoint_temperature_setpoint", "294", "unit.kelvin")
+	fixture := newPeerRouter(t, ref, argument, true)
+	room := LensResult{Family: "room", ResourceID: string(fixture.resource), LensAdmitted: true, RuntimeEnabled: true}
+	setting := &outputSetting{Capture: fixture.capture}
+	var resourceCalls []string
+	feed := func(resource string) (semdriver.ScopedOperations, *outputSetting) {
+		if resource == "" {
+			return fixture.ops, nil
+		}
+		resourceCalls = append(resourceCalls, resource)
+		if resource == room.ResourceID {
+			return fixture.ops, setting
+		}
+		return fixture.ops, nil
+	}
+	binding.RetainSession(feed, nil)
+	other := room
+	other.ResourceID = "resource:other-room"
+	binding.ApplyCut([]LensResult{room, other})
+	if binding.RetainedOperations() != fixture.ops || len(resourceCalls) != 2 ||
+		binding.byResource[room.ResourceID].setting != setting || binding.byResource[other.ResourceID].setting != nil {
+		t.Fatal("setting did not follow the exact room and scoped port")
+	}
+	room.LensAdmitted = false
+	binding.ApplyCut([]LensResult{room})
+	if binding.byResource[room.ResourceID].setting != nil || len(resourceCalls) != 2 {
+		t.Fatal("unadmitted room retained the setting")
+	}
 }

@@ -168,8 +168,8 @@ func TestOutputFeedMixedCut(t *testing.T) {
 	for _, id := range mixedPublished {
 		waitAddress(t, binding, id)
 	}
-	if binding.EntityAddress("connector-1") != "" || binding.EntityAddress("phase-a") != "" || binding.EntityAddress("heating-unknown") != "" {
-		t.Fatal("connector, phase or unknown heating was published")
+	if binding.EntityAddress("dc-1") != "" || binding.EntityAddress("connector-1") != "" || binding.EntityAddress("phase-a") != "" || binding.EntityAddress("heating-unknown") != "" {
+		t.Fatal("DC input, connector, phase or unknown heating was published")
 	}
 	assertMixedParents(t, binding, node)
 	line, ok := lineByID(run.output.Reason(), "evse-1")
@@ -187,7 +187,7 @@ func TestOutputFeedMixedCut(t *testing.T) {
 			t.Fatalf("missing %s in %v", kind, types)
 		}
 	}
-	if countText(types, "PV String") < 2 || countText(types, "EVSE") < 3 || countText(types, "HVACRoom") < 4 {
+	if countText(types, "PV String") != 1 || countText(types, "EVSE") < 3 || countText(types, "HVACRoom") < 4 {
 		t.Fatalf("entity counts %v", types)
 	}
 }
@@ -218,7 +218,7 @@ func TestOutputFeedMemberSumVisibleWithAddress(t *testing.T) {
 }
 
 var mixedPublished = []string{
-	"inv-1", "string-1", "dc-1", "evse-1", "evse-2", "station-1", "vehicle-1", "meter-1",
+	"inv-1", "string-1", "evse-1", "evse-2", "station-1", "vehicle-1", "meter-1",
 	"battery-1", "circuit-1", "circuit-2", "zone-1", "room-zone", "room-circuit", "room-alone", "room-ambiguous", "grid-1",
 }
 
@@ -326,8 +326,8 @@ func quantityPointer(coefficient string, exponent int32, unit string) *semreg.Va
 
 func assertMixedPrepared(t *testing.T, prepared preparedCut) {
 	t.Helper()
-	if len(prepared.results) != len(mixedPublished) {
-		t.Fatalf("results %d, want %d", len(prepared.results), len(mixedPublished))
+	if len(prepared.results) != len(mixedPublished)+1 {
+		t.Fatalf("results %d, want %d", len(prepared.results), len(mixedPublished)+1)
 	}
 	for _, id := range []string{"connector-1", "phase-a", "phase-b", "heating-unknown"} {
 		if _, ok := resultByID(prepared.results, id); ok {
@@ -383,7 +383,7 @@ func assertMixedPrepared(t *testing.T, prepared preparedCut) {
 	}
 	station, _ := resultByID(prepared.results, "station-1")
 	dc, _ := resultByID(prepared.results, "dc-1")
-	if station.Family != "charger" || dc.Family != "pv string" {
+	if station.Family != "charger" || dc.Family != "pv string" || !dc.InputDimension {
 		t.Fatalf("station %s dc %s", station.Family, dc.Family)
 	}
 }
@@ -391,7 +391,7 @@ func assertMixedPrepared(t *testing.T, prepared preparedCut) {
 func assertMixedParents(t *testing.T, binding *eebusruntime.OutputBinding, node *eebusfacade.OutputNode) {
 	t.Helper()
 	pairs := map[string]string{
-		"string-1": "inv-1", "dc-1": "inv-1", "battery-1": "inv-1", "vehicle-1": "evse-1",
+		"string-1": "inv-1", "battery-1": "inv-1", "vehicle-1": "evse-1",
 		"zone-1": "circuit-1", "room-zone": "zone-1", "room-circuit": "circuit-1",
 	}
 	for child, parent := range pairs {
