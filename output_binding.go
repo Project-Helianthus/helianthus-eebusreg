@@ -288,9 +288,9 @@ func (b *OutputBinding) apply(result LensResult, relay powerLimitRelay) []string
 		return applyLoss(err)
 	}
 	if feed, ok := b.operations.(outputSettingFeed); ok && !result.Overlapping {
-		if _, setting := feed(result.ResourceID); setting != nil {
+		if _, capture, write := feed(result.ResourceID); write != nil {
 			entity := b.byResource[result.ResourceID]
-			entity.setting = setting
+			entity.setting = &outputSetting{Capture: capture, Write: write}
 			b.byResource[result.ResourceID] = entity
 		}
 	}
@@ -338,12 +338,16 @@ func (b *OutputBinding) ApplyCut(results []LensResult) [][]string {
 	return losses
 }
 
-type outputSetting = struct {
+type settingWrite = func(context.Context, semreg.DefinitionRef, []semreg.TypedField, operations.Budget, string, string) (operations.Outcome, error)
+
+type outputSetting struct {
 	Capture operations.Capture
-	Write   func(context.Context, semreg.DefinitionRef, []semreg.TypedField, operations.Budget, string, string) (operations.Outcome, error)
+	Write   settingWrite
 }
 
-type outputSettingFeed = func(string) (semdriver.ScopedOperations, *outputSetting)
+// The feed returns the retained port and, for an admitted resource, its capture
+// and writer. An empty resource asks only for the port.
+type outputSettingFeed = func(string) (semdriver.ScopedOperations, operations.Capture, settingWrite)
 
 // RetainSession keeps the scoped operation port and the detached power-limit
 // fallbacks of this instance. A later handler of this binding reads this port.
@@ -413,7 +417,7 @@ func (b *OutputBinding) RetainedOperations() interface{} {
 	outputBindingGate.Lock()
 	defer outputBindingGate.Unlock()
 	if feed, ok := b.operations.(outputSettingFeed); ok {
-		port, _ := feed("")
+		port, _, _ := feed("")
 		return port
 	}
 	return b.operations

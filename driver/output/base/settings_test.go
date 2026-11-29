@@ -2,6 +2,7 @@ package base
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"sync"
 	"testing"
@@ -14,6 +15,60 @@ import (
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/operation"
 )
 
+func TestStartOutputAttachesCutSetting(t *testing.T) {
+	snapshot := settingSnapshot("room", "11", "12", "13", "14", semreg.PackRef{
+		ID: "helianthus.pack.thermal", Version: "1.0.0",
+	})
+	ref := cutRef("cut-setting", graph.CutComplete)
+	script := newFeedScript(ref)
+	script.current.Snapshots = []semreg.Snapshot{snapshot}
+	page := graph.LensResult{Cut: ref, Resources: []graph.LensResource{
+		lensResource("room", "resource.room", string(snapshot.AssetID)),
+	}}
+	script.setLens(ref, lensHierarchy, page)
+	script.setLens(ref, lensComposition, page)
+
+	binding := newFeedBinding(t, t.TempDir(), openFeedNode(t, 4781, feedTokenA))
+	port := &settingPort{}
+	end := errors.New("end of fixture")
+	input := settingFeedInput{feedScript: script, end: end}
+	if err := New(binding, true, nil).StartOutput(context.Background(), input, port); !errors.Is(err, end) {
+		t.Fatalf("StartOutput returned %v, want %v", err, end)
+	}
+	if got := binding.RetainedOperations(); got != port {
+		t.Fatalf("retained operation port is %T, want the scoped port %T", got, port)
+	}
+	if !binding.EntityPresent("room") {
+		t.Fatal("the room was not applied")
+	}
+	// The setting is private to binding dispatch. Read it once the feed has stopped.
+	entity := reflect.ValueOf(binding).Elem().FieldByName("byResource").MapIndex(reflect.ValueOf("room"))
+	setting := entity.FieldByName("setting")
+	if setting.IsNil() {
+		t.Fatal("the room has no bound setting")
+	}
+	setting = setting.Elem().Elem()
+	if setting.FieldByName("Write").IsNil() {
+		t.Fatal("the bound setting has no writer")
+	}
+	capture := setting.FieldByName("Capture").FieldByName("Snapshot")
+	if got := capture.FieldByName("AssetID").String(); got != string(snapshot.AssetID) {
+		t.Fatalf("bound setting asset %q, want %q", got, snapshot.AssetID)
+	}
+	if got := capture.FieldByName("Revisions").FieldByName("Semantic").String(); got != string(snapshot.Revisions.Semantic) {
+		t.Fatalf("bound setting semantic revision %q, want %q", got, snapshot.Revisions.Semantic)
+	}
+}
+
+type settingFeedInput struct {
+	*feedScript
+	end error
+}
+
+func (s settingFeedInput) Resume(context.Context, semdriver.Cursor, semdriver.Filter) (semdriver.Changes, error) {
+	return semdriver.Changes{}, s.end
+}
+
 func TestOutputSettingRejectsQueuedWriteAfterCutRevocation(t *testing.T) {
 	pack := semreg.PackRef{ID: "helianthus.pack.thermal", Version: "1.0.0"}
 	ref := semreg.DefinitionRef{Pack: pack, ID: "thermal.room.operation_set_temperature", Version: "1.0.0"}
@@ -25,8 +80,8 @@ func TestOutputSettingRejectsQueuedWriteAfterCutRevocation(t *testing.T) {
 	t.Cleanup(release)
 	session := newOutputSession(port)
 	session.retain(semdriver.SemanticCut{Snapshots: []semreg.Snapshot{snapshot}}, assets)
-	_, setting := session.settingFor("room")
-	if setting == nil {
+	_, _, write := session.settingFor("room")
+	if write == nil {
 		t.Fatal("missing admitted setting")
 	}
 
@@ -37,7 +92,7 @@ func TestOutputSettingRejectsQueuedWriteAfterCutRevocation(t *testing.T) {
 		err     error
 	}
 	invoke := func(ctx context.Context, done chan<- reply) {
-		outcome, err := setting.Write(ctx, ref, []semreg.TypedField{arg}, operations.Budget{Timeout: time.Minute}, "HVACController", "CRHT-sc1")
+		outcome, err := write(ctx, ref, []semreg.TypedField{arg}, operations.Budget{Timeout: time.Minute}, "HVACController", "CRHT-sc1")
 		done <- reply{outcome, err}
 	}
 	first, second := make(chan reply, 1), make(chan reply, 1)
@@ -127,9 +182,9 @@ func TestOutputSettingFollowsScopedCut(t *testing.T) {
 	east.Capabilities = append(decoy.Capabilities, east.Capabilities...)
 	cut := semdriver.SemanticCut{Snapshots: []semreg.Snapshot{west, east}}
 	session.retain(cut, assets)
-	_, settingEast := session.settingFor("east")
-	_, settingWest := session.settingFor("west")
-	if settingEast == nil || settingWest == nil {
+	_, _, writeEast := session.settingFor("east")
+	_, _, writeWest := session.settingFor("west")
+	if writeEast == nil || writeWest == nil {
 		t.Fatal("missing cut settings")
 	}
 	invoke := func(write settingWrite) operations.Outcome {
@@ -140,7 +195,7 @@ func TestOutputSettingFollowsScopedCut(t *testing.T) {
 		}
 		return result
 	}
-	for _, write := range []settingWrite{settingEast.Write, settingWest.Write} {
+	for _, write := range []settingWrite{writeEast, writeWest} {
 		if result := invoke(write); result.Reply != operations.ReplyACK || !result.Sent {
 			t.Fatalf("admitted write %+v", result)
 		}
@@ -161,10 +216,10 @@ func TestOutputSettingFollowsScopedCut(t *testing.T) {
 
 	cut.Ref.NotIncluded = []graph.NotIncludedAsset{{AssetID: east.AssetID, Reason: graph.NotIncludedSourceUnavailable}}
 	session.retain(cut, assets)
-	if _, write := session.settingFor("east"); write != nil {
+	if _, _, write := session.settingFor("east"); write != nil {
 		t.Fatal("omitted resource still has a setting")
 	}
-	for _, write := range []settingWrite{settingEast.Write, settingWest.Write} {
+	for _, write := range []settingWrite{writeEast, writeWest} {
 		if result := invoke(write); result.Reply != operations.ReplyNACK || result.Delivery != operation.DeliveryNotSent {
 			t.Fatalf("superseded write %+v", result)
 		}
@@ -178,7 +233,7 @@ func TestOutputSettingFollowsScopedCut(t *testing.T) {
 	retired.Resources[0].State = semreg.ResourceWithdrawn
 	for _, cuts := range [][]semreg.Snapshot{{retired}, {west, west}, {east}} {
 		session.retain(semdriver.SemanticCut{Snapshots: cuts}, assets)
-		if _, write := session.settingFor("west"); write != nil {
+		if _, _, write := session.settingFor("west"); write != nil {
 			t.Fatal("unadmitted snapshot selected for west")
 		}
 	}

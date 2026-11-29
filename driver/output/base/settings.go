@@ -16,11 +16,6 @@ type settingCut struct {
 
 type settingWrite = func(context.Context, semreg.DefinitionRef, []semreg.TypedField, operations.Budget, string, string) (operations.Outcome, error)
 
-type outputSetting = struct {
-	Capture operations.Capture
-	Write   settingWrite
-}
-
 type outputSession struct {
 	port    semdriver.ScopedOperations
 	relay   *operations.Relay
@@ -88,14 +83,14 @@ func (s *outputSession) retain(cut semdriver.SemanticCut, assets map[string]stri
 	s.current.Store(current)
 }
 
-func (s *outputSession) settingFor(resource string) (semdriver.ScopedOperations, *outputSetting) {
+func (s *outputSession) settingFor(resource string) (semdriver.ScopedOperations, operations.Capture, settingWrite) {
 	current := s.current.Load()
 	if current == nil || resource == "" {
-		return s.port, nil
+		return s.port, operations.Capture{}, nil
 	}
 	capture, ok := current.byResource[resource]
 	if !ok {
-		return s.port, nil
+		return s.port, operations.Capture{}, nil
 	}
 	dispatch := settingDispatch{ScopedOperations: s.port, session: s, cut: current}
 	write := func(ctx context.Context, ref semreg.DefinitionRef, args []semreg.TypedField, budget operations.Budget, actor, scenario string) (operations.Outcome, error) {
@@ -107,5 +102,5 @@ func (s *outputSession) settingFor(resource string) (semdriver.ScopedOperations,
 		}
 		return s.relay.PeerWrite(ctx, dispatch, capture, ref, args, resource, budget, actor, scenario)
 	}
-	return s.port, &outputSetting{Capture: capture, Write: write}
+	return s.port, capture, write
 }
