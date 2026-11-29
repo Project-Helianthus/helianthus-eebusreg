@@ -1,3 +1,4 @@
+// Package inverter maps SemReg inverter facts to eeBUS inverter and power-consumption monitoring data.
 package inverter
 
 import (

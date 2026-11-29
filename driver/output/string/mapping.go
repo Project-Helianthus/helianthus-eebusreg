@@ -1,3 +1,4 @@
+// Package string maps string-scoped SemReg facts to eeBUS PV string monitoring data.
 package string
 
 import model "github.com/Project-Helianthus/helianthus-spine-go/model"
