@@ -17,7 +17,14 @@ func attachSettings(entity spineapi.EntityLocalInterface) (*settings, error) {
 		if !ok {
 			return nil, errors.New("existing HVAC server belongs to another use case")
 		}
-		return existing.settings, nil
+		state := existing.settings
+		if setpoint := serverFeature(entity, model.FeatureTypeTypeSetpoint); setpoint == nil {
+			// Withdrawal detaches the feature without removing its data or callback.
+			entity.AddFeature(state.setpoint)
+		} else if setpoint != state.setpoint {
+			return nil, errors.New("existing Setpoint server belongs to another use case")
+		}
+		return state, nil
 	}
 	if serverFeature(entity, model.FeatureTypeTypeSetpoint) != nil {
 		return nil, errors.New("existing Setpoint server belongs to another use case")

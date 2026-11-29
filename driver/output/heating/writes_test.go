@@ -181,6 +181,61 @@ func TestHeatingPeerWritesSetpointWithOmittedScale(t *testing.T) {
 	}
 }
 
+func TestHeatingPeerSetpointRecoversAfterWithdrawal(t *testing.T) {
+	for _, tc := range []struct {
+		row   writeFixture
+		actor model.UseCaseActorType
+		names []model.UseCaseNameType
+	}{
+		{writeFixtures[0], model.UseCaseActorTypeHVACRoom, []model.UseCaseNameType{
+			model.UseCaseNameTypeConfigurationOfRoomHeatingTemperature,
+			model.UseCaseNameTypeConfigurationOfRoomCoolingTemperature,
+		}},
+		{writeFixtures[5], model.UseCaseActorTypeDHWCircuit, []model.UseCaseNameType{
+			model.UseCaseNameTypeConfigurationOfDhwTemperature,
+		}},
+	} {
+		t.Run(tc.row.scenario, func(t *testing.T) {
+			node := preparedNode(t)
+			row := tc.row
+			initial := row
+			initial.value = temperature("29815", -2)
+			serveHeating(t, node, row.address, []fact{{Element: row.element, Value: initial.value}}, route{})
+			entity := outputEntity(node, row.address)
+			hvac := serverFeature(entity, model.FeatureTypeTypeHvac)
+			for _, name := range tc.names {
+				if err := node.WithdrawUseCase(row.address, tc.actor, name); err != nil {
+					t.Fatal(err)
+				}
+				if node.HasUseCaseSupport(row.address, tc.actor, name) {
+					t.Fatalf("%s still announced after withdrawal", name)
+				}
+			}
+			if serverFeature(entity, model.FeatureTypeTypeSetpoint) != nil || hvac == nil || serverFeature(entity, model.FeatureTypeTypeHvac) != hvac {
+				t.Fatal("withdrawal must detach Setpoint and leave HVAC attached")
+			}
+
+			snapshot, expected := captureFixture([]writeFixture{row})
+			ops := &scopedFixture{result: semdriver.OperationResult{Status: "accepted", Delivery: operation.DeliverySent}}
+			serveHeating(t, node, row.address, nil, relayFixture(t, ops, snapshot, row))
+			for _, name := range tc.names {
+				if !node.HasUseCaseSupport(row.address, tc.actor, name) {
+					t.Fatalf("%s missing after serving again", name)
+				}
+			}
+			peer, cmd := settingPeer(t, node, row)
+			checkAcceptedValue(t, peer, initial)
+			if result := peer.write(t, cmd); result.ErrorNumber != model.ErrorNumberTypeNoError {
+				t.Fatal(result.String())
+			}
+			if len(ops.requests) != 1 || ops.requests[0].Operation != expected[0].Operation || !reflect.DeepEqual(ops.requests[0].Arguments, expected[0].Arguments) {
+				t.Fatalf("owner requests %+v, want one with operation %+v and arguments %+v", ops.requests, expected[0].Operation, expected[0].Arguments)
+			}
+			checkAcceptedValue(t, peer, row)
+		})
+	}
+}
+
 func TestHeatingPeerReadsIndependentChangeability(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
