@@ -33,25 +33,28 @@ func TestPowerLimitUnselectedVoltageUsesNominal(t *testing.T) {
 }
 
 func TestPowerLimitTimeoutPrecedesParentDeadline(t *testing.T) {
-	// A 40 ms allowance under a two-second parent deadline cancels the context.
-	// A capture that returns after 100 ms does not reach the executor.
 	snapshot := publishEVSE(t, evseSpec{phases: threePhases("230", "231", "229")})
 	capture := measureCapture(snapshot, "1000")
-	parent, stop := context.WithTimeout(context.Background(), 2*time.Second)
+	parent, stop := context.WithTimeout(context.Background(), 5*time.Second)
 	defer stop()
-	timeout := 40 * time.Millisecond
+
+	// Leave time to prepare the request under the race detector. The shorter
+	// allowance below exercises expiry separately.
+	timeout := time.Second
 	started := time.Now()
 	ops := &recordingOps{}
 	if _, err := NewRelay().Consumption(parent, ops, capture, plantEVSE, 11000, false, Budget{Timeout: timeout}); err != nil {
 		t.Fatal(err)
 	}
+	requireEqual(t, "calls", ops.count(), 1)
 	deadline, ok := ops.contextAt(0).Deadline()
-	if !ok || deadline.After(started.Add(timeout+200*time.Millisecond)) {
+	if !ok || deadline.Before(started.Add(timeout)) || deadline.After(started.Add(timeout+200*time.Millisecond)) {
 		t.Fatalf("deadline %s ok %v", deadline, ok)
 	}
 	requireEqual(t, "timeout", ops.last().Timeout, timeout)
+
 	late := &delayedDispatchOps{delay: 100 * time.Millisecond}
-	_, err := NewRelay().Consumption(parent, late, capture, plantEVSE, 11000, false, Budget{Timeout: timeout})
+	_, err := NewRelay().Consumption(parent, late, capture, plantEVSE, 11000, false, Budget{Timeout: 40 * time.Millisecond})
 	if late.dispatches() != 0 {
 		t.Fatalf("dispatches %d err %v", late.dispatches(), err)
 	}
