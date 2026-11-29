@@ -1,11 +1,63 @@
 package base
 
 import (
+	"context"
 	"testing"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
 )
+
+func TestOutputCutReconcilesInverterParent(t *testing.T) {
+	node := openFeedNode(t, 4782, feedTokenB)
+	binding := newFeedBinding(t, t.TempDir(), node)
+	output := New(binding, true, nil)
+	session := newOutputSession(nil)
+	initial := identityCut("cut-root", false)
+	script := newFeedScript(initial.ref)
+	apply := func(page graph.LensResult) {
+		t.Helper()
+		script.setLens(page.Cut, lensHierarchy, page)
+		script.setLens(page.Cut, lensComposition, page)
+		if err := output.applyCut(context.Background(), script, semdriver.SemanticCut{Ref: page.Cut}, session); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply(initial.page)
+	inverter := binding.EntityAddress("inv-east")
+	child := binding.EntityAddress("string-east")
+	if inverter == "" || child == "" || binding.ParentAddress("inv-east") != "" || !node.NestedUnder(child, inverter) {
+		t.Fatal("initial cut did not publish a root inverter with its string")
+	}
+
+	// The string is absent from the partial cut. It still needs to move with
+	// the inverter because the full SPINE address includes its ancestors.
+	nested := initial.page
+	nested.Cut = cutRef("cut-nested", graph.CutPartial)
+	nested.Cut.NotIncluded = oneGap("asset-string-east", graph.NotIncludedSourceUnavailable)
+	nested.Resources = append(append([]graph.LensResource(nil), initial.page.Resources...), lensResource("pv-system", "resource.pv_system", "asset-pv"))
+	nested.Relations = append(append([]graph.LensRelation(nil), initial.page.Relations...),
+		qualifiedRelation("pv.relation.system_inverter", "pv-system", "inv-east", "asset-pv", graph.CoreGroups))
+	apply(nested)
+	parent := binding.EntityAddress("pv-system")
+	if parent == "" || binding.ParentAddress("inv-east") != parent ||
+		!node.NestedUnder(inverter, parent) || !node.NestedUnder(child, inverter) || !node.NestedUnder(child, parent) {
+		t.Errorf("partial cut did not move the inverter and its string under PV")
+	}
+
+	detached := initial.page
+	detached.Cut = cutRef("cut-root-again", graph.CutComplete)
+	detached.Resources = nested.Resources
+	apply(detached)
+	if binding.ParentAddress("inv-east") != "" || node.NestedUnder(inverter, parent) ||
+		node.NestedUnder(child, parent) || !node.NestedUnder(child, inverter) {
+		t.Error("removing the relation did not restore the root inverter and its string")
+	}
+	if binding.EntityAddress("inv-east") != inverter || binding.EntityAddress("string-east") != child {
+		t.Fatal("changing the parent reallocated a stored address")
+	}
+}
 
 func TestOutputCutRetainsFamilyHierarchy(t *testing.T) {
 	ref := cutRef("family-hierarchy", graph.CutPartial)

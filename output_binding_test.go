@@ -476,6 +476,12 @@ func TestOutputBindingRetainsSession(t *testing.T) {
 	}
 }
 
+func (b *OutputBinding) noteAddress(resourceID, address string) error {
+	outputBindingGate.Lock()
+	defer outputBindingGate.Unlock()
+	return b.noteAddressLocked(resourceID, address)
+}
+
 func newOutputBinding(t *testing.T) *OutputBinding {
 	t.Helper()
 	return newOutputBindingAt(t, t.TempDir())

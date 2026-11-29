@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -68,16 +69,14 @@ type outputNodeCarrier interface {
 }
 
 func outputNodeOfRuntime(runtime Runtime) (*eebusfacade.OutputNode, error) {
-	if source, ok := runtime.(outputNodeSource); ok {
-		return openedOutputNode(source.outputNode())
+	var node *eebusfacade.OutputNode
+	var err error
+	switch source := runtime.(type) {
+	case outputNodeSource:
+		node, err = source.outputNode()
+	case outputNodeCarrier:
+		node, err = source.OutputNode()
 	}
-	if source, ok := runtime.(outputNodeCarrier); ok {
-		return openedOutputNode(source.OutputNode())
-	}
-	return nil, errExistingNode
-}
-
-func openedOutputNode(node *eebusfacade.OutputNode, err error) (*eebusfacade.OutputNode, error) {
 	if err != nil || node == nil {
 		return nil, errExistingNode
 	}
@@ -112,7 +111,6 @@ type OutputBinding struct {
 	directory  string
 	addresses  map[string]string
 	byResource map[string]boundEntity
-	order      []string
 	node       shipNode
 	gaps       map[string][]string
 	runtime    Runtime
@@ -126,6 +124,7 @@ type boundEntity struct {
 	parent    string
 	withdrawn bool
 	setting   any
+	render    func() error
 }
 
 // LensResult is an admitted lens result. It carries no SPINE type.
@@ -247,7 +246,6 @@ func (b *OutputBinding) liveNodeLocked() shipNode {
 	if node != b.node {
 		releaseReplacedChargerNode(b.node)
 		b.byResource = map[string]boundEntity{}
-		b.order = nil
 		b.gaps = map[string][]string{}
 		b.node = node
 	}
@@ -296,23 +294,36 @@ func (b *OutputBinding) apply(result LensResult, relay powerLimitRelay) []string
 			b.byResource[result.ResourceID] = entity
 		}
 	}
-	if !result.Overlapping {
-		switch result.Family {
-		case "charger":
-			// A rejected feature withdraws its use case or operation.
-			// The entity stays applied and MonitoringLoss names the feature.
-			served := withExtensionElements(result)
-			b.recordGaps(result.ResourceID, holdChargerConsumption(relay, served, b.serveChargerOutput(served).Loss))
-			return announcementLoss(result)
-		case "inverter", "pv string":
-			if err := b.applyInverterMonitoring(result, relay); err != nil {
-				return applyLoss(err)
-			}
-		default:
-			return announcementLoss(result)
-		}
+	if err := b.serveEntity(result, relay); err != nil {
+		return applyLoss(err)
 	}
 	return announcementLoss(result)
+}
+
+func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay) error {
+	if result.Overlapping || (result.Family != "charger" && result.Family != "inverter" && result.Family != "pv string") {
+		return nil
+	}
+	result.Elements = slices.Clone(result.Elements)
+	result.MissingElements = slices.Clone(result.MissingElements)
+	result.Operations = slices.Clone(result.Operations)
+	result.Facts = slices.Clone(result.Facts)
+	if result.MemberSum != nil {
+		sum := *result.MemberSum
+		sum.NotIncluded = slices.Clone(sum.NotIncluded)
+		result.MemberSum = &sum
+	}
+	entity := b.byResource[result.ResourceID]
+	entity.render = func() error {
+		if result.Family == "charger" {
+			served := withExtensionElements(result)
+			b.recordGaps(result.ResourceID, holdChargerConsumption(relay, served, b.serveChargerOutput(served).Loss))
+			return nil
+		}
+		return b.applyInverterMonitoring(result, relay)
+	}
+	b.byResource[result.ResourceID] = entity
+	return entity.render()
 }
 
 // ApplyCut marks overlapping operations across the admitted results and applies
@@ -359,19 +370,27 @@ func (b *OutputBinding) Withdraw(resourceID string) error {
 	if !ok || entity.withdrawn || entity.address == "" {
 		return nil
 	}
-	if node == nil {
-		return errExistingNode
+	if err := b.removeEntity(node, resourceID); err != nil {
+		return err
 	}
+	entity = b.byResource[resourceID]
+	entity.render, entity.setting = nil, nil
+	b.byResource[resourceID] = entity
+	delete(b.gaps, resourceID)
+	return nil
+}
+
+func (b *OutputBinding) removeEntity(node shipNode, resource string) error {
 	remover, ok := node.(outputEntityRemover)
 	if !ok {
 		return errExistingNode
 	}
+	entity := b.byResource[resource]
 	if err := remover.RemoveEntity(entity.address); err != nil {
 		return err
 	}
 	entity.withdrawn = true
-	b.byResource[resourceID] = entity
-	delete(b.gaps, resourceID)
+	b.byResource[resource] = entity
 	return nil
 }
 
@@ -380,13 +399,10 @@ func (b *OutputBinding) EntityPresent(resourceID string) bool {
 	if b == nil {
 		return false
 	}
-	outputBindingGate.Lock()
-	defer outputBindingGate.Unlock()
-	if b.liveNodeLocked() == nil {
-		return false
-	}
-	entity, ok := b.byResource[resourceID]
-	return ok && !entity.withdrawn && entity.address != ""
+	return readOutputNode(b, func(shipNode) bool {
+		entity := b.byResource[resourceID]
+		return !entity.withdrawn && entity.address != ""
+	})
 }
 
 // RetainedOperations returns the scoped operation port retained for this binding.
@@ -426,24 +442,15 @@ func extensionLoss(result LensResult) []string {
 	return extensionLosses(result.Family, result.Elements, result.MissingElements)
 }
 
-// MonitoringLoss returns what the last Apply of a resource identifier did not
-// publish for the use cases of its entity: each mandatory element or scenario
-// the lens result does not fill, string DC energy for a string and
-// line-to-line voltage for an inverter when the result does not carry them,
-// each server feature the node rejected, and, for a charger, the device
-// classification gap and a total the lens did not fill.
-// It is empty when that Apply published everything, was not admitted, or
-// stopped before serving the entity.
+// MonitoringLoss returns the missing elements, scenarios and server features
+// recorded when the binding last applied the resource's use cases.
 func (b *OutputBinding) MonitoringLoss(resourceID string) []string {
-	if b == nil {
-		return nil
-	}
 	outputBindingGate.Lock()
 	defer outputBindingGate.Unlock()
 	if b.liveNodeLocked() == nil {
 		return nil
 	}
-	return append([]string(nil), b.gaps[resourceID]...)
+	return slices.Clone(b.gaps[resourceID])
 }
 
 func (b *OutputBinding) recordGaps(resourceID string, loss []string) {
@@ -456,68 +463,46 @@ func (b *OutputBinding) recordGaps(resourceID string, loss []string) {
 	b.gaps[resourceID] = append([]string(nil), loss...)
 }
 
-// AdvertisementCount is the advertisement count of the existing node.
-func (b *OutputBinding) AdvertisementCount() int {
+func readOutputNode[T any](b *OutputBinding, read func(shipNode) T) (zero T) {
 	outputBindingGate.Lock()
 	defer outputBindingGate.Unlock()
 	node := b.liveNodeLocked()
 	if node == nil {
-		return 0
+		return zero
 	}
-	return node.AdvertisementCount()
+	return read(node)
+}
+
+// AdvertisementCount is the advertisement count of the existing node.
+func (b *OutputBinding) AdvertisementCount() int {
+	return readOutputNode(b, shipNode.AdvertisementCount)
 }
 
 // ServiceCount is the service count of the existing node.
 func (b *OutputBinding) ServiceCount() int {
-	outputBindingGate.Lock()
-	defer outputBindingGate.Unlock()
-	node := b.liveNodeLocked()
-	if node == nil {
-		return 0
-	}
-	return node.ServiceCount()
+	return readOutputNode(b, shipNode.ServiceCount)
 }
 
 // DeviceType is the device type of the existing node.
 func (b *OutputBinding) DeviceType() string {
-	outputBindingGate.Lock()
-	defer outputBindingGate.Unlock()
-	node := b.liveNodeLocked()
-	if node == nil {
-		return ""
-	}
-	return node.DeviceType()
+	return readOutputNode(b, shipNode.DeviceType)
 }
 
 // EntityTypes lists the CEM entity and each admitted entity on the existing node.
 func (b *OutputBinding) EntityTypes() []string {
-	outputBindingGate.Lock()
-	defer outputBindingGate.Unlock()
-	node := b.liveNodeLocked()
-	if node == nil {
-		return nil
-	}
-	return node.EntityTypes()
+	return readOutputNode(b, shipNode.EntityTypes)
 }
 
 // EntityAddress returns the address stored for a resource identifier.
 func (b *OutputBinding) EntityAddress(resourceID string) string {
-	outputBindingGate.Lock()
-	defer outputBindingGate.Unlock()
-	if b.liveNodeLocked() == nil {
-		return ""
-	}
-	return b.byResource[resourceID].address
+	return readOutputNode(b, func(shipNode) string { return b.byResource[resourceID].address })
 }
 
 // ParentAddress returns the parent entity address of a resource identifier.
 func (b *OutputBinding) ParentAddress(resourceID string) string {
-	outputBindingGate.Lock()
-	defer outputBindingGate.Unlock()
-	if b.liveNodeLocked() == nil {
-		return ""
-	}
-	return b.byResource[resourceID].parent
+	return readOutputNode(b, func(shipNode) string {
+		return b.byResource[b.byResource[resourceID].parent].address
+	})
 }
 
 // EntityAddresses lists the CEM address and every stored entity address.
@@ -528,25 +513,21 @@ func (b *OutputBinding) EntityAddresses() []string {
 	if b.liveNodeLocked() == nil {
 		return addresses
 	}
-	for _, id := range b.resourceOrder() {
-		addresses = append(addresses, b.byResource[id].address)
+	for _, entity := range b.byResource {
+		addresses = append(addresses, entity.address)
 	}
+	sort.Strings(addresses[1:])
 	return addresses
 }
 
 // ServerFeatures lists the server features mapped for a resource identifier.
 func (b *OutputBinding) ServerFeatures(resourceID string) []string {
-	outputBindingGate.Lock()
-	defer outputBindingGate.Unlock()
-	node := b.liveNodeLocked()
-	if node == nil {
+	return readOutputNode(b, func(node shipNode) []string {
+		if address := b.byResource[resourceID].address; address != "" {
+			return node.ServerFeatures(address)
+		}
 		return nil
-	}
-	address := b.byResource[resourceID].address
-	if address == "" {
-		return nil
-	}
-	return node.ServerFeatures(address)
+	})
 }
 
 func (b *OutputBinding) admitted(result LensResult) bool {
@@ -560,7 +541,7 @@ func (b *OutputBinding) admitted(result LensResult) bool {
 }
 
 func publishedFamily(result LensResult) bool {
-	return result.LensAdmitted && result.RuntimeEnabled && entityKind(result.Family) != "" &&
+	return result.LensAdmitted && result.RuntimeEnabled && outputEntityKinds[result.Family] != "" &&
 		(result.Family != "pv string" || !result.InputDimension)
 }
 
@@ -638,41 +619,76 @@ func wordByte(value byte) bool {
 }
 
 func (b *OutputBinding) ensureEntity(result LensResult) error {
-	kind := entityKind(result.Family)
+	kind := outputEntityKinds[result.Family]
 	existing, exists := b.byResource[result.ResourceID]
-	if exists && !existing.withdrawn {
-		if existing.kind != kind {
-			return errMergedResources
-		}
-		return nil
-	}
 	if exists && existing.kind != kind {
 		return errMergedResources
+	}
+	parent := ""
+	if result.Family != "meter" && result.ParentResourceID != "" {
+		if cited, ok := b.byResource[result.ParentResourceID]; ok && !cited.withdrawn {
+			parent = result.ParentResourceID
+		}
+	}
+	if exists && !existing.withdrawn {
+		if existing.parent == parent {
+			return nil
+		}
+		return b.reparentEntity(result.ResourceID, parent)
 	}
 	address, err := b.allocate(result.ResourceID)
 	if err != nil {
 		return err
 	}
-	parent := ""
-	if result.Family != "meter" && result.ParentResourceID != "" {
-		if cited, ok := b.byResource[result.ParentResourceID]; ok && !cited.withdrawn {
-			parent = cited.address
-		}
-	}
-	if b.node == nil {
+	return b.addEntity(result.ResourceID, boundEntity{kind: kind, address: address, parent: parent})
+}
+
+func (b *OutputBinding) addEntity(resource string, entity boundEntity) error {
+	parent := b.byResource[entity.parent]
+	if parent.withdrawn || b.node.AddEntity(entity.kind, entity.address, parent.address) != nil {
 		return errExistingNode
 	}
-	if err := b.node.AddEntity(kind, address, parent); err != nil {
-		return errExistingNode
-	}
-	b.byResource[result.ResourceID] = boundEntity{kind: kind, address: address, parent: parent}
-	if !exists {
-		b.order = append(b.order, result.ResourceID)
-	}
+	entity.withdrawn = false
+	b.byResource[resource] = entity
 	return nil
 }
 
-func entityKind(family string) string { return outputEntityKinds[family] }
+// SPINE addresses include the full parent path. Rebuild the subtree in place
+// using the stored letters, including entities omitted from a partial cut.
+func (b *OutputBinding) reparentEntity(resource, parent string) error {
+	branch := []string{resource}
+	for index := 0; index < len(branch); index++ {
+		for id, entity := range b.byResource {
+			if !entity.withdrawn && entity.parent == branch[index] {
+				branch = append(branch, id)
+			}
+		}
+	}
+	if slices.Contains(branch, parent) {
+		return errExistingNode
+	}
+	var failure error
+	for index := len(branch) - 1; index >= 0; index-- {
+		if failure = b.removeEntity(b.node, branch[index]); failure != nil {
+			break
+		}
+	}
+	for _, id := range branch {
+		entity := b.byResource[id]
+		if !entity.withdrawn {
+			continue
+		}
+		if id == resource && failure == nil {
+			entity.parent = parent
+		}
+		if err := b.addEntity(id, entity); err != nil {
+			failure = err
+		} else if entity.render != nil {
+			failure = errors.Join(failure, entity.render())
+		}
+	}
+	return failure
+}
 
 var outputEntityKinds = map[string]string{
 	"pv": "PV", "electrical storage": "ElectricalStorage", "inverter": "Inverter",
@@ -723,12 +739,6 @@ func letterToken(ordinal int) string {
 		token[left], token[right] = token[right], token[left]
 	}
 	return string(token)
-}
-
-func (b *OutputBinding) noteAddress(resourceID, address string) error {
-	outputBindingGate.Lock()
-	defer outputBindingGate.Unlock()
-	return b.noteAddressLocked(resourceID, address)
 }
 
 func (b *OutputBinding) noteAddressLocked(resourceID, address string) error {
@@ -960,14 +970,6 @@ func applyLoss(err error) []string {
 	default:
 		return []string{"address_store"}
 	}
-}
-
-func (b *OutputBinding) resourceOrder() []string {
-	ids := append([]string(nil), b.order...)
-	sort.Slice(ids, func(left, right int) bool {
-		return b.byResource[ids[left]].address < b.byResource[ids[right]].address
-	})
-	return ids
 }
 
 // outputNode returns the node owned by this runtime instance.

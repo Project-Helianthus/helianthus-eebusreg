@@ -27,6 +27,25 @@ type outputSession struct {
 	current atomic.Pointer[settingCut]
 }
 
+const settingTargetReason = "setting target"
+
+type settingDispatch struct {
+	semdriver.ScopedOperations
+	session *outputSession
+	cut     *settingCut
+}
+
+// Invoke checks the cut after the relay has acquired the owner flight.
+func (d settingDispatch) Invoke(ctx context.Context, request semdriver.OperationRequest) (semdriver.OperationResult, error) {
+	if d.session.current.Load() != d.cut {
+		return semdriver.OperationResult{
+			Status:   semdriver.OperationStatus(operations.RouteResultUnknown),
+			Delivery: operation.DeliveryNotSent, Reason: settingTargetReason,
+		}, nil
+	}
+	return d.ScopedOperations.Invoke(ctx, request)
+}
+
 func newOutputSession(port semdriver.ScopedOperations) *outputSession {
 	return &outputSession{port: port, relay: operations.NewRelay()}
 }
@@ -78,14 +97,15 @@ func (s *outputSession) settingFor(resource string) (semdriver.ScopedOperations,
 	if !ok {
 		return s.port, nil
 	}
+	dispatch := settingDispatch{ScopedOperations: s.port, session: s, cut: current}
 	write := func(ctx context.Context, ref semreg.DefinitionRef, args []semreg.TypedField, budget operations.Budget, actor, scenario string) (operations.Outcome, error) {
 		if s.current.Load() != current {
 			return operations.Outcome{
 				Result: operations.RouteResultUnknown, Report: operations.ReportUnknown, Reply: operations.ReplyNACK,
-				Delivery: operation.DeliveryNotSent, Reason: "setting target",
+				Delivery: operation.DeliveryNotSent, Reason: settingTargetReason,
 			}, nil
 		}
-		return s.relay.PeerWrite(ctx, s.port, capture, ref, args, resource, budget, actor, scenario)
+		return s.relay.PeerWrite(ctx, dispatch, capture, ref, args, resource, budget, actor, scenario)
 	}
 	return s.port, &outputSetting{Capture: capture, Write: write}
 }

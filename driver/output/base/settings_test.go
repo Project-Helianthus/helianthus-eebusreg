@@ -3,6 +3,7 @@ package base
 import (
 	"context"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,6 +13,92 @@ import (
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/operation"
 )
+
+func TestOutputSettingRejectsQueuedWriteAfterCutRevocation(t *testing.T) {
+	pack := semreg.PackRef{ID: "helianthus.pack.thermal", Version: "1.0.0"}
+	ref := semreg.DefinitionRef{Pack: pack, ID: "thermal.room.operation_set_temperature", Version: "1.0.0"}
+	arg := semreg.TypedField{ID: "thermal.room.setpoint_temperature_setpoint", Value: quantityValue("294", 0, "unit.kelvin")}
+	snapshot := settingSnapshot("room", "11", "12", "13", "14", pack)
+	assets := map[string]string{"room": string(snapshot.AssetID)}
+	port := &blockingSettingPort{entered: make(chan struct{}, 2), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(port.release) })
+	t.Cleanup(release)
+	session := newOutputSession(port)
+	session.retain(semdriver.SemanticCut{Snapshots: []semreg.Snapshot{snapshot}}, assets)
+	_, setting := session.settingFor("room")
+	if setting == nil {
+		t.Fatal("missing admitted setting")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	type reply struct {
+		outcome operations.Outcome
+		err     error
+	}
+	invoke := func(ctx context.Context, done chan<- reply) {
+		outcome, err := setting.Write(ctx, ref, []semreg.TypedField{arg}, operations.Budget{Timeout: time.Minute}, "HVACController", "CRHT-sc1")
+		done <- reply{outcome, err}
+	}
+	first, second := make(chan reply, 1), make(chan reply, 1)
+	go invoke(ctx, first)
+	select {
+	case <-port.entered:
+	case <-ctx.Done():
+		t.Fatal("first write did not enter the owner")
+	}
+	waiting := make(chan struct{})
+	go invoke(settingWaitContext{Context: ctx, onDone: sync.OnceFunc(func() { close(waiting) })}, second)
+	select {
+	case <-waiting:
+	case <-ctx.Done():
+		t.Fatal("second write did not wait for the owner flight")
+	}
+
+	cut := semdriver.SemanticCut{Snapshots: []semreg.Snapshot{snapshot}}
+	cut.Ref.NotIncluded = []graph.NotIncludedAsset{{AssetID: snapshot.AssetID, Reason: graph.NotIncludedSourceUnavailable}}
+	session.retain(cut, assets)
+	release()
+	firstReply, secondReply := <-first, <-second
+	if firstReply.err != nil || firstReply.outcome.Reply != operations.ReplyACK || !firstReply.outcome.Sent {
+		t.Errorf("first write %+v", firstReply)
+	}
+	if secondReply.err != nil || secondReply.outcome.Reply != operations.ReplyNACK || secondReply.outcome.Delivery != operation.DeliveryNotSent ||
+		secondReply.outcome.Sent || secondReply.outcome.Reason != "setting target" {
+		t.Errorf("revoked queued write %+v", secondReply)
+	}
+	if len(port.entered) != 0 {
+		t.Error("revoked queued write reached the owner")
+	}
+}
+
+type blockingSettingPort struct {
+	semdriver.ScopedOperations
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (p *blockingSettingPort) Invoke(ctx context.Context, _ semdriver.OperationRequest) (semdriver.OperationResult, error) {
+	p.entered <- struct{}{}
+	select {
+	case <-p.release:
+		return semdriver.OperationResult{Status: "protocol_ack", Delivery: operation.DeliverySent}, nil
+	case <-ctx.Done():
+		return semdriver.OperationResult{}, ctx.Err()
+	}
+}
+
+// The shorter context deadline keeps the relay on this context. It reads Done
+// when the second caller reaches the in-flight wait.
+type settingWaitContext struct {
+	context.Context
+	onDone func()
+}
+
+func (ctx settingWaitContext) Done() <-chan struct{} {
+	ctx.onDone()
+	return ctx.Context.Done()
+}
 
 type settingPort struct {
 	semdriver.ScopedOperations
