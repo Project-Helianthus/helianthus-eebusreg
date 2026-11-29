@@ -1,14 +1,15 @@
 package eebusfacade
 
 import (
+	"reflect"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	eebusapi "github.com/Project-Helianthus/helianthus-eebus-go/api"
 	"github.com/Project-Helianthus/helianthus-eebus-go/features/server"
-	ucapi "github.com/Project-Helianthus/helianthus-eebus-go/usecases/api"
 	"github.com/Project-Helianthus/helianthus-eebus-go/usecases/cs/lpc"
 	"github.com/Project-Helianthus/helianthus-eebus-go/usecases/cs/lpp"
 	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
@@ -69,9 +70,50 @@ type PowerLimitHandler interface {
 // belongs to the session and does not gain a field for this service.
 var powerLimitNodes sync.Map
 
+// powerLimitStartGate, when set, runs inside a new registration before the use
+// case is added. A test holds the first call there so the next call has to wait.
+var powerLimitStartGate func()
+
+// powerLimitWaitGate, when set, runs while a registration is waiting for the
+// address lock. It must not block: the node lock is held.
+var powerLimitWaitGate func()
+
+// powerLimitNotifyGate, when set, runs before a failsafe or heartbeat signal
+// reads its value. A test holds the first signal so a second write lands first.
+var powerLimitNotifyGate func()
+
 type powerLimitNodeState struct {
 	mu      sync.Mutex
+	wake    *sync.Cond
 	records map[string]*powerLimitRecord
+	busy    map[string]bool
+}
+
+func newPowerLimitNodeState() *powerLimitNodeState {
+	state := &powerLimitNodeState{
+		records: map[string]*powerLimitRecord{},
+		busy:    map[string]bool{},
+	}
+	state.wake = sync.NewCond(&state.mu)
+	return state
+}
+
+type powerLimitNote struct {
+	signal     PowerLimitSignal
+	watts      float64
+	duration   time.Duration
+	changeable bool
+}
+
+type powerLimitSlot struct {
+	once    sync.Once
+	approve bool
+}
+
+type powerLimitValue struct {
+	active   bool
+	watts    float64
+	duration time.Duration
 }
 
 type powerLimitRecord struct {
@@ -82,6 +124,24 @@ type powerLimitRecord struct {
 	consumption *lpc.LPC
 	production  *lpp.LPP
 	stopped     atomic.Bool
+
+	mu         sync.Mutex
+	failsafeMu sync.Mutex
+	notesMu    sync.Mutex
+	notes      []powerLimitNote
+	decisions  map[*spineapi.Message]*powerLimitSlot
+}
+
+func (record *powerLimitRecord) setHandler(handler PowerLimitHandler) {
+	record.mu.Lock()
+	record.handler = handler
+	record.mu.Unlock()
+}
+
+func (record *powerLimitRecord) getHandler() PowerLimitHandler {
+	record.mu.Lock()
+	defer record.mu.Unlock()
+	return record.handler
 }
 
 // ServePowerLimit serves the controllable system of the selected use case on the
@@ -94,32 +154,40 @@ func (n *OutputNode) ServePowerLimit(address string, kind PowerLimitKind, handle
 	}
 	state := powerLimitState(n)
 	state.mu.Lock()
+	for state.busy[address] {
+		if powerLimitWaitGate != nil {
+			powerLimitWaitGate()
+		}
+		state.wake.Wait()
+	}
 	current := state.records[address]
 	if current != nil && current.entity == entity && current.kind == kind && !current.stopped.Load() {
-		current.handler = handler
+		current.setHandler(handler)
 		state.mu.Unlock()
 		if !powerLimitReady(entity, kind) {
 			return errOutputNode
 		}
 		return nil
 	}
+	state.busy[address] = true
 	if current != nil {
 		current.stop()
 		delete(state.records, address)
 	}
 	state.mu.Unlock()
 	record, err := n.startPowerLimit(address, entity, kind, handler)
+	state.mu.Lock()
+	delete(state.busy, address)
 	if err != nil {
+		state.wake.Broadcast()
+		state.mu.Unlock()
 		return err
 	}
-	state.mu.Lock()
 	if existing := state.records[address]; existing != nil && existing != record {
 		existing.stop()
 	}
-	if state.records == nil {
-		state.records = map[string]*powerLimitRecord{}
-	}
 	state.records[address] = record
+	state.wake.Broadcast()
 	state.mu.Unlock()
 	return nil
 }
@@ -142,7 +210,11 @@ func (n *OutputNode) boundPowerLimit(address string, kind PowerLimitKind, handle
 }
 
 func (n *OutputNode) startPowerLimit(address string, entity spineapi.EntityLocalInterface, kind PowerLimitKind, handler PowerLimitHandler) (*powerLimitRecord, error) {
-	record := &powerLimitRecord{address: address, kind: kind, entity: entity, handler: handler}
+	if powerLimitStartGate != nil {
+		powerLimitStartGate()
+	}
+	record := &powerLimitRecord{address: address, kind: kind, entity: entity}
+	record.setHandler(handler)
 	callback := func(_ string, _ spineapi.DeviceRemoteInterface, _ spineapi.EntityRemoteInterface, event eebusapi.EventType) {
 		n.deliverPowerLimit(record, event)
 	}
@@ -158,6 +230,14 @@ func (n *OutputNode) startPowerLimit(address string, entity spineapi.EntityLocal
 	} else {
 		record.consumption = lpc.NewLPC(entity, callback)
 		service.AddUseCase(record.consumption)
+	}
+	if err := record.installGuards(n); err != nil {
+		record.stop()
+		return nil, err
+	}
+	if err := record.applyAdmittedNominal(); err != nil {
+		record.stop()
+		return nil, err
 	}
 	n.mu.Lock()
 	n.ensureHeartbeatLocked(address)
@@ -192,16 +272,13 @@ func (n *OutputNode) deliverPowerLimit(record *powerLimitRecord, event eebusapi.
 		n.dropPowerLimit(record)
 		return
 	}
-	state := powerLimitState(n)
-	state.mu.Lock()
-	handler := record.handler
-	state.mu.Unlock()
+	handler := record.getHandler()
 	if record.stopped.Load() || handler == nil {
 		return
 	}
 	switch event {
 	case lpc.WriteApprovalRequired, lpp.WriteApprovalRequired:
-		answerPowerLimit(record, handler)
+		answerPowerLimit(record)
 	case lpc.DataUpdateFailsafeConsumptionActivePowerLimit, lpp.DataUpdateFailsafeProductionActivePowerLimit:
 		notifyPowerLimit(record, handler, PowerLimitSignalFailsafeLimit)
 	case lpc.DataUpdateFailsafeDurationMinimum, lpp.DataUpdateFailsafeDurationMinimum:
@@ -213,27 +290,416 @@ func (n *OutputNode) deliverPowerLimit(record *powerLimitRecord, event eebusapi.
 	}
 }
 
-func answerPowerLimit(record *powerLimitRecord, handler PowerLimitHandler) {
-	for counter, limit := range record.pending() {
-		if record.kind == PowerLimitKindConsumption && limit.IsActive && limit.Value < 0 {
-			record.decide(counter, false)
+func (record *powerLimitRecord) installGuards(n *OutputNode) error {
+	load := record.entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeLoadControl, spinemodel.RoleTypeServer)
+	configuration := record.entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeDeviceConfiguration, spinemodel.RoleTypeServer)
+	if load == nil || configuration == nil {
+		return errOutputNode
+	}
+	// The stack callback keys a pending write by message counter and approves a
+	// second peer that reuses that counter without asking the handler. One
+	// callback decides every limit write, including that second peer.
+	if err := setApprovalCallback(load, func(msg *spineapi.Message) {
+		record.onLimitWrite(n, msg)
+	}); err != nil {
+		return err
+	}
+	if err := configuration.AddWriteApprovalCallback(func(msg *spineapi.Message) {
+		record.onConfigurationWrite(msg)
+	}); err != nil {
+		return err
+	}
+	return nil
+}
+
+func setApprovalCallback(feature spineapi.FeatureLocalInterface, callback spineapi.WriteApprovalCallbackFunc) error {
+	value := reflect.ValueOf(feature)
+	if value.Kind() != reflect.Ptr || value.IsNil() {
+		return errOutputNode
+	}
+	element := value.Elem()
+	muxField := element.FieldByName("muxResponseCB")
+	listField := element.FieldByName("writeApprovalCallbacks")
+	if !muxField.IsValid() || !listField.IsValid() {
+		return errOutputNode
+	}
+	mux := (*sync.Mutex)(unsafe.Pointer(muxField.UnsafeAddr()))
+	mux.Lock()
+	defer mux.Unlock()
+	list := reflect.NewAt(listField.Type(), unsafe.Pointer(listField.UnsafeAddr())).Elem()
+	list.Set(reflect.ValueOf([]spineapi.WriteApprovalCallbackFunc{callback}))
+	return nil
+}
+
+func (record *powerLimitRecord) onLimitWrite(n *OutputNode, msg *spineapi.Message) {
+	if msg == nil || record.stopped.Load() || n == nil || !n.samePowerLimitEntity(record) {
+		record.vote(msg, false)
+		return
+	}
+	if _, ok := record.limitItem(msg); !ok {
+		record.vote(msg, true)
+		return
+	}
+	record.vote(msg, record.resolution(msg))
+}
+
+func (record *powerLimitRecord) onConfigurationWrite(msg *spineapi.Message) {
+	record.failsafeMu.Lock()
+	defer record.failsafeMu.Unlock()
+	record.noteConfiguration(msg)
+	record.approveConfiguration(msg)
+}
+
+func (record *powerLimitRecord) noteConfiguration(msg *spineapi.Message) {
+	if msg == nil || msg.Cmd.DeviceConfigurationKeyValueListData == nil {
+		return
+	}
+	for _, item := range msg.Cmd.DeviceConfigurationKeyValueListData.DeviceConfigurationKeyValueData {
+		if item.KeyId == nil || item.Value == nil {
 			continue
 		}
-		answer := handler.HandlePowerLimit(PowerLimitEvent{
-			Address:    record.address,
-			Kind:       record.kind,
-			Signal:     PowerLimitSignalLimit,
-			Active:     limit.IsActive,
-			Watts:      limit.Value,
-			Duration:   limit.Duration,
-			Changeable: limit.IsChangeable,
-		})
-		record.decide(counter, answer.Answered && answer.Approve)
+		signal, ok := record.signalForKey(*item.KeyId)
+		if !ok {
+			continue
+		}
+		note := powerLimitNote{signal: signal}
+		if item.Value.ScaledNumber != nil {
+			note.watts = item.Value.ScaledNumber.GetValue()
+		}
+		if item.Value.Duration != nil {
+			if duration, err := item.Value.Duration.GetTimeDuration(); err == nil {
+				note.duration = duration
+			}
+		}
+		if item.IsValueChangeable != nil {
+			note.changeable = *item.IsValueChangeable
+		}
+		record.pushNote(note)
 	}
 }
 
+func (record *powerLimitRecord) signalForKey(id spinemodel.DeviceConfigurationKeyIdType) (PowerLimitSignal, bool) {
+	if record.keyIs(powerLimitFailsafeName(record.kind), id) {
+		return PowerLimitSignalFailsafeLimit, true
+	}
+	if record.keyIs(spinemodel.DeviceConfigurationKeyNameTypeFailsafeDurationMinimum, id) {
+		return PowerLimitSignalFailsafeDuration, true
+	}
+	return "", false
+}
+
+func (record *powerLimitRecord) keyIs(name spinemodel.DeviceConfigurationKeyNameType, id spinemodel.DeviceConfigurationKeyIdType) bool {
+	configuration, err := server.NewDeviceConfiguration(record.entity)
+	if err != nil {
+		return false
+	}
+	descriptions, err := configuration.GetKeyValueDescriptionsForFilter(spinemodel.DeviceConfigurationKeyValueDescriptionDataType{
+		KeyName: spineutil.Ptr(name),
+	})
+	return err == nil && len(descriptions) == 1 && descriptions[0].KeyId != nil && *descriptions[0].KeyId == id
+}
+
+func (record *powerLimitRecord) pushNote(note powerLimitNote) {
+	record.notesMu.Lock()
+	record.notes = append(record.notes, note)
+	record.notesMu.Unlock()
+}
+
+func (record *powerLimitRecord) popNote(signal PowerLimitSignal) (powerLimitNote, bool) {
+	record.notesMu.Lock()
+	defer record.notesMu.Unlock()
+	for index, note := range record.notes {
+		if note.signal != signal {
+			continue
+		}
+		record.notes = append(record.notes[:index], record.notes[index+1:]...)
+		return note, true
+	}
+	return powerLimitNote{}, false
+}
+
+func (record *powerLimitRecord) approveConfiguration(msg *spineapi.Message) {
+	record.voteFeature(spinemodel.FeatureTypeTypeDeviceConfiguration, msg, true)
+}
+
+func (record *powerLimitRecord) resolution(msg *spineapi.Message) bool {
+	slot := record.slot(msg)
+	slot.once.Do(func() {
+		slot.approve = record.evaluate(msg)
+	})
+	return slot.approve
+}
+
+func (record *powerLimitRecord) slot(msg *spineapi.Message) *powerLimitSlot {
+	record.mu.Lock()
+	defer record.mu.Unlock()
+	if record.decisions == nil {
+		record.decisions = map[*spineapi.Message]*powerLimitSlot{}
+	}
+	item := record.decisions[msg]
+	if item == nil {
+		item = &powerLimitSlot{}
+		record.decisions[msg] = item
+	}
+	return item
+}
+
+func (record *powerLimitRecord) evaluate(msg *spineapi.Message) bool {
+	if record.stopped.Load() {
+		return false
+	}
+	limit, ok := record.effectiveLimit(msg)
+	if !ok {
+		return false
+	}
+	if record.kind == PowerLimitKindConsumption && limit.active && limit.watts < 0 {
+		return false
+	}
+	handler := record.getHandler()
+	if handler == nil {
+		return false
+	}
+	answer := handler.HandlePowerLimit(PowerLimitEvent{
+		Address:    record.address,
+		Kind:       record.kind,
+		Signal:     PowerLimitSignalLimit,
+		Active:     limit.active,
+		Watts:      limit.watts,
+		Duration:   limit.duration,
+		Changeable: false,
+	})
+	return answer.Answered && answer.Approve
+}
+
+// A partial write leaves omitted fields empty. The stack overlays the present
+// fields on the stored limit, so the decision uses that merged limit. A write
+// with no filter replaces the stored entry with the fields carried in the write.
+func (record *powerLimitRecord) effectiveLimit(msg *spineapi.Message) (powerLimitValue, bool) {
+	item, ok := record.limitItem(msg)
+	if !ok {
+		return powerLimitValue{}, false
+	}
+	if msg.FilterPartial == nil && msg.FilterDelete == nil {
+		return limitFromItem(item), true
+	}
+	merged, ok := record.mergeLimit(msg)
+	if !ok {
+		return powerLimitValue{}, false
+	}
+	return limitFromItem(merged), true
+}
+
+func (record *powerLimitRecord) limitItem(msg *spineapi.Message) (spinemodel.LoadControlLimitDataType, bool) {
+	if msg == nil || msg.Cmd.LoadControlLimitListData == nil {
+		return spinemodel.LoadControlLimitDataType{}, false
+	}
+	identifier, ok := record.limitID()
+	if !ok {
+		return spinemodel.LoadControlLimitDataType{}, false
+	}
+	for _, item := range msg.Cmd.LoadControlLimitListData.LoadControlLimitData {
+		if item.LimitId != nil && *item.LimitId == identifier {
+			return item, true
+		}
+	}
+	return spinemodel.LoadControlLimitDataType{}, false
+}
+
+func (record *powerLimitRecord) limitID() (spinemodel.LoadControlLimitIdType, bool) {
+	load, err := server.NewLoadControl(record.entity)
+	if err != nil {
+		return 0, false
+	}
+	descriptions, err := load.GetLimitDescriptionsForFilter(powerLimitDescriptionFilter(record.kind))
+	if err != nil || len(descriptions) != 1 || descriptions[0].LimitId == nil {
+		return 0, false
+	}
+	return *descriptions[0].LimitId, true
+}
+
+func (record *powerLimitRecord) mergeLimit(msg *spineapi.Message) (spinemodel.LoadControlLimitDataType, bool) {
+	feature := record.entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeLoadControl, spinemodel.RoleTypeServer)
+	if feature == nil || msg == nil || msg.Cmd.LoadControlLimitListData == nil {
+		return spinemodel.LoadControlLimitDataType{}, false
+	}
+	stored, err := spine.LocalFeatureDataCopyOfType[*spinemodel.LoadControlLimitListDataType](
+		feature, spinemodel.FunctionTypeLoadControlLimitListData)
+	if err != nil || stored == nil {
+		return spinemodel.LoadControlLimitDataType{}, false
+	}
+	items := make([]spinemodel.LoadControlLimitDataType, len(stored.LoadControlLimitData))
+	copy(items, stored.LoadControlLimitData)
+	list := &spinemodel.LoadControlLimitListDataType{LoadControlLimitData: items}
+	updated, success := list.UpdateList(true, false, msg.Cmd.LoadControlLimitListData, msg.FilterPartial, msg.FilterDelete)
+	if !success {
+		return spinemodel.LoadControlLimitDataType{}, false
+	}
+	merged, ok := updated.([]spinemodel.LoadControlLimitDataType)
+	if !ok {
+		return spinemodel.LoadControlLimitDataType{}, false
+	}
+	identifier, ok := record.limitID()
+	if !ok {
+		return spinemodel.LoadControlLimitDataType{}, false
+	}
+	for _, item := range merged {
+		if item.LimitId != nil && *item.LimitId == identifier {
+			return item, true
+		}
+	}
+	return spinemodel.LoadControlLimitDataType{}, false
+}
+
+func limitFromItem(item spinemodel.LoadControlLimitDataType) powerLimitValue {
+	limit := powerLimitValue{}
+	if item.IsLimitActive != nil {
+		limit.active = *item.IsLimitActive
+	}
+	if item.Value != nil {
+		limit.watts = item.Value.GetValue()
+	}
+	if item.TimePeriod != nil {
+		if duration, err := item.TimePeriod.GetDuration(); err == nil {
+			limit.duration = duration
+		}
+	}
+	return limit
+}
+
+func answerPowerLimit(record *powerLimitRecord) {
+	if record == nil || record.stopped.Load() {
+		return
+	}
+	pending := record.pendingSnapshot()
+	counters := make([]spinemodel.MsgCounterType, 0, len(pending))
+	for counter := range pending {
+		counters = append(counters, counter)
+	}
+	slices.Sort(counters)
+	for _, counter := range counters {
+		msg := pending[counter]
+		if msg == nil {
+			continue
+		}
+		record.decide(counter, record.resolution(msg))
+	}
+}
+
+// The stack stores one pending write per message counter and exposes that write
+// with omitted fields filled in. Approval copies the original messages so two
+// peers that reuse a counter still receive separate decisions.
+func (record *powerLimitRecord) pendingSnapshot() map[spinemodel.MsgCounterType]*spineapi.Message {
+	if record.consumption != nil {
+		return readPendingMessages(record.consumption)
+	}
+	if record.production != nil {
+		return readPendingMessages(record.production)
+	}
+	return nil
+}
+
+func readPendingMessages(useCase any) map[spinemodel.MsgCounterType]*spineapi.Message {
+	value := reflect.ValueOf(useCase)
+	if value.Kind() != reflect.Ptr || value.IsNil() {
+		return nil
+	}
+	element := value.Elem()
+	muxField := element.FieldByName("pendingMux")
+	limitsField := element.FieldByName("pendingLimits")
+	if !muxField.IsValid() || !limitsField.IsValid() {
+		return nil
+	}
+	mux := (*sync.Mutex)(unsafe.Pointer(muxField.UnsafeAddr()))
+	mux.Lock()
+	defer mux.Unlock()
+	if limitsField.IsNil() {
+		return map[spinemodel.MsgCounterType]*spineapi.Message{}
+	}
+	pending := reflect.NewAt(limitsField.Type(), unsafe.Pointer(limitsField.UnsafeAddr())).Elem()
+	copied := make(map[spinemodel.MsgCounterType]*spineapi.Message, pending.Len())
+	iterator := pending.MapRange()
+	for iterator.Next() {
+		message, _ := iterator.Value().Interface().(*spineapi.Message)
+		copied[spinemodel.MsgCounterType(iterator.Key().Uint())] = message
+	}
+	return copied
+}
+
+func (record *powerLimitRecord) vote(msg *spineapi.Message, approve bool) {
+	record.voteFeature(spinemodel.FeatureTypeTypeLoadControl, msg, approve)
+}
+
+func (record *powerLimitRecord) voteFeature(featureType spinemodel.FeatureTypeType, msg *spineapi.Message, approve bool) {
+	if record == nil || record.entity == nil || msg == nil || msg.DeviceRemote == nil || msg.RequestHeader == nil || msg.RequestHeader.MsgCounter == nil {
+		return
+	}
+	feature := record.entity.FeatureOfTypeAndRole(featureType, spinemodel.RoleTypeServer)
+	if feature == nil {
+		return
+	}
+	result := spinemodel.ErrorType{ErrorNumber: spinemodel.ErrorNumberTypeNoError}
+	if !approve {
+		result.ErrorNumber = spinemodel.ErrorNumberTypeCommandRejected
+	}
+	feature.ApproveOrDenyWrite(msg, result)
+}
+
+func (record *powerLimitRecord) applyAdmittedNominal() error {
+	watts, ok := admittedNominalWatts(record.entity, record.kind)
+	if !ok {
+		return nil
+	}
+	var err error
+	if record.production != nil {
+		err = record.production.SetProductionNominalMax(watts)
+	} else if record.consumption != nil {
+		err = record.consumption.SetConsumptionNominalMax(watts)
+	} else {
+		err = errOutputNode
+	}
+	if err != nil {
+		return errOutputNode
+	}
+	return nil
+}
+
+func admittedNominalWatts(entity spineapi.EntityLocalInterface, kind PowerLimitKind) (float64, bool) {
+	connection, err := server.NewElectricalConnection(entity)
+	if err != nil {
+		return 0, false
+	}
+	found, err := connection.GetCharacteristicsForFilter(spinemodel.ElectricalConnectionCharacteristicDataType{})
+	if err != nil {
+		return 0, false
+	}
+	accepted := map[spinemodel.ElectricalConnectionCharacteristicTypeType]struct{}{
+		powerLimitCharacteristic(kind):        {},
+		powerLimitSiblingCharacteristic(kind): {},
+	}
+	for _, item := range found {
+		if item.CharacteristicType == nil || item.Value == nil {
+			continue
+		}
+		if _, ok := accepted[*item.CharacteristicType]; !ok {
+			continue
+		}
+		return item.Value.GetValue(), true
+	}
+	return 0, false
+}
+
 func notifyPowerLimit(record *powerLimitRecord, handler PowerLimitHandler, signal PowerLimitSignal) {
+	if powerLimitNotifyGate != nil {
+		powerLimitNotifyGate()
+	}
 	event := PowerLimitEvent{Address: record.address, Kind: record.kind, Signal: signal}
+	if note, ok := record.popNote(signal); ok {
+		event.Watts = note.watts
+		event.Duration = note.duration
+		event.Changeable = note.changeable
+		handler.HandlePowerLimit(event)
+		return
+	}
 	var err error
 	switch signal {
 	case PowerLimitSignalFailsafeLimit:
@@ -245,16 +711,6 @@ func notifyPowerLimit(record *powerLimitRecord, handler PowerLimitHandler, signa
 		return
 	}
 	handler.HandlePowerLimit(event)
-}
-
-func (record *powerLimitRecord) pending() map[spinemodel.MsgCounterType]ucapi.LoadLimit {
-	if record.consumption != nil {
-		return record.consumption.PendingConsumptionLimits()
-	}
-	if record.production != nil {
-		return record.production.PendingProductionLimits()
-	}
-	return nil
 }
 
 func (record *powerLimitRecord) decide(counter spinemodel.MsgCounterType, approve bool) {
@@ -444,6 +900,13 @@ func powerLimitCharacteristic(kind PowerLimitKind) spinemodel.ElectricalConnecti
 	return spinemodel.ElectricalConnectionCharacteristicTypeTypeContractualConsumptionNominalMax
 }
 
+func powerLimitSiblingCharacteristic(kind PowerLimitKind) spinemodel.ElectricalConnectionCharacteristicTypeType {
+	if kind == PowerLimitKindProduction {
+		return spinemodel.ElectricalConnectionCharacteristicTypeTypePowerProductionNominalMax
+	}
+	return spinemodel.ElectricalConnectionCharacteristicTypeTypePowerConsumptionNominalMax
+}
+
 func (n *OutputNode) samePowerLimitEntity(record *powerLimitRecord) bool {
 	if n == nil || record == nil {
 		return false
@@ -467,8 +930,15 @@ func (n *OutputNode) dropPowerLimit(record *powerLimitRecord) {
 }
 
 func powerLimitState(n *OutputNode) *powerLimitNodeState {
-	value, _ := powerLimitNodes.LoadOrStore(n, &powerLimitNodeState{})
-	return value.(*powerLimitNodeState)
+	if value, ok := powerLimitNodes.Load(n); ok {
+		return value.(*powerLimitNodeState)
+	}
+	state := newPowerLimitNodeState()
+	actual, loaded := powerLimitNodes.LoadOrStore(n, state)
+	if loaded {
+		return actual.(*powerLimitNodeState)
+	}
+	return state
 }
 
 func releasePowerLimits(n *OutputNode) {
