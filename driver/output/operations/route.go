@@ -8,6 +8,7 @@ import (
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/operation"
 )
 
 const (
@@ -74,16 +75,17 @@ type Budget struct {
 
 // Outcome is the result of one relay call.
 // Declared is true when a phase voltage used the nominal declared value.
-// Sent is true when Invoke returned a result. Held means no budget was available.
 type Outcome struct {
-	Result   RouteResult
-	Report   Report
-	Reply    Reply
-	Held     bool
-	Sent     bool
-	Reason   string
-	Declared bool
-	inputs   []int64
+	Result        RouteResult
+	Report        Report
+	Reply         Reply
+	Held          bool
+	Sent          bool
+	Reason        string
+	Declared      bool
+	KernelOutcome operation.Outcome
+	Delivery      operation.DeliveryState
+	inputs        []int64
 }
 
 // Relay sends one setting-owner request for a consumption limit, a production
@@ -159,13 +161,13 @@ func (r *Relay) Production(ctx context.Context, ops semdriver.ScopedOperations, 
 // PeerWrite sends one request for operation, with arguments ordered by field ID.
 // The capability instance is the admitted instance of that operation on resource
 // in capture. An operation this package does not know is not sent.
-func (r *Relay) PeerWrite(ctx context.Context, ops semdriver.ScopedOperations, capture Capture, operation semreg.DefinitionRef, arguments []semreg.TypedField, resource string, budget Budget) (Outcome, error) {
+func (r *Relay) PeerWrite(ctx context.Context, ops semdriver.ScopedOperations, capture Capture, operation semreg.DefinitionRef, arguments []semreg.TypedField, resource string, budget Budget, actorAndScenario ...string) (Outcome, error) {
 	if r == nil {
 		return Outcome{}, errRelay
 	}
-	capability, ok := knownCapability(operation)
-	if !ok {
-		return unknownOutcome(reasonCapability), nil
+	capability, outcome, stop := peerCapability(operation, arguments, actorAndScenario)
+	if stop {
+		return outcome, nil
 	}
 	return r.relay(ctx, ops, capture, relayCall{
 		resource: resource, operation: operation, capability: capability, target: resource,
@@ -262,7 +264,9 @@ func finishOutcome(call relayCall, result semdriver.OperationResult, err error) 
 	mapped := mapResult(result, err)
 	mapped.Declared = call.declared
 	mapped.inputs = call.inputs
-	mapped.Sent = err == nil
+	mapped.KernelOutcome = result.KernelOutcome
+	mapped.Delivery = result.Delivery
+	mapped.Sent = err == nil && (!call.peer || result.Delivery != operation.DeliveryNotSent)
 	return mapped
 }
 
