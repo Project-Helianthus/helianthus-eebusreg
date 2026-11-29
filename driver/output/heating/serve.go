@@ -40,6 +40,21 @@ type settings struct {
 	owner    route
 }
 
+// Serve publishes heating facts and use cases on an existing output entity.
+// Pass the output node as surface and the address used to add the entity.
+// Each fact carries a SemReg element ID, value, and assertion kind. Omit an
+// element to keep its previous value, or pass an unknown value to clear it.
+// Repeating an element ID in one call makes that element unknown.
+//
+// For room and hot-water settings, pass the current SemReg snapshot and the
+// bound resource ID in owner. Each call replaces that write route. PeerWrite
+// receives the snapshot, resource ID, operation reference, typed arguments in
+// SemReg units, peer actor, and scenario. Returning true accepts the write and
+// updates the published setting. Returning false rejects it with the supplied
+// reason and preserves the setting. A nil callback rejects writes.
+//
+// The returned strings identify publication losses. An error may follow a
+// partial update. Values and use cases already published remain in effect.
 func Serve(surface any, address string, facts []fact, owner route) ([]string, error) {
 	node, ok := surface.(*eebusfacade.OutputNode)
 	if !ok || node == nil {

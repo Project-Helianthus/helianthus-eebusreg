@@ -1,3 +1,4 @@
+// Package heating publishes SemReg heating facts and routes eeBUS peer writes.
 package heating
 
 import (
