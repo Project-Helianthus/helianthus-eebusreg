@@ -89,7 +89,7 @@ func TestTariffWriteConvertsPerEnergyIncentives(t *testing.T) {
 	}
 }
 
-func TestTariffReadbackFitsSPINECoefficient(t *testing.T) {
+func TestTariffReadbackFitsWireCoefficient(t *testing.T) {
 	const unit = "unit.currency_per_joule"
 	value := semreg.Value{Kind: semreg.ValueQuantity, Quantity: &semreg.Quantity{
 		Number: semreg.Decimal{Coefficient: "342777777777777778", Exponent10: -18}, Unit: unit,
