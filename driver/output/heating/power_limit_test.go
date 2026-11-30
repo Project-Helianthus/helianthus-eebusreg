@@ -41,30 +41,34 @@ func TestHeatPumpLimitPeer(t *testing.T) {
 		t.Fatalf("qualified heat pump losses %v", losses)
 	}
 	entity := outputEntity(node, "g")
-	peer := remotePeer(entity.Device().NodeManagement(), model.EntityTypeTypeGridGuard)
-	peer.read(t, model.CmdType{NodeManagementUseCaseData: &model.NodeManagementUseCaseDataType{}})
-	announced := 0
-	for _, item := range peer.reply.NodeManagementUseCaseData.UseCaseInformation {
-		for _, support := range item.UseCaseSupport {
-			if support.UseCaseName == nil || *support.UseCaseName != model.UseCaseNameTypeLimitationOfPowerConsumption {
-				continue
-			}
-			announced++
-			if item.Address == nil || !slices.Equal(item.Address.Entity, entity.Address().Entity) ||
-				entity.EntityType() != model.EntityTypeTypeHeatPumpAppliance ||
-				item.Actor == nil || *item.Actor != model.UseCaseActorTypeControllableSystem ||
-				support.UseCaseVersion == nil || *support.UseCaseVersion != "1.0.0" ||
-				support.UseCaseAvailable == nil || !*support.UseCaseAvailable ||
-				!slices.Equal(support.ScenarioSupport, []model.UseCaseScenarioSupportType{1, 2, 3, 4}) {
-				t.Fatalf("LPC discovery at %v: %+v", item.Address, support)
+	discovery := remotePeer(entity.Device().NodeManagement(), model.EntityTypeTypeGridGuard)
+	checkDiscovery := func(available bool) {
+		t.Helper()
+		discovery.read(t, model.CmdType{NodeManagementUseCaseData: &model.NodeManagementUseCaseDataType{}})
+		announced := 0
+		for _, item := range discovery.reply.NodeManagementUseCaseData.UseCaseInformation {
+			for _, support := range item.UseCaseSupport {
+				if support.UseCaseName == nil || *support.UseCaseName != model.UseCaseNameTypeLimitationOfPowerConsumption {
+					continue
+				}
+				announced++
+				if item.Address == nil || !slices.Equal(item.Address.Entity, entity.Address().Entity) ||
+					entity.EntityType() != model.EntityTypeTypeHeatPumpAppliance ||
+					item.Actor == nil || *item.Actor != model.UseCaseActorTypeControllableSystem ||
+					support.UseCaseVersion == nil || *support.UseCaseVersion != "1.0.0" ||
+					support.UseCaseAvailable == nil || *support.UseCaseAvailable != available ||
+					!slices.Equal(support.ScenarioSupport, []model.UseCaseScenarioSupportType{1, 2, 3, 4}) {
+					t.Fatalf("LPC discovery at %v: %+v, want available=%t", item.Address, support, available)
+				}
 			}
 		}
+		if announced != 1 {
+			t.Fatalf("LPC discovery entries %d", announced)
+		}
 	}
-	if announced != 1 {
-		t.Fatalf("LPC discovery entries %d", announced)
-	}
+	checkDiscovery(true)
 
-	peer = remotePeer(serverFeature(entity, model.FeatureTypeTypeLoadControl), model.EntityTypeTypeGridGuard)
+	peer := remotePeer(serverFeature(entity, model.FeatureTypeTypeLoadControl), model.EntityTypeTypeGridGuard)
 	peer.bind(t)
 	peer.read(t, model.CmdType{LoadControlLimitListData: &model.LoadControlLimitListDataType{}})
 	id := peer.reply.LoadControlLimitListData.LoadControlLimitData[0].LimitId
@@ -122,9 +126,22 @@ func TestHeatPumpLimitPeer(t *testing.T) {
 	if losses := serveHeating(t, node, "g", nil, owner); !slices.Equal(losses, []string{"heating consumption-limit operation unknown"}) {
 		t.Fatalf("withdrawn capability losses %v", losses)
 	}
+	checkDiscovery(false)
 	before := len(ops.requests)
 	if result := write(model.LoadControlLimitDataType{IsLimitActive: ptr(true), Value: scaled(4123, 0)}, false); result.ErrorNumber != model.ErrorNumberTypeCommandRejected || len(ops.requests) != before {
 		t.Fatalf("withdrawn capability called owner, result %s", result.String())
+	}
+	if losses := serveHeating(t, node, "g", nil, owner); !slices.Equal(losses, []string{"heating consumption-limit operation unknown"}) {
+		t.Fatalf("still withdrawn capability losses %v", losses)
+	}
+	checkDiscovery(false)
+	owner.Snapshot = snapshot
+	if losses := serveHeating(t, node, "g", nil, owner); len(losses) != 0 {
+		t.Fatalf("restored capability losses %v", losses)
+	}
+	checkDiscovery(true)
+	if result := write(model.LoadControlLimitDataType{IsLimitActive: ptr(true), Value: scaled(4123, 0)}, false); result.ErrorNumber != model.ErrorNumberTypeNoError || len(ops.requests) != before+1 {
+		t.Fatalf("restored capability owner calls %d then %d, result %s", before, len(ops.requests), result.String())
 	}
 }
 

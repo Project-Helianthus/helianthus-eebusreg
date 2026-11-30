@@ -1,12 +1,21 @@
 package heating
 
 import (
+	"errors"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	model "github.com/Project-Helianthus/helianthus-spine-go/model"
+	"github.com/Project-Helianthus/helianthus-spine-go/spine"
+)
+
+const (
+	heatPumpLimitActor = model.UseCaseActorTypeControllableSystem
+	heatPumpLimitName  = model.UseCaseNameTypeLimitationOfPowerConsumption
 )
 
 func energyLimitRef(id semreg.DefinitionID) semreg.DefinitionRef {
@@ -16,21 +25,67 @@ func energyLimitRef(id semreg.DefinitionID) semreg.DefinitionRef {
 	}
 }
 
-func serveHeatPumpLimit(node *eebusfacade.OutputNode, address string, owner route) ([]string, error) {
-	available := owner.PeerWrite != nil && advertised(owner, energyLimitRef("energy.capability.set_consumption_limit"))
-	var losses []string
-	if !available {
-		losses = []string{"heating consumption-limit operation unknown"}
-		if !node.HasUseCaseSupport(address, model.UseCaseActorTypeControllableSystem, model.UseCaseNameTypeLimitationOfPowerConsumption) {
+func serveHeatPumpLimit(node *eebusfacade.OutputNode, address string, entity spineapi.EntityLocalInterface, owner route) ([]string, error) {
+	admitted := owner.PeerWrite != nil && advertised(owner, energyLimitRef("energy.capability.set_consumption_limit"))
+	published := heatPumpLimitSupport(entity)
+	if !admitted {
+		losses := []string{"heating consumption-limit operation unknown"}
+		if published == nil || (published.UseCaseAvailable != nil && !*published.UseCaseAvailable) {
 			return losses, nil
 		}
+		err := node.ServePowerLimit(address, eebusfacade.PowerLimitKindConsumption, heatPumpLimitHandler(route{}))
+		return losses, errors.Join(err, publishHeatPumpLimitAvailability(node, address, false))
 	}
-	return losses, node.ServePowerLimit(address, eebusfacade.PowerLimitKindConsumption, func(event eebusfacade.PowerLimitEvent) eebusfacade.PowerLimitAnswer {
+
+	// The existing facade requires an available announcement to replace its handler.
+	restore := published != nil && published.UseCaseAvailable != nil && !*published.UseCaseAvailable
+	if restore {
+		if err := publishHeatPumpLimitAvailability(node, address, true); err != nil {
+			return nil, err
+		}
+	}
+	err := node.ServePowerLimit(address, eebusfacade.PowerLimitKindConsumption, heatPumpLimitHandler(owner))
+	if restore && err != nil {
+		err = errors.Join(err, publishHeatPumpLimitAvailability(node, address, false))
+	}
+	return nil, err
+}
+
+func heatPumpLimitSupport(entity spineapi.EntityLocalInterface) *model.UseCaseSupportType {
+	data, err := spine.LocalFeatureDataCopyOfType[*model.NodeManagementUseCaseDataType](entity.Device().NodeManagement(), model.FunctionTypeNodeManagementUseCaseData)
+	if err != nil || data == nil {
+		return nil
+	}
+	for _, item := range data.UseCaseInformation {
+		if item.Actor == nil || *item.Actor != heatPumpLimitActor || item.Address == nil || !slices.Equal(item.Address.Entity, entity.Address().Entity) {
+			continue
+		}
+		for _, support := range item.UseCaseSupport {
+			if support.UseCaseName != nil && *support.UseCaseName == heatPumpLimitName {
+				return &support
+			}
+		}
+	}
+	return nil
+}
+
+func publishHeatPumpLimitAvailability(node *eebusfacade.OutputNode, address string, available bool) error {
+	_, err := node.RegisterUseCase(address, eebusfacade.OutputUseCase{
+		Actor: heatPumpLimitActor, Name: heatPumpLimitName, Version: "1.0.0",
+		SubRevision: model.UseCaseDocumentSubRevisionRelease, Available: available,
+		Scenarios: []model.UseCaseScenarioSupportType{1, 2, 3, 4},
+		Features:  []string{"device configuration", "device diagnosis", "electrical connection", "load control"},
+	})
+	return err
+}
+
+func heatPumpLimitHandler(owner route) eebusfacade.PowerLimitHandler {
+	return func(event eebusfacade.PowerLimitEvent) eebusfacade.PowerLimitAnswer {
 		if event.Signal != eebusfacade.PowerLimitSignalLimit {
 			return eebusfacade.PowerLimitAnswer{}
 		}
 		answer := eebusfacade.PowerLimitAnswer{Answered: true}
-		if !available {
+		if owner.PeerWrite == nil {
 			return answer
 		}
 		args := consumptionLimitArguments(event)
@@ -39,7 +94,7 @@ func serveHeatPumpLimit(node *eebusfacade.OutputNode, address string, owner rout
 				args, "EnergyGuard", "LPC-sc1")
 		}
 		return answer
-	})
+	}
 }
 
 func consumptionLimitArguments(event eebusfacade.PowerLimitEvent) []semreg.TypedField {
