@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/ev"
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
@@ -121,12 +120,13 @@ type OutputBinding struct {
 }
 
 type boundEntity struct {
-	kind      string
-	address   string
-	parent    string
-	withdrawn bool
-	setting   any
-	render    func() error
+	kind         string
+	address      string
+	parent       string
+	withdrawn    bool
+	setting      any
+	render       func() error
+	vehicleFacts []LensFact
 }
 
 // LensResult is an admitted lens result. It carries no SPINE type.
@@ -310,6 +310,9 @@ func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay) er
 	if result.Overlapping || (result.Family != "charger" && result.Family != "inverter" && result.Family != "pv string" && result.Family != "ev") {
 		return nil
 	}
+	if result.Family == "ev" {
+		return b.applyVehicle(result)
+	}
 	result.Elements = slices.Clone(result.Elements)
 	result.MissingElements = slices.Clone(result.MissingElements)
 	result.Operations = slices.Clone(result.Operations)
@@ -326,26 +329,12 @@ func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay) er
 			served := withExtensionElements(result)
 			b.recordGaps(result.ResourceID, holdChargerConsumption(relay, served, b.serveChargerOutput(served).Loss))
 			return nil
-		case "ev":
-			return b.serveVehicle(result)
 		default:
 			return b.applyInverterMonitoring(result, relay)
 		}
 	}
 	b.byResource[result.ResourceID] = entity
 	return entity.render()
-}
-
-func (b *OutputBinding) serveVehicle(result LensResult) error {
-	entity := b.byResource[result.ResourceID]
-	loss, err := ev.Serve(b.node, entity.address, b.byResource[entity.parent].address, vehicleLeafFacts(result.Facts))
-	loss = append(loss, result.MissingElements...)
-	slices.Sort(loss)
-	b.recordGaps(result.ResourceID, slices.Compact(loss))
-	if err != nil {
-		return errExistingNode
-	}
-	return nil
 }
 
 // ApplyCut marks overlapping operations across the admitted results and applies
@@ -401,6 +390,7 @@ func (b *OutputBinding) Withdraw(resourceID string) error {
 	}
 	entity = b.byResource[resourceID]
 	entity.render, entity.setting = nil, nil
+	entity.vehicleFacts = nil
 	b.byResource[resourceID] = entity
 	delete(b.gaps, resourceID)
 	return nil

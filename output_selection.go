@@ -1,8 +1,10 @@
 package eebusruntime
 
 import (
+	"slices"
 	"strings"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/ev"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 )
@@ -202,6 +204,48 @@ func (b *OutputBinding) parentAdmitted(result LensResult, kind string) bool {
 	}
 	parent, ok := b.byResource[result.ParentResourceID]
 	return ok && !parent.withdrawn && parent.kind == kind
+}
+
+func (b *OutputBinding) applyVehicle(result LensResult) error {
+	if err := b.serveVehicle(result); err != nil {
+		return err
+	}
+	entity := b.byResource[result.ResourceID]
+	result.Facts = retainVehicleFacts(entity.vehicleFacts, result.Facts)
+	result.MissingElements = slices.Clone(result.MissingElements)
+	entity.vehicleFacts = result.Facts
+	entity.render = func() error { return b.serveVehicle(result) }
+	b.byResource[result.ResourceID] = entity
+	return nil
+}
+
+func (b *OutputBinding) serveVehicle(result LensResult) error {
+	entity := b.byResource[result.ResourceID]
+	loss, err := ev.Serve(b.node, entity.address, b.byResource[entity.parent].address, vehicleLeafFacts(result.Facts))
+	loss = append(loss, result.MissingElements...)
+	slices.Sort(loss)
+	b.recordGaps(result.ResourceID, slices.Compact(loss))
+	if err != nil {
+		return errExistingNode
+	}
+	return nil
+}
+
+func retainVehicleFacts(previous, update []LensFact) []LensFact {
+	// Match the leaf's element and phase key. Keep duplicates from the same
+	// update so the leaf still treats that scope as ambiguous on replay.
+	type scope struct{ element, phase string }
+	replaced := make(map[scope]struct{}, len(update))
+	for _, fact := range update {
+		replaced[scope{fact.Element, fact.Phase}] = struct{}{}
+	}
+	facts := slices.Clone(update)
+	for _, fact := range previous {
+		if _, present := replaced[scope{fact.Element, fact.Phase}]; !present {
+			facts = append(facts, fact)
+		}
+	}
+	return facts
 }
 
 type vehicleLeafFact = struct {

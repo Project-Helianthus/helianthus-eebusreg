@@ -61,7 +61,7 @@ func TestOutputVehicleOrdinarySession(t *testing.T) {
 		t.Fatalf("admitted cut entities: %v", cut)
 	}
 	address := vehicles[0]
-	assertVehiclePeerValues(t, peer, address)
+	assertVehiclePeerValues(t, peer, address, 7)
 	line := vehicleResourceLine(output.Reason())
 	if !line.Announced || slices.Contains(line.Losses, "EV") ||
 		!slices.Contains(line.Losses, "evse.vehicle.state_of_health") ||
@@ -73,7 +73,7 @@ func TestOutputVehicleOrdinarySession(t *testing.T) {
 	if got := discover()["EV"]; len(got) != 1 || !slices.Equal(got[0], address) {
 		t.Fatalf("partial cut lost the EV: %v", got)
 	}
-	assertVehiclePeerValues(t, peer, address)
+	assertVehiclePeerValues(t, peer, address, 7)
 
 	input.advance(t, "withdrawn")
 	if got := discover(); !reflect.DeepEqual(got, bare) {
@@ -90,10 +90,22 @@ func TestOutputVehicleOrdinarySession(t *testing.T) {
 	if got := discover()["EV"]; len(got) != 1 || !slices.Equal(got[0], address) {
 		t.Fatalf("readmitted EV did not reuse its address: %v", got)
 	}
-	assertVehiclePeerValues(t, peer, address)
+	assertVehiclePeerValues(t, peer, address, 7)
+
+	input.advance(t, "updated")
+	assertVehiclePeerValues(t, peer, address, 9)
+
+	input.advance(t, "reparented")
+	moved := discover()
+	vehicles = moved["EV"]
+	if len(vehicles) != 1 || len(vehicles[0]) != 3 || !slices.Equal(vehicles[0][1:], address) ||
+		!slices.ContainsFunc(moved["EVSE"], func(parent []uint) bool { return slices.Equal(parent, vehicles[0][:2]) }) {
+		t.Fatalf("EVSE reparent did not move the EV branch: %v", moved)
+	}
+	assertVehiclePeerValues(t, peer, vehicles[0], 9)
 }
 
-func assertVehiclePeerValues(t *testing.T, peer *vehicleReader, address []uint) {
+func assertVehiclePeerValues(t *testing.T, peer *vehicleReader, address []uint, currentA float64) {
 	t.Helper()
 	want := map[string][]uint{
 		"evStateOfCharge":                          {1},
@@ -119,7 +131,7 @@ func assertVehiclePeerValues(t *testing.T, peer *vehicleReader, address []uint) 
 	if len(measurements.MeasurementData) != 5 {
 		t.Fatalf("EV measurements: %+v", measurements)
 	}
-	for i, expected := range []float64{50, 7, 8, 1500, 2000} {
+	for i, expected := range []float64{50, currentA, 8, 1500, 2000} {
 		got := measurements.MeasurementData[i].Value
 		if got == nil || got.Number == nil || *got.Number*math.Pow10(got.Scale) != expected {
 			t.Errorf("EV measurement %d = %+v, want %v", i, got, expected)
@@ -311,6 +323,9 @@ func newVehicleCutInput() *vehicleCutInput {
 	otherSOC := vehicleQuantity("evse.vehicle.state_of_charge", "", "8", -1, "unit.ratio")
 	otherSOC.Subject = "unattached"
 	facts = append(facts, unpromoted, otherSOC)
+	movedResources := append(slices.Clone(root), resource("station", "resource.charging_station"))
+	movedLink := relation("contains", "station", "bay-a")
+	movedLink.CoreType = graph.CoreContains
 	input := &vehicleCutInput{pages: map[semreg.Digest]graph.LensResult{}, next: make(chan semdriver.SemanticCut, 1), resume: make(chan struct{})}
 	for _, step := range []struct {
 		id        semreg.Digest
@@ -323,10 +338,16 @@ func newVehicleCutInput() *vehicleCutInput {
 		{"admitted", withVehicle, links, facts},
 		{"partial", root, nil, nil},
 		{"withdrawn", root, nil, nil},
+		{"updated", withVehicle, links, []graph.LensFact{vehicleQuantity("evse.ac.current", "a", "9", 0, "unit.ampere")}},
+		{"reparented", movedResources, []graph.LensRelation{movedLink}, nil},
 	} {
 		ref := graph.CutRef{CutID: step.id, Completeness: graph.CutComplete}
-		if step.id == "partial" {
+		switch step.id {
+		case "partial", "updated", "reparented":
 			ref.Completeness = graph.CutPartial
+		}
+		if step.id == "reparented" {
+			ref.NotIncluded = []graph.NotIncludedAsset{{AssetID: "asset-vehicle"}}
 		}
 		input.pages[step.id] = graph.LensResult{Cut: ref, Resources: step.resources, Relations: step.relations, Facts: step.facts}
 	}
