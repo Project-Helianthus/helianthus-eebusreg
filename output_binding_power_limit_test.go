@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/runtime/call"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
@@ -553,4 +555,311 @@ func routerMeasuredFact(id, fact, dimension, text, coefficient, unit, binding, s
 		Evidence: []semreg.EvidenceRef{routerEvidence("fact-" + id)},
 		Revision: "1",
 	}
+}
+
+type expiryFeed struct {
+	ctx      context.Context
+	captures map[string]operations.Capture
+	port     *expiryPort
+	relay    *operations.Relay
+}
+
+func (f *expiryFeed) SettingFor(string) (semdriver.ScopedOperations, operations.Capture, settingWrite) {
+	return f.port, operations.Capture{}, nil
+}
+
+func (f *expiryFeed) PowerLimitFor(resource string, use operations.UseCase) (operations.Capture, powerLimitWrite) {
+	capture, ok := f.captures[resource]
+	if !ok {
+		return operations.Capture{}, nil
+	}
+	ctx := f.ctx
+	return capture, func(write operations.LimitWrite, deadline time.Time) (operations.Outcome, error) {
+		outcome, err := f.relay.PeerLimit(ctx, f.port, capture, resource, use, write, deadline)
+		f.port.outcomes <- outcome
+		return outcome, err
+	}
+}
+
+type expiryPort struct {
+	semdriver.ScopedOperations
+	status   operations.RouteResult
+	calls    chan expiryCall
+	outcomes chan operations.Outcome
+}
+
+type expiryCall struct {
+	deadline  time.Time
+	remaining time.Duration
+	request   semdriver.OperationRequest
+}
+
+func (p *expiryPort) Invoke(ctx context.Context, r semdriver.OperationRequest) (semdriver.OperationResult, error) {
+	deadline, _ := ctx.Deadline()
+	p.calls <- expiryCall{deadline: deadline, remaining: time.Until(deadline), request: r}
+	delivery := operation.DeliverySent
+	if p.status == operations.RouteResultRefused {
+		delivery = operation.DeliveryNotSent
+	}
+	return semdriver.OperationResult{Status: semdriver.OperationStatus(p.status), Delivery: delivery}, nil
+}
+
+func TestOutputBindingPowerLimitSession(t *testing.T) {
+	evse := publishRouterEVSE(t, "1")
+	pv := publishRouterPV(t, "asset:site:solar", "binding:solar:01", "source-epoch:solar:01", "2")
+	service := newConfiguredOutputService(t, 4711, "0123456789abcdef0123456789abcdef")
+	backend := eebusfacade.NewOutputServiceBackend(service)
+	t.Cleanup(func() { _ = backend.Close() })
+	node, err := eebusfacade.OpenOutputNode(backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding, err := NewOutputBinding(&monitoringNodeRuntime{node: node}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := &expiryPort{calls: make(chan expiryCall, 1), outcomes: make(chan operations.Outcome, 1)}
+	feed := &expiryFeed{
+		ctx: context.Background(), relay: operations.NewRelay(), port: port,
+		captures: map[string]operations.Capture{"resource:evse:01": routerMeasure(evse.snapshot), pv.resource: routerMeasure(pv.snapshot)},
+	}
+	binding.RetainSession(feed, []OutputPowerLimitFallback{
+		{Resource: "resource:evse:01", Direction: PowerLimitDirectionConsumption, Power: semreg.Quantity{Number: routerDecimal("12000"), Unit: "unit.watt"}},
+		{Resource: semreg.ResourceID(pv.resource), Direction: PowerLimitDirectionProduction, Power: semreg.Quantity{Number: routerDecimal("6000"), Unit: "unit.watt"}},
+	})
+	if binding.RetainedOperations() != port {
+		t.Fatal("binding did not retain the session port")
+	}
+	var addresses []string
+	for _, tc := range []struct {
+		family, resource string
+		plant            routerPlant
+		kind             eebusfacade.PowerLimitKind
+		name             string
+		watts            float64
+	}{
+		{"charger", "resource:evse:01", evse, eebusfacade.PowerLimitKindConsumption, "limitationOfPowerConsumption", 11000},
+		{"inverter", pv.resource, pv, eebusfacade.PowerLimitKindProduction, "limitationOfPowerProduction", -5000},
+	} {
+		t.Run(tc.family, func(t *testing.T) {
+			result := LensResult{Family: tc.family, ResourceID: tc.resource, LensAdmitted: true, RuntimeEnabled: true}
+			if loss := binding.Apply(result); len(loss) != 0 {
+				t.Fatalf("apply loss %v", loss)
+			}
+			address := binding.EntityAddress(tc.resource)
+			addresses = append(addresses, address)
+			if address == "" || !powerLimitAnnounced(node, address, tc.kind) {
+				t.Fatalf("missing %s announcement", tc.name)
+			}
+			limit := binding.byResource[tc.resource].powerLimit.(*boundPowerLimit)
+			h := limit.handle
+			h(eebusfacade.PowerLimitEvent{Address: address, Kind: tc.kind, Signal: eebusfacade.PowerLimitSignalHeartbeat})
+			if len(port.calls) != 0 || limit.service.State() != operations.StateInit {
+				t.Fatal("startup or heartbeat invoked the owner")
+			}
+			wrongAddress := expiryEvent(address+"-other", tc.kind, tc.watts, true, time.Now().Add(10*time.Second))
+			if answer := h(wrongAddress); answer.Answered || len(port.calls) != 0 {
+				t.Fatalf("another address reached this route: %+v", answer)
+			}
+			otherKind := eebusfacade.PowerLimitKindProduction
+			if tc.kind == otherKind {
+				otherKind = eebusfacade.PowerLimitKindConsumption
+			}
+			wrongKind := expiryEvent(address, otherKind, tc.watts, true, time.Now().Add(10*time.Second))
+			if answer := h(wrongKind); answer.Answered || len(port.calls) != 0 {
+				t.Fatalf("another limit direction reached this route: %+v", answer)
+			}
+			for _, vector := range []struct {
+				status operations.RouteResult
+				report operations.Report
+				ack    bool
+			}{
+				{operations.RouteResultAccepted, operations.ReportAccepted, true},
+				{operations.RouteResultProtocolAck, operations.ReportAccepted, true},
+				{operations.RouteResultReadbackConfirmed, operations.ReportApplied, true},
+				{operations.RouteResultFailed, operations.ReportRejected, false},
+				{operations.RouteResultRefused, operations.ReportRejected, false},
+				{operations.RouteResultUnknown, operations.ReportUnknown, false},
+			} {
+				port.status = vector.status
+				before := limit.service.Limit()
+				event := expiryEvent(address, tc.kind, tc.watts, true, time.Now().Add(10*time.Second))
+				if reply := h(event); !reply.Answered || reply.Approve != vector.ack {
+					t.Fatalf("%s reply = %+v", vector.status, reply)
+				}
+				got := expiryReceive(t, port.calls)
+				checkExpiryCall(t, got, event.WriteApprovalDeadline, tc.plant)
+				outcome := expiryReceive(t, port.outcomes)
+				sent := vector.status != operations.RouteResultRefused
+				if outcome.Report != vector.report || outcome.Result != vector.status || outcome.Sent != sent ||
+					limit.service.State() != operations.StateLimited || (!vector.ack && limit.service.Limit() != before) {
+					t.Fatalf("%s outcome %+v, stored limit %+v", vector.status, outcome, limit.service.Limit())
+				}
+			}
+
+			ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(4*time.Second))
+			defer cancel()
+			feed.ctx = ctx
+			binding.Apply(result)
+			port.status = operations.RouteResultProtocolAck
+			updated := binding.byResource[tc.resource].powerLimit.(*boundPowerLimit)
+			if updated.powerLimitMachine != limit.powerLimitMachine {
+				t.Fatal("reapply replaced the limit state machine")
+			}
+			h = updated.handle
+			if reply := h(expiryEvent(address, tc.kind, tc.watts, false, time.Now().Add(10*time.Second))); !reply.Answered || !reply.Approve {
+				t.Fatal("typed release was refused")
+			}
+			got := expiryReceive(t, port.calls)
+			deadline, _ := ctx.Deadline()
+			checkExpiryCall(t, got, deadline, tc.plant)
+			if !routerRelease(semdriver.Dispatch{Request: got.request}, tc.plant.argument) {
+				t.Fatalf("release arguments %+v", got.request.Arguments)
+			}
+			_ = expiryReceive(t, port.outcomes)
+			feed.ctx = context.Background()
+			expired := expiryEvent(address, tc.kind, tc.watts, true, time.Now().Add(-time.Second))
+			answer := h(expired)
+			if !answer.Answered || answer.Approve || len(port.calls) != 0 || limit.service.Limit().Active {
+				t.Fatalf("expired approval changed state or dispatched: %+v", answer)
+			}
+			if tc.family == "inverter" {
+				loss := binding.MonitoringLoss(tc.resource)
+				if !slices.Contains(loss, "device classification") {
+					t.Fatalf("unrelated loss disappeared: %v", loss)
+				}
+				for _, served := range inverterServedPowerLimitLosses() {
+					if slices.Contains(loss, served) {
+						t.Fatalf("served feature still missing: %v", loss)
+					}
+				}
+			}
+		})
+	}
+	if len(addresses) != 2 || addresses[0] == addresses[1] {
+		t.Fatalf("addresses %v", addresses)
+	}
+}
+
+func TestOutputBindingPowerLimitMissingCapture(t *testing.T) {
+	binding, fallbacks, _, _ := NewPowerLimitHostFixture(t)
+	binding.RetainSession(&expiryFeed{}, fallbacks)
+	const resource = "resource:inverter:plant"
+	binding.Apply(LensResult{Family: "inverter", ResourceID: resource, LensAdmitted: true, RuntimeEnabled: true})
+	node := binding.node.(*eebusfacade.OutputNode)
+	address := binding.EntityAddress(resource)
+	if address == "" || powerLimitAnnounced(node, address, eebusfacade.PowerLimitKindProduction) {
+		t.Fatal("inverter must remain visible without announcing an unbound limit service")
+	}
+	loss := binding.MonitoringLoss(resource)
+	for _, missing := range append(inverterServedPowerLimitLosses(), "power limit operation unavailable") {
+		if !slices.Contains(loss, missing) {
+			t.Errorf("missing loss %q in %v", missing, loss)
+		}
+	}
+}
+
+func checkExpiryCall(t *testing.T, call expiryCall, deadline time.Time, plant routerPlant) {
+	t.Helper()
+	r := call.request
+	if !call.deadline.Equal(deadline) || r.Timeout <= 0 || r.Timeout-call.remaining > 50*time.Millisecond {
+		t.Fatalf("invoke deadline %v, want %v, timeout %v, remaining %v", call.deadline, deadline, r.Timeout, call.remaining)
+	}
+	if string(r.AssetID) != plant.asset || string(r.BindingID) != plant.binding || string(r.CapabilityInstanceID) != plant.capability ||
+		string(r.Operation.ID) != plant.operation || string(r.ExpectedDriverGeneration) != plant.generation ||
+		string(r.ExpectedSourceEpochID) != plant.epoch || r.ExpectedSemanticRevision != plant.snapshot.Revisions.Semantic ||
+		r.ExpectedCapabilityRevision != plant.snapshot.Revisions.Capabilities || r.ExpectedCapabilityInstanceRevision != plant.snapshot.Capabilities[0].Revision ||
+		r.Preconditions == nil || len(r.Preconditions) != 0 {
+		t.Fatalf("request lost the addressed setting target: %+v", r)
+	}
+	if r.Operation.Pack.ID != semreg.DefinitionID(plant.pack) || r.Operation.Pack.Version != "1.0.0" || r.Operation.Version != "1.0.0" || len(r.Arguments) != 1 {
+		t.Fatalf("unexpected operation or arguments: %+v", r)
+	}
+	if r.Arguments[0].Value.Kind != semreg.ValueBoolean {
+		dispatch := semdriver.Dispatch{Request: r}
+		if (plant.pack == "helianthus.pack.evse" && !routerAmperes(dispatch, "15")) ||
+			(plant.pack == "helianthus.pack.pv" && !routerWatts(dispatch, 5000)) {
+			t.Fatalf("set arguments %+v", r.Arguments)
+		}
+	}
+}
+
+func powerLimitAnnounced(node *eebusfacade.OutputNode, address string, kind eebusfacade.PowerLimitKind) bool {
+	if kind == eebusfacade.PowerLimitKindProduction {
+		return node.HasUseCaseSupport(address, "ControllableSystem", "limitationOfPowerProduction")
+	}
+	return node.HasUseCaseSupport(address, "ControllableSystem", "limitationOfPowerConsumption")
+}
+
+func expiryEvent(address string, kind eebusfacade.PowerLimitKind, watts float64, active bool, deadline time.Time) eebusfacade.PowerLimitEvent {
+	return eebusfacade.PowerLimitEvent{
+		Address: address, Kind: kind, Signal: eebusfacade.PowerLimitSignalLimit, Active: active,
+		ActivePresent: true, Watts: watts, WriteApprovalDeadline: deadline,
+	}
+}
+
+func expiryReceive[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case value := <-ch:
+		return value
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for the session call or route outcome")
+		var zero T
+		return zero
+	}
+}
+
+func NewPowerLimitHostFixture(t *testing.T) (*OutputBinding, []OutputPowerLimitFallback, [2]routedCut, func(string) func() bool) {
+	t.Helper()
+	evse := publishRouterEVSE(t, "1")
+	pv := publishRouterPV(t, "asset:site:plant", "binding:plant:01", "source-epoch:plant:01", "1")
+	later := publishRouterPV(t, pv.asset, pv.binding, "source-epoch:plant:02", "2")
+	pv.snapshot.Revisions.Semantic, pv.snapshot.Revisions.Capabilities = "13", "17"
+	pv.snapshot.Capabilities[0].Revision = "19"
+	later.snapshot.Revisions.Semantic, later.snapshot.Revisions.Capabilities = "23", "29"
+	later.snapshot.Capabilities[0].Revision = "31"
+	var cuts [2]semdriver.SemanticCut
+	for index, plant := range []routerPlant{pv, later} {
+		cut := routerCut(plant)
+		cut.Ref.Completeness = graph.CutComplete
+		cut.Snapshots = append(cut.Snapshots, evse.snapshot)
+		cuts[index] = cut
+	}
+	service := newConfiguredOutputService(t, 4711, "0123456789abcdef0123456789abcdef")
+	backend := eebusfacade.NewOutputServiceBackend(service)
+	t.Cleanup(func() { _ = backend.Close() })
+	node, err := eebusfacade.OpenOutputNode(backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding, err := NewOutputBinding(&monitoringNodeRuntime{node: node}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(resource string) func() bool {
+		t.Helper()
+		kind, watts := eebusfacade.PowerLimitKindProduction, float64(-5000)
+		if resource == "resource:evse:01" {
+			kind, watts = eebusfacade.PowerLimitKindConsumption, 11000
+		}
+		address := binding.EntityAddress(resource)
+		limit, _ := binding.byResource[resource].powerLimit.(*boundPowerLimit)
+		if limit == nil || address == "" {
+			t.Fatalf("resource %s has no bound limit", resource)
+		}
+		handler := limit.handle
+		handler(eebusfacade.PowerLimitEvent{
+			Address: address, Kind: kind, Signal: eebusfacade.PowerLimitSignalHeartbeat,
+		})
+		return func() bool {
+			reply := handler(expiryEvent(address, kind, watts, true, time.Now().Add(10*time.Second)))
+			return reply.Answered && reply.Approve
+		}
+	}
+	fallbacks := []OutputPowerLimitFallback{
+		{Resource: "resource:evse:01", Direction: PowerLimitDirectionConsumption, Power: semreg.Quantity{Number: routerDecimal("12000"), Unit: "unit.watt"}},
+		{Resource: semreg.ResourceID(pv.resource), Direction: PowerLimitDirectionProduction, Power: semreg.Quantity{Number: routerDecimal("6000"), Unit: "unit.watt"}},
+	}
+	return binding, fallbacks, cuts, write
 }

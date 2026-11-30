@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
+
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
@@ -114,7 +117,11 @@ func (o *Output) StartOutput(ctx context.Context, input semdriver.SemanticInput,
 	defer o.dropState()
 	session := newOutputSession(operations)
 	if o.binding != nil {
-		o.binding.RetainSession(session.settingFor, o.fallbacks)
+		var feed any = session.settingFor
+		if operations != nil {
+			feed = retainedOutputSession{session, ctx}
+		}
+		o.binding.RetainSession(feed, o.fallbacks)
 		defer session.current.Store(nil)
 	}
 	if input == nil {
@@ -314,4 +321,28 @@ type preparedCut struct {
 	omissions []AssetGap
 	partial   bool
 	note      string
+}
+
+type retainedOutputSession struct {
+	*outputSession
+	ctx context.Context
+}
+
+func (s retainedOutputSession) SettingFor(resource string) (semdriver.ScopedOperations, operations.Capture, settingWrite) {
+	return s.settingFor(resource)
+}
+
+func (s retainedOutputSession) PowerLimitFor(resource string, use operations.UseCase) (operations.Capture, func(operations.LimitWrite, time.Time) (operations.Outcome, error)) {
+	cut := s.current.Load()
+	if cut == nil {
+		return operations.Capture{}, nil
+	}
+	capture, ok := cut.byResource[resource]
+	if !ok {
+		return operations.Capture{}, nil
+	}
+	dispatch := settingDispatch{ScopedOperations: s.port, session: s.outputSession, cut: cut}
+	return capture, func(write operations.LimitWrite, deadline time.Time) (operations.Outcome, error) {
+		return s.relay.PeerLimit(s.ctx, dispatch, capture, resource, use, write, deadline)
+	}
 }

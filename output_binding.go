@@ -1,7 +1,6 @@
 package eebusruntime
 
 import (
-	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,8 +11,6 @@ import (
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
-	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
-	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 )
 
 const (
@@ -125,6 +122,7 @@ type boundEntity struct {
 	parent       string
 	withdrawn    bool
 	setting      any
+	powerLimit   any
 	render       func() error
 	vehicleFacts []LensFact
 }
@@ -290,7 +288,7 @@ func (b *OutputBinding) apply(result LensResult, relay powerLimitRelay) []string
 	if err := b.ensureEntity(result); err != nil {
 		return applyLoss(err)
 	}
-	if feed, ok := b.operations.(outputSettingFeed); ok && !result.Overlapping {
+	if feed := b.settingFeed(); feed != nil && !result.Overlapping {
 		if _, capture, write := feed(result.ResourceID); write != nil {
 			entity := b.byResource[result.ResourceID]
 			entity.setting = &outputSetting{Capture: capture, Write: write}
@@ -327,7 +325,15 @@ func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay) er
 		switch result.Family {
 		case "charger":
 			served := withExtensionElements(result)
-			b.recordGaps(result.ResourceID, holdChargerConsumption(relay, served, b.serveChargerOutput(served).Loss))
+			loss := b.serveChargerOutput(served).Loss
+			if _, gap, routed := b.serveBoundPowerLimit(served, eebusfacade.PowerLimitKindConsumption); routed {
+				if gap != "" {
+					loss = append(loss, gap)
+				}
+			} else {
+				loss = holdChargerConsumption(relay, served, loss)
+			}
+			b.recordGaps(result.ResourceID, loss)
 			return nil
 		default:
 			return b.applyInverterMonitoring(result, relay)
@@ -355,17 +361,6 @@ func (b *OutputBinding) ApplyCut(results []LensResult) [][]string {
 	}
 	return losses
 }
-
-type settingWrite = func(context.Context, semreg.DefinitionRef, []semreg.TypedField, operations.Budget, string, string) (operations.Outcome, error)
-
-type outputSetting struct {
-	Capture operations.Capture
-	Write   settingWrite
-}
-
-// The feed returns the retained port and, for an admitted resource, its capture
-// and writer. An empty resource asks only for the port.
-type outputSettingFeed = func(string) (semdriver.ScopedOperations, operations.Capture, settingWrite)
 
 // RetainSession keeps the scoped operation port and the detached power-limit
 // fallbacks of this instance. A later handler of this binding reads this port.
@@ -400,7 +395,7 @@ func (b *OutputBinding) withdraw(resourceID, kind string) error {
 		return err
 	}
 	entity = b.byResource[resourceID]
-	entity.render, entity.setting = nil, nil
+	entity.render, entity.setting, entity.powerLimit = nil, nil, nil
 	entity.vehicleFacts = nil
 	b.byResource[resourceID] = entity
 	delete(b.gaps, resourceID)
@@ -436,7 +431,7 @@ func (b *OutputBinding) RetainedOperations() interface{} {
 	}
 	outputBindingGate.Lock()
 	defer outputBindingGate.Unlock()
-	if feed, ok := b.operations.(outputSettingFeed); ok {
+	if feed := b.settingFeed(); feed != nil {
 		port, _, _ := feed("")
 		return port
 	}

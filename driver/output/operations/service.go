@@ -7,6 +7,8 @@ import (
 	"sync"
 	"time"
 	"unicode"
+
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 )
 
 var (
@@ -267,4 +269,28 @@ func (s *Service) clause(id string) string {
 		return "LPP-" + id
 	}
 	return "LPC-" + id
+}
+
+func (c Capture) PowerLimitSource(resource string, use UseCase, declared *semreg.Quantity) (Source, bool) {
+	target, definition, family := resource, definitionRef(packPV, capabilityProductionLimit), "inverter"
+	switch use {
+	case UseCaseConsumption:
+		connector, _, stop := oneConnector(c.Snapshot, resource)
+		if stop {
+			return Source{}, false
+		}
+		target, definition, family = connector, definitionRef(packEVSE, capabilityAllocatedCurrent), "EVSE"
+	case UseCaseProduction:
+	default:
+		return Source{}, false
+	}
+	_, admitted := admittedCapability(c.Snapshot, definition, target)
+	source := Source{Family: family}
+	if declared != nil && declared.Number.Validate() == nil {
+		number, ok := quantityRat(semreg.Value{Kind: semreg.ValueQuantity, Quantity: declared}, unitWatt)
+		if watts, whole := ratInt(number); ok && whole && watts >= 0 {
+			source.Declared = &watts
+		}
+	}
+	return source, admitted
 }
