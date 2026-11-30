@@ -3,6 +3,8 @@ package eebusruntime_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"math"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -15,31 +17,34 @@ import (
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver"
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/base"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusservicebridge"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
-	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
-	"github.com/Project-Helianthus/helianthus-spine-go/model"
-	"github.com/Project-Helianthus/helianthus-spine-go/spine"
 )
 
 func TestOutputVehicleOrdinarySession(t *testing.T) {
 	input := newVehicleCutInput()
-	device, output := startVehicleOutput(t, input)
+	service, output := startVehicleOutput(t, input)
 	input.settled(t)
 
+	device := service.LocalDevice()
 	peer := &vehicleReader{}
-	discover := func() map[model.EntityTypeType][][]model.AddressEntityType {
+	peer.receiver = device.SetupRemoteDevice("synthetic-peer", nil)
+	remote := device.RemoteDeviceForSki("synthetic-peer")
+	installVehicleSender(peer, remote, remote.Sender())
+	t.Cleanup(func() { device.RemoveRemoteDeviceConnection("synthetic-peer") })
+	discover := func() map[string][][]uint {
 		t.Helper()
-		return peer.discover(t, device)
+		return peer.discover(t)
 	}
 	bare := discover()
-	if len(bare[model.EntityTypeTypeEV]) != 0 || len(bare[model.EntityTypeTypeEVSE]) != 2 ||
-		len(bare[model.EntityTypeTypeSubMeterElectricity]) != 1 {
+	if len(bare["EV"]) != 0 || len(bare["EVSE"]) != 2 ||
+		len(bare["SubMeterElectricity"]) != 1 {
 		t.Fatalf("bare cut entities: %v", bare)
 	}
 	input.advance(t, "competing")
-	if got := discover()[model.EntityTypeTypeEV]; len(got) != 0 {
+	if got := discover()["EV"]; len(got) != 0 {
 		t.Errorf("competing connector parents produced an EV: %v", got)
 	}
 	if line := vehicleResourceLine(output.Reason()); line.Grouping != "ambiguous" || line.Announced {
@@ -48,15 +53,15 @@ func TestOutputVehicleOrdinarySession(t *testing.T) {
 
 	input.advance(t, "admitted")
 	cut := discover()
-	vehicles := cut[model.EntityTypeTypeEV]
+	vehicles := cut["EV"]
 	if len(vehicles) != 1 || len(vehicles[0]) != 2 ||
-		!slices.Equal(vehicles[0][:1], bare[model.EntityTypeTypeEVSE][0]) ||
-		!reflect.DeepEqual(cut[model.EntityTypeTypeEVSE], bare[model.EntityTypeTypeEVSE]) ||
-		!reflect.DeepEqual(cut[model.EntityTypeTypeSubMeterElectricity], bare[model.EntityTypeTypeSubMeterElectricity]) {
+		!slices.Equal(vehicles[0][:1], bare["EVSE"][0]) ||
+		!reflect.DeepEqual(cut["EVSE"], bare["EVSE"]) ||
+		!reflect.DeepEqual(cut["SubMeterElectricity"], bare["SubMeterElectricity"]) {
 		t.Fatalf("admitted cut entities: %v", cut)
 	}
 	address := vehicles[0]
-	assertVehiclePeerValues(t, peer, device, address)
+	assertVehiclePeerValues(t, peer, address)
 	line := vehicleResourceLine(output.Reason())
 	if !line.Announced || slices.Contains(line.Losses, "EV") ||
 		!slices.Contains(line.Losses, "evse.vehicle.state_of_health") ||
@@ -65,16 +70,16 @@ func TestOutputVehicleOrdinarySession(t *testing.T) {
 	}
 
 	input.advance(t, "partial")
-	if got := discover()[model.EntityTypeTypeEV]; len(got) != 1 || !slices.Equal(got[0], address) {
+	if got := discover()["EV"]; len(got) != 1 || !slices.Equal(got[0], address) {
 		t.Fatalf("partial cut lost the EV: %v", got)
 	}
-	assertVehiclePeerValues(t, peer, device, address)
+	assertVehiclePeerValues(t, peer, address)
 
 	input.advance(t, "withdrawn")
 	if got := discover(); !reflect.DeepEqual(got, bare) {
 		t.Errorf("withdrawn cut entities: %v, want %v", got, bare)
 	}
-	if got := peer.evUseCases(t, device, nil); len(got) != 0 {
+	if got := peer.evUseCases(t, nil); len(got) != 0 {
 		t.Errorf("withdrawn actor still advertises %v", got)
 	}
 	if line := vehicleResourceLine(output.Reason()); !line.Withdrawn || line.Announced || !slices.Equal(line.Losses, []string{"withdrawn"}) {
@@ -82,62 +87,88 @@ func TestOutputVehicleOrdinarySession(t *testing.T) {
 	}
 
 	input.advance(t, "admitted")
-	if got := discover()[model.EntityTypeTypeEV]; len(got) != 1 || !slices.Equal(got[0], address) {
+	if got := discover()["EV"]; len(got) != 1 || !slices.Equal(got[0], address) {
 		t.Fatalf("readmitted EV did not reuse its address: %v", got)
 	}
-	assertVehiclePeerValues(t, peer, device, address)
+	assertVehiclePeerValues(t, peer, address)
 }
 
-func assertVehiclePeerValues(t *testing.T, peer *vehicleReader, device spineapi.DeviceLocalInterface, address []model.AddressEntityType) {
+func assertVehiclePeerValues(t *testing.T, peer *vehicleReader, address []uint) {
 	t.Helper()
-	want := map[model.UseCaseNameType][]model.UseCaseScenarioSupportType{
-		model.UseCaseNameTypeEVStateOfCharge:                          {1},
-		model.UseCaseNameTypeMeasurementOfElectricityDuringEVCharging: {1, 2},
-		model.UseCaseNameTypeEVCommissioningAndConfiguration:          {1, 2, 3, 8},
+	want := map[string][]uint{
+		"evStateOfCharge":                          {1},
+		"measurementOfElectricityDuringEvCharging": {1, 2},
+		"evCommissioningAndConfiguration":          {1, 2, 3, 8},
 	}
-	if got := peer.evUseCases(t, device, address); !reflect.DeepEqual(got, want) {
+	if got := peer.evUseCases(t, address); !reflect.DeepEqual(got, want) {
 		t.Fatalf("EV use cases %v, want %v", got, want)
 	}
-	measurement := vehicleServer(t, device, address, model.FeatureTypeTypeMeasurement)
-	measurements := peer.read(t, measurement, model.CmdType{MeasurementListData: &model.MeasurementListDataType{}}).MeasurementListData
-	if measurements == nil || len(measurements.MeasurementData) != 5 {
+
+	discovery := peer.discovery(t)
+	measurement := discovery.server(t, address, "Measurement")
+	var measurements struct {
+		MeasurementData []struct {
+			ID    *uint `json:"measurementId"`
+			Value *struct {
+				Number *float64 `json:"number"`
+				Scale  int      `json:"scale"`
+			} `json:"value"`
+		} `json:"measurementData"`
+	}
+	peer.read(t, measurement, "measurementListData", &measurements)
+	if len(measurements.MeasurementData) != 5 {
 		t.Fatalf("EV measurements: %+v", measurements)
 	}
 	for i, expected := range []float64{50, 7, 8, 1500, 2000} {
 		got := measurements.MeasurementData[i].Value
-		if got == nil || got.GetValue() != expected {
-			t.Errorf("EV measurement %d = %v, want %v", i, got, expected)
+		if got == nil || got.Number == nil || *got.Number*math.Pow10(got.Scale) != expected {
+			t.Errorf("EV measurement %d = %+v, want %v", i, got, expected)
 		}
 	}
-	descriptions := peer.read(t, measurement, model.CmdType{MeasurementDescriptionListData: &model.MeasurementDescriptionListDataType{}}).
-		MeasurementDescriptionListData
-	wantScopes := []model.ScopeTypeType{model.ScopeTypeTypeStateOfCharge, model.ScopeTypeTypeACCurrent,
-		model.ScopeTypeTypeACCurrent, model.ScopeTypeTypeACPower, model.ScopeTypeTypeCharge}
-	wantUnits := []model.UnitOfMeasurementType{"pct", "A", "A", "W", "Wh"}
-	if descriptions == nil || len(descriptions.MeasurementDescriptionData) != len(wantScopes) {
+
+	var descriptions struct {
+		MeasurementDescriptionData []struct {
+			ID    *uint  `json:"measurementId"`
+			Scope string `json:"scopeType"`
+			Unit  string `json:"unit"`
+		} `json:"measurementDescriptionData"`
+	}
+	peer.read(t, measurement, "measurementDescriptionListData", &descriptions)
+	wantScopes := []string{"stateOfCharge", "acCurrent", "acCurrent", "acPower", "charge"}
+	wantUnits := []string{"pct", "A", "A", "W", "Wh"}
+	if len(descriptions.MeasurementDescriptionData) != len(wantScopes) {
 		t.Fatalf("EV measurement descriptions: %+v", descriptions)
 	}
 	for i, row := range descriptions.MeasurementDescriptionData {
 		reading := measurements.MeasurementData[i]
-		if row.MeasurementId == nil || reading.MeasurementId == nil || *row.MeasurementId != *reading.MeasurementId ||
-			row.ScopeType == nil || *row.ScopeType != wantScopes[i] || row.Unit == nil || *row.Unit != wantUnits[i] {
+		if row.ID == nil || reading.ID == nil || *row.ID != *reading.ID ||
+			row.Scope != wantScopes[i] || row.Unit != wantUnits[i] {
 			t.Errorf("EV measurement %d description: %+v", i, row)
 		}
 	}
-	config := vehicleServer(t, device, address, model.FeatureTypeTypeDeviceConfiguration)
-	commissioning := peer.read(t, config, model.CmdType{DeviceConfigurationKeyValueListData: &model.DeviceConfigurationKeyValueListDataType{}}).
-		DeviceConfigurationKeyValueListData
-	if commissioning == nil || len(commissioning.DeviceConfigurationKeyValueData) != 2 {
+
+	config := discovery.server(t, address, "DeviceConfiguration")
+	var commissioning struct {
+		DeviceConfigurationKeyValueData []struct {
+			Value *struct {
+				String  *string `json:"string"`
+				Boolean *bool   `json:"boolean"`
+			} `json:"value"`
+		} `json:"deviceConfigurationKeyValueData"`
+	}
+	peer.read(t, config, "deviceConfigurationKeyValueListData", &commissioning)
+	if len(commissioning.DeviceConfigurationKeyValueData) != 2 {
 		t.Fatalf("EV commissioning: %+v", commissioning)
 	}
-	standard, asymmetry := commissioning.DeviceConfigurationKeyValueData[0].Value, commissioning.DeviceConfigurationKeyValueData[1].Value
+	standard := commissioning.DeviceConfigurationKeyValueData[0].Value
+	asymmetry := commissioning.DeviceConfigurationKeyValueData[1].Value
 	if standard == nil || standard.String == nil || *standard.String != "iec61851" ||
 		asymmetry == nil || asymmetry.Boolean == nil || *asymmetry.Boolean {
 		t.Errorf("EV commissioning values: %+v", commissioning)
 	}
 }
 
-func startVehicleOutput(t *testing.T, input *vehicleCutInput) (spineapi.DeviceLocalInterface, *base.Output) {
+func startVehicleOutput(t *testing.T, input *vehicleCutInput) (*eebusservicebridge.Service, *base.Output) {
 	t.Helper()
 	address := netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, 2, 1}), 4951)
 	raw, err := json.Marshal(eebusruntime.Config{
@@ -169,23 +200,27 @@ func startVehicleOutput(t *testing.T, input *vehicleCutInput) (spineapi.DeviceLo
 	if err != nil {
 		t.Fatal(err)
 	}
-	vehicleInstanceField(instance, "runtime").Set(reflect.ValueOf(&vehicleOfflineRuntime{node: node}))
-	session := &vehicleSession{input: input}
+	vehicleFixtureField(instance, "runtime").Set(reflect.ValueOf(&vehicleOfflineRuntime{node: node}))
+	session := &vehicleSession{
+		PairingSessionSurface: eebusservicebridge.NewPairingSessionSurface(vehicleNative{}).WithInput(input),
+	}
 	if err := instance.Start(context.Background(), session); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = instance.Stop(context.Background()) })
-	output, _ := vehicleInstanceField(instance, "output").Interface().(*base.Output)
+	output, _ := vehicleFixtureField(instance, "output").Interface().(*base.Output)
 	if output == nil {
 		t.Fatal("factory Start did not attach the output feed")
 	}
-	return service.LocalDevice(), output
+	return service, output
 }
 
-func vehicleInstanceField(instance semdriver.Instance, name string) reflect.Value {
-	field := reflect.ValueOf(instance).Elem().FieldByName(name)
+func vehicleFixtureField(pointer any, name string) reflect.Value {
+	field := reflect.ValueOf(pointer).Elem().FieldByName(name)
 	return reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem()
 }
+
+type vehicleOutputNode = eebusfacade.OutputNode
 
 type vehicleOfflineRuntime struct {
 	eebusruntime.Runtime
@@ -196,32 +231,38 @@ func (*vehicleOfflineRuntime) Snapshot() (eebusruntime.SnapshotV1, error) {
 	return eebusruntime.SnapshotV1{}, nil
 }
 
-func (r *vehicleOfflineRuntime) OutputNode() (*eebusfacade.OutputNode, error) { return r.node, nil }
-func (*vehicleOfflineRuntime) Start(context.Context) error                    { return nil }
-func (*vehicleOfflineRuntime) Shutdown() error                                { return nil }
+func (r *vehicleOfflineRuntime) OutputNode() (*vehicleOutputNode, error) { return r.node, nil }
+func (*vehicleOfflineRuntime) Start(context.Context) error               { return nil }
+func (*vehicleOfflineRuntime) Shutdown() error                           { return nil }
 
 type vehicleSession struct {
-	semdriver.Session
-	input *vehicleCutInput
+	eebusservicebridge.PairingSessionSurface
 }
 
-func (*vehicleSession) Native() semdriver.NativeRegistry             { return vehicleRegistry{} }
-func (s *vehicleSession) SemanticInput() semdriver.SemanticInput     { return s.input }
 func (*vehicleSession) ScopedOperations() semdriver.ScopedOperations { return nil }
 func (*vehicleSession) Publisher() semdriver.Publisher               { return nil }
+func (*vehicleSession) Calendar() semdriver.Calendar                 { return nil }
+func (*vehicleSession) Prepare(func(*semreg.PublicationBatch)) (semreg.PublicationBatch, error) {
+	return semreg.PublicationBatch{}, nil
+}
+func (*vehicleSession) RegisterExecutor(semdriver.SettingRoute, semdriver.Executor) (func(), error) {
+	return nil, nil
+}
 
-type vehicleRegistry struct{ semdriver.NativeRegistry }
+type vehicleNative struct{ semdriver.NativeRegistry }
 
-func (vehicleRegistry) Root() semdriver.NodeRef {
+func (vehicleNative) Root() semdriver.NodeRef {
 	return semdriver.NodeRef{Bridge: "bridge.eebus", ID: "installations/test/instances/eebus-inbound/test.vehicle"}
 }
-func (vehicleRegistry) Method(semdriver.NodeRef, semdriver.MethodSpec, semdriver.NativeMethod) error {
+func (vehicleNative) Method(semdriver.NodeRef, semdriver.MethodSpec, semdriver.NativeMethod) error {
 	return nil
 }
-func (vehicleRegistry) ReadMember(semdriver.NodeRef, semdriver.MemberSpec, semdriver.NativeReader) error {
+func (vehicleNative) ReadMember(semdriver.NodeRef, semdriver.MemberSpec, semdriver.NativeReader) error {
 	return nil
 }
-func (vehicleRegistry) View(semdriver.ViewSpec) error { return nil }
+func (vehicleNative) View(semdriver.ViewSpec) error { return nil }
+
+type vehicleCut = semdriver.SemanticCut
 
 type vehicleCutInput struct {
 	pages  map[semreg.Digest]graph.LensResult
@@ -325,7 +366,7 @@ func (i *vehicleCutInput) advance(t *testing.T, name semreg.Digest) {
 	i.next <- semdriver.SemanticCut{Ref: i.pages[name].Cut}
 	i.settled(t)
 }
-func (i *vehicleCutInput) Capture(context.Context, semdriver.Filter) (semdriver.SemanticCut, error) {
+func (i *vehicleCutInput) Capture(context.Context, semdriver.Filter) (vehicleCut, error) {
 	return semdriver.SemanticCut{Ref: i.pages["bare"].Cut}, nil
 }
 func (i *vehicleCutInput) Resume(ctx context.Context, _ semdriver.Cursor, _ semdriver.Filter) (semdriver.Changes, error) {
@@ -360,85 +401,171 @@ func vehicleResourceLine(reason base.Reason) base.ResourceLine {
 	return base.ResourceLine{}
 }
 
+type vehicleWireAddress struct {
+	Device  string `json:"device,omitempty"`
+	Entity  []uint `json:"entity"`
+	Feature uint   `json:"feature"`
+}
+
+func vehicleNodeManagement() vehicleWireAddress {
+	return vehicleWireAddress{Entity: []uint{0}}
+}
+
 type vehicleReader struct {
-	spineapi.SenderInterface
-	reply     model.CmdType
-	rejection *model.ErrorType
+	receiver interface{ HandleShipPayloadMessage([]byte) }
+	counter  uint64
+	reply    []byte
+	err      error
 }
 
-func (p *vehicleReader) Reply(_ *model.HeaderType, _ *model.FeatureAddressType, reply model.CmdType) error {
-	p.reply = reply
-	return nil
-}
-func (p *vehicleReader) ResultError(_ *model.HeaderType, _ *model.FeatureAddressType, rejection *model.ErrorType) error {
-	p.rejection = rejection
-	return nil
-}
-func (p *vehicleReader) read(t *testing.T, server spineapi.FeatureLocalInterface, command model.CmdType) model.CmdType {
-	t.Helper()
-	p.reply, p.rejection = model.CmdType{}, nil
-	remote := spine.NewDeviceRemote(server.Device(), "synthetic-peer", p)
-	actor := spine.NewEntityRemote(remote, model.EntityTypeTypeCEM, []model.AddressEntityType{1})
-	client := spine.NewFeatureRemote(1, actor, server.Type(), model.RoleTypeClient)
-	actor.AddFeature(client)
-	remote.AddEntity(actor)
-	read := model.CmdClassifierTypeRead
-	err := server.Device().ProcessCmd(model.DatagramType{
-		Header:  model.HeaderType{AddressSource: client.Address(), AddressDestination: server.Address(), CmdClassifier: &read},
-		Payload: model.PayloadType{Cmd: []model.CmdType{command}},
-	}, remote)
-	if err != nil || p.rejection != nil {
-		t.Fatalf("SPINE peer read failed: %v, %v", err, p.rejection)
-	}
-	return p.reply
+// vehicleSenderPort lets the read recorder forward the rest of the remote
+// sender's methods to the stack, with the wire types inferred from that sender.
+type vehicleSenderPort[Header, Address, Command, Result, Classifier, Counter, Feature, Datagram any] interface {
+	Reply(*Header, *Address, Command) error
+	ResultError(*Header, *Address, *Result) error
+	ResultSuccess(*Header, *Address) error
+	ProcessResponseForMsgCounterReference(*Counter)
+	Request(Classifier, *Address, *Address, bool, []Command) (*Counter, error)
+	Subscribe(*Address, *Address, Feature) (*Counter, error)
+	Unsubscribe(*Address, *Address) (*Counter, error)
+	Bind(*Address, *Address, Feature) (*Counter, error)
+	Unbind(*Address, *Address) (*Counter, error)
+	Notify(*Address, *Address, Command) (*Counter, error)
+	Write(*Address, *Address, Command) (*Counter, error)
+	DatagramForMsgCounter(Counter) (Datagram, error)
 }
 
-func (p *vehicleReader) discover(t *testing.T, device spineapi.DeviceLocalInterface) map[model.EntityTypeType][][]model.AddressEntityType {
-	t.Helper()
-	reply := p.read(t, device.NodeManagement(), model.CmdType{NodeManagementDetailedDiscoveryData: &model.NodeManagementDetailedDiscoveryDataType{}})
-	if reply.NodeManagementDetailedDiscoveryData == nil {
-		t.Fatal("missing discovery reply")
+type vehicleReadSender[Header, Address, Command, Result, Classifier, Counter, Feature, Datagram any] struct {
+	vehicleSenderPort[Header, Address, Command, Result, Classifier, Counter, Feature, Datagram]
+	peer *vehicleReader
+}
+
+func (s *vehicleReadSender[Header, Address, Command, Result, Classifier, Counter, Feature, Datagram]) Reply(_ *Header, _ *Address, command Command) error {
+	s.peer.reply, s.peer.err = json.Marshal(command)
+	return s.peer.err
+}
+
+func (s *vehicleReadSender[Header, Address, Command, Result, Classifier, Counter, Feature, Datagram]) ResultError(_ *Header, _ *Address, result *Result) error {
+	s.peer.err = fmt.Errorf("read rejected: %+v", result)
+	return nil
+}
+
+func installVehicleSender[Header, Address, Command, Result, Classifier, Counter, Feature, Datagram any](
+	peer *vehicleReader, remote any, sender vehicleSenderPort[Header, Address, Command, Result, Classifier, Counter, Feature, Datagram],
+) {
+	recorder := &vehicleReadSender[Header, Address, Command, Result, Classifier, Counter, Feature, Datagram]{
+		vehicleSenderPort: sender,
+		peer:              peer,
 	}
-	entities := map[model.EntityTypeType][][]model.AddressEntityType{}
-	for _, row := range reply.NodeManagementDetailedDiscoveryData.EntityInformation {
+	vehicleFixtureField(remote, "sender").Set(reflect.ValueOf(recorder))
+}
+
+func (p *vehicleReader) read(t *testing.T, destination vehicleWireAddress, function string, result any) {
+	t.Helper()
+	p.counter++
+	source := vehicleNodeManagement()
+	source.Device = "synthetic-peer"
+	request, err := json.Marshal(map[string]any{"datagram": map[string]any{
+		"header": map[string]any{
+			"addressSource": source, "addressDestination": destination,
+			"msgCounter": p.counter, "cmdClassifier": "read",
+		},
+		"payload": map[string]any{"cmd": []map[string]any{{function: struct{}{}}}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.reply, p.err = nil, nil
+	p.receiver.HandleShipPayloadMessage(request)
+	if p.err != nil {
+		t.Fatalf("peer read of %s: %v", function, p.err)
+	}
+	if p.reply == nil {
+		t.Fatalf("peer read of %s produced no reply", function)
+	}
+	var reply map[string]json.RawMessage
+	if err := json.Unmarshal(p.reply, &reply); err != nil {
+		t.Fatalf("decode %s command: %v", function, err)
+	}
+	if err := json.Unmarshal(reply[function], result); err != nil {
+		t.Fatalf("decode %s reply: %v", function, err)
+	}
+}
+
+type vehicleDiscovery struct {
+	EntityInformation []struct {
+		Description struct {
+			Type    string `json:"entityType"`
+			Address struct {
+				Entity []uint `json:"entity"`
+			} `json:"entityAddress"`
+		} `json:"description"`
+	} `json:"entityInformation"`
+	FeatureInformation []struct {
+		Description struct {
+			Type    string             `json:"featureType"`
+			Role    string             `json:"role"`
+			Address vehicleWireAddress `json:"featureAddress"`
+		} `json:"description"`
+	} `json:"featureInformation"`
+}
+
+func (p *vehicleReader) discovery(t *testing.T) vehicleDiscovery {
+	t.Helper()
+	var discovery vehicleDiscovery
+	p.read(t, vehicleNodeManagement(), "nodeManagementDetailedDiscoveryData", &discovery)
+	return discovery
+}
+
+func (p *vehicleReader) discover(t *testing.T) map[string][][]uint {
+	t.Helper()
+	entities := map[string][][]uint{}
+	for _, row := range p.discovery(t).EntityInformation {
 		desc := row.Description
-		entities[*desc.EntityType] = append(entities[*desc.EntityType], slices.Clone(desc.EntityAddress.Entity))
+		entities[desc.Type] = append(entities[desc.Type], desc.Address.Entity)
 	}
 	return entities
 }
 
-func (p *vehicleReader) evUseCases(t *testing.T, device spineapi.DeviceLocalInterface, address []model.AddressEntityType) map[model.UseCaseNameType][]model.UseCaseScenarioSupportType {
+func (p *vehicleReader) evUseCases(t *testing.T, address []uint) map[string][]uint {
 	t.Helper()
-	reply := p.read(t, device.NodeManagement(), model.CmdType{NodeManagementUseCaseData: &model.NodeManagementUseCaseDataType{}})
-	cases := map[model.UseCaseNameType][]model.UseCaseScenarioSupportType{}
-	if reply.NodeManagementUseCaseData == nil {
-		return cases
+	var data struct {
+		UseCaseInformation []struct {
+			Actor   string              `json:"actor"`
+			Address *vehicleWireAddress `json:"address"`
+			Support []struct {
+				Name      string `json:"useCaseName"`
+				Available bool   `json:"useCaseAvailable"`
+				Scenarios []uint `json:"scenarioSupport"`
+			} `json:"useCaseSupport"`
+		} `json:"useCaseInformation"`
 	}
-	for _, row := range reply.NodeManagementUseCaseData.UseCaseInformation {
-		if row.Actor == nil || *row.Actor != model.UseCaseActorTypeEV {
+	p.read(t, vehicleNodeManagement(), "nodeManagementUseCaseData", &data)
+	cases := map[string][]uint{}
+	for _, row := range data.UseCaseInformation {
+		if row.Actor != "EV" {
 			continue
 		}
 		if row.Address == nil || !slices.Equal(row.Address.Entity, address) {
 			t.Fatalf("EV use case found at %v, want %v", row.Address, address)
 		}
-		for _, supported := range row.UseCaseSupport {
-			if supported.UseCaseAvailable != nil && *supported.UseCaseAvailable {
-				cases[*supported.UseCaseName] = supported.ScenarioSupport
+		for _, supported := range row.Support {
+			if supported.Available {
+				cases[supported.Name] = supported.Scenarios
 			}
 		}
 	}
 	return cases
 }
 
-func vehicleServer(t *testing.T, device spineapi.DeviceLocalInterface, address []model.AddressEntityType, kind model.FeatureTypeType) spineapi.FeatureLocalInterface {
+func (discovery vehicleDiscovery) server(t *testing.T, address []uint, kind string) vehicleWireAddress {
 	t.Helper()
-	for _, entity := range device.Entities() {
-		if slices.Equal(entity.Address().Entity, address) {
-			if server := entity.FeatureOfTypeAndRole(kind, model.RoleTypeServer); server != nil {
-				return server
-			}
+	for _, row := range discovery.FeatureInformation {
+		desc := row.Description
+		if desc.Type == kind && desc.Role == "server" && slices.Equal(desc.Address.Entity, address) {
+			return desc.Address
 		}
 	}
 	t.Fatalf("no %s server on EV %v", kind, address)
-	return nil
+	return vehicleWireAddress{}
 }
