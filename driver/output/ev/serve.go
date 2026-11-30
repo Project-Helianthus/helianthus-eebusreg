@@ -164,10 +164,6 @@ func publishUseCases(node *eebusfacade.OutputNode, address string, ready map[sce
 			losses = append(losses, fmt.Sprintf("%s scenario %d: %s", useCase.name, scenario.number, scenario.loss))
 		}
 		readyToAnnounce := mandatoryReady && (!useCase.atLeastOne || len(available) != 0)
-		switch useCase.name {
-		case opev, oscev, cevc:
-			readyToAnnounce = len(available) != 0
-		}
 		if readyToAnnounce {
 			if _, err := node.RegisterUseCase(address, eebusfacade.OutputUseCase{
 				Actor: model.UseCaseActorTypeEV, Name: useCase.name, Version: useCase.version,

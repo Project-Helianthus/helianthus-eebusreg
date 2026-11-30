@@ -949,13 +949,13 @@ func TestOutputVehicleOrdinarySessionOwners(t *testing.T) {
 		t.Fatalf("vehicle entities: %v", vehicles)
 	}
 	discovered := peer.evUseCases(t, vehicles[0])
-	for name, want := range map[string][]uint{
-		"overloadProtectionByEvChargingCurrentCurtailment": {1},
-		"optimizationOfSelfConsumptionDuringEvCharging":    {1},
-		"coordinatedEvCharging":                            {1, 2, 3, 4},
+	for _, name := range []string{
+		"overloadProtectionByEvChargingCurrentCurtailment",
+		"optimizationOfSelfConsumptionDuringEvCharging",
+		"coordinatedEvCharging",
 	} {
-		if got := discovered[name]; !slices.Equal(got, want) {
-			t.Errorf("%s advertises %v, want %v", name, got, want)
+		if scenarios, announced := discovered[name]; announced {
+			t.Errorf("%s advertises %v with mandatory scenarios missing", name, scenarios)
 		}
 	}
 	discovery := peer.discovery(t)

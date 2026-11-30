@@ -443,6 +443,42 @@ func (p *readingPeer) ResultError(_ *model.HeaderType, _ *model.FeatureAddressTy
 	return nil
 }
 
+func TestChargingUseCaseDiscoveryRequiresMandatoryScenarios(t *testing.T) {
+	for _, useCase := range useCases {
+		switch useCase.name {
+		case opev, oscev, cevc:
+		default:
+			continue
+		}
+		t.Run(string(useCase.name), func(t *testing.T) {
+			node, entity := preparedVehicle(t)
+			ready := map[scenarioKey]bool{}
+			var mandatoryScenarios []model.UseCaseScenarioSupportType
+			for _, scenario := range useCase.scenarios {
+				if scenario.obligation == mandatory {
+					ready[scenarioKey{useCase.name, scenario.number}] = true
+					mandatoryScenarios = append(mandatoryScenarios, scenario.number)
+				}
+			}
+			for _, missing := range mandatoryScenarios {
+				if _, err := publishUseCases(node, "b", ready); err != nil {
+					t.Fatal(err)
+				}
+				assertSupport(t, entity, useCase.name, "1.0.1", mandatoryScenarios)
+
+				delete(ready, scenarioKey{useCase.name, missing})
+				if _, err := publishUseCases(node, "b", ready); err != nil {
+					t.Fatal(err)
+				}
+				if node.HasUseCaseSupport("b", model.UseCaseActorTypeEV, useCase.name) {
+					t.Errorf("scenario %d missing, but %s is still announced", missing, useCase.name)
+				}
+				ready[scenarioKey{useCase.name, missing}] = true
+			}
+		})
+	}
+}
+
 func TestCommissioningPublishesOnlyAdmittedScenarios(t *testing.T) {
 	node, entity := preparedVehicle(t)
 	standard := symbolFact(standardElement, standardElement, "iec_61851", true)
