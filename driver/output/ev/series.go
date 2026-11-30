@@ -317,10 +317,13 @@ func (f *seriesFeature) write(msg *spineapi.Message) model.ErrorType {
 	}
 	row := msg.Cmd.TimeSeriesListData.TimeSeriesData[0]
 	if row.TimeSeriesId == nil || !f.curves[*row.TimeSeriesId] || row.TimePeriod == nil ||
-		row.TimePeriod.StartTime == nil || len(row.TimeSeriesSlot) != 1 {
+		row.TimePeriod.StartTime == nil {
 		return rejected("vehicle maximum-power curve selector")
 	}
-	slot := row.TimeSeriesSlot[0]
+	slot, ok := f.curveWriteSlot(row)
+	if !ok {
+		return rejected("vehicle maximum-power curve selector")
+	}
 	if !reflect.DeepEqual(slot, model.TimeSeriesSlotType{
 		TimeSeriesSlotId: slot.TimeSeriesSlotId, Duration: slot.Duration, MaxValue: slot.MaxValue,
 	}) || slot.Duration == nil {
@@ -364,6 +367,61 @@ func (f *seriesFeature) write(msg *spineapi.Message) model.ErrorType {
 		msg.FilterPartial = nil
 	}
 	return outcome
+}
+
+// The owner operation addresses one slot. A peer may echo other published slots
+// alongside that update, so compare them with the committed view before dispatch.
+func (f *seriesFeature) curveWriteSlot(row model.TimeSeriesDataType) (model.TimeSeriesSlotType, bool) {
+	if len(row.TimeSeriesSlot) == 1 {
+		return row.TimeSeriesSlot[0], true
+	}
+	var changed model.TimeSeriesSlotType
+	data := localData[*model.TimeSeriesListDataType](f, model.FunctionTypeTimeSeriesListData)
+	if data == nil {
+		return changed, false
+	}
+	published := map[model.TimeSeriesSlotIdType]model.TimeSeriesSlotType{}
+	for _, series := range data.TimeSeriesData {
+		if series.TimeSeriesId != nil && *series.TimeSeriesId == *row.TimeSeriesId {
+			for _, slot := range series.TimeSeriesSlot {
+				published[*slot.TimeSeriesSlotId] = slot
+			}
+			break
+		}
+	}
+	for _, slot := range row.TimeSeriesSlot {
+		if slot.TimeSeriesSlotId == nil {
+			return changed, false
+		}
+		id := *slot.TimeSeriesSlotId
+		previous, exists := published[id]
+		if !exists {
+			return changed, false
+		}
+		delete(published, id)
+		if sameCurveSlot(slot, previous) {
+			continue
+		}
+		if changed.TimeSeriesSlotId != nil {
+			return changed, false
+		}
+		changed = slot
+	}
+	return changed, changed.TimeSeriesSlotId != nil
+}
+
+func sameCurveSlot(slot, previous model.TimeSeriesSlotType) bool {
+	if slot.Duration == nil {
+		return false
+	}
+	duration, err := slot.Duration.GetTimeDuration()
+	before, priorErr := previous.Duration.GetTimeDuration()
+	if err != nil || priorErr != nil || duration != before ||
+		!reflect.DeepEqual(wireQuantity(slot.MaxValue, "unit.watt"), wireQuantity(previous.MaxValue, "unit.watt")) {
+		return false
+	}
+	slot.Duration, slot.MaxValue = previous.Duration, previous.MaxValue
+	return reflect.DeepEqual(slot, previous)
 }
 
 func coordinationField(name string, value semreg.Value) semreg.TypedField {

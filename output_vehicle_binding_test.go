@@ -1027,7 +1027,7 @@ func TestOutputVehicleOrdinarySessionOwners(t *testing.T) {
 			t.Fatalf("refused tariff selector changed readback: got %+v, want %+v", got, before)
 		}
 	})
-	for _, write := range fixture.Writes {
+	for _, write := range append(curveSiblingWrites(t, fixture.Writes), fixture.Writes...) {
 		kind := vehicleFunctionFeature[write.Function]
 		peer.sendSetting(t, clients[kind], servers[kind], "write", write.Function, write.Payload, write.Accept, write.Filter)
 		select {
@@ -1092,6 +1092,42 @@ func TestOutputVehicleOrdinarySessionOwners(t *testing.T) {
 			{Function: "incentiveTableDescriptionData", Path: "incentiveTableDescription.0.tariffDescription.tariffWriteable", Value: false},
 		})
 	}
+}
+
+func curveSiblingWrites(t *testing.T, writes []vehicleTestWrite) []vehicleTestWrite {
+	t.Helper()
+	index := slices.IndexFunc(writes, func(write vehicleTestWrite) bool {
+		return write.Operation == "change_vehicle_power_curve" && write.Accept
+	})
+	if index < 0 {
+		t.Fatal("fixture is missing the accepted single-slot curve write")
+	}
+	const (
+		changed = `{"timeSeriesSlotId":1,"duration":"PT600S","maxValue":{"number":39,"scale":2}}`
+		prior   = `{"timeSeriesSlotId":1,"duration":"PT600S","maxValue":{"number":31,"scale":2}}`
+		sibling = `{"timeSeriesSlotId":6,"duration":"PT600S","maxValue":{"number":33,"scale":2}}`
+	)
+	var cases []vehicleTestWrite
+	for _, test := range []struct {
+		slots  string
+		accept bool
+	}{
+		{changed + "," + sibling, true},
+		{changed + `,{"timeSeriesSlotId":6,"duration":"PT600S","maxValue":{"number":34,"scale":2}}`, false},
+		{changed + "," + prior, false},
+		{prior + "," + sibling, false},
+		{changed + `,{"timeSeriesSlotId":7,"duration":"PT600S","maxValue":{"number":33,"scale":2}}`, false},
+	} {
+		write := writes[index]
+		write.Payload = json.RawMessage(`{"timeSeriesData":[{"timeSeriesId":2,"timePeriod":{"startTime":"PT0S","endTime":"PT600S"},"timeSeriesSlot":[` + test.slots + `]}]}`)
+		write.Filter = json.RawMessage(`[{"cmdControl":{"partial":{}}}]`)
+		write.Accept = test.accept
+		if !test.accept {
+			write.Arguments = nil
+		}
+		cases = append(cases, write)
+	}
+	return cases
 }
 
 type vehicleTariffReadback struct {
