@@ -278,10 +278,11 @@ func vehicleLeafValue(fact LensFact) semreg.Value {
 	case semreg.ValueText:
 		value.Text = &fact.Value.Text
 	case semreg.ValueSymbol:
+		token := strings.TrimPrefix(fact.Value.Symbol, fact.Element+".")
 		value.Symbol = &semreg.Symbol{
 			Namespace: semreg.DefinitionID(fact.Element),
-			Token:     strings.TrimPrefix(fact.Value.Symbol, fact.Element+"."),
-			Known:     true,
+			Token:     token,
+			Known:     token != "",
 		}
 	}
 	return value

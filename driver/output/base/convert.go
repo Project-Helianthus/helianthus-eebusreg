@@ -299,6 +299,11 @@ func convertDraft(item draft, relations []graph.LensRelation, kinds map[string]s
 		if element != "" {
 			promoted[element] = struct{}{}
 		}
+		if item.kind == "resource.vehicle" && value.Kind == semreg.ValueSymbol &&
+			(value.Symbol == nil || !value.Symbol.Known || value.Symbol.Namespace != semreg.DefinitionID(element)) {
+			// Keep the update at its scope with an empty token so it can clear the prior value.
+			value.Symbol = nil
+		}
 		result.Facts = append(result.Facts, eebusruntime.LensFact{
 			Element:   element,
 			Phase:     dimensionText(fact.Key, dimensionPhase),

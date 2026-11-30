@@ -92,6 +92,18 @@ func TestOutputVehicleOrdinarySession(t *testing.T) {
 	}
 	assertVehiclePeerValues(t, peer, address, 7)
 
+	for _, step := range []semreg.Digest{"unknown-standard", "wrong-standard-namespace"} {
+		t.Run(string(step), func(t *testing.T) {
+			input.advance(t, step)
+			assertVehicleCommissioning(t, peer, address, false)
+			if line := vehicleResourceLine(output.Reason()); !slices.Contains(line.Losses, vehicleStandardElement) {
+				t.Errorf("missing communication standard loss: %+v", line)
+			}
+			input.advance(t, "admitted")
+			assertVehicleCommissioning(t, peer, address, true)
+		})
+	}
+
 	input.advance(t, "updated")
 	assertVehiclePeerValues(t, peer, address, 9)
 
@@ -159,7 +171,14 @@ func assertVehiclePeerValues(t *testing.T, peer *vehicleReader, address []uint, 
 		}
 	}
 
-	config := discovery.server(t, address, "DeviceConfiguration")
+	assertVehicleCommissioning(t, peer, address, true)
+}
+
+const vehicleStandardElement = "evse.session.communication_standard"
+
+func assertVehicleCommissioning(t *testing.T, peer *vehicleReader, address []uint, standardKnown bool) {
+	t.Helper()
+	config := peer.discovery(t).server(t, address, "DeviceConfiguration")
 	var commissioning struct {
 		DeviceConfigurationKeyValueData []struct {
 			Value *struct {
@@ -174,8 +193,14 @@ func assertVehiclePeerValues(t *testing.T, peer *vehicleReader, address []uint, 
 	}
 	standard := commissioning.DeviceConfigurationKeyValueData[0].Value
 	asymmetry := commissioning.DeviceConfigurationKeyValueData[1].Value
-	if standard == nil || standard.String == nil || *standard.String != "iec61851" ||
-		asymmetry == nil || asymmetry.Boolean == nil || *asymmetry.Boolean {
+	if standardKnown {
+		if standard == nil || standard.String == nil || *standard.String != "iec61851" {
+			t.Errorf("EV communication standard: got %+v, want iec61851", standard)
+		}
+	} else if standard != nil {
+		t.Errorf("EV communication standard: got %+v, want unknown", standard)
+	}
+	if asymmetry == nil || asymmetry.Boolean == nil || *asymmetry.Boolean {
 		t.Errorf("EV commissioning values: %+v", commissioning)
 	}
 }
@@ -314,8 +339,7 @@ func newVehicleCutInput() *vehicleCutInput {
 		vehicleQuantity("evse.ac.current", "b", "8", 0, "unit.ampere"),
 		vehicleQuantity("evse.ac.active_power", "a", "15", 2, "unit.watt"),
 		vehicleQuantity("evse.energy.session", "", "72", 5, "unit.joule"),
-		vehicleFact("evse.session.communication_standard", "", &semreg.Value{Kind: semreg.ValueSymbol,
-			Symbol: &semreg.Symbol{Namespace: "evse.session.communication_standard", Token: "iec_61851", Known: true}}),
+		vehicleStandardFact(vehicleStandardElement, true),
 		vehicleFact("evse.session.asymmetric_charging", "", &semreg.Value{Kind: semreg.ValueBoolean, Boolean: new(bool)}),
 	}
 	unpromoted := vehicleQuantity("evse.vehicle.state_of_health", "", "9", -1, "unit.ratio")
@@ -338,12 +362,14 @@ func newVehicleCutInput() *vehicleCutInput {
 		{"admitted", withVehicle, links, facts},
 		{"partial", root, nil, nil},
 		{"withdrawn", root, nil, nil},
+		{"unknown-standard", withVehicle, links, []graph.LensFact{vehicleStandardFact(vehicleStandardElement, false)}},
+		{"wrong-standard-namespace", withVehicle, links, []graph.LensFact{vehicleStandardFact("evse.vehicle.sleep", true)}},
 		{"updated", withVehicle, links, []graph.LensFact{vehicleQuantity("evse.ac.current", "a", "9", 0, "unit.ampere")}},
 		{"reparented", movedResources, []graph.LensRelation{movedLink}, nil},
 	} {
 		ref := graph.CutRef{CutID: step.id, Completeness: graph.CutComplete}
 		switch step.id {
-		case "partial", "updated", "reparented":
+		case "partial", "unknown-standard", "wrong-standard-namespace", "updated", "reparented":
 			ref.Completeness = graph.CutPartial
 		}
 		if step.id == "reparented" {
@@ -352,6 +378,11 @@ func newVehicleCutInput() *vehicleCutInput {
 		input.pages[step.id] = graph.LensResult{Cut: ref, Resources: step.resources, Relations: step.relations, Facts: step.facts}
 	}
 	return input
+}
+
+func vehicleStandardFact(namespace semreg.DefinitionID, known bool) graph.LensFact {
+	return vehicleFact(vehicleStandardElement, "", &semreg.Value{Kind: semreg.ValueSymbol,
+		Symbol: &semreg.Symbol{Namespace: namespace, Token: "iec_61851", Known: known}})
 }
 
 func vehicleQuantity(element, phase, coefficient string, exponent int32, unit semreg.DefinitionID) graph.LensFact {
