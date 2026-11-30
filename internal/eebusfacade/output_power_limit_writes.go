@@ -25,6 +25,15 @@ func powerLimitWriteResult[T any](msg *spineapi.Message, stored, written []T) ([
 	return spinemodel.UpdateList(true, slices.Clone(stored), written, msg.FilterPartial, msg.FilterDelete)
 }
 
+func writtenPowerLimitPeriod(msg *spineapi.Message, id spinemodel.LoadControlLimitIdType) *spinemodel.TimePeriodType {
+	for _, row := range msg.Cmd.LoadControlLimitListData.LoadControlLimitData {
+		if row.LimitId == nil || *row.LimitId == id {
+			return row.TimePeriod
+		}
+	}
+	return nil
+}
+
 func (record *powerLimitRecord) limitWriteLocked(msg *spineapi.Message) (spinemodel.LoadControlLimitDataType, bool) {
 	var limit spinemodel.LoadControlLimitDataType
 	if !record.boundLocked() || msg == nil || msg.Cmd.LoadControlLimitListData == nil {

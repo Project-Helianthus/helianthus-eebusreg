@@ -6,6 +6,7 @@ const (
 	packStorage    = "helianthus.pack.storage"
 	storageVersion = "1.1.0"
 	packThermal    = "helianthus.pack.thermal"
+	packEnergy     = "helianthus.pack.energy_management"
 
 	reasonPeerActor    = "peer actor"
 	reasonPeerScenario = "peer scenario"
@@ -42,6 +43,7 @@ var peerWriters = map[semreg.DefinitionID]peerWriter{
 	"thermal.room.operation_set_zone_cooling_mode":    {packThermal, "CRCSF-sc1", "thermal.room.capability_set_zone_cooling_mode"},
 	"thermal.operation.set_dhw_temperature":           {packThermal, "CDT-sc1", "thermal.capability.set_dhw_temperature"},
 	"thermal.operation.set_dhw_mode":                  {packThermal, "CDSF-sc1", "thermal.capability.set_dhw_mode"},
+	"energy.operation.set_consumption_limit":          {packEnergy, "LPC-sc1", "energy.capability.set_consumption_limit"},
 }
 
 func peerDefinition(pack, id string) semreg.DefinitionRef {
@@ -68,7 +70,8 @@ func peerCapability(operation semreg.DefinitionRef, arguments []semreg.TypedFiel
 		return "", unknownOutcome(reasonPeerScenario), true
 	}
 	actor := actorAndScenario[0]
-	if actor == "" || (writer.pack == packStorage && actor != "CEM") {
+	if actor == "" || (writer.pack == packStorage && actor != "CEM") ||
+		(writer.pack == packEnergy && actor != "EnergyGuard") {
 		return "", unknownOutcome(reasonPeerActor), true
 	}
 	switch writer.scenario {

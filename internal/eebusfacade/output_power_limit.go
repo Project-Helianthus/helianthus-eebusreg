@@ -43,13 +43,16 @@ const (
 
 // PowerLimitEvent is one signal from the controllable-system use case at an entity address.
 type PowerLimitEvent struct {
-	Address    string
-	Kind       PowerLimitKind
-	Signal     PowerLimitSignal
-	Active     bool
-	Watts      float64
-	Duration   time.Duration
-	Changeable bool
+	Address       string
+	Kind          PowerLimitKind
+	Signal        PowerLimitSignal
+	Active        bool
+	Watts         float64
+	Duration      time.Duration
+	Changeable    bool
+	ActivePresent bool
+	WattValue     *spinemodel.ScaledNumberType
+	WrittenPeriod *spinemodel.TimePeriodType
 }
 
 // PowerLimitAnswer is the handler decision for a limit write.
@@ -415,6 +418,8 @@ func (record *powerLimitRecord) onLimitWrite(msg *spineapi.Message) {
 	answer := handler(PowerLimitEvent{
 		Address: record.address, Kind: record.kind, Signal: PowerLimitSignalLimit,
 		Active: limit.active, Watts: limit.watts, Duration: limit.duration,
+		ActivePresent: item.IsLimitActive != nil, WattValue: item.Value,
+		WrittenPeriod: writtenPowerLimitPeriod(msg, *item.LimitId),
 	})
 
 	n.mu.Lock()

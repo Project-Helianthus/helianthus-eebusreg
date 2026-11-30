@@ -12,15 +12,19 @@ import (
 )
 
 func (state *settings) advertised(row settingRow) bool {
-	snapshot := state.owner.Snapshot
+	return advertised(state.owner, thermalRef(row.capability))
+}
+
+func advertised(owner route, definition semreg.DefinitionRef) bool {
+	snapshot := owner.Snapshot
 	count := 0
 	for _, capability := range snapshot.Capabilities {
-		if capability.Definition != thermalRef(row.capability) ||
+		if capability.Definition != definition ||
 			capability.Qualification != semreg.QualificationQualified || capability.Availability != semreg.AvailabilityAvailable {
 			continue
 		}
 		for _, service := range snapshot.Services {
-			if service.InstanceID == capability.ServiceInstance && service.Resource != nil && string(*service.Resource) == state.owner.Resource &&
+			if service.InstanceID == capability.ServiceInstance && service.Resource != nil && string(*service.Resource) == owner.Resource &&
 				service.Qualification == semreg.QualificationQualified && service.Availability == semreg.AvailabilityAvailable {
 				count++
 			}
