@@ -12,7 +12,7 @@ eebus_module_version="v0.7.1-helianthus.21.0.20261126075621-2afa66c19440"
 ship_module_path="github.com/Project-Helianthus/helianthus-ship-go"
 ship_module_version="v0.6.1-helianthus.19"
 spine_module_path="github.com/Project-Helianthus/helianthus-spine-go"
-spine_module_version="v0.7.1-helianthus.9"
+spine_module_version="v0.7.1-helianthus.9.0.20261130070329-64b95efb78c7"
 
 echo "==> toolchain boundary proof"
 go version
