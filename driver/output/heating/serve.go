@@ -72,7 +72,7 @@ func Serve(surface any, address string, facts []fact, owner route) ([]string, er
 			return nil, errors.New("existing HVAC room hierarchy is unavailable")
 		}
 	case model.EntityTypeTypeHeatPumpAppliance:
-		return []string{"heating consumption-limit operation unknown"}, nil
+		return serveHeatPumpLimit(node, address, entity, owner)
 	case dhw, outdoor:
 	default:
 		return nil, errors.New("existing entity is outside the heating family")

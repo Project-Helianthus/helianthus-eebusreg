@@ -23,6 +23,52 @@ func TestPeerWritePreservesOmittedAndZeroDCDuration(t *testing.T) {
 	})
 }
 
+func TestPeerWriteHeatPumpLimit(t *testing.T) {
+	ref := definitionRef("helianthus.pack.energy_management", "energy.operation.set_consumption_limit")
+	power := quantityArgument("energy.limit.consumption_active_power", 3219, unitWatt)
+	active := booleanArgument("energy.limit.consumption_active", false)
+	zero := quantityArgument("energy.limit.consumption_duration", 0, "unit.second")
+	args := []semreg.TypedField{zero, power, active}
+	requirePeerACK(t, ref, args, []semreg.TypedField{active, power, zero}, "EnergyGuard", "LPC-sc1")
+
+	for _, tc := range []struct {
+		name   string
+		change func(*semreg.DefinitionRef)
+	}{
+		{"operation ID", func(ref *semreg.DefinitionRef) { ref.ID = "energy.operation.set_consumption_failsafe" }},
+		{"operation version", func(ref *semreg.DefinitionRef) { ref.Version = "2.0.0" }},
+		{"pack ID", func(ref *semreg.DefinitionRef) { ref.Pack.ID = "helianthus.pack.evse" }},
+		{"pack version", func(ref *semreg.DefinitionRef) { ref.Pack.Version = "2.0.0" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requested := ref
+			tc.change(&requested)
+			fixture := newPeerRoute(ref)
+			outcome, err := fixture.invoke(requested, args, "EnergyGuard", "LPC-sc1")
+			if err != nil || outcome.Result != RouteResultUnknown || outcome.Reason != reasonCapability || outcome.Reply != ReplyNACK {
+				t.Fatalf("outcome %+v, error %v", outcome, err)
+			}
+			fixture.requireNoOwner(t)
+		})
+	}
+
+	for _, tc := range []struct {
+		name, actor, scenario, reason string
+	}{
+		{"actor", "CEM", "LPC-sc1", reasonPeerActor},
+		{"scenario", "EnergyGuard", "LPC-sc2", reasonPeerScenario},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newPeerRoute(ref)
+			outcome, err := fixture.invoke(ref, args, tc.actor, tc.scenario)
+			if err != nil || outcome.Result != RouteResultUnknown || outcome.Reason != tc.reason || outcome.Reply != ReplyNACK {
+				t.Fatalf("outcome %+v, error %v", outcome, err)
+			}
+			fixture.requireNoOwner(t)
+		})
+	}
+}
+
 func requirePeerACK(t *testing.T, ref semreg.DefinitionRef, args, want []semreg.TypedField, actor, scenario string) {
 	t.Helper()
 	fixture := newPeerRoute(ref)
@@ -183,6 +229,8 @@ func newPeerRoute(ref semreg.DefinitionRef) peerRouteFixture {
 		capability = "storage.capability.set_control_mode"
 	case "thermal.room.operation_set_temperature":
 		capability = "thermal.room.capability_set_temperature"
+	case "energy.operation.set_consumption_limit":
+		capability = "energy.capability.set_consumption_limit"
 	}
 
 	snapshot := semreg.Snapshot{

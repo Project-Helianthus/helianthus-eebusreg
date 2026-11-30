@@ -405,6 +405,23 @@ func TestOutputPowerLimitPartialConsumption(t *testing.T) {
 	assertPowerLimitValue(t, harness, 900, true)
 }
 
+func TestOutputPowerLimitOmittedValueAndPeriod(t *testing.T) {
+	harness, recorder := newPowerLimitHarness(t, "HeatPumpAppliance", PowerLimitKindConsumption)
+	recorder.answer = PowerLimitAnswer{Answered: true, Approve: true}
+	before := harness.sink.count()
+	harness.write(t, 2450, true, time.Minute)
+	waitPowerLimitReply(t, harness.sink, before)
+
+	before = harness.sink.count()
+	harness.writePartial(t, spinemodel.LoadControlLimitDataType{IsLimitActive: spineutil.Ptr(false)})
+	event := waitPowerLimitEvent(t, recorder, 2)
+	if !event.ActivePresent || event.Active || event.WattValue == nil || event.WattValue.GetValue() != 2450 ||
+		event.WrittenPeriod != nil || event.Duration != time.Minute {
+		t.Fatalf("partial event %+v", event)
+	}
+	waitPowerLimitReply(t, harness.sink, before)
+}
+
 func TestOutputPowerLimitOverlappingPeers(t *testing.T) {
 	// Two bound peers can reuse one message counter. Each write is decided on its own.
 	harness, _ := newPowerLimitHarness(t, "EVSE", PowerLimitKindConsumption)
