@@ -175,7 +175,7 @@ func (f *phaseLimitFeature) write(msg *spineapi.Message) model.ErrorType {
 		return rejected("phase current write")
 	}
 	item := msg.Cmd.LoadControlLimitListData.LoadControlLimitData[0]
-	if item.LimitId == nil || !reflect.DeepEqual(item, model.LoadControlLimitDataType{
+	if item.LimitId == nil || item.IsLimitActive == nil || !reflect.DeepEqual(item, model.LoadControlLimitDataType{
 		LimitId: item.LimitId, IsLimitActive: item.IsLimitActive, Value: item.Value,
 	}) {
 		return rejected("phase current fields")
@@ -184,9 +184,8 @@ func (f *phaseLimitFeature) write(msg *spineapi.Message) model.ErrorType {
 	if !ok {
 		return rejected("phase current capability instance")
 	}
-	active := item.IsLimitActive == nil || *item.IsLimitActive
-	args := []semreg.TypedField{{ID: semreg.DefinitionID(route.row.field + "_active"), Value: semreg.Value{Kind: semreg.ValueBoolean, Boolean: &active}}}
-	if active || item.Value != nil {
+	args := []semreg.TypedField{{ID: semreg.DefinitionID(route.row.field + "_active"), Value: semreg.Value{Kind: semreg.ValueBoolean, Boolean: item.IsLimitActive}}}
+	if *item.IsLimitActive || item.Value != nil {
 		value := wireQuantity(item.Value, "unit.ampere")
 		if value.Quantity == nil || *item.Value.Number < 0 {
 			return rejected("phase current value")

@@ -196,7 +196,7 @@ func useCaseFeatures(name model.UseCaseNameType, ready map[scenarioKey]bool) []s
 			features = append(features, "device diagnosis")
 		}
 		return features
-	case evcem:
+	case evcem, opev, oscev:
 		return []string{measurementFeature, electricalConnectionFeature}
 	case evsoc:
 		if ready[scenarioKey{evsoc, 2}] {
