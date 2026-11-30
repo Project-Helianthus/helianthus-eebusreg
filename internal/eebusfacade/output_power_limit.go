@@ -56,7 +56,7 @@ type PowerLimitEvent struct {
 	WriteApprovalDeadline time.Time
 }
 
-// PowerLimitAnswer is the handler decision for a limit write.
+// PowerLimitAnswer is the handler decision for a pending write.
 type PowerLimitAnswer struct {
 	Answered bool
 	Approve  bool
@@ -106,11 +106,12 @@ type powerLimitRecord struct {
 	production         *lpp.LPP
 	stopped            atomic.Bool
 	mu                 sync.Mutex
+	writeMu            sync.Mutex
 	failsafeMu         sync.Mutex
 	notesMu            sync.Mutex
 	notes              []powerLimitNote
 	configurationNoted atomic.Bool
-	configured         bool
+	configured         atomic.Bool
 }
 
 // ServePowerLimit serves the controllable system of the selected use case on the
@@ -148,9 +149,9 @@ func (n *OutputNode) servePowerLimit(address string, kind PowerLimitKind, handle
 	if current != nil && current.entity == entity && current.kind == kind && !current.stopped.Load() {
 		n.mu.Lock()
 		ready := current.boundLocked() && powerLimitReady(entity, kind)
-		if ready && config != nil && !current.configured {
+		if ready && config != nil && !current.configured.Load() {
 			ready = current.applyFailsafe(*config) == nil
-			current.configured = ready
+			current.configured.Store(ready)
 		}
 		if ready {
 			current.mu.Lock()
@@ -240,7 +241,7 @@ func (n *OutputNode) startPowerLimit(address string, entity spineapi.EntityLocal
 	}
 	if err == nil && config != nil {
 		err = record.applyFailsafe(*config)
-		record.configured = err == nil
+		record.configured.Store(err == nil)
 	}
 	if err != nil {
 		record.stopped.Store(true)
@@ -307,9 +308,13 @@ func (n *OutputNode) deliverPowerLimit(record *powerLimitRecord, event eebusapi.
 	}
 	switch event {
 	case lpc.DataUpdateFailsafeConsumptionActivePowerLimit, lpp.DataUpdateFailsafeProductionActivePowerLimit:
-		notifyPowerLimit(record, handler, PowerLimitSignalFailsafeLimit)
+		if !record.configured.Load() {
+			notifyPowerLimit(record, handler, PowerLimitSignalFailsafeLimit)
+		}
 	case lpc.DataUpdateFailsafeDurationMinimum, lpp.DataUpdateFailsafeDurationMinimum:
-		notifyPowerLimit(record, handler, PowerLimitSignalFailsafeDuration)
+		if !record.configured.Load() {
+			notifyPowerLimit(record, handler, PowerLimitSignalFailsafeDuration)
+		}
 	case lpc.DataUpdateHeartbeat, lpp.DataUpdateHeartbeat:
 		notifyPowerLimit(record, handler, PowerLimitSignalHeartbeat)
 	default:
@@ -382,6 +387,10 @@ func (n *OutputNode) approveInverterConfiguration(address string, entity spineap
 	if production != nil && production.entity == entity {
 		production.failsafeMu.Lock()
 		defer production.failsafeMu.Unlock()
+		if production.configured.Load() {
+			production.writeMu.Lock()
+			defer production.writeMu.Unlock()
+		}
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -421,6 +430,10 @@ func setApprovalCallback(feature spineapi.FeatureLocalInterface, callback spinea
 	return nil
 }
 func (record *powerLimitRecord) onLimitWrite(msg *spineapi.Message) {
+	if record.configured.Load() {
+		record.writeMu.Lock()
+		defer record.writeMu.Unlock()
+	}
 	n := record.node
 	n.mu.Lock()
 	item, valid := record.limitWriteLocked(msg)
@@ -455,6 +468,10 @@ func (record *powerLimitRecord) onLimitWrite(msg *spineapi.Message) {
 func (record *powerLimitRecord) onConfigurationWrite(msg *spineapi.Message) {
 	record.failsafeMu.Lock()
 	defer record.failsafeMu.Unlock()
+	if record.configured.Load() {
+		record.writeMu.Lock()
+		defer record.writeMu.Unlock()
+	}
 	record.node.mu.Lock()
 	defer record.node.mu.Unlock()
 	record.approveConfigurationLocked(msg, false)
@@ -474,6 +491,24 @@ func (record *powerLimitRecord) approveConfigurationLocked(msg *spineapi.Message
 	}
 	if !valid {
 		record.voteFeature(featureType, msg, false)
+		return
+	}
+	if record.configured.Load() {
+		record.mu.Lock()
+		handler := record.handler
+		record.mu.Unlock()
+		for _, note := range parsed {
+			answer := handler(PowerLimitEvent{
+				Address: record.address, Kind: record.kind, Signal: note.signal,
+				Watts: note.watts, Duration: note.duration, Changeable: note.changeable,
+				WriteApprovalDeadline: msg.WriteApprovalDeadline,
+			})
+			if !answer.Answered || !answer.Approve {
+				record.voteFeature(featureType, msg, false)
+				return
+			}
+		}
+		record.voteFeature(featureType, msg, true)
 		return
 	}
 	prior := record.configurationNoted.Swap(true)

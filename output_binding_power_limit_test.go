@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -351,7 +353,7 @@ func publishRouterEVSE(t *testing.T, generation string) routerPlant {
 	}
 }
 
-func publishRouterPV(t *testing.T, asset, binding, epoch, generation string) routerPlant {
+func publishRouterPV(t *testing.T, asset, binding, epoch, generation string, facts ...semreg.FactCandidate) routerPlant {
 	t.Helper()
 	source := strings.Replace(epoch, "source-epoch:", "source:", 1)
 	slug := strings.TrimSuffix(strings.TrimPrefix(binding, "binding:"), ":01")
@@ -365,6 +367,7 @@ func publishRouterPV(t *testing.T, asset, binding, epoch, generation string) rou
 	}
 	batch := routerBatch(asset, source, epoch, generation, "1", "0")
 	batch.SourceUpserts = []semreg.SourceDescriptor{routerSource(source, epoch)}
+	batch.FactUpserts = append(batch.FactUpserts, facts...)
 	batch.ResourceUpserts = []semreg.Resource{routerResource(resource, "resource.inverter", "inverter-"+slug, "", true)}
 	batch.BindingUpserts = []semreg.NativeBinding{routerBinding(asset, binding, source, epoch, generation)}
 	linked := semreg.ResourceID(resource)
@@ -756,6 +759,106 @@ func TestOutputBindingPowerLimitMissingCapture(t *testing.T) {
 		if !slices.Contains(loss, missing) {
 			t.Errorf("missing loss %q in %v", missing, loss)
 		}
+	}
+}
+
+func TestOutputBindingPowerLimitWithdrawsMissingCapture(t *testing.T) {
+	binding, fallbacks, cuts, _ := NewPowerLimitHostFixture(t)
+	const resource = "resource:inverter:plant"
+	feed := &expiryFeed{captures: map[string]operations.Capture{resource: routerMeasure(cuts[0].Snapshots[0])}}
+	binding.RetainSession(feed, fallbacks)
+	result := LensResult{Family: "inverter", ResourceID: resource, LensAdmitted: true, RuntimeEnabled: true}
+	binding.Apply(result)
+	node := binding.node.(*eebusfacade.OutputNode)
+	address := binding.EntityAddress(resource)
+	if address == "" || !powerLimitAnnounced(node, address, eebusfacade.PowerLimitKindProduction) {
+		t.Fatal("initial cut did not serve the inverter limit")
+	}
+	delete(feed.captures, resource)
+	binding.Apply(result)
+	if binding.EntityAddress(resource) != address || powerLimitAnnounced(node, address, eebusfacade.PowerLimitKindProduction) ||
+		binding.byResource[resource].powerLimit != nil {
+		t.Fatal("missing capture did not withdraw the limit service while preserving the inverter")
+	}
+}
+
+func TestOutputBindingPowerLimitQualifiedNominal(t *testing.T) {
+	binding, _, _, _ := NewPowerLimitHostFixture(t)
+	const resource = "resource:inverter:plant"
+	const fact = "pv.nameplate.production_nominal_maximum"
+	candidate := routerMeasuredFact("candidate:nominal", fact, "pv.dimension.inverter", resource,
+		"6500", "unit.watt", "binding:plant:01", "source:plant:01", "source-epoch:plant:01", "1")
+	candidate.Key.PackID = "helianthus.pack.pv"
+	plant := publishRouterPV(t, "asset:site:plant", "binding:plant:01", "source-epoch:plant:01", "1", candidate)
+	capture := routerMeasure(plant.snapshot)
+	feed := &expiryFeed{captures: map[string]operations.Capture{resource: capture}}
+	binding.RetainSession(feed, nil)
+	binding.Apply(LensResult{Family: "inverter", ResourceID: resource, LensAdmitted: true, RuntimeEnabled: true})
+	address := binding.EntityAddress(resource)
+	node := binding.node.(*eebusfacade.OutputNode)
+	if !powerLimitAnnounced(node, address, eebusfacade.PowerLimitKindProduction) {
+		t.Fatalf("qualified nominal did not start LPP: %v", binding.MonitoringLoss(resource))
+	}
+	limit := binding.byResource[resource].powerLimit.(*boundPowerLimit)
+	if failsafe := limit.service.Failsafe(); failsafe.Watts != 6500 || failsafe.PowerOrigin != operations.OriginNominal {
+		t.Fatalf("failsafe = %+v", failsafe)
+	}
+}
+
+func TestOutputBindingPowerLimitFailsafeDecision(t *testing.T) {
+	binding, fallbacks, cuts, _ := NewPowerLimitHostFixture(t)
+	const resource = "resource:inverter:plant"
+	feed := &expiryFeed{captures: map[string]operations.Capture{resource: routerMeasure(cuts[0].Snapshots[0])}}
+	binding.RetainSession(feed, fallbacks)
+	binding.Apply(LensResult{Family: "inverter", ResourceID: resource, LensAdmitted: true, RuntimeEnabled: true})
+	limit := binding.byResource[resource].powerLimit.(*boundPowerLimit)
+	initial := limit.service.Failsafe()
+	power := eebusfacade.PowerLimitEvent{
+		Address: limit.address, Kind: limit.kind, Signal: eebusfacade.PowerLimitSignalFailsafeLimit,
+		Watts: 5500, Changeable: true,
+	}
+	duration := power
+	duration.Signal = eebusfacade.PowerLimitSignalFailsafeDuration
+	duration.Duration = 4 * time.Hour
+	for _, event := range []eebusfacade.PowerLimitEvent{power, duration} {
+		if answer := limit.handle(event); !answer.Answered || answer.Approve {
+			t.Fatalf("before heartbeat, %s answered %+v", event.Signal, answer)
+		}
+	}
+	limit.handle(eebusfacade.PowerLimitEvent{Address: limit.address, Kind: limit.kind, Signal: eebusfacade.PowerLimitSignalHeartbeat})
+
+	configPath := filepath.Join(binding.directory, "power-limit-configuration")
+	if err := os.Mkdir(configPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range []eebusfacade.PowerLimitEvent{power, duration} {
+		if answer := limit.handle(event); !answer.Answered || answer.Approve {
+			t.Fatalf("with a persistence error, %s answered %+v", event.Signal, answer)
+		}
+	}
+	if got := limit.service.Failsafe(); got != initial {
+		t.Fatalf("rejected writes changed the failsafe to %+v", got)
+	}
+	if err := os.Rename(configPath, filepath.Join(binding.directory, "blocked-configuration")); err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range []eebusfacade.PowerLimitEvent{power, duration} {
+		if answer := limit.handle(event); !answer.Answered || !answer.Approve {
+			t.Fatalf("with a fresh heartbeat and writable storage, %s answered %+v", event.Signal, answer)
+		}
+	}
+	capture := feed.captures[resource]
+	source, _ := capture.PowerLimitSource(resource, operations.UseCaseProduction, &fallbacks[1].Power)
+	reopened, err := operations.Open(binding.directory, resource, operations.UseCaseProduction, source, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted := operations.Failsafe{
+		Watts: 5500, Duration: 4 * time.Hour,
+		PowerOrigin: operations.OriginEnergyGuard, DurationOrigin: operations.OriginEnergyGuard,
+	}
+	if got, persisted := limit.service.Failsafe(), reopened.Failsafe(); got != accepted || persisted != accepted {
+		t.Fatalf("current failsafe %+v, persisted failsafe %+v", got, persisted)
 	}
 }
 

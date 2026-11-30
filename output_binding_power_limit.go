@@ -61,11 +61,8 @@ func (b *OutputBinding) serveBoundPowerLimit(result LensResult, kind eebusfacade
 	entity := b.byResource[result.ResourceID]
 	use := operations.UseCase(kind)
 	capture, write := feed.PowerLimitFor(result.ResourceID, use)
-	if write == nil {
-		return false, "power limit operation unavailable", true
-	}
 	source, admitted := capture.PowerLimitSource(result.ResourceID, use, b.declaredPowerLimit(result.ResourceID, use))
-	if !admitted {
+	if write == nil || !admitted {
 		if err := node.WithdrawPowerLimit(entity.address, kind); err != nil {
 			return false, err.Error(), true
 		}
@@ -122,11 +119,13 @@ func (limit *boundPowerLimit) handle(event eebusfacade.PowerLimitEvent) eebusfac
 		_, _ = limit.service.Heartbeat(now)
 	case eebusfacade.PowerLimitSignalFailsafeLimit:
 		if watts, ok := powerLimitWatts(event.Watts); ok && event.Changeable {
-			_, _ = limit.service.WriteFailsafePower(now, watts)
+			decision, err := limit.service.WriteFailsafePower(now, watts)
+			return eebusfacade.PowerLimitAnswer{Answered: true, Approve: err == nil && decision.Reply == operations.ReplyACK}
 		}
 	case eebusfacade.PowerLimitSignalFailsafeDuration:
 		if event.Changeable {
-			_, _ = limit.service.WriteFailsafeDuration(now, event.Duration)
+			decision, err := limit.service.WriteFailsafeDuration(now, event.Duration)
+			return eebusfacade.PowerLimitAnswer{Answered: true, Approve: err == nil && decision.Reply == operations.ReplyACK}
 		}
 	case eebusfacade.PowerLimitSignalLimit:
 		decision := limit.evaluate(now, event)

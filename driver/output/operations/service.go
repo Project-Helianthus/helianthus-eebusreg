@@ -286,6 +286,9 @@ func (c Capture) PowerLimitSource(resource string, use UseCase, declared *semreg
 	}
 	_, admitted := admittedCapability(c.Snapshot, definition, target)
 	source := Source{Family: family}
+	if admitted && use == UseCaseProduction {
+		source.Nominal = c.productionNominal(resource)
+	}
 	if declared != nil && declared.Number.Validate() == nil {
 		number, ok := quantityRat(semreg.Value{Kind: semreg.ValueQuantity, Quantity: declared}, unitWatt)
 		if watts, whole := ratInt(number); ok && whole && watts >= 0 {
@@ -293,4 +296,32 @@ func (c Capture) PowerLimitSource(resource string, use UseCase, declared *semreg
 		}
 	}
 	return source, admitted
+}
+
+func (c Capture) productionNominal(resource string) *int64 {
+	const fact = "pv.nameplate.production_nominal_maximum"
+	view, err := evaluateCapture(c)
+	if err != nil {
+		return nil
+	}
+	var nominal *int64
+	for _, envelope := range c.Snapshot.Facts {
+		key := envelope.Key
+		if key.PackID != packPV || key.PackVersion != packVersion || key.FactID != fact {
+			continue
+		}
+		if target, ok := dimensionText(key, "pv.dimension.inverter"); !ok || target != resource {
+			continue
+		}
+		number, ok := oneQuantity(envelope, view, fact, unitWatt)
+		watts, whole := ratInt(number)
+		if !ok || !whole || watts < 0 {
+			continue
+		}
+		if nominal != nil {
+			return nil
+		}
+		nominal = &watts
+	}
+	return nominal
 }
