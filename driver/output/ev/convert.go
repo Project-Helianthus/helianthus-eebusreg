@@ -37,10 +37,14 @@ func scaled(value semreg.Value, row quantityRow) *model.ScaledNumberType {
 		}
 		number.Mul(number, big.NewRat(100, 1))
 	}
+	return scaledRational(number, -128)
+}
+
+func scaledRational(number *big.Rat, scale int) *model.ScaledNumberType {
 	if number.Sign() == 0 {
 		return scaledNumber(0, 0)
 	}
-	for scale := -128; scale <= 127; scale++ {
+	for ; scale <= 127; scale++ {
 		if scale > 0 {
 			number.Quo(number, big.NewRat(10, 1))
 		}

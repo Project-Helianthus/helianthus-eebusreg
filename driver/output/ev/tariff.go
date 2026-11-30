@@ -21,6 +21,7 @@ const (
 	incentiveOperation = "change_vehicle_incentives"
 	tariffDescription  = model.FunctionTypeIncentiveTableDescriptionData
 	tariffValues       = model.FunctionTypeIncentiveTableData
+	joulesPerWattHour  = 3600
 )
 
 type tariffKey struct {
@@ -41,10 +42,10 @@ type incentiveRow struct {
 }
 
 var incentives = []incentiveRow{
-	{model.IncentiveTypeTypeAbsoluteCost, "absolute_cost", "absolute_cost_per_energy", "unit.currency_per_joule", 3600},
+	{model.IncentiveTypeTypeAbsoluteCost, "absolute_cost", "absolute_cost_per_energy", "unit.currency_per_joule", joulesPerWattHour},
 	{model.IncentiveTypeTypeRelativeCost, "relative_cost", "relative_cost", "unit.ratio", 100},
 	{model.IncentiveTypeTypeRenewableEnergyPercentage, "renewable_ratio", "renewable_ratio", "unit.ratio", 100},
-	{model.IncentiveTypeTypeCo2Emission, "carbon_intensity", "carbon_intensity", "unit.kilogram_per_joule", 3600},
+	{model.IncentiveTypeTypeCo2Emission, "carbon_intensity", "carbon_intensity", "unit.kilogram_per_joule", joulesPerWattHour},
 }
 
 type tariffFeature struct {
@@ -238,7 +239,7 @@ func applyTariffValue(out *model.IncentiveTableType, row incentiveRow, key tarif
 	start, end := durationSeconds(record["tariff.slot_start"]), durationSeconds(record["tariff.slot_end"])
 	lower := scaled(record["tariff.lower_power"], quantityRow{"unit.watt", identity})
 	upper := scaled(record["tariff.upper_power"], quantityRow{"unit.watt", identity})
-	value := rescaleIncentive(record["tariff."+row.field], row, true)
+	value := wireIncentive(record["tariff."+row.field], row)
 	if start == nil || end == nil || value == nil {
 		return
 	}
@@ -271,7 +272,7 @@ func applyTariffValue(out *model.IncentiveTableType, row incentiveRow, key tarif
 	}
 }
 
-func rescaleIncentive(value semreg.Value, row incentiveRow, outbound bool) *model.ScaledNumberType {
+func wireIncentive(value semreg.Value, row incentiveRow) *model.ScaledNumberType {
 	if value.Kind != semreg.ValueQuantity || value.Quantity == nil || value.Quantity.Unit != row.unit || value.Quantity.Number.Validate() != nil {
 		return nil
 	}
@@ -280,21 +281,49 @@ func rescaleIncentive(value semreg.Value, row incentiveRow, outbound bool) *mode
 	if !ok {
 		return nil
 	}
-	factor := big.NewRat(row.ratio, 1)
-	if outbound {
-		number.Mul(number, factor)
-	} else {
-		number.Quo(number, factor)
+	number.Mul(number, big.NewRat(row.ratio, 1))
+	places, _ := number.FloatPrec() // Multiplying a decimal by an integer terminates.
+	return scaledRational(number, -places)
+}
+
+func incentiveQuantity(wire *model.ScaledNumberType, row incentiveRow) semreg.Value {
+	if wire == nil || wire.Number == nil {
+		return semreg.Value{}
 	}
+	var scale int
+	if wire.Scale != nil {
+		scale = int(*wire.Scale)
+	}
+	number, ok := new(big.Rat).SetString(strconv.FormatInt(int64(*wire.Number), 10) + "e" + strconv.Itoa(scale))
+	if !ok {
+		return semreg.Value{}
+	}
+	number.Quo(number, big.NewRat(row.ratio, 1))
 	places, exact := number.FloatPrec()
-	if !exact || places > 127 {
-		return nil
+	const semregPlaces = 18 // Finest exponent accepted by semreg.Decimal.Validate.
+	if !exact || places > semregPlaces {
+		if row.ratio != joulesPerWattHour {
+			return semreg.Value{}
+		}
+		places = semregPlaces
 	}
-	coefficient, err := strconv.ParseInt(strings.Replace(number.FloatString(places), ".", "", 1), 10, 64)
-	if err != nil {
-		return nil
+	// Per-energy quotients use the finest SemReg decimal when exact conversion
+	// is impossible. FloatString rounds halfway values away from zero.
+	digits, negative := strings.CutPrefix(strings.Replace(number.FloatString(places), ".", "", 1), "-")
+	digits = strings.TrimLeft(digits, "0")
+	decimal := semreg.Decimal{Coefficient: "0"}
+	if digits != "" {
+		coefficient := strings.TrimRight(digits, "0")
+		decimal.Exponent10 = int32(len(digits) - len(coefficient) - places)
+		if negative {
+			coefficient = "-" + coefficient
+		}
+		decimal.Coefficient = coefficient
 	}
-	return scaledNumber(coefficient, -places)
+	if decimal.Validate() != nil {
+		return semreg.Value{}
+	}
+	return semreg.Value{Kind: semreg.ValueQuantity, Quantity: &semreg.Quantity{Unit: row.unit, Number: decimal}}
 }
 
 func (f *tariffFeature) onWrite(msg *spineapi.Message) {
@@ -385,7 +414,7 @@ func (f *tariffFeature) writeValues(msg *spineapi.Message) model.ErrorType {
 	start, startErr := timeSlot.StartTime.Relative.GetTimeDuration()
 	end, endErr := timeSlot.EndTime.Relative.GetTimeDuration()
 	lower := wireQuantity(boundary.LowerBoundaryValue, "unit.watt")
-	value := wireQuantity(rescaleIncentive(wireQuantity(inc.Value, rule.unit), rule, false), rule.unit)
+	value := incentiveQuantity(inc.Value, rule)
 	if startErr != nil || endErr != nil || start >= end || lower.Quantity == nil || value.Quantity == nil {
 		return rejected("vehicle incentive values")
 	}
