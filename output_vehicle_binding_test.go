@@ -127,7 +127,6 @@ func assertVehiclePeerValues(t *testing.T, peer *vehicleReader, address []uint, 
 	if got := peer.evUseCases(t, address); !reflect.DeepEqual(got, want) {
 		t.Fatalf("EV use cases %v, want %v", got, want)
 	}
-
 	discovery := peer.discovery(t)
 	measurement := discovery.server(t, address, "Measurement")
 	var measurements struct {
@@ -302,9 +301,10 @@ func (vehicleNative) View(semdriver.ViewSpec) error { return nil }
 type vehicleCut = semdriver.SemanticCut
 
 type vehicleCutInput struct {
-	pages  map[semreg.Digest]graph.LensResult
-	next   chan semdriver.SemanticCut
-	resume chan struct{}
+	pages       map[semreg.Digest]graph.LensResult
+	energyPages map[semreg.Digest]graph.LensResult
+	next        chan semdriver.SemanticCut
+	resume      chan struct{}
 }
 
 func newVehicleCutInput() *vehicleCutInput {
@@ -320,13 +320,21 @@ func newVehicleCutInput() *vehicleCutInput {
 	}
 	root := []graph.LensResource{resource("bay-a", "resource.evse"), resource("bay-b", "resource.evse"), resource("meter", "resource.meter")}
 	withVehicle := append(slices.Clone(root), resource("connector-a", "resource.connector"),
-		resource("vehicle", "resource.vehicle"), resource("unattached", "resource.vehicle"))
+		resource("vehicle", "resource.vehicle"), resource("unattached", "resource.vehicle"),
+		resource("session-a", "resource.charging_session"), resource("connector-idle", "resource.connector"),
+		resource("session-idle", "resource.charging_session"))
 	links := []graph.LensRelation{
 		relation("evse.relation.evse_connector", "bay-a", "connector-a"),
 		relation("evse.relation.connector_vehicle", "connector-a", "vehicle"),
 		relation("contains", "bay-b", "vehicle"),
+		relation("evse.relation.connector_session", "connector-a", "session-a"),
+		relation("evse.relation.evse_connector", "bay-a", "connector-idle"),
+		relation("evse.relation.connector_session", "connector-idle", "session-idle"),
 	}
 	links[2].CoreType = graph.CoreContains
+	unqualified := relation("evse.relation.connector_session", "connector-a", "session-idle")
+	unqualified.InPlane = false
+	links = append(links, unqualified)
 	competingResources := append(slices.Clone(withVehicle), resource("connector-b", "resource.connector"))
 	competing := append(slices.Clone(links),
 		relation("evse.relation.evse_connector", "bay-b", "connector-b"),
@@ -338,9 +346,11 @@ func newVehicleCutInput() *vehicleCutInput {
 		vehicleQuantity("evse.ac.current", "a", "7", 0, "unit.ampere"),
 		vehicleQuantity("evse.ac.current", "b", "8", 0, "unit.ampere"),
 		vehicleQuantity("evse.ac.active_power", "a", "15", 2, "unit.watt"),
-		vehicleQuantity("evse.energy.session", "", "72", 5, "unit.joule"),
+		sessionFact("session-a", vehicleQuantity("evse.energy.session", "", "72", 5, "unit.joule")),
 		vehicleStandardFact(vehicleStandardElement, true),
-		vehicleFact("evse.session.asymmetric_charging", "", &semreg.Value{Kind: semreg.ValueBoolean, Boolean: new(bool)}),
+		sessionFact("session-a", vehicleFact("evse.session.asymmetric_charging", "",
+			&semreg.Value{Kind: semreg.ValueBoolean, Boolean: new(bool)})),
+		sessionFact("session-idle", vehicleStandardFact(vehicleStandardElement, false)),
 	}
 	unpromoted := vehicleQuantity("evse.vehicle.state_of_health", "", "9", -1, "unit.ratio")
 	unpromoted.Candidates[0].Quality.Promotion = ""
@@ -350,7 +360,10 @@ func newVehicleCutInput() *vehicleCutInput {
 	movedResources := append(slices.Clone(root), resource("station", "resource.charging_station"))
 	movedLink := relation("contains", "station", "bay-a")
 	movedLink.CoreType = graph.CoreContains
-	input := &vehicleCutInput{pages: map[semreg.Digest]graph.LensResult{}, next: make(chan semdriver.SemanticCut, 1), resume: make(chan struct{})}
+	input := &vehicleCutInput{
+		pages: map[semreg.Digest]graph.LensResult{}, energyPages: map[semreg.Digest]graph.LensResult{},
+		next: make(chan semdriver.SemanticCut, 1), resume: make(chan struct{}),
+	}
 	for _, step := range []struct {
 		id        semreg.Digest
 		resources []graph.LensResource
@@ -375,14 +388,40 @@ func newVehicleCutInput() *vehicleCutInput {
 		if step.id == "reparented" {
 			ref.NotIncluded = []graph.NotIncludedAsset{{AssetID: "asset-vehicle"}}
 		}
-		input.pages[step.id] = graph.LensResult{Cut: ref, Resources: step.resources, Relations: step.relations, Facts: step.facts}
+		page := graph.LensResult{Cut: ref}
+		energy := graph.LensResult{Cut: ref, Resources: step.resources}
+		for _, resource := range step.resources {
+			if resource.Resource.Kind != "resource.charging_session" {
+				page.Resources = append(page.Resources, resource)
+			}
+		}
+		for _, relation := range step.relations {
+			if relation.Definition.ID == "evse.relation.connector_session" {
+				energy.Relations = append(energy.Relations, relation)
+			} else {
+				page.Relations = append(page.Relations, relation)
+			}
+		}
+		for _, fact := range step.facts {
+			if fact.Subject == "session-a" || fact.Subject == "session-idle" {
+				energy.Facts = append(energy.Facts, fact)
+			} else {
+				page.Facts = append(page.Facts, fact)
+			}
+		}
+		input.pages[step.id], input.energyPages[step.id] = page, energy
 	}
 	return input
 }
 
 func vehicleStandardFact(namespace semreg.DefinitionID, known bool) graph.LensFact {
-	return vehicleFact(vehicleStandardElement, "", &semreg.Value{Kind: semreg.ValueSymbol,
-		Symbol: &semreg.Symbol{Namespace: namespace, Token: "iec_61851", Known: known}})
+	return sessionFact("session-a", vehicleFact(vehicleStandardElement, "", &semreg.Value{Kind: semreg.ValueSymbol,
+		Symbol: &semreg.Symbol{Namespace: namespace, Token: "iec_61851", Known: known}}))
+}
+
+func sessionFact(subject semreg.ResourceID, fact graph.LensFact) graph.LensFact {
+	fact.Subject = subject
+	return fact
 }
 
 func vehicleQuantity(element, phase, coefficient string, exponent int32, unit semreg.DefinitionID) graph.LensFact {
@@ -437,6 +476,9 @@ func (i *vehicleCutInput) Resume(ctx context.Context, _ semdriver.Cursor, _ semd
 func (i *vehicleCutInput) RetrieveLens(_ context.Context, ref graph.CutRef, request graph.LensRequest) (graph.LensResult, error) {
 	if request.Lens == "lens.installation_hierarchy" {
 		return i.pages[ref.CutID], nil
+	}
+	if request.Lens == "lens.energy_flow" && request.Entry.Resource == "bay-a" {
+		return i.energyPages[ref.CutID], nil
 	}
 	return graph.LensResult{Cut: ref}, nil
 }

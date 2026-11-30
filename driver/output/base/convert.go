@@ -3,6 +3,7 @@ package base
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
@@ -23,6 +24,7 @@ const (
 	elementActivePower  = "evse.ac.active_power"
 	relationConnector   = "evse.relation.evse_connector"
 	relationVehicle     = "evse.relation.connector_vehicle"
+	relationSession     = "evse.relation.connector_session"
 	relationCircuitRoom = "thermal.relation.circuit_room"
 	relationZoneRoom    = "thermal.relation.zone_room"
 	relationCircuitZone = "thermal.relation.circuit_zone"
@@ -93,6 +95,7 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 			relations = append(relations, relation)
 		}
 	}
+	energyByEVSE := map[string]graph.LensResult{}
 	for index := range drafts {
 		if drafts[index].kind != "resource.evse" {
 			continue
@@ -108,6 +111,7 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 		if !sameCut(ref, energy.Cut) {
 			return preparedCut{omissions: omissionsOf(ref, hierarchy.Cut, composition.Cut, energy.Cut)}, errCutMismatch
 		}
+		energyByEVSE[drafts[index].id] = energy
 		selected := energyFacts(energy, drafts[index].id, kinds, omitted)
 		rewritePhaseDimensions(selected, phaseLetters(energy.Resources))
 		drafts[index].facts = appendFacts(drafts[index].facts, selected)
@@ -124,7 +128,12 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 	}
 	results := make([]eebusruntime.LensResult, 0, len(drafts))
 	for _, item := range drafts {
-		result, grouping := convertDraft(item, relations, parentKinds, enabled)
+		parent, cited, grouping := parentOf(item.id, item.kind, relations, parentKinds)
+		if energy, ok := energyByEVSE[parent]; item.kind == "resource.vehicle" && ok {
+			sessionOmissions := omissionSet(omissionsOf(ref, hierarchy.Cut, composition.Cut, energy.Cut))
+			item.facts = append(item.facts, vehicleSessionFacts(item.id, parent, relations, energy, sessionOmissions)...)
+		}
+		result := convertDraft(item, parent, cited, enabled)
 		prepared.grouping[result.ResourceID] = grouping
 		prepared.assets[result.ResourceID] = item.asset
 		prepared.seen[result.ResourceID] = struct{}{}
@@ -266,8 +275,7 @@ func unionBodies(pages ...graph.LensResult) lensBody {
 	return body
 }
 
-func convertDraft(item draft, relations []graph.LensRelation, kinds map[string]string, enabled bool) (eebusruntime.LensResult, string) {
-	parent, cited, grouping := parentOf(item.id, item.kind, relations, kinds)
+func convertDraft(item draft, parent string, cited, enabled bool) eebusruntime.LensResult {
 	result := eebusruntime.LensResult{
 		Family:           item.family,
 		ResourceID:       item.id,
@@ -317,12 +325,12 @@ func convertDraft(item draft, relations []graph.LensRelation, kinds map[string]s
 		if _, have := promoted[element]; have {
 			continue
 		}
-		if !containsString(result.MissingElements, element) {
+		if !slices.Contains(result.MissingElements, element) {
 			result.MissingElements = append(result.MissingElements, element)
 		}
 	}
 	for _, fact := range result.Facts {
-		if fact.Element != "" && !containsString(result.Elements, fact.Element) {
+		if fact.Element != "" && !slices.Contains(result.Elements, fact.Element) {
 			result.Elements = append(result.Elements, fact.Element)
 		}
 	}
@@ -330,7 +338,7 @@ func convertDraft(item draft, relations []graph.LensRelation, kinds map[string]s
 	if item.kind == "resource.evse" {
 		result.MemberSum = lensSum(item)
 	}
-	return result, grouping
+	return result
 }
 
 func appendFacts(base, extra []graph.LensFact) []graph.LensFact {
@@ -387,37 +395,40 @@ func oneParent(parents []string) (string, bool, string) {
 }
 
 func vehicleParents(vehicle string, relations []graph.LensRelation) []string {
-	connectors := map[string]struct{}{}
-	for _, relation := range relations {
-		if definitionID(relation.Definition) != relationVehicle {
-			continue
-		}
-		host, hosted, ok := relationEnds(relation)
-		if !ok || hosted != vehicle {
-			continue
-		}
-		connectors[host] = struct{}{}
-	}
 	var parents []string
-	seen := map[string]struct{}{}
-	for _, relation := range relations {
-		if definitionID(relation.Definition) != relationConnector {
-			continue
+	for _, connector := range namedParents(vehicle, relations, relationVehicle) {
+		for _, parent := range namedParents(connector, relations, relationConnector) {
+			if !slices.Contains(parents, parent) {
+				parents = append(parents, parent)
+			}
 		}
-		evse, connector, ok := relationEnds(relation)
-		if !ok {
-			continue
-		}
-		if _, hosted := connectors[connector]; !hosted {
-			continue
-		}
-		if _, dup := seen[evse]; dup {
-			continue
-		}
-		seen[evse] = struct{}{}
-		parents = append(parents, evse)
 	}
 	return parents
+}
+
+// vehicleSessionFacts follows the admitted EVSE's connector into its energy lens.
+func vehicleSessionFacts(vehicle, evse string, relations []graph.LensRelation, energy graph.LensResult, omitted map[string]struct{}) []graph.LensFact {
+	connectors := namedParents(vehicle, relations, relationVehicle)
+	kinds := resourceKinds(currentResources(energy.Resources, omitted))
+	var session string
+	for _, relation := range energy.Relations {
+		if _, skip := omitted[string(relation.AssetID)]; skip || definitionID(relation.Definition) != relationSession {
+			continue
+		}
+		connector, candidate, ok := relationEnds(relation)
+		if !ok || kinds[candidate] != "resource.charging_session" || !slices.Contains(connectors, connector) ||
+			!slices.Contains(namedParents(connector, relations, relationConnector), evse) {
+			continue
+		}
+		if session != "" && session != candidate {
+			return nil
+		}
+		session = candidate
+	}
+	if session == "" {
+		return nil
+	}
+	return factsFor(energy.Facts, session, omitted)
 }
 
 func namedParents(child string, relations []graph.LensRelation, ids ...string) []string {
@@ -455,7 +466,7 @@ func inverterParents(child string, relations []graph.LensRelation, kinds map[str
 		contains := relation.CoreType == graph.CoreContains && (kind == "resource.pv_system" || kind == "resource.storage_system")
 		pvGroup := relation.CoreType == graph.CoreGroups && kind == "resource.pv_system" &&
 			definitionID(relation.Definition) == "pv.relation.system_inverter"
-		if (contains || pvGroup) && !containsString(parents, parent) {
+		if (contains || pvGroup) && !slices.Contains(parents, parent) {
 			parents = append(parents, parent)
 		}
 	}
@@ -956,15 +967,6 @@ func gapsToLens(gaps []AssetGap) []eebusruntime.LensNotIncluded {
 		items[index] = eebusruntime.LensNotIncluded{Asset: gap.Asset, Reason: gap.Reason}
 	}
 	return items
-}
-
-func containsString(values []string, want string) bool {
-	for _, value := range values {
-		if value == want {
-			return true
-		}
-	}
-	return false
 }
 
 var outputFamilies = map[string]string{
