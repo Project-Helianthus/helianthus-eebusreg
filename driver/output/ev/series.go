@@ -320,7 +320,8 @@ func (f *seriesFeature) write(msg *spineapi.Message) model.ErrorType {
 		row.TimePeriod.StartTime == nil {
 		return rejected("vehicle maximum-power curve selector")
 	}
-	slot, ok := f.curveWriteSlot(row)
+	committed := f.committedSeries(*row.TimeSeriesId)
+	slot, ok := curveWriteSlot(row.TimeSeriesSlot, committed.TimeSeriesSlot)
 	if !ok {
 		return rejected("vehicle maximum-power curve selector")
 	}
@@ -334,15 +335,16 @@ func (f *seriesFeature) write(msg *spineapi.Message) model.ErrorType {
 	if startErr != nil || durationErr != nil || duration <= 0 {
 		return rejected("vehicle maximum-power curve period")
 	}
-	end := start + duration
-	if end <= start {
-		return rejected("vehicle maximum-power curve period")
+	endTime := row.TimePeriod.EndTime
+	if endTime == nil && committed.TimePeriod != nil {
+		endTime = committed.TimePeriod.EndTime
 	}
-	if row.TimePeriod.EndTime != nil {
-		explicit, err := row.TimePeriod.EndTime.GetTimeDuration()
-		if err != nil || explicit != end {
-			return rejected("vehicle maximum-power curve end")
-		}
+	if endTime == nil {
+		return rejected("vehicle maximum-power curve end")
+	}
+	end, err := endTime.GetTimeDuration()
+	if err != nil || end <= start {
+		return rejected("vehicle maximum-power curve end")
 	}
 	maximum := wireQuantity(slot.MaxValue, "unit.watt")
 	if maximum.Quantity == nil || *slot.MaxValue.Number < 0 {
@@ -369,27 +371,30 @@ func (f *seriesFeature) write(msg *spineapi.Message) model.ErrorType {
 	return outcome
 }
 
-// The owner operation addresses one slot. A peer may echo other published slots
-// alongside that update, so compare them with the committed view before dispatch.
-func (f *seriesFeature) curveWriteSlot(row model.TimeSeriesDataType) (model.TimeSeriesSlotType, bool) {
-	if len(row.TimeSeriesSlot) == 1 {
-		return row.TimeSeriesSlot[0], true
-	}
-	var changed model.TimeSeriesSlotType
+func (f *seriesFeature) committedSeries(id model.TimeSeriesIdType) model.TimeSeriesDataType {
 	data := localData[*model.TimeSeriesListDataType](f, model.FunctionTypeTimeSeriesListData)
-	if data == nil {
-		return changed, false
-	}
-	published := map[model.TimeSeriesSlotIdType]model.TimeSeriesSlotType{}
-	for _, series := range data.TimeSeriesData {
-		if series.TimeSeriesId != nil && *series.TimeSeriesId == *row.TimeSeriesId {
-			for _, slot := range series.TimeSeriesSlot {
-				published[*slot.TimeSeriesSlotId] = slot
+	if data != nil {
+		for _, series := range data.TimeSeriesData {
+			if series.TimeSeriesId != nil && *series.TimeSeriesId == id {
+				return series
 			}
-			break
 		}
 	}
-	for _, slot := range row.TimeSeriesSlot {
+	return model.TimeSeriesDataType{}
+}
+
+// The owner operation addresses one slot. A peer may echo other published slots
+// alongside that update, so compare them with the committed view before dispatch.
+func curveWriteSlot(requested, committed []model.TimeSeriesSlotType) (model.TimeSeriesSlotType, bool) {
+	if len(requested) == 1 {
+		return requested[0], true
+	}
+	var changed model.TimeSeriesSlotType
+	published := map[model.TimeSeriesSlotIdType]model.TimeSeriesSlotType{}
+	for _, slot := range committed {
+		published[*slot.TimeSeriesSlotId] = slot
+	}
+	for _, slot := range requested {
 		if slot.TimeSeriesSlotId == nil {
 			return changed, false
 		}
