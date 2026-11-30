@@ -167,6 +167,10 @@ func newVehicleReader(t *testing.T, service *eebusservicebridge.Service) *vehicl
 	peer := &vehicleReader{}
 	peer.receiver = device.SetupRemoteDevice("synthetic-peer", nil)
 	remote := device.RemoteDeviceForSki("synthetic-peer")
+	peer.receive = func(request []byte) error {
+		_, err := remote.HandleSpineMesssage(request)
+		return err
+	}
 	peer.results = make(chan error, 4)
 	peer.remote = remote
 	installVehicleSender(peer, remote, remote.Sender())
@@ -585,6 +589,7 @@ func vehicleNodeManagement() vehicleWireAddress {
 
 type vehicleReader struct {
 	receiver   interface{ HandleShipPayloadMessage([]byte) }
+	receive    func([]byte) error
 	counter    uint64
 	reply      []byte
 	err        error
@@ -802,6 +807,15 @@ func (p *vehicleReader) installSettingClient(t *testing.T, actor string, kinds [
 
 func (p *vehicleReader) sendSetting(t *testing.T, source, dest vehicleWireAddress, classifier, function string, data any, accepted bool, filter ...json.RawMessage) {
 	t.Helper()
+	request := p.settingRequest(t, source, dest, classifier, function, data, filter...)
+	p.waitResult = true
+	defer func() { p.waitResult = false }()
+	p.receiver.HandleShipPayloadMessage(request)
+	p.checkSettingResult(t, classifier, function, accepted)
+}
+
+func (p *vehicleReader) settingRequest(t *testing.T, source, dest vehicleWireAddress, classifier, function string, data any, filter ...json.RawMessage) []byte {
+	t.Helper()
 	p.counter++
 	command := map[string]any{function: data}
 	if len(filter) != 0 && len(filter[0]) != 0 {
@@ -817,9 +831,11 @@ func (p *vehicleReader) sendSetting(t *testing.T, source, dest vehicleWireAddres
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.waitResult = true
-	defer func() { p.waitResult = false }()
-	p.receiver.HandleShipPayloadMessage(request)
+	return request
+}
+
+func (p *vehicleReader) checkSettingResult(t *testing.T, classifier, function string, accepted bool) {
+	t.Helper()
 	select {
 	case err := <-p.results:
 		if (err == nil) != accepted {
@@ -896,12 +912,23 @@ func TestOutputVehicleOrdinarySessionOwners(t *testing.T) {
 		}
 		snapshots, readOnly = append(snapshots, snapshot), append(readOnly, onlyReads)
 	}
-	input.snapshots = map[semreg.Digest][]semreg.Snapshot{"admitted": snapshots, "owner-readback": snapshots, "read-only": readOnly}
+	input.snapshots = map[semreg.Digest][]semreg.Snapshot{
+		"admitted": snapshots, "tariff-delete-readback": snapshots, "owner-readback": snapshots, "read-only": readOnly,
+	}
+	deleteFacts := slices.Clone(fixture.Facts)
+	for i, fact := range deleteFacts {
+		if fact.Element == "evse.coordination.tariff.values_present" &&
+			fact.Dimensions["coordination_tariff"].Quantity.Number == (semreg.Decimal{Coefficient: "1"}) {
+			absent := false
+			deleteFacts[i].Value.Boolean = &absent
+		}
+	}
 	for _, cut := range []struct {
 		name  semreg.Digest
 		facts []vehicleTestFact
 	}{
-		{"admitted", fixture.Facts}, {"owner-readback", fixture.UpdatedFacts}, {"read-only", nil}, {"partial-owner-gap", nil},
+		{"admitted", fixture.Facts}, {"tariff-delete-readback", deleteFacts}, {"owner-readback", fixture.UpdatedFacts},
+		{"read-only", nil}, {"partial-owner-gap", nil},
 	} {
 		page, energy := input.pages["admitted"], input.energyPages["admitted"]
 		if cut.name != "admitted" {
@@ -973,6 +1000,33 @@ func TestOutputVehicleOrdinarySessionOwners(t *testing.T) {
 	}
 
 	checkVehicleReads(t, peer, servers, fixture.InitialReads)
+	tariffServer := servers["IncentiveTable"]
+	before := readVehicleTariffs(t, peer, tariffServer)
+	t.Run("refuse nested tariff delete before dispatch", func(t *testing.T) {
+		const function = "incentiveTableData"
+		filter := json.RawMessage(`[{"cmdControl":{"delete":{}},"incentiveTableDataSelectors":{"tariff":{"tariffId":2,"tierId":3}}}]`)
+		request := peer.settingRequest(t, clients["IncentiveTable"], tariffServer, "write", function,
+			json.RawMessage(`{"incentiveTable":[]}`), filter)
+		peer.waitResult = true
+		err := peer.receive(request)
+		if err == nil {
+			defer func() { peer.waitResult = false }()
+			peer.checkSettingResult(t, "write", function, false)
+			t.Fatal("nested tariff selector reached command dispatch")
+		}
+		peer.waitResult = false
+		if !strings.Contains(err.Error(), "incentive table delete selector") {
+			t.Fatalf("nested tariff selector returned %v", err)
+		}
+		select {
+		case call := <-owner.requests:
+			t.Fatalf("refused tariff selector invoked owner: %+v", call)
+		default:
+		}
+		if got := readVehicleTariffs(t, peer, tariffServer); !reflect.DeepEqual(got, before) {
+			t.Fatalf("refused tariff selector changed readback: got %+v, want %+v", got, before)
+		}
+	})
 	for _, write := range fixture.Writes {
 		kind := vehicleFunctionFeature[write.Function]
 		peer.sendSetting(t, clients[kind], servers[kind], "write", write.Function, write.Payload, write.Accept, write.Filter)
@@ -990,6 +1044,12 @@ func TestOutputVehicleOrdinarySessionOwners(t *testing.T) {
 		}
 	}
 	checkVehicleReads(t, peer, servers, fixture.InitialReads)
+	input.advance(t, "tariff-delete-readback")
+	want := before
+	want.values = before.values[1:] // Tariff 1 is first in the admitted fixture.
+	if got := readVehicleTariffs(t, peer, tariffServer); !reflect.DeepEqual(got, want) {
+		t.Fatalf("whole-tariff delete readback: got %+v, want %+v", got, want)
+	}
 	input.advance(t, "owner-readback")
 	checkVehicleReads(t, peer, servers, fixture.UpdatedReads)
 	for _, cut := range []semreg.Digest{"partial-owner-gap", "read-only"} {
@@ -1032,6 +1092,23 @@ func TestOutputVehicleOrdinarySessionOwners(t *testing.T) {
 			{Function: "incentiveTableDescriptionData", Path: "incentiveTableDescription.0.tariffDescription.tariffWriteable", Value: false},
 		})
 	}
+}
+
+type vehicleTariffReadback struct {
+	descriptions json.RawMessage
+	values       []json.RawMessage
+}
+
+func readVehicleTariffs(t *testing.T, peer *vehicleReader, server vehicleWireAddress) vehicleTariffReadback {
+	t.Helper()
+	var result vehicleTariffReadback
+	var data struct {
+		Tables []json.RawMessage `json:"incentiveTable"`
+	}
+	peer.read(t, server, "incentiveTableDescriptionData", &result.descriptions)
+	peer.read(t, server, "incentiveTableData", &data)
+	result.values = data.Tables
+	return result
 }
 
 var vehicleFunctionFeature = map[string]string{
