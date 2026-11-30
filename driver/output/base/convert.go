@@ -25,6 +25,7 @@ const (
 	relationConnector   = "evse.relation.evse_connector"
 	relationVehicle     = "evse.relation.connector_vehicle"
 	relationSession     = "evse.relation.connector_session"
+	relationPhase       = "evse.relation.connector_phase"
 	relationCircuitRoom = "thermal.relation.circuit_room"
 	relationZoneRoom    = "thermal.relation.zone_room"
 	relationCircuitZone = "thermal.relation.circuit_zone"
@@ -131,12 +132,15 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 		parent, cited, grouping := parentOf(item.id, item.kind, relations, parentKinds)
 		if energy, ok := energyByEVSE[parent]; item.kind == "resource.vehicle" && ok {
 			sessionOmissions := omissionSet(omissionsOf(ref, hierarchy.Cut, composition.Cut, energy.Cut))
-			item.facts = append(item.facts, vehicleSessionFacts(item.id, parent, relations, energy, sessionOmissions)...)
+			item.facts = append(item.facts, vehicleConnectorFacts(item.id, parent, relations, energy, sessionOmissions)...)
 		}
 		result := convertDraft(item, parent, cited, enabled)
 		prepared.grouping[result.ResourceID] = grouping
 		prepared.assets[result.ResourceID] = item.asset
-		prepared.seen[result.ResourceID] = struct{}{}
+		result.LensAdmitted = item.kind != "resource.vehicle" || partial || cited
+		if result.LensAdmitted {
+			prepared.seen[result.ResourceID] = struct{}{}
+		}
 		results = append(results, result)
 	}
 	prepared.results = orderResults(results)
@@ -373,13 +377,10 @@ func parentOf(id, kind string, relations []graph.LensRelation, kinds map[string]
 		return oneParent(containsParents(id, relations, kinds, "resource.inverter"))
 	default:
 		parents := containsParents(id, relations, kinds, "")
-		if len(parents) > 1 {
-			return "", false, "ambiguous"
+		if len(parents) == 0 {
+			return "", false, ""
 		}
-		if len(parents) == 1 {
-			return parents[0], true, ""
-		}
-		return "", false, ""
+		return oneParent(parents)
 	}
 }
 
@@ -406,40 +407,43 @@ func vehicleParents(vehicle string, relations []graph.LensRelation) []string {
 	return parents
 }
 
-// vehicleSessionFacts follows the admitted EVSE's connector into its energy lens.
-func vehicleSessionFacts(vehicle, evse string, relations []graph.LensRelation, energy graph.LensResult, omitted map[string]struct{}) []graph.LensFact {
+// vehicleConnectorFacts follows the EV's connector to phase and session subjects.
+func vehicleConnectorFacts(vehicle, evse string, relations []graph.LensRelation, energy graph.LensResult, omitted map[string]struct{}) []graph.LensFact {
 	connectors := namedParents(vehicle, relations, relationVehicle)
-	kinds := resourceKinds(currentResources(energy.Resources, omitted))
+	resources := currentResources(energy.Resources, omitted)
+	kinds := resourceKinds(resources)
+	subjects := map[string]struct{}{}
 	var session string
+	var ambiguousSession bool
 	for _, relation := range energy.Relations {
-		if _, skip := omitted[string(relation.AssetID)]; skip || definitionID(relation.Definition) != relationSession {
-			continue
-		}
 		connector, candidate, ok := relationEnds(relation)
-		if !ok || kinds[candidate] != "resource.charging_session" || !slices.Contains(connectors, connector) ||
+		if _, skip := omitted[string(relation.AssetID)]; skip || !ok || !slices.Contains(connectors, connector) ||
 			!slices.Contains(namedParents(connector, relations, relationConnector), evse) {
 			continue
 		}
-		if session != "" && session != candidate {
-			return nil
+		switch {
+		case definitionID(relation.Definition) == relationPhase && kinds[candidate] == "resource.phase":
+			subjects[candidate] = struct{}{}
+		case definitionID(relation.Definition) == relationSession && kinds[candidate] == "resource.charging_session":
+			ambiguousSession = ambiguousSession || (session != "" && session != candidate)
+			session = candidate
 		}
-		session = candidate
 	}
-	if session == "" {
-		return nil
+	if !ambiguousSession && session != "" {
+		subjects[session] = struct{}{}
 	}
-	return factsFor(energy.Facts, session, omitted)
+	facts := slices.DeleteFunc(factsForSubjects(energy.Facts, subjects, omitted), func(fact graph.LensFact) bool {
+		return kinds[string(fact.Subject)] == "resource.phase" && elementID(fact) != elementActivePower && elementID(fact) != "evse.ac.current"
+	})
+	rewritePhaseDimensions(facts, phaseLetters(resources))
+	return facts
 }
 
 func namedParents(child string, relations []graph.LensRelation, ids ...string) []string {
-	wanted := map[string]struct{}{}
-	for _, id := range ids {
-		wanted[id] = struct{}{}
-	}
 	var parents []string
 	seen := map[string]struct{}{}
 	for _, relation := range relations {
-		if _, ok := wanted[definitionID(relation.Definition)]; !ok {
+		if !slices.Contains(ids, definitionID(relation.Definition)) {
 			continue
 		}
 		parent, hosted, ok := relationEnds(relation)
@@ -988,11 +992,7 @@ var outputFamilies = map[string]string{
 }
 
 // errRepeatedPage is a lens page that did not advance.
-var errRepeatedPage = repeatedPageError{}
+var errRepeatedPage = errors.New("lens page repeated")
 
 // errCutMismatch is a lens page whose completeness is not the captured cut.
 var errCutMismatch = errors.New("lens cut does not match the captured cut")
-
-type repeatedPageError struct{}
-
-func (repeatedPageError) Error() string { return "lens page repeated" }

@@ -28,12 +28,7 @@ func TestOutputVehicleOrdinarySession(t *testing.T) {
 	service, output := startVehicleOutput(t, input)
 	input.settled(t)
 
-	device := service.LocalDevice()
-	peer := &vehicleReader{}
-	peer.receiver = device.SetupRemoteDevice("synthetic-peer", nil)
-	remote := device.RemoteDeviceForSki("synthetic-peer")
-	installVehicleSender(peer, remote, remote.Sender())
-	t.Cleanup(func() { device.RemoveRemoteDeviceConnection("synthetic-peer") })
+	peer := newVehicleReader(t, service)
 	discover := func() map[string][][]uint {
 		t.Helper()
 		return peer.discover(t)
@@ -115,6 +110,63 @@ func TestOutputVehicleOrdinarySession(t *testing.T) {
 		t.Fatalf("EVSE reparent did not move the EV branch: %v", moved)
 	}
 	assertVehiclePeerValues(t, peer, vehicles[0], 9)
+}
+
+func TestOutputVehicleParentAdmissionLoss(t *testing.T) {
+	input := newVehicleCutInput()
+	service, output := startVehicleOutput(t, input)
+	input.settled(t)
+	peer := newVehicleReader(t, service)
+	bare := peer.discover(t)
+	input.advance(t, "admitted")
+	vehicles := peer.discover(t)["EV"]
+	if len(vehicles) != 1 {
+		t.Fatalf("admitted EV entities: %v", vehicles)
+	}
+	address := vehicles[0]
+	input.advance(t, "partial-missing-parent")
+	if got := peer.discover(t)["EV"]; !reflect.DeepEqual(got, vehicles) || len(peer.evUseCases(t, address)) == 0 {
+		t.Fatalf("partial parent omission lost the EV: %v", got)
+	}
+	for _, step := range []semreg.Digest{"missing-parent", "competing"} {
+		t.Run(string(step), func(t *testing.T) {
+			if got := peer.discover(t)["EV"]; !reflect.DeepEqual(got, vehicles) {
+				t.Fatalf("readmitted EV entities: %v, want %v", got, vehicles)
+			}
+			input.advance(t, step)
+			if got := peer.discover(t); !reflect.DeepEqual(got, bare) {
+				t.Errorf("entities after EV parent admission loss: %v, want %v", got, bare)
+			}
+			if got := peer.evUseCases(t, nil); len(got) != 0 {
+				t.Errorf("withdrawn EV still advertises %v", got)
+			}
+			reason := output.Reason()
+			var withdrawn bool
+			for _, line := range reason.Resources {
+				if line.ResourceID == "vehicle" {
+					withdrawn = withdrawn || line.Withdrawn
+					if line.Announced {
+						t.Errorf("withdrawn EV marked announced: %+v", line)
+					}
+				}
+			}
+			if !withdrawn || reason.Published != 3 {
+				t.Errorf("EV withdrawal reason: %+v", reason)
+			}
+			input.advance(t, "admitted")
+		})
+	}
+}
+
+func newVehicleReader(t *testing.T, service *eebusservicebridge.Service) *vehicleReader {
+	t.Helper()
+	device := service.LocalDevice()
+	peer := &vehicleReader{}
+	peer.receiver = device.SetupRemoteDevice("synthetic-peer", nil)
+	remote := device.RemoteDeviceForSki("synthetic-peer")
+	installVehicleSender(peer, remote, remote.Sender())
+	t.Cleanup(func() { device.RemoveRemoteDeviceConnection("synthetic-peer") })
+	return peer
 }
 
 func assertVehiclePeerValues(t *testing.T, peer *vehicleReader, address []uint, currentA float64) {
@@ -319,10 +371,18 @@ func newVehicleCutInput() *vehicleCutInput {
 			Coherence: graph.CoherenceCoherent, InPlane: true}
 	}
 	root := []graph.LensResource{resource("bay-a", "resource.evse"), resource("bay-b", "resource.evse"), resource("meter", "resource.meter")}
+	phase := func(id, connector, letter string) graph.LensResource {
+		row := resource(id, "resource.phase")
+		slot := connector + "/phase/" + letter
+		row.Resource.Anchor.Slot = &slot
+		return row
+	}
 	withVehicle := append(slices.Clone(root), resource("connector-a", "resource.connector"),
 		resource("vehicle", "resource.vehicle"), resource("unattached", "resource.vehicle"),
 		resource("session-a", "resource.charging_session"), resource("connector-idle", "resource.connector"),
-		resource("session-idle", "resource.charging_session"))
+		resource("session-idle", "resource.charging_session"),
+		phase("phase-1", "connector-a", "a"), phase("phase-2", "connector-a", "b"),
+		phase("phase-idle", "connector-idle", "a"))
 	links := []graph.LensRelation{
 		relation("evse.relation.evse_connector", "bay-a", "connector-a"),
 		relation("evse.relation.connector_vehicle", "connector-a", "vehicle"),
@@ -330,8 +390,12 @@ func newVehicleCutInput() *vehicleCutInput {
 		relation("evse.relation.connector_session", "connector-a", "session-a"),
 		relation("evse.relation.evse_connector", "bay-a", "connector-idle"),
 		relation("evse.relation.connector_session", "connector-idle", "session-idle"),
+		relation("evse.relation.connector_phase", "connector-a", "phase-1"),
+		relation("evse.relation.connector_phase", "connector-a", "phase-2"),
+		relation("evse.relation.connector_phase", "connector-idle", "phase-idle"),
 	}
 	links[2].CoreType = graph.CoreContains
+	missingParent := slices.Delete(slices.Clone(links), 1, 2)
 	unqualified := relation("evse.relation.connector_session", "connector-a", "session-idle")
 	unqualified.InPlane = false
 	links = append(links, unqualified)
@@ -343,14 +407,15 @@ func newVehicleCutInput() *vehicleCutInput {
 	facts := []graph.LensFact{
 		vehicleQuantity("evse.vehicle.state_of_charge", "", "5", -1, "unit.ratio"),
 		vehicleQuantity("evse.ac.connected_phases", "", "2", 0, "unit.one"),
-		vehicleQuantity("evse.ac.current", "a", "7", 0, "unit.ampere"),
-		vehicleQuantity("evse.ac.current", "b", "8", 0, "unit.ampere"),
-		vehicleQuantity("evse.ac.active_power", "a", "15", 2, "unit.watt"),
-		sessionFact("session-a", vehicleQuantity("evse.energy.session", "", "72", 5, "unit.joule")),
+		subjectFact("phase-1", vehicleQuantity("evse.ac.current", "phase-1", "7", 0, "unit.ampere")),
+		subjectFact("phase-2", vehicleQuantity("evse.ac.current", "phase-2", "8", 0, "unit.ampere")),
+		subjectFact("phase-1", vehicleQuantity("evse.ac.active_power", "phase-1", "15", 2, "unit.watt")),
+		subjectFact("phase-idle", vehicleQuantity("evse.ac.current", "phase-idle", "99", 0, "unit.ampere")),
+		subjectFact("session-a", vehicleQuantity("evse.energy.session", "", "72", 5, "unit.joule")),
 		vehicleStandardFact(vehicleStandardElement, true),
-		sessionFact("session-a", vehicleFact("evse.session.asymmetric_charging", "",
+		subjectFact("session-a", vehicleFact("evse.session.asymmetric_charging", "",
 			&semreg.Value{Kind: semreg.ValueBoolean, Boolean: new(bool)})),
-		sessionFact("session-idle", vehicleStandardFact(vehicleStandardElement, false)),
+		subjectFact("session-idle", vehicleStandardFact(vehicleStandardElement, false)),
 	}
 	unpromoted := vehicleQuantity("evse.vehicle.state_of_health", "", "9", -1, "unit.ratio")
 	unpromoted.Candidates[0].Quality.Promotion = ""
@@ -374,15 +439,19 @@ func newVehicleCutInput() *vehicleCutInput {
 		{"competing", competingResources, competing, facts},
 		{"admitted", withVehicle, links, facts},
 		{"partial", root, nil, nil},
+		{"missing-parent", withVehicle, missingParent, facts},
+		{"partial-missing-parent", withVehicle, missingParent, nil},
 		{"withdrawn", root, nil, nil},
 		{"unknown-standard", withVehicle, links, []graph.LensFact{vehicleStandardFact(vehicleStandardElement, false)}},
 		{"wrong-standard-namespace", withVehicle, links, []graph.LensFact{vehicleStandardFact("evse.vehicle.sleep", true)}},
-		{"updated", withVehicle, links, []graph.LensFact{vehicleQuantity("evse.ac.current", "a", "9", 0, "unit.ampere")}},
+		{"updated", withVehicle, links, []graph.LensFact{
+			subjectFact("phase-1", vehicleQuantity("evse.ac.current", "phase-1", "9", 0, "unit.ampere")),
+		}},
 		{"reparented", movedResources, []graph.LensRelation{movedLink}, nil},
 	} {
 		ref := graph.CutRef{CutID: step.id, Completeness: graph.CutComplete}
 		switch step.id {
-		case "partial", "unknown-standard", "wrong-standard-namespace", "updated", "reparented":
+		case "partial", "partial-missing-parent", "unknown-standard", "wrong-standard-namespace", "updated", "reparented":
 			ref.Completeness = graph.CutPartial
 		}
 		if step.id == "reparented" {
@@ -391,19 +460,19 @@ func newVehicleCutInput() *vehicleCutInput {
 		page := graph.LensResult{Cut: ref}
 		energy := graph.LensResult{Cut: ref, Resources: step.resources}
 		for _, resource := range step.resources {
-			if resource.Resource.Kind != "resource.charging_session" {
+			if resource.Resource.Kind != "resource.charging_session" && resource.Resource.Kind != "resource.phase" {
 				page.Resources = append(page.Resources, resource)
 			}
 		}
 		for _, relation := range step.relations {
-			if relation.Definition.ID == "evse.relation.connector_session" {
+			if relation.Definition.ID == "evse.relation.connector_session" || relation.Definition.ID == "evse.relation.connector_phase" {
 				energy.Relations = append(energy.Relations, relation)
 			} else {
 				page.Relations = append(page.Relations, relation)
 			}
 		}
 		for _, fact := range step.facts {
-			if fact.Subject == "session-a" || fact.Subject == "session-idle" {
+			if strings.HasPrefix(string(fact.Subject), "session-") || strings.HasPrefix(string(fact.Subject), "phase-") {
 				energy.Facts = append(energy.Facts, fact)
 			} else {
 				page.Facts = append(page.Facts, fact)
@@ -415,11 +484,11 @@ func newVehicleCutInput() *vehicleCutInput {
 }
 
 func vehicleStandardFact(namespace semreg.DefinitionID, known bool) graph.LensFact {
-	return sessionFact("session-a", vehicleFact(vehicleStandardElement, "", &semreg.Value{Kind: semreg.ValueSymbol,
+	return subjectFact("session-a", vehicleFact(vehicleStandardElement, "", &semreg.Value{Kind: semreg.ValueSymbol,
 		Symbol: &semreg.Symbol{Namespace: namespace, Token: "iec_61851", Known: known}}))
 }
 
-func sessionFact(subject semreg.ResourceID, fact graph.LensFact) graph.LensFact {
+func subjectFact(subject semreg.ResourceID, fact graph.LensFact) graph.LensFact {
 	fact.Subject = subject
 	return fact
 }

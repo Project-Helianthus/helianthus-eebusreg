@@ -198,6 +198,13 @@ func publishedFamily(result LensResult) bool {
 		(result.Family != "pv string" || !result.InputDimension)
 }
 
+// The feed marks a missing or competing vehicle parent in a complete cut as
+// rejected. A partial cut with the same gap still carries an admitted resource.
+func cutRejectsVehicle(result LensResult) bool {
+	return result.Family == "ev" && result.RuntimeEnabled && !result.LensAdmitted &&
+		!result.ContainsCited && result.ParentResourceID == ""
+}
+
 func (b *OutputBinding) parentAdmitted(result LensResult, kind string) bool {
 	if !result.ContainsCited || result.ParentResourceID == "" {
 		return false

@@ -344,7 +344,14 @@ func (b *OutputBinding) ApplyCut(results []LensResult) [][]string {
 	selectionMarkConflicts(copied)
 	losses := make([][]string, len(copied))
 	for index := range copied {
-		losses[index] = b.Apply(copied[index])
+		result := copied[index]
+		if cutRejectsVehicle(result) {
+			if err := b.withdraw(result.ResourceID, "EV"); err != nil {
+				losses[index] = applyLoss(err)
+				continue
+			}
+		}
+		losses[index] = b.Apply(result)
 	}
 	return losses
 }
@@ -375,6 +382,10 @@ func (b *OutputBinding) RetainSession(operations interface{}, fallbacks []Output
 // Withdraw removes the resource's entity from the node. The stored address
 // remains, so a later cut adds that same entity again.
 func (b *OutputBinding) Withdraw(resourceID string) error {
+	return b.withdraw(resourceID, "")
+}
+
+func (b *OutputBinding) withdraw(resourceID, kind string) error {
 	if b == nil {
 		return errExistingNode
 	}
@@ -382,7 +393,7 @@ func (b *OutputBinding) Withdraw(resourceID string) error {
 	defer outputBindingGate.Unlock()
 	node := b.liveNodeLocked()
 	entity, ok := b.byResource[resourceID]
-	if !ok || entity.withdrawn || entity.address == "" {
+	if !ok || entity.withdrawn || entity.address == "" || (kind != "" && entity.kind != kind) {
 		return nil
 	}
 	if err := b.removeEntity(node, resourceID); err != nil {
