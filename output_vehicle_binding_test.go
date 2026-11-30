@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"math"
 	"net/netip"
+	"os"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +23,7 @@ import (
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/operation"
 )
 
 func TestOutputVehicleOrdinarySession(t *testing.T) {
@@ -164,6 +167,8 @@ func newVehicleReader(t *testing.T, service *eebusservicebridge.Service) *vehicl
 	peer := &vehicleReader{}
 	peer.receiver = device.SetupRemoteDevice("synthetic-peer", nil)
 	remote := device.RemoteDeviceForSki("synthetic-peer")
+	peer.results = make(chan error, 4)
+	peer.remote = remote
 	installVehicleSender(peer, remote, remote.Sender())
 	t.Cleanup(func() { device.RemoveRemoteDeviceConnection("synthetic-peer") })
 	return peer
@@ -291,6 +296,7 @@ func startVehicleOutput(t *testing.T, input *vehicleCutInput) (*eebusservicebrid
 	vehicleFixtureField(instance, "runtime").Set(reflect.ValueOf(&vehicleOfflineRuntime{node: node}))
 	session := &vehicleSession{
 		PairingSessionSurface: eebusservicebridge.NewPairingSessionSurface(vehicleNative{}).WithInput(input),
+		ops:                   input.ops,
 	}
 	if err := instance.Start(context.Background(), session); err != nil {
 		t.Fatal(err)
@@ -325,11 +331,12 @@ func (*vehicleOfflineRuntime) Shutdown() error                           { retur
 
 type vehicleSession struct {
 	eebusservicebridge.PairingSessionSurface
+	ops semdriver.ScopedOperations
 }
 
-func (*vehicleSession) ScopedOperations() semdriver.ScopedOperations { return nil }
-func (*vehicleSession) Publisher() semdriver.Publisher               { return nil }
-func (*vehicleSession) Calendar() semdriver.Calendar                 { return nil }
+func (s *vehicleSession) ScopedOperations() semdriver.ScopedOperations { return s.ops }
+func (*vehicleSession) Publisher() semdriver.Publisher                 { return nil }
+func (*vehicleSession) Calendar() semdriver.Calendar                   { return nil }
 func (*vehicleSession) Prepare(func(*semreg.PublicationBatch)) (semreg.PublicationBatch, error) {
 	return semreg.PublicationBatch{}, nil
 }
@@ -353,6 +360,8 @@ func (vehicleNative) View(semdriver.ViewSpec) error { return nil }
 type vehicleCut = semdriver.SemanticCut
 
 type vehicleCutInput struct {
+	ops         semdriver.ScopedOperations
+	snapshots   map[semreg.Digest][]semreg.Snapshot
 	pages       map[semreg.Digest]graph.LensResult
 	energyPages map[semreg.Digest]graph.LensResult
 	next        chan semdriver.SemanticCut
@@ -523,7 +532,7 @@ func (i *vehicleCutInput) settled(t *testing.T) {
 }
 func (i *vehicleCutInput) advance(t *testing.T, name semreg.Digest) {
 	t.Helper()
-	i.next <- semdriver.SemanticCut{Ref: i.pages[name].Cut}
+	i.next <- semdriver.SemanticCut{Ref: i.pages[name].Cut, Snapshots: i.snapshots[name]}
 	i.settled(t)
 }
 func (i *vehicleCutInput) Capture(context.Context, semdriver.Filter) (vehicleCut, error) {
@@ -575,10 +584,13 @@ func vehicleNodeManagement() vehicleWireAddress {
 }
 
 type vehicleReader struct {
-	receiver interface{ HandleShipPayloadMessage([]byte) }
-	counter  uint64
-	reply    []byte
-	err      error
+	receiver   interface{ HandleShipPayloadMessage([]byte) }
+	counter    uint64
+	reply      []byte
+	err        error
+	waitResult bool
+	results    chan error
+	remote     any
 }
 
 // vehicleSenderPort lets the read recorder forward the rest of the remote
@@ -609,7 +621,19 @@ func (s *vehicleReadSender[Header, Address, Command, Result, Classifier, Counter
 }
 
 func (s *vehicleReadSender[Header, Address, Command, Result, Classifier, Counter, Feature, Datagram]) ResultError(_ *Header, _ *Address, result *Result) error {
-	s.peer.err = fmt.Errorf("read rejected: %+v", result)
+	failure := fmt.Errorf("peer rejected: %+v", result)
+	if s.peer.waitResult {
+		s.peer.results <- failure
+	} else {
+		s.peer.err = failure
+	}
+	return nil
+}
+
+func (s *vehicleReadSender[Header, Address, Command, Result, Classifier, Counter, Feature, Datagram]) ResultSuccess(_ *Header, _ *Address) error {
+	if s.peer.waitResult {
+		s.peer.results <- nil
+	}
 	return nil
 }
 
@@ -731,4 +755,324 @@ func (discovery vehicleDiscovery) server(t *testing.T, address []uint, kind stri
 	}
 	t.Fatalf("no %s server on EV %v", kind, address)
 	return vehicleWireAddress{}
+}
+
+type vehicleOwnerRecorder struct {
+	semdriver.ScopedOperations
+	requests chan semdriver.OperationRequest
+}
+
+func (r *vehicleOwnerRecorder) Invoke(_ context.Context, request semdriver.OperationRequest) (semdriver.OperationResult, error) {
+	r.requests <- request
+	return semdriver.OperationResult{Status: "accepted", Delivery: operation.DeliverySent}, nil
+}
+
+func (p *vehicleReader) installSettingClient(t *testing.T, actor string, kinds []string) []vehicleWireAddress {
+	t.Helper()
+	method := reflect.ValueOf(p.remote).MethodByName("AddEntityAndFeatures")
+	arg := reflect.New(method.Type().In(1).Elem())
+	var addresses []vehicleWireAddress
+	var features []map[string]any
+	for index, kind := range kinds {
+		address := vehicleWireAddress{Device: "synthetic-peer", Entity: []uint{1}, Feature: uint(index + 1)}
+		addresses = append(addresses, address)
+		features = append(features, map[string]any{"description": map[string]any{
+			"featureAddress": address, "featureType": kind, "role": "client",
+		}})
+	}
+	data, err := json.Marshal(map[string]any{
+		"deviceInformation": map[string]any{"description": map[string]any{"deviceAddress": map[string]any{"device": "synthetic-peer"}}},
+		"entityInformation": []any{map[string]any{"description": map[string]any{
+			"entityAddress": map[string]any{"entity": []uint{1}}, "entityType": actor,
+		}}},
+		"featureInformation": features,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, arg.Interface()); err != nil {
+		t.Fatal(err)
+	}
+	out := method.Call([]reflect.Value{reflect.ValueOf(false), arg})
+	if !out[1].IsNil() {
+		t.Fatalf("installing synthetic client: %v", out[1].Interface())
+	}
+	return addresses
+}
+
+func (p *vehicleReader) sendSetting(t *testing.T, source, dest vehicleWireAddress, classifier, function string, data any, accepted bool, filter ...json.RawMessage) {
+	t.Helper()
+	p.counter++
+	command := map[string]any{function: data}
+	if len(filter) != 0 && len(filter[0]) != 0 {
+		command["filter"] = filter[0]
+	}
+	request, err := json.Marshal(map[string]any{"datagram": map[string]any{
+		"header": map[string]any{
+			"addressSource": source, "addressDestination": dest,
+			"msgCounter": p.counter, "cmdClassifier": classifier, "ackRequest": true,
+		},
+		"payload": map[string]any{"cmd": []map[string]any{command}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.waitResult = true
+	defer func() { p.waitResult = false }()
+	p.receiver.HandleShipPayloadMessage(request)
+	select {
+	case err := <-p.results:
+		if (err == nil) != accepted {
+			t.Fatalf("peer %s for %s accepted=%v, got %v", classifier, function, accepted, err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("peer %s for %s produced no result", classifier, function)
+	}
+}
+
+type vehicleTestFact struct {
+	Element, Subject string
+	Value            semreg.Value
+	Dimensions       map[string]semreg.Value
+}
+
+type vehicleTestRead struct {
+	Function, Path string
+	Value          any
+}
+
+type vehicleTestWrite struct {
+	Function, Operation, Resource string
+	Payload, Filter               json.RawMessage
+	Arguments                     []semreg.TypedField
+	Accept                        bool
+}
+
+func TestOutputVehicleOrdinarySessionOwners(t *testing.T) {
+	var fixture struct {
+		Facts, UpdatedFacts        []vehicleTestFact
+		InitialReads, UpdatedReads []vehicleTestRead
+		Writes                     []vehicleTestWrite
+	}
+	raw, err := os.ReadFile("driver/output/ev/testdata/ordinary_session.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatal(err)
+	}
+
+	input := newVehicleCutInput()
+	owner := &vehicleOwnerRecorder{requests: make(chan semdriver.OperationRequest, 8)}
+	input.ops = owner
+	var snapshots, readOnly []semreg.Snapshot
+	for resource, capabilities := range map[string][]string{
+		"vehicle": {"read.vehicle_power_curve", "read.vehicle_charging_demand", "read.vehicle_charging_plan",
+			"read.vehicle_tariff_description", "read.vehicle_incentives",
+			"change_vehicle_power_curve", "change_vehicle_incentives", "change_vehicle_tariff_description"},
+		"phase-1": {"set_allocated_current_phase", "set_recommended_current_phase"},
+		"phase-2": {"set_allocated_current_phase"},
+	} {
+		id := semreg.ResourceID(resource)
+		service := semreg.ServiceInstanceID("service-" + resource)
+		asset := semreg.AssetID("asset-" + resource)
+		kind := semreg.DefinitionID("resource.phase")
+		if resource == "vehicle" {
+			kind = "resource.vehicle"
+		}
+		snapshot := semreg.Snapshot{AssetID: asset, Resources: []semreg.Resource{{ResourceID: id, State: semreg.ResourceCurrent, Kind: kind}},
+			Services: []semreg.ServiceInstance{{InstanceID: service, Resource: &id, Qualification: semreg.QualificationQualified, Availability: semreg.AvailabilityAvailable}}}
+		onlyReads := snapshot
+		for _, capability := range capabilities {
+			instance := semreg.CapabilityInstance{
+				AssetID: asset, ServiceInstance: service, BindingID: semreg.NativeBindingID("binding-" + resource),
+				InstanceID: semreg.CapabilityInstanceID(resource + "-" + capability),
+				Definition: vehicleDefinition("capability." + capability), Qualification: semreg.QualificationQualified, Availability: semreg.AvailabilityAvailable,
+			}
+			snapshot.Capabilities = append(snapshot.Capabilities, instance)
+			if strings.HasPrefix(capability, "read.") {
+				onlyReads.Capabilities = append(onlyReads.Capabilities, instance)
+			}
+		}
+		snapshots, readOnly = append(snapshots, snapshot), append(readOnly, onlyReads)
+	}
+	input.snapshots = map[semreg.Digest][]semreg.Snapshot{"admitted": snapshots, "owner-readback": snapshots, "read-only": readOnly}
+	for _, cut := range []struct {
+		name  semreg.Digest
+		facts []vehicleTestFact
+	}{
+		{"admitted", fixture.Facts}, {"owner-readback", fixture.UpdatedFacts}, {"read-only", nil}, {"partial-owner-gap", nil},
+	} {
+		page, energy := input.pages["admitted"], input.energyPages["admitted"]
+		if cut.name != "admitted" {
+			page.Cut = graph.CutRef{CutID: cut.name, Completeness: graph.CutPartial}
+			energy.Cut = page.Cut
+			page.Facts, energy.Facts = nil, nil
+		}
+		if cut.name == "partial-owner-gap" {
+			energy.Resources = nil
+			for _, resource := range input.energyPages["admitted"].Resources {
+				if resource.Resource.ResourceID != "phase-1" {
+					energy.Resources = append(energy.Resources, resource)
+				}
+			}
+		}
+		for _, row := range cut.facts {
+			fact := vehicleFact(row.Element, "", &row.Value)
+			fact.Subject = semreg.ResourceID(row.Subject)
+			fact.Definition = vehicleDefinition(strings.TrimPrefix(row.Element, "evse."))
+			fact.Key.PackID, fact.Key.PackVersion = fact.Definition.Pack.ID, fact.Definition.Pack.Version
+			var dimensions []string
+			for dimension := range row.Dimensions {
+				dimensions = append(dimensions, dimension)
+			}
+			slices.Sort(dimensions)
+			for _, dimension := range dimensions {
+				fact.Key.Dimensions = append(fact.Key.Dimensions, semreg.Dimension{
+					ID: semreg.DefinitionID("evse.dimension." + dimension), Value: row.Dimensions[dimension],
+				})
+			}
+			if row.Subject == "vehicle" {
+				page.Facts = append(page.Facts, fact)
+			} else {
+				energy.Facts = append(energy.Facts, fact)
+			}
+		}
+		input.pages[cut.name], input.energyPages[cut.name] = page, energy
+	}
+	service, _ := startVehicleOutput(t, input)
+	input.settled(t)
+	input.advance(t, "admitted")
+	peer := newVehicleReader(t, service)
+	vehicles := peer.discover(t)["EV"]
+	if len(vehicles) != 1 {
+		t.Fatalf("vehicle entities: %v", vehicles)
+	}
+	discovered := peer.evUseCases(t, vehicles[0])
+	for name, want := range map[string][]uint{
+		"overloadProtectionByEvChargingCurrentCurtailment": {1},
+		"optimizationOfSelfConsumptionDuringEvCharging":    {1},
+		"coordinatedEvCharging":                            {1, 2, 3, 4},
+	} {
+		if got := discovered[name]; !slices.Equal(got, want) {
+			t.Errorf("%s advertises %v, want %v", name, got, want)
+		}
+	}
+	discovery := peer.discovery(t)
+	kinds := []string{"LoadControl", "TimeSeries", "IncentiveTable"}
+	sources := peer.installSettingClient(t, "CEM", kinds)
+	clients, servers := map[string]vehicleWireAddress{}, map[string]vehicleWireAddress{}
+	for i, kind := range kinds {
+		destination := discovery.server(t, vehicles[0], kind)
+		clients[kind], servers[kind] = sources[i], destination
+		management := vehicleNodeManagement()
+		management.Device = sources[i].Device
+		peer.sendSetting(t, management, vehicleNodeManagement(), "call", "nodeManagementBindingRequestCall", map[string]any{
+			"bindingRequest": map[string]any{"clientAddress": sources[i], "serverAddress": destination, "serverFeatureType": kind},
+		}, true)
+	}
+
+	checkVehicleReads(t, peer, servers, fixture.InitialReads)
+	for _, write := range fixture.Writes {
+		kind := vehicleFunctionFeature[write.Function]
+		peer.sendSetting(t, clients[kind], servers[kind], "write", write.Function, write.Payload, write.Accept, write.Filter)
+		select {
+		case request := <-owner.requests:
+			if !write.Accept || request.Operation != vehicleDefinition("operation."+write.Operation) ||
+				request.AssetID != semreg.AssetID("asset-"+write.Resource) || request.BindingID != semreg.NativeBindingID("binding-"+write.Resource) ||
+				request.CapabilityInstanceID != semreg.CapabilityInstanceID(write.Resource+"-"+write.Operation) || !reflect.DeepEqual(request.Arguments, write.Arguments) {
+				t.Fatalf("request for %s: %+v, expected %+v", write.Function, request, write)
+			}
+		default:
+			if write.Accept {
+				t.Fatalf("%s accepted without an owner request", write.Function)
+			}
+		}
+	}
+	checkVehicleReads(t, peer, servers, fixture.InitialReads)
+	input.advance(t, "owner-readback")
+	checkVehicleReads(t, peer, servers, fixture.UpdatedReads)
+	for _, cut := range []semreg.Digest{"partial-owner-gap", "read-only"} {
+		input.advance(t, cut)
+		checkVehicleReads(t, peer, servers, fixture.UpdatedReads)
+		for _, write := range fixture.Writes {
+			if !write.Accept {
+				continue
+			}
+			kind := vehicleFunctionFeature[write.Function]
+			peer.sendSetting(t, clients[kind], servers[kind], "write", write.Function, write.Payload, false, write.Filter)
+		}
+	}
+	select {
+	case request := <-owner.requests:
+		t.Fatalf("absent capability invoked %+v", request)
+	default:
+	}
+	{
+		readOnly := newVehicleCutInput()
+		readOnly.pages["admitted"] = input.pages["admitted"]
+		readOnly.energyPages["admitted"] = input.energyPages["admitted"]
+		readOnly.snapshots = map[semreg.Digest][]semreg.Snapshot{"admitted": snapshots}
+		service, _ := startVehicleOutput(t, readOnly)
+		readOnly.settled(t)
+		readOnly.advance(t, "admitted")
+		peer := newVehicleReader(t, service)
+		vehicles := peer.discover(t)["EV"]
+		if len(vehicles) != 1 {
+			t.Fatalf("read-only session vehicle entities: %v", vehicles)
+		}
+		discovery := peer.discovery(t)
+		for _, kind := range kinds {
+			servers[kind] = discovery.server(t, vehicles[0], kind)
+		}
+		checkVehicleReads(t, peer, servers, fixture.InitialReads)
+		checkVehicleReads(t, peer, servers, []vehicleTestRead{
+			{Function: "loadControlLimitListData", Path: "loadControlLimitData.0.isLimitChangeable", Value: false},
+			{Function: "timeSeriesDescriptionListData", Path: "timeSeriesDescriptionData.1.timeSeriesWriteable", Value: false},
+			{Function: "incentiveTableDescriptionData", Path: "incentiveTableDescription.0.tariffDescription.tariffWriteable", Value: false},
+		})
+	}
+}
+
+var vehicleFunctionFeature = map[string]string{
+	"loadControlLimitListData":      "LoadControl",
+	"timeSeriesListData":            "TimeSeries",
+	"timeSeriesDescriptionListData": "TimeSeries",
+	"incentiveTableDescriptionData": "IncentiveTable",
+	"incentiveTableData":            "IncentiveTable",
+}
+
+func vehicleDefinition(id string) semreg.DefinitionRef {
+	return semreg.DefinitionRef{Pack: semreg.PackRef{ID: "helianthus.pack.evse", Version: "1.0.0"},
+		ID: semreg.DefinitionID("evse." + id), Version: "1.0.0"}
+}
+
+func checkVehicleReads(t *testing.T, peer *vehicleReader, servers map[string]vehicleWireAddress, reads []vehicleTestRead) {
+	t.Helper()
+	replies := map[string]map[string]any{}
+	for _, read := range reads {
+		reply := replies[read.Function]
+		if reply == nil {
+			peer.read(t, servers[vehicleFunctionFeature[read.Function]], read.Function, &reply)
+			replies[read.Function] = reply
+		}
+		var got any = reply
+		for _, part := range strings.Split(read.Path, ".") {
+			switch item := got.(type) {
+			case map[string]any:
+				got = item[part]
+			case []any:
+				i, err := strconv.Atoi(part)
+				if err != nil || i < 0 || i >= len(item) {
+					t.Fatalf("%s path %s: missing index %s", read.Function, read.Path, part)
+				}
+				got = item[i]
+			default:
+				t.Fatalf("%s path %s: missing %s", read.Function, read.Path, part)
+			}
+		}
+		if !reflect.DeepEqual(got, read.Value) {
+			t.Fatalf("%s path %s: got %+v, want %+v", read.Function, read.Path, got, read.Value)
+		}
+	}
 }

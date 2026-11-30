@@ -114,7 +114,10 @@ func (o *Output) StartOutput(ctx context.Context, input semdriver.SemanticInput,
 	defer o.dropState()
 	session := newOutputSession(operations)
 	if o.binding != nil {
-		o.binding.RetainSession(session.settingFor, o.fallbacks)
+		o.binding.RetainSession(struct {
+			SettingFor settingFeed
+			VehicleFor func(*eebusruntime.LensResult) ([]vehicleFact, map[string]string, string, bool, settingFeed)
+		}{session.settingFor, session.vehicleFor}, o.fallbacks)
 		defer session.current.Store(nil)
 	}
 	if input == nil {
@@ -182,7 +185,7 @@ func (o *Output) applyCut(ctx context.Context, input semdriver.SemanticInput, cu
 	o.record(prepared, nil, false)
 	losses := [][]string(nil)
 	if o.binding != nil {
-		session.retain(cut, prepared.assets)
+		session.retain(cut, prepared.assets, prepared)
 		losses = o.binding.ApplyCut(prepared.results)
 	}
 	if blockBeforeRecord != nil {
@@ -308,6 +311,7 @@ func copyReason(reason Reason) Reason {
 // resources they omit.
 type preparedCut struct {
 	results   []eebusruntime.LensResult
+	vehicles  map[string]vehicleCut
 	grouping  map[string]string
 	assets    map[string]string
 	seen      map[string]struct{}

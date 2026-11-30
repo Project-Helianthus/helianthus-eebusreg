@@ -1,12 +1,14 @@
 package ev
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
 	"slices"
 	"sync"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
@@ -15,10 +17,24 @@ import (
 )
 
 type fact = struct {
-	Element   string
-	Phase     string
-	Value     semreg.Value
-	Assertion semreg.AssertionKind
+	Element       string
+	Phase         string
+	Value         semreg.Value
+	Assertion     semreg.AssertionKind
+	Key           *semreg.FactKey
+	PhaseResource string
+}
+
+type setting = struct {
+	Capture operations.Capture
+	Write   func(context.Context, semreg.DefinitionRef, []semreg.TypedField, operations.Budget, string, string) (operations.Outcome, error)
+}
+
+type routes = struct {
+	Owner    string
+	Phases   map[string]string
+	Settings map[string]setting
+	Partial  bool
 }
 
 type factKey struct {
@@ -49,7 +65,7 @@ var serveMu sync.Mutex
 // See the [eeBUS output publication contract] for protocol semantics.
 //
 // [eeBUS output publication contract]: https://github.com/Project-Helianthus/helianthus-docs-eebus/blob/main/api/_candidate/eebus-output-publication-v1.md
-func Serve(surface any, address, parent string, facts []fact) ([]string, error) {
+func Serve(surface any, address, parent string, facts []fact, settings ...routes) ([]string, error) {
 	node, ok := surface.(*eebusfacade.OutputNode)
 	if !ok || node == nil {
 		return nil, errors.New("existing output node is unavailable")
@@ -58,7 +74,11 @@ func Serve(surface any, address, parent string, facts []fact) ([]string, error) 
 	defer serveMu.Unlock()
 
 	ready := map[scenarioKey]bool{{evcc, 1}: true, {evcc, 8}: true}
-	losses, err := publishVehicleFacts(node, address, parent, facts, ready)
+	var owner routes
+	if len(settings) != 0 {
+		owner = settings[0]
+	}
+	losses, err := publishVehicleFacts(node, address, parent, facts, owner, ready)
 	if err != nil {
 		return losses, err
 	}
@@ -68,7 +88,7 @@ func Serve(surface any, address, parent string, facts []fact) ([]string, error) 
 	return slices.Compact(losses), err
 }
 
-func publishVehicleFacts(node *eebusfacade.OutputNode, address, parent string, facts []fact, ready map[scenarioKey]bool) ([]string, error) {
+func publishVehicleFacts(node *eebusfacade.OutputNode, address, parent string, facts []fact, owner routes, ready map[scenarioKey]bool) ([]string, error) {
 	// OutputNode exposes no entity lookup or readback of published feature data.
 	// Keep the field access here until the facade can supply that surface.
 	value := reflect.ValueOf(node).Elem()
@@ -93,6 +113,13 @@ func publishVehicleFacts(node *eebusfacade.OutputNode, address, parent string, f
 
 	selected := make(map[factKey]fact, len(facts))
 	for _, input := range facts {
+		if input.PhaseResource != "" {
+			if owner.Phases[input.Phase] != input.PhaseResource {
+				continue
+			}
+		} else if input.Key != nil {
+			continue
+		}
 		key := factKey{input.Element, input.Phase}
 		if _, duplicate := selected[key]; duplicate {
 			selected[key] = fact{}
@@ -105,12 +132,26 @@ func publishVehicleFacts(node *eebusfacade.OutputNode, address, parent string, f
 		return losses, err
 	}
 	commissioningLosses, err := publishCommissioning(vehicle, selected, ready)
-	return append(losses, commissioningLosses...), err
+	losses = append(losses, commissioningLosses...)
+	if err != nil {
+		return losses, err
+	}
+	if err := publishPhaseLimits(vehicle, selected, owner, ready); err != nil {
+		return losses, err
+	}
+	if err := publishSeries(vehicle, facts, owner, ready); err != nil {
+		return losses, err
+	}
+	if err := publishTariff(vehicle, facts, owner, ready); err != nil {
+		return losses, err
+	}
+	servePeerDiagnosis(vehicle, facts, ready)
+	return losses, nil
 }
 
 func publishUseCases(node *eebusfacade.OutputNode, address string, ready map[scenarioKey]bool) ([]string, error) {
 	var losses []string
-	var withdrawMeasurement bool
+	var withdraw []model.UseCaseNameType
 	for _, useCase := range useCases {
 		var available []model.UseCaseScenarioSupportType
 		mandatoryReady := true
@@ -122,7 +163,12 @@ func publishUseCases(node *eebusfacade.OutputNode, address string, ready map[sce
 			mandatoryReady = mandatoryReady && scenario.obligation != mandatory
 			losses = append(losses, fmt.Sprintf("%s scenario %d: %s", useCase.name, scenario.number, scenario.loss))
 		}
-		if mandatoryReady && (!useCase.atLeastOne || len(available) != 0) {
+		readyToAnnounce := mandatoryReady && (!useCase.atLeastOne || len(available) != 0)
+		switch useCase.name {
+		case opev, oscev, cevc:
+			readyToAnnounce = len(available) != 0
+		}
+		if readyToAnnounce {
 			if _, err := node.RegisterUseCase(address, eebusfacade.OutputUseCase{
 				Actor: model.UseCaseActorTypeEV, Name: useCase.name, Version: useCase.version,
 				SubRevision: useCase.revision, Available: true, Scenarios: available,
@@ -130,13 +176,15 @@ func publishUseCases(node *eebusfacade.OutputNode, address string, ready map[sce
 			}); err != nil {
 				return losses, err
 			}
-		} else if useCase.name == evcem && node.HasUseCaseSupport(address, model.UseCaseActorTypeEV, evcem) {
-			withdrawMeasurement = true
+		} else if (useCase.name == evcem || useCase.name == opev || useCase.name == oscev || useCase.name == cevc) &&
+			node.HasUseCaseSupport(address, model.UseCaseActorTypeEV, useCase.name) {
+			withdraw = append(withdraw, useCase.name)
 		}
 	}
-	// EVSOC can acquire a shared feature in the same publication.
-	if withdrawMeasurement {
-		return losses, node.WithdrawUseCase(address, model.UseCaseActorTypeEV, evcem)
+	for _, useCase := range withdraw {
+		if err := node.WithdrawUseCase(address, model.UseCaseActorTypeEV, useCase); err != nil {
+			return losses, err
+		}
 	}
 	return losses, nil
 }

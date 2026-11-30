@@ -2,8 +2,10 @@ package base
 
 import (
 	"context"
+	"slices"
 	"testing"
 
+	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
@@ -179,5 +181,91 @@ func TestOutputCutRetainsFamilyHierarchy(t *testing.T) {
 	outdoorResult, _ := resultByID(prepared.results, "outdoor-system")
 	if len(outdoorResult.Facts) != 1 || outdoorResult.Facts[0].Element != string(outdoor.Definition.ID) {
 		t.Errorf("outdoor facts %+v", outdoorResult.Facts)
+	}
+}
+
+func TestVehicleCoordinationCutKeepsTypedSelectors(t *testing.T) {
+	const element = "evse.coordination.peer.timestamp"
+	vehicle := "vehicle"
+	role := "energy_guard"
+	time := semreg.TimePoint{UnixNanoseconds: "1000000000", ClockID: "clock.utc", UncertaintyNS: "0"}
+	fact := powerFact(vehicle, "a", "0", "1.0.0")
+	fact.Definition = semreg.DefinitionRef{Pack: semreg.PackRef{ID: "helianthus.pack.evse", Version: "1.0.0"}, ID: element, Version: "1.0.0"}
+	fact.Key = semreg.FactKey{PackID: fact.Definition.Pack.ID, PackVersion: fact.Definition.Pack.Version, FactID: element,
+		Dimensions: []semreg.Dimension{
+			{ID: "evse.dimension.coordination_peer_role", Value: semreg.Value{Kind: semreg.ValueSymbol, Symbol: &semreg.Symbol{Namespace: "evse.dimension.coordination_peer_role", Token: role, Known: true}}},
+			{ID: "evse.dimension.vehicle", Value: textValue(vehicle)},
+		}}
+	fact.Candidates[0].Value = &semreg.Value{Kind: semreg.ValueTime, Time: &time}
+	invalidPack, invalidVersion, invalidID, invalidVehicle := fact, fact, fact, fact
+	invalidPack.Key.PackID = "helianthus.pack.thermal"
+	invalidVersion.Key.PackVersion = "2.0.0"
+	invalidID.Key.FactID = "evse.coordination.peer.counter"
+	invalidVehicle.Key.Dimensions = slices.Clone(fact.Key.Dimensions)
+	invalidVehicle.Key.Dimensions[1].Value = textValue("another-vehicle")
+	otherDefinitionID, otherDefinitionVersion, otherDefinitionPack, otherDefinitionPackVersion, otherSubject := fact, fact, fact, fact, fact
+	otherDefinitionID.Definition.ID = "evse.coordination.peer.counter"
+	otherDefinitionVersion.Definition.Version = "2.0.0"
+	otherDefinitionPack.Definition.Pack.ID = "helianthus.pack.thermal"
+	otherDefinitionPackVersion.Definition.Pack.Version = "2.0.0"
+	otherSubject.Subject = "another-vehicle"
+	ref := cutRef("vehicle-coordination", graph.CutPartial)
+	page := graph.LensResult{
+		Cut: ref,
+		Resources: []graph.LensResource{
+			lensResource("evse", "resource.evse", "asset-evse"),
+			lensResource("connector", "resource.connector", "asset-evse"),
+			lensResource(vehicle, "resource.vehicle", "asset-vehicle"),
+		},
+		Relations: []graph.LensRelation{
+			qualifiedRelation(relationConnector, "evse", "connector", "asset-evse", graph.CoreContains),
+			qualifiedRelation(relationVehicle, "connector", vehicle, "asset-vehicle", graph.CoreContains),
+		},
+		Facts: []graph.LensFact{invalidPack, invalidVersion, invalidID, invalidVehicle,
+			otherDefinitionID, otherDefinitionVersion, otherDefinitionPack, otherDefinitionPackVersion, otherSubject, fact},
+	}
+	script := newFeedScript(ref)
+	script.setLens(ref, lensHierarchy, page)
+	script.setLens(ref, lensComposition, graph.LensResult{Cut: ref})
+	script.setLens(ref, lensEnergy, graph.LensResult{Cut: ref})
+	prepared, err := prepareCut(context.Background(), script, ref, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	index := slices.IndexFunc(prepared.results, func(result eebusruntime.LensResult) bool {
+		return result.ResourceID == vehicle
+	})
+	if index < 0 {
+		t.Fatal("vehicle was lost from the prepared cut")
+	}
+	result := &prepared.results[index]
+	if len(result.Facts) != 0 {
+		t.Fatalf("coordination payload escaped into public facts: %+v", result.Facts)
+	}
+
+	session := newOutputSession(nil)
+	session.retain(semdriver.SemanticCut{Ref: ref}, prepared.assets, prepared)
+	facts, _, connector, partial, writer := session.vehicleFor(result)
+	if len(facts) != 1 || connector != "connector" || !partial || writer == nil {
+		t.Fatalf("read-only handoff: facts=%+v connector=%s partial=%t", facts, connector, partial)
+	}
+	if port, _, write := writer(vehicle); port != nil || write != nil {
+		t.Fatal("read-only session acquired an owner writer")
+	}
+	if got := facts[0]; got.Key == nil || got.Key.FactID != element || len(got.Key.Dimensions) != 2 ||
+		got.Key.Dimensions[0].Value.Symbol == nil || got.Key.Dimensions[0].Value.Symbol.Token != role ||
+		got.Value.Time == nil || *got.Value.Time != time {
+		t.Fatalf("role-scoped timestamp was flattened: %+v", got)
+	}
+	copied := *result
+	if facts, _, _, _, _ := session.vehicleFor(&copied); len(facts) != 0 {
+		t.Fatal("copied lens result accessed the retained cut")
+	}
+	next := prepared
+	next.results = slices.Clone(prepared.results)
+	nextRef := cutRef("vehicle-coordination-next", graph.CutPartial)
+	session.retain(semdriver.SemanticCut{Ref: nextRef}, next.assets, next)
+	if facts, _, _, _, _ := session.vehicleFor(result); len(facts) != 0 {
+		t.Fatal("earlier lens result accessed the replacement cut")
 	}
 }

@@ -1,7 +1,6 @@
 package eebusruntime
 
 import (
-	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,8 +11,6 @@ import (
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
-	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
-	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 )
 
 const (
@@ -120,13 +117,15 @@ type OutputBinding struct {
 }
 
 type boundEntity struct {
-	kind         string
-	address      string
-	parent       string
-	withdrawn    bool
-	setting      any
-	render       func() error
-	vehicleFacts []LensFact
+	kind             string
+	address          string
+	parent           string
+	withdrawn        bool
+	setting          any
+	render           func() error
+	vehicleFacts     []vehicleLeafFact
+	vehiclePhases    map[string]string
+	vehicleConnector string
 }
 
 // LensResult is an admitted lens result. It carries no SPINE type.
@@ -267,6 +266,10 @@ func (b *OutputBinding) Apply(result LensResult) []string {
 var heldPowerLimitRelay = operations.NewRelay()
 
 func (b *OutputBinding) apply(result LensResult, relay powerLimitRelay) []string {
+	return b.applyResult(result, relay, nil)
+}
+
+func (b *OutputBinding) applyResult(result LensResult, relay powerLimitRelay, original *LensResult) []string {
 	if b == nil {
 		return applyLoss(errExistingNode)
 	}
@@ -290,14 +293,14 @@ func (b *OutputBinding) apply(result LensResult, relay powerLimitRelay) []string
 	if err := b.ensureEntity(result); err != nil {
 		return applyLoss(err)
 	}
-	if feed, ok := b.operations.(outputSettingFeed); ok && !result.Overlapping {
+	if feed := b.settingFeed(); feed != nil && !result.Overlapping {
 		if _, capture, write := feed(result.ResourceID); write != nil {
 			entity := b.byResource[result.ResourceID]
 			entity.setting = &outputSetting{Capture: capture, Write: write}
 			b.byResource[result.ResourceID] = entity
 		}
 	}
-	if err := b.serveEntity(result, relay); err != nil {
+	if err := b.serveEntity(result, relay, original); err != nil {
 		return applyLoss(err)
 	}
 	if result.Family == "ev" && !result.Overlapping {
@@ -306,12 +309,12 @@ func (b *OutputBinding) apply(result LensResult, relay powerLimitRelay) []string
 	return announcementLoss(result)
 }
 
-func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay) error {
+func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay, original *LensResult) error {
 	if result.Overlapping || (result.Family != "charger" && result.Family != "inverter" && result.Family != "pv string" && result.Family != "ev") {
 		return nil
 	}
 	if result.Family == "ev" {
-		return b.applyVehicle(result)
+		return b.applyVehicle(result, original)
 	}
 	result.Elements = slices.Clone(result.Elements)
 	result.MissingElements = slices.Clone(result.MissingElements)
@@ -351,21 +354,10 @@ func (b *OutputBinding) ApplyCut(results []LensResult) [][]string {
 				continue
 			}
 		}
-		losses[index] = b.Apply(result)
+		losses[index] = b.applyResult(result, heldPowerLimitRelay, &results[index])
 	}
 	return losses
 }
-
-type settingWrite = func(context.Context, semreg.DefinitionRef, []semreg.TypedField, operations.Budget, string, string) (operations.Outcome, error)
-
-type outputSetting struct {
-	Capture operations.Capture
-	Write   settingWrite
-}
-
-// The feed returns the retained port and, for an admitted resource, its capture
-// and writer. An empty resource asks only for the port.
-type outputSettingFeed = func(string) (semdriver.ScopedOperations, operations.Capture, settingWrite)
 
 // RetainSession keeps the scoped operation port and the detached power-limit
 // fallbacks of this instance. A later handler of this binding reads this port.
@@ -401,7 +393,7 @@ func (b *OutputBinding) withdraw(resourceID, kind string) error {
 	}
 	entity = b.byResource[resourceID]
 	entity.render, entity.setting = nil, nil
-	entity.vehicleFacts = nil
+	entity.vehicleFacts, entity.vehiclePhases, entity.vehicleConnector = nil, nil, ""
 	b.byResource[resourceID] = entity
 	delete(b.gaps, resourceID)
 	return nil
@@ -436,7 +428,7 @@ func (b *OutputBinding) RetainedOperations() interface{} {
 	}
 	outputBindingGate.Lock()
 	defer outputBindingGate.Unlock()
-	if feed, ok := b.operations.(outputSettingFeed); ok {
+	if feed := b.settingFeed(); feed != nil {
 		port, _, _ := feed("")
 		return port
 	}

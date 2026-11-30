@@ -2,6 +2,7 @@ package base
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -65,6 +66,7 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 	partial := ref.Completeness == graph.CutPartial
 	prepared := preparedCut{
 		grouping:  map[string]string{},
+		vehicles:  map[string]vehicleCut{},
 		assets:    map[string]string{},
 		seen:      map[string]struct{}{},
 		omissions: omissions,
@@ -130,11 +132,24 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 	results := make([]eebusruntime.LensResult, 0, len(drafts))
 	for _, item := range drafts {
 		parent, cited, grouping := parentOf(item.id, item.kind, relations, parentKinds)
+		var vehicle vehicleCut
 		if energy, ok := energyByEVSE[parent]; item.kind == "resource.vehicle" && ok {
 			sessionOmissions := omissionSet(omissionsOf(ref, hierarchy.Cut, composition.Cut, energy.Cut))
-			item.facts = append(item.facts, vehicleConnectorFacts(item.id, parent, relations, energy, sessionOmissions)...)
+			connectorFacts, targets, connector := vehicleConnectorFacts(item.id, parent, relations, energy, sessionOmissions)
+			item.facts = append(item.facts, connectorFacts...)
+			vehicle.connector = connector
+			vehicle.phases = make(map[string]string, len(targets))
+			for letter, resource := range targets {
+				id := string(resource.Resource.ResourceID)
+				vehicle.phases[letter] = id
+				prepared.assets[id] = string(resource.AssetID)
+			}
 		}
-		result := convertDraft(item, parent, cited, enabled)
+		result, typed := convertDraft(item, parent, cited, enabled, vehicle.phases)
+		if item.kind == "resource.vehicle" && cited {
+			vehicle.facts = typed
+			prepared.vehicles[item.id] = vehicle
+		}
 		prepared.grouping[result.ResourceID] = grouping
 		prepared.assets[result.ResourceID] = item.asset
 		result.LensAdmitted = item.kind != "resource.vehicle" || partial || cited
@@ -279,7 +294,7 @@ func unionBodies(pages ...graph.LensResult) lensBody {
 	return body
 }
 
-func convertDraft(item draft, parent string, cited, enabled bool) eebusruntime.LensResult {
+func convertDraft(item draft, parent string, cited, enabled bool, phases map[string]string) (eebusruntime.LensResult, []vehicleFact) {
 	result := eebusruntime.LensResult{
 		Family:           item.family,
 		ResourceID:       item.id,
@@ -291,6 +306,7 @@ func convertDraft(item draft, parent string, cited, enabled bool) eebusruntime.L
 	}
 	promoted := map[string]struct{}{}
 	var missing []string
+	var typed []vehicleFact
 	for _, fact := range item.facts {
 		if item.kind == "resource.pv_string" && (dimensionText(fact.Key, "pv.dimension.string") != item.id ||
 			hasDimension(fact.Key, "pv.dimension.input")) {
@@ -301,15 +317,29 @@ func convertDraft(item draft, parent string, cited, enabled bool) eebusruntime.L
 			dimensionText(fact.Key, "thermal.dimension.system") != item.id) {
 			continue
 		}
+		coordination := item.kind == "resource.vehicle" && strings.HasPrefix(element, "evse.coordination.")
+		phaseLimit := item.kind == "resource.vehicle" && vehiclePhaseLimit(element)
+		if (coordination || phaseLimit) && !vehicleFactDefinition(fact, element) {
+			continue
+		}
+		if coordination && !resourceDimension(fact.Key, "evse.dimension.vehicle", item.id) {
+			continue
+		}
 		value, quality, ok := promotedValue(fact)
 		if !ok {
 			if element != "" {
 				missing = append(missing, element)
 			}
-			continue
+			if !coordination && !phaseLimit {
+				continue
+			}
 		}
-		if element != "" {
+		if ok && element != "" {
 			promoted[element] = struct{}{}
+		}
+		if coordination || phaseLimit {
+			typed = append(typed, vehicleScopedFact(fact, element, value, quality.Assertion, phaseLimit, phases))
+			continue
 		}
 		if item.kind == "resource.vehicle" && value.Kind == semreg.ValueSymbol &&
 			(value.Symbol == nil || !value.Symbol.Known || value.Symbol.Namespace != semreg.DefinitionID(element)) {
@@ -342,7 +372,7 @@ func convertDraft(item draft, parent string, cited, enabled bool) eebusruntime.L
 	if item.kind == "resource.evse" {
 		result.MemberSum = lensSum(item)
 	}
-	return result
+	return result, typed
 }
 
 func appendFacts(base, extra []graph.LensFact) []graph.LensFact {
@@ -398,45 +428,9 @@ func oneParent(parents []string) (string, bool, string) {
 func vehicleParents(vehicle string, relations []graph.LensRelation) []string {
 	var parents []string
 	for _, connector := range namedParents(vehicle, relations, relationVehicle) {
-		for _, parent := range namedParents(connector, relations, relationConnector) {
-			if !slices.Contains(parents, parent) {
-				parents = append(parents, parent)
-			}
-		}
+		parents = append(parents, namedParents(connector, relations, relationConnector)...)
 	}
 	return parents
-}
-
-// vehicleConnectorFacts follows the EV's connector to phase and session subjects.
-func vehicleConnectorFacts(vehicle, evse string, relations []graph.LensRelation, energy graph.LensResult, omitted map[string]struct{}) []graph.LensFact {
-	connectors := namedParents(vehicle, relations, relationVehicle)
-	resources := currentResources(energy.Resources, omitted)
-	kinds := resourceKinds(resources)
-	subjects := map[string]struct{}{}
-	var session string
-	var ambiguousSession bool
-	for _, relation := range energy.Relations {
-		connector, candidate, ok := relationEnds(relation)
-		if _, skip := omitted[string(relation.AssetID)]; skip || !ok || !slices.Contains(connectors, connector) ||
-			!slices.Contains(namedParents(connector, relations, relationConnector), evse) {
-			continue
-		}
-		switch {
-		case definitionID(relation.Definition) == relationPhase && kinds[candidate] == "resource.phase":
-			subjects[candidate] = struct{}{}
-		case definitionID(relation.Definition) == relationSession && kinds[candidate] == "resource.charging_session":
-			ambiguousSession = ambiguousSession || (session != "" && session != candidate)
-			session = candidate
-		}
-	}
-	if !ambiguousSession && session != "" {
-		subjects[session] = struct{}{}
-	}
-	facts := slices.DeleteFunc(factsForSubjects(energy.Facts, subjects, omitted), func(fact graph.LensFact) bool {
-		return kinds[string(fact.Subject)] == "resource.phase" && elementID(fact) != elementActivePower && elementID(fact) != "evse.ac.current"
-	})
-	rewritePhaseDimensions(facts, phaseLetters(resources))
-	return facts
 }
 
 func namedParents(child string, relations []graph.LensRelation, ids ...string) []string {
@@ -839,7 +833,15 @@ func definitionID(ref semreg.DefinitionRef) string {
 }
 
 func factIdentity(fact graph.LensFact) string {
-	return elementID(fact) + "\x00" + string(fact.Subject) + "\x00" + string(fact.Key.FactID) + "\x00" + dimensionsText(fact.Key)
+	element := elementID(fact)
+	if strings.HasPrefix(element, "evse.coordination.") || vehiclePhaseLimit(element) {
+		key, _ := json.Marshal(struct {
+			Definition semreg.DefinitionRef
+			Key        semreg.FactKey
+		}{fact.Definition, fact.Key})
+		return string(fact.Subject) + "\x00" + string(key)
+	}
+	return element + "\x00" + string(fact.Subject) + "\x00" + string(fact.Key.FactID) + "\x00" + dimensionsText(fact.Key)
 }
 
 func dimensionsText(key semreg.FactKey) string {
