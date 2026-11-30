@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 )
 
 // The selected results are applied on the facade node of the running runtime
@@ -171,4 +172,73 @@ func selectionFillsGuard(useCase string, result LensResult) bool {
 	default:
 		return false
 	}
+}
+
+func (b *OutputBinding) admitted(result LensResult) bool {
+	if !publishedFamily(result) || result.ResourceID == "" || result.Basis != "" {
+		return false
+	}
+	if strings.ContainsAny(result.ResourceID, " \t\r\n") {
+		return false
+	}
+	switch result.Family {
+	case "pv string":
+		return b.parentAdmitted(result, "Inverter")
+	case "ev":
+		return b.parentAdmitted(result, "EVSE")
+	default:
+		return true
+	}
+}
+
+func publishedFamily(result LensResult) bool {
+	return result.LensAdmitted && result.RuntimeEnabled && outputEntityKinds[result.Family] != "" &&
+		(result.Family != "pv string" || !result.InputDimension)
+}
+
+func (b *OutputBinding) parentAdmitted(result LensResult, kind string) bool {
+	if !result.ContainsCited || result.ParentResourceID == "" {
+		return false
+	}
+	parent, ok := b.byResource[result.ParentResourceID]
+	return ok && !parent.withdrawn && parent.kind == kind
+}
+
+type vehicleLeafFact = struct {
+	Element   string
+	Phase     string
+	Value     semreg.Value
+	Assertion semreg.AssertionKind
+}
+
+func vehicleLeafFacts(input []LensFact) []vehicleLeafFact {
+	facts := make([]vehicleLeafFact, 0, len(input))
+	for _, fact := range input {
+		facts = append(facts, vehicleLeafFact{
+			Element: fact.Element, Phase: fact.Phase, Value: vehicleLeafValue(fact),
+			Assertion: semreg.AssertionKind(fact.Quality.Assertion),
+		})
+	}
+	return facts
+}
+
+func vehicleLeafValue(fact LensFact) semreg.Value {
+	value := semreg.Value{Kind: semreg.ValueKind(fact.Value.Kind)}
+	switch value.Kind {
+	case semreg.ValueQuantity:
+		value.Quantity = &semreg.Quantity{Unit: semreg.DefinitionID(fact.Unit), Number: semreg.Decimal{
+			Coefficient: fact.Value.Coefficient, Exponent10: fact.Value.Exponent,
+		}}
+	case semreg.ValueBoolean:
+		value.Boolean = &fact.Value.Boolean
+	case semreg.ValueText:
+		value.Text = &fact.Value.Text
+	case semreg.ValueSymbol:
+		value.Symbol = &semreg.Symbol{
+			Namespace: semreg.DefinitionID(fact.Element),
+			Token:     strings.TrimPrefix(fact.Value.Symbol, fact.Element+"."),
+			Known:     true,
+		}
+	}
+	return value
 }

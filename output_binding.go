@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/ev"
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
@@ -299,11 +300,14 @@ func (b *OutputBinding) apply(result LensResult, relay powerLimitRelay) []string
 	if err := b.serveEntity(result, relay); err != nil {
 		return applyLoss(err)
 	}
+	if result.Family == "ev" && !result.Overlapping {
+		return slices.Clone(b.gaps[result.ResourceID])
+	}
 	return announcementLoss(result)
 }
 
 func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay) error {
-	if result.Overlapping || (result.Family != "charger" && result.Family != "inverter" && result.Family != "pv string") {
+	if result.Overlapping || (result.Family != "charger" && result.Family != "inverter" && result.Family != "pv string" && result.Family != "ev") {
 		return nil
 	}
 	result.Elements = slices.Clone(result.Elements)
@@ -317,15 +321,31 @@ func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay) er
 	}
 	entity := b.byResource[result.ResourceID]
 	entity.render = func() error {
-		if result.Family == "charger" {
+		switch result.Family {
+		case "charger":
 			served := withExtensionElements(result)
 			b.recordGaps(result.ResourceID, holdChargerConsumption(relay, served, b.serveChargerOutput(served).Loss))
 			return nil
+		case "ev":
+			return b.serveVehicle(result)
+		default:
+			return b.applyInverterMonitoring(result, relay)
 		}
-		return b.applyInverterMonitoring(result, relay)
 	}
 	b.byResource[result.ResourceID] = entity
 	return entity.render()
+}
+
+func (b *OutputBinding) serveVehicle(result LensResult) error {
+	entity := b.byResource[result.ResourceID]
+	loss, err := ev.Serve(b.node, entity.address, b.byResource[entity.parent].address, vehicleLeafFacts(result.Facts))
+	loss = append(loss, result.MissingElements...)
+	slices.Sort(loss)
+	b.recordGaps(result.ResourceID, slices.Compact(loss))
+	if err != nil {
+		return errExistingNode
+	}
+	return nil
 }
 
 // ApplyCut marks overlapping operations across the admitted results and applies
@@ -531,29 +551,6 @@ func (b *OutputBinding) ServerFeatures(resourceID string) []string {
 		}
 		return nil
 	})
-}
-
-func (b *OutputBinding) admitted(result LensResult) bool {
-	if !publishedFamily(result) || result.ResourceID == "" || result.Basis != "" {
-		return false
-	}
-	if strings.ContainsAny(result.ResourceID, " \t\r\n") {
-		return false
-	}
-	return result.Family != "pv string" || b.stringParentAdmitted(result)
-}
-
-func publishedFamily(result LensResult) bool {
-	return result.LensAdmitted && result.RuntimeEnabled && outputEntityKinds[result.Family] != "" &&
-		(result.Family != "pv string" || !result.InputDimension)
-}
-
-func (b *OutputBinding) stringParentAdmitted(result LensResult) bool {
-	if !result.ContainsCited || result.ParentResourceID == "" {
-		return false
-	}
-	parent, ok := b.byResource[result.ParentResourceID]
-	return ok && !parent.withdrawn && parent.kind == "Inverter"
 }
 
 func (b *OutputBinding) prohibitedDeviceType(result LensResult) []string {
