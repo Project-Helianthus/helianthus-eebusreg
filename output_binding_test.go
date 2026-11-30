@@ -382,7 +382,6 @@ func TestOutputBindingAnnouncement(t *testing.T) {
 	// Announcement fields are overlapping, device actor, missing elements and use case.
 	// overlapping: true is the conflict loss and does not map the write.
 	// The production gate returns that loss before feature mapping.
-	// device actor: EV is still the loss. The production gate adds the EV entity and returns that actor.
 	// missing elements: the loss names each cited element and does not invent a feature for it.
 	// use case: Limitation of Power Consumption on a charger is not refused.
 	// The production gate recognizes the admitted allocated-current operation.
@@ -400,12 +399,6 @@ func TestOutputBindingAnnouncement(t *testing.T) {
 	}
 	if !outputBindingHasType(binding.EntityTypes(), "Inverter") {
 		t.Fatal("conflict removed the entity")
-	}
-
-	ev := LensResult{Family: "ev", ResourceID: "car", LensAdmitted: true, RuntimeEnabled: true, DeviceActor: "EV", UseCase: "Overload protection"}
-	loss = binding.Apply(ev)
-	if len(loss) != 1 || loss[0] != "EV" || binding.EntityAddress("car") == "" || !outputBindingHasType(binding.EntityTypes(), "EV") {
-		t.Fatalf("ev loss %v address %q types %v", loss, binding.EntityAddress("car"), binding.EntityTypes())
 	}
 
 	partial := outputBindingInverter("south")
@@ -437,6 +430,25 @@ func TestOutputBindingAnnouncement(t *testing.T) {
 	}
 	if !outputBindingHasType(binding.ServerFeatures("bay"), "load control") {
 		t.Fatal("allocated current was dropped")
+	}
+
+	for _, tc := range []struct {
+		name   string
+		parent string
+		cited  bool
+	}{
+		{name: "missing parent", cited: true},
+		{name: "unbound parent", parent: "unbound", cited: true},
+		{name: "non EVSE parent", parent: "north", cited: true},
+		{name: "uncited parent", parent: "bay"},
+	} {
+		loss := binding.Apply(LensResult{
+			Family: "ev", ResourceID: "car", LensAdmitted: true, RuntimeEnabled: true,
+			DeviceActor: "EV", ParentResourceID: tc.parent, ContainsCited: tc.cited,
+		})
+		if len(loss) != 1 || loss[0] != "EV" || binding.EntityPresent("car") {
+			t.Errorf("%s: EV loss %v, entity present %v", tc.name, loss, binding.EntityPresent("car"))
+		}
 	}
 }
 

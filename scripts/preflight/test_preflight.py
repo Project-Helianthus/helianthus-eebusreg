@@ -216,10 +216,10 @@ def move_driver():
 
 
 def root_driver_packages():
-    # Capture the root package's full dependency graph while driver is intact.
+    # Capture the root package and its test dependencies while driver is intact.
     package_format = '{{.Dir}}{{range .XTestGoFiles}}{{"\t"}}{{.}}{{end}}'
     completed = subprocess.run(
-        ["go", "list", "-mod=readonly", "-deps", "-f", package_format, "."],
+        ["go", "list", "-mod=readonly", "-deps", "-test", "-f", package_format, "."],
         cwd=REPO,
         text=True,
         capture_output=True,
@@ -233,7 +233,8 @@ def root_driver_packages():
         directory, *external_tests = line.split("\t")
         path = Path(directory).resolve()
         if path.is_relative_to(driver):
-            packages[path.relative_to(driver)] = set(external_tests)
+            # Test variants can share a directory with the ordinary package.
+            packages.setdefault(path.relative_to(driver), set()).update(external_tests)
     return packages
 
 

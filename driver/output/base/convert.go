@@ -3,6 +3,7 @@ package base
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
@@ -23,6 +24,8 @@ const (
 	elementActivePower  = "evse.ac.active_power"
 	relationConnector   = "evse.relation.evse_connector"
 	relationVehicle     = "evse.relation.connector_vehicle"
+	relationSession     = "evse.relation.connector_session"
+	relationPhase       = "evse.relation.connector_phase"
 	relationCircuitRoom = "thermal.relation.circuit_room"
 	relationZoneRoom    = "thermal.relation.zone_room"
 	relationCircuitZone = "thermal.relation.circuit_zone"
@@ -93,6 +96,7 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 			relations = append(relations, relation)
 		}
 	}
+	energyByEVSE := map[string]graph.LensResult{}
 	for index := range drafts {
 		if drafts[index].kind != "resource.evse" {
 			continue
@@ -108,6 +112,7 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 		if !sameCut(ref, energy.Cut) {
 			return preparedCut{omissions: omissionsOf(ref, hierarchy.Cut, composition.Cut, energy.Cut)}, errCutMismatch
 		}
+		energyByEVSE[drafts[index].id] = energy
 		selected := energyFacts(energy, drafts[index].id, kinds, omitted)
 		rewritePhaseDimensions(selected, phaseLetters(energy.Resources))
 		drafts[index].facts = appendFacts(drafts[index].facts, selected)
@@ -124,10 +129,18 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 	}
 	results := make([]eebusruntime.LensResult, 0, len(drafts))
 	for _, item := range drafts {
-		result, grouping := convertDraft(item, relations, parentKinds, enabled)
+		parent, cited, grouping := parentOf(item.id, item.kind, relations, parentKinds)
+		if energy, ok := energyByEVSE[parent]; item.kind == "resource.vehicle" && ok {
+			sessionOmissions := omissionSet(omissionsOf(ref, hierarchy.Cut, composition.Cut, energy.Cut))
+			item.facts = append(item.facts, vehicleConnectorFacts(item.id, parent, relations, energy, sessionOmissions)...)
+		}
+		result := convertDraft(item, parent, cited, enabled)
 		prepared.grouping[result.ResourceID] = grouping
 		prepared.assets[result.ResourceID] = item.asset
-		prepared.seen[result.ResourceID] = struct{}{}
+		result.LensAdmitted = item.kind != "resource.vehicle" || partial || cited
+		if result.LensAdmitted {
+			prepared.seen[result.ResourceID] = struct{}{}
+		}
 		results = append(results, result)
 	}
 	prepared.results = orderResults(results)
@@ -266,8 +279,7 @@ func unionBodies(pages ...graph.LensResult) lensBody {
 	return body
 }
 
-func convertDraft(item draft, relations []graph.LensRelation, kinds map[string]string, enabled bool) (eebusruntime.LensResult, string) {
-	parent, cited, grouping := parentOf(item.id, item.kind, relations, kinds)
+func convertDraft(item draft, parent string, cited, enabled bool) eebusruntime.LensResult {
 	result := eebusruntime.LensResult{
 		Family:           item.family,
 		ResourceID:       item.id,
@@ -299,6 +311,11 @@ func convertDraft(item draft, relations []graph.LensRelation, kinds map[string]s
 		if element != "" {
 			promoted[element] = struct{}{}
 		}
+		if item.kind == "resource.vehicle" && value.Kind == semreg.ValueSymbol &&
+			(value.Symbol == nil || !value.Symbol.Known || value.Symbol.Namespace != semreg.DefinitionID(element)) {
+			// Keep the update at its scope with an empty token so it can clear the prior value.
+			value.Symbol = nil
+		}
 		result.Facts = append(result.Facts, eebusruntime.LensFact{
 			Element:   element,
 			Phase:     dimensionText(fact.Key, dimensionPhase),
@@ -312,12 +329,12 @@ func convertDraft(item draft, relations []graph.LensRelation, kinds map[string]s
 		if _, have := promoted[element]; have {
 			continue
 		}
-		if !containsString(result.MissingElements, element) {
+		if !slices.Contains(result.MissingElements, element) {
 			result.MissingElements = append(result.MissingElements, element)
 		}
 	}
 	for _, fact := range result.Facts {
-		if fact.Element != "" && !containsString(result.Elements, fact.Element) {
+		if fact.Element != "" && !slices.Contains(result.Elements, fact.Element) {
 			result.Elements = append(result.Elements, fact.Element)
 		}
 	}
@@ -325,7 +342,7 @@ func convertDraft(item draft, relations []graph.LensRelation, kinds map[string]s
 	if item.kind == "resource.evse" {
 		result.MemberSum = lensSum(item)
 	}
-	return result, grouping
+	return result
 }
 
 func appendFacts(base, extra []graph.LensFact) []graph.LensFact {
@@ -360,13 +377,10 @@ func parentOf(id, kind string, relations []graph.LensRelation, kinds map[string]
 		return oneParent(containsParents(id, relations, kinds, "resource.inverter"))
 	default:
 		parents := containsParents(id, relations, kinds, "")
-		if len(parents) > 1 {
-			return "", false, "ambiguous"
+		if len(parents) == 0 {
+			return "", false, ""
 		}
-		if len(parents) == 1 {
-			return parents[0], true, ""
-		}
-		return "", false, ""
+		return oneParent(parents)
 	}
 }
 
@@ -382,48 +396,54 @@ func oneParent(parents []string) (string, bool, string) {
 }
 
 func vehicleParents(vehicle string, relations []graph.LensRelation) []string {
-	connectors := map[string]struct{}{}
-	for _, relation := range relations {
-		if definitionID(relation.Definition) != relationVehicle {
-			continue
-		}
-		host, hosted, ok := relationEnds(relation)
-		if !ok || hosted != vehicle {
-			continue
-		}
-		connectors[host] = struct{}{}
-	}
 	var parents []string
-	seen := map[string]struct{}{}
-	for _, relation := range relations {
-		if definitionID(relation.Definition) != relationConnector {
-			continue
+	for _, connector := range namedParents(vehicle, relations, relationVehicle) {
+		for _, parent := range namedParents(connector, relations, relationConnector) {
+			if !slices.Contains(parents, parent) {
+				parents = append(parents, parent)
+			}
 		}
-		evse, connector, ok := relationEnds(relation)
-		if !ok {
-			continue
-		}
-		if _, hosted := connectors[connector]; !hosted {
-			continue
-		}
-		if _, dup := seen[evse]; dup {
-			continue
-		}
-		seen[evse] = struct{}{}
-		parents = append(parents, evse)
 	}
 	return parents
 }
 
-func namedParents(child string, relations []graph.LensRelation, ids ...string) []string {
-	wanted := map[string]struct{}{}
-	for _, id := range ids {
-		wanted[id] = struct{}{}
+// vehicleConnectorFacts follows the EV's connector to phase and session subjects.
+func vehicleConnectorFacts(vehicle, evse string, relations []graph.LensRelation, energy graph.LensResult, omitted map[string]struct{}) []graph.LensFact {
+	connectors := namedParents(vehicle, relations, relationVehicle)
+	resources := currentResources(energy.Resources, omitted)
+	kinds := resourceKinds(resources)
+	subjects := map[string]struct{}{}
+	var session string
+	var ambiguousSession bool
+	for _, relation := range energy.Relations {
+		connector, candidate, ok := relationEnds(relation)
+		if _, skip := omitted[string(relation.AssetID)]; skip || !ok || !slices.Contains(connectors, connector) ||
+			!slices.Contains(namedParents(connector, relations, relationConnector), evse) {
+			continue
+		}
+		switch {
+		case definitionID(relation.Definition) == relationPhase && kinds[candidate] == "resource.phase":
+			subjects[candidate] = struct{}{}
+		case definitionID(relation.Definition) == relationSession && kinds[candidate] == "resource.charging_session":
+			ambiguousSession = ambiguousSession || (session != "" && session != candidate)
+			session = candidate
+		}
 	}
+	if !ambiguousSession && session != "" {
+		subjects[session] = struct{}{}
+	}
+	facts := slices.DeleteFunc(factsForSubjects(energy.Facts, subjects, omitted), func(fact graph.LensFact) bool {
+		return kinds[string(fact.Subject)] == "resource.phase" && elementID(fact) != elementActivePower && elementID(fact) != "evse.ac.current"
+	})
+	rewritePhaseDimensions(facts, phaseLetters(resources))
+	return facts
+}
+
+func namedParents(child string, relations []graph.LensRelation, ids ...string) []string {
 	var parents []string
 	seen := map[string]struct{}{}
 	for _, relation := range relations {
-		if _, ok := wanted[definitionID(relation.Definition)]; !ok {
+		if !slices.Contains(ids, definitionID(relation.Definition)) {
 			continue
 		}
 		parent, hosted, ok := relationEnds(relation)
@@ -450,7 +470,7 @@ func inverterParents(child string, relations []graph.LensRelation, kinds map[str
 		contains := relation.CoreType == graph.CoreContains && (kind == "resource.pv_system" || kind == "resource.storage_system")
 		pvGroup := relation.CoreType == graph.CoreGroups && kind == "resource.pv_system" &&
 			definitionID(relation.Definition) == "pv.relation.system_inverter"
-		if (contains || pvGroup) && !containsString(parents, parent) {
+		if (contains || pvGroup) && !slices.Contains(parents, parent) {
 			parents = append(parents, parent)
 		}
 	}
@@ -953,15 +973,6 @@ func gapsToLens(gaps []AssetGap) []eebusruntime.LensNotIncluded {
 	return items
 }
 
-func containsString(values []string, want string) bool {
-	for _, value := range values {
-		if value == want {
-			return true
-		}
-	}
-	return false
-}
-
 var outputFamilies = map[string]string{
 	"resource.pv_system":          "pv",
 	"resource.storage_system":     "electrical storage",
@@ -981,11 +992,7 @@ var outputFamilies = map[string]string{
 }
 
 // errRepeatedPage is a lens page that did not advance.
-var errRepeatedPage = repeatedPageError{}
+var errRepeatedPage = errors.New("lens page repeated")
 
 // errCutMismatch is a lens page whose completeness is not the captured cut.
 var errCutMismatch = errors.New("lens cut does not match the captured cut")
-
-type repeatedPageError struct{}
-
-func (repeatedPageError) Error() string { return "lens page repeated" }

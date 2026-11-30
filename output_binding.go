@@ -120,12 +120,13 @@ type OutputBinding struct {
 }
 
 type boundEntity struct {
-	kind      string
-	address   string
-	parent    string
-	withdrawn bool
-	setting   any
-	render    func() error
+	kind         string
+	address      string
+	parent       string
+	withdrawn    bool
+	setting      any
+	render       func() error
+	vehicleFacts []LensFact
 }
 
 // LensResult is an admitted lens result. It carries no SPINE type.
@@ -299,12 +300,18 @@ func (b *OutputBinding) apply(result LensResult, relay powerLimitRelay) []string
 	if err := b.serveEntity(result, relay); err != nil {
 		return applyLoss(err)
 	}
+	if result.Family == "ev" && !result.Overlapping {
+		return slices.Clone(b.gaps[result.ResourceID])
+	}
 	return announcementLoss(result)
 }
 
 func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay) error {
-	if result.Overlapping || (result.Family != "charger" && result.Family != "inverter" && result.Family != "pv string") {
+	if result.Overlapping || (result.Family != "charger" && result.Family != "inverter" && result.Family != "pv string" && result.Family != "ev") {
 		return nil
+	}
+	if result.Family == "ev" {
+		return b.applyVehicle(result)
 	}
 	result.Elements = slices.Clone(result.Elements)
 	result.MissingElements = slices.Clone(result.MissingElements)
@@ -317,12 +324,14 @@ func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay) er
 	}
 	entity := b.byResource[result.ResourceID]
 	entity.render = func() error {
-		if result.Family == "charger" {
+		switch result.Family {
+		case "charger":
 			served := withExtensionElements(result)
 			b.recordGaps(result.ResourceID, holdChargerConsumption(relay, served, b.serveChargerOutput(served).Loss))
 			return nil
+		default:
+			return b.applyInverterMonitoring(result, relay)
 		}
-		return b.applyInverterMonitoring(result, relay)
 	}
 	b.byResource[result.ResourceID] = entity
 	return entity.render()
@@ -335,7 +344,14 @@ func (b *OutputBinding) ApplyCut(results []LensResult) [][]string {
 	selectionMarkConflicts(copied)
 	losses := make([][]string, len(copied))
 	for index := range copied {
-		losses[index] = b.Apply(copied[index])
+		result := copied[index]
+		if cutRejectsVehicle(result) {
+			if err := b.withdraw(result.ResourceID, "EV"); err != nil {
+				losses[index] = applyLoss(err)
+				continue
+			}
+		}
+		losses[index] = b.Apply(result)
 	}
 	return losses
 }
@@ -366,6 +382,10 @@ func (b *OutputBinding) RetainSession(operations interface{}, fallbacks []Output
 // Withdraw removes the resource's entity from the node. The stored address
 // remains, so a later cut adds that same entity again.
 func (b *OutputBinding) Withdraw(resourceID string) error {
+	return b.withdraw(resourceID, "")
+}
+
+func (b *OutputBinding) withdraw(resourceID, kind string) error {
 	if b == nil {
 		return errExistingNode
 	}
@@ -373,7 +393,7 @@ func (b *OutputBinding) Withdraw(resourceID string) error {
 	defer outputBindingGate.Unlock()
 	node := b.liveNodeLocked()
 	entity, ok := b.byResource[resourceID]
-	if !ok || entity.withdrawn || entity.address == "" {
+	if !ok || entity.withdrawn || entity.address == "" || (kind != "" && entity.kind != kind) {
 		return nil
 	}
 	if err := b.removeEntity(node, resourceID); err != nil {
@@ -381,6 +401,7 @@ func (b *OutputBinding) Withdraw(resourceID string) error {
 	}
 	entity = b.byResource[resourceID]
 	entity.render, entity.setting = nil, nil
+	entity.vehicleFacts = nil
 	b.byResource[resourceID] = entity
 	delete(b.gaps, resourceID)
 	return nil
@@ -531,29 +552,6 @@ func (b *OutputBinding) ServerFeatures(resourceID string) []string {
 		}
 		return nil
 	})
-}
-
-func (b *OutputBinding) admitted(result LensResult) bool {
-	if !publishedFamily(result) || result.ResourceID == "" || result.Basis != "" {
-		return false
-	}
-	if strings.ContainsAny(result.ResourceID, " \t\r\n") {
-		return false
-	}
-	return result.Family != "pv string" || b.stringParentAdmitted(result)
-}
-
-func publishedFamily(result LensResult) bool {
-	return result.LensAdmitted && result.RuntimeEnabled && outputEntityKinds[result.Family] != "" &&
-		(result.Family != "pv string" || !result.InputDimension)
-}
-
-func (b *OutputBinding) stringParentAdmitted(result LensResult) bool {
-	if !result.ContainsCited || result.ParentResourceID == "" {
-		return false
-	}
-	parent, ok := b.byResource[result.ParentResourceID]
-	return ok && !parent.withdrawn && parent.kind == "Inverter"
 }
 
 func (b *OutputBinding) prohibitedDeviceType(result LensResult) []string {
