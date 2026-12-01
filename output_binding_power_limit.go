@@ -127,6 +127,12 @@ func (limit *boundPowerLimit) handle(event eebusfacade.PowerLimitEvent) eebusfac
 			decision, err := limit.service.WriteFailsafeDuration(now, event.Duration)
 			return eebusfacade.PowerLimitAnswer{Answered: true, Approve: err == nil && decision.Reply == operations.ReplyACK}
 		}
+	case eebusfacade.PowerLimitSignalFailsafePair:
+		watts, ok := powerLimitWatts(event.Watts)
+		if ok && event.Changeable {
+			decision, err := limit.service.WriteFailsafePair(now, watts, event.Duration)
+			return eebusfacade.PowerLimitAnswer{Answered: true, Approve: err == nil && decision.Reply == operations.ReplyACK}
+		}
 	case eebusfacade.PowerLimitSignalLimit:
 		decision := limit.evaluate(now, event)
 		return eebusfacade.PowerLimitAnswer{Answered: true, Approve: decision.Reply == operations.ReplyACK}

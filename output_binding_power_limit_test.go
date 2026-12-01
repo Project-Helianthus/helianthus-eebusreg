@@ -820,7 +820,10 @@ func TestOutputBindingPowerLimitFailsafeDecision(t *testing.T) {
 	duration := power
 	duration.Signal = eebusfacade.PowerLimitSignalFailsafeDuration
 	duration.Duration = 4 * time.Hour
-	for _, event := range []eebusfacade.PowerLimitEvent{power, duration} {
+	pair := power
+	pair.Signal = eebusfacade.PowerLimitSignalFailsafePair
+	pair.Watts, pair.Duration = 5000, 5*time.Hour
+	for _, event := range []eebusfacade.PowerLimitEvent{power, duration, pair} {
 		if answer := limit.handle(event); !answer.Answered || answer.Approve {
 			t.Fatalf("before heartbeat, %s answered %+v", event.Signal, answer)
 		}
@@ -831,7 +834,7 @@ func TestOutputBindingPowerLimitFailsafeDecision(t *testing.T) {
 	if err := os.Mkdir(configPath, 0700); err != nil {
 		t.Fatal(err)
 	}
-	for _, event := range []eebusfacade.PowerLimitEvent{power, duration} {
+	for _, event := range []eebusfacade.PowerLimitEvent{power, duration, pair} {
 		if answer := limit.handle(event); !answer.Answered || answer.Approve {
 			t.Fatalf("with a persistence error, %s answered %+v", event.Signal, answer)
 		}
@@ -849,17 +852,36 @@ func TestOutputBindingPowerLimitFailsafeDecision(t *testing.T) {
 	}
 	capture := feed.captures[resource]
 	source, _ := capture.PowerLimitSource(resource, operations.UseCaseProduction, &fallbacks[1].Power)
-	reopened, err := operations.Open(binding.directory, resource, operations.UseCaseProduction, source, time.Now())
-	if err != nil {
-		t.Fatal(err)
+	checkFailsafe := func(want operations.Failsafe) {
+		t.Helper()
+		reopened, err := operations.Open(binding.directory, resource, operations.UseCaseProduction, source, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, persisted := limit.service.Failsafe(), reopened.Failsafe(); got != want || persisted != want {
+			t.Fatalf("current failsafe %+v, persisted failsafe %+v, want %+v", got, persisted, want)
+		}
 	}
 	accepted := operations.Failsafe{
 		Watts: 5500, Duration: 4 * time.Hour,
 		PowerOrigin: operations.OriginEnergyGuard, DurationOrigin: operations.OriginEnergyGuard,
 	}
-	if got, persisted := limit.service.Failsafe(), reopened.Failsafe(); got != accepted || persisted != accepted {
-		t.Fatalf("current failsafe %+v, persisted failsafe %+v", got, persisted)
+	checkFailsafe(accepted)
+
+	short, fractional := pair, pair
+	short.Duration = time.Hour
+	fractional.Watts = 5000.5
+	for _, invalid := range []eebusfacade.PowerLimitEvent{short, fractional} {
+		if answer := limit.handle(invalid); answer.Approve {
+			t.Fatalf("invalid pair %+v answered %+v", invalid, answer)
+		}
+		checkFailsafe(accepted)
 	}
+	if answer := limit.handle(pair); !answer.Answered || !answer.Approve {
+		t.Fatalf("valid pair answered %+v", answer)
+	}
+	accepted.Watts, accepted.Duration = int64(pair.Watts), pair.Duration
+	checkFailsafe(accepted)
 }
 
 func checkExpiryCall(t *testing.T, call expiryCall, deadline time.Time, plant routerPlant) {

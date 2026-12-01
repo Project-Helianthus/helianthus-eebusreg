@@ -41,6 +41,7 @@ func Service.Observe
 func Service.Started
 func Service.State
 func Service.WriteFailsafeDuration
+func Service.WriteFailsafePair
 func Service.WriteFailsafePower
 func Service.WriteLimit
 type Budget

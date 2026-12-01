@@ -217,6 +217,51 @@ func (s *Service) Failsafe() Failsafe {
 	}
 }
 
+// WriteFailsafePair accepts both failsafe values in one configuration write.
+func (s *Service) WriteFailsafePair(at time.Time, watts int64, duration time.Duration) (Decision, error) {
+	if s == nil {
+		return Decision{}, errAbsent
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	saved := s.snapshot()
+	if err := s.begin(at); err != nil {
+		return Decision{}, err
+	}
+	if !s.withinEvaluation(at) {
+		decision := s.take(ReplyNACK, ReportRejected, false, false)
+		decision.Reason = reasonNotEvaluated
+		return decision, nil
+	}
+	if watts < 0 || !durationInRange(duration) {
+		decision := s.take(ReplyNACK, ReportRejected, false, true)
+		decision.Clause = s.clause("003/2")
+		decision.Reason = reasonDuration
+		if watts < 0 {
+			decision.Reason = reasonWireSign
+		}
+		decision.KeptPrevious = true
+		return decision, nil
+	}
+	if err := s.persistRecord(func(record *storedRecord) {
+		*record = storedRecord{hasPower: true, power: watts, hasDuration: true, duration: duration}
+	}); err != nil {
+		s.undoUnreportedWrite(saved)
+		return Decision{}, err
+	}
+
+	s.failsafeWatts, s.failsafeDuration = watts, duration
+	s.powerOrigin, s.durationOrigin = OriginEnergyGuard, OriginEnergyGuard
+	if s.failsafeDeadline(at) {
+		s.enterAutonomous("922")
+	}
+	decision := s.take(ReplyACK, ReportAccepted, false, true)
+	if decision.Clause == "" {
+		decision.Clause = s.clause("002/2")
+	}
+	return decision, nil
+}
+
 // Limit returns the accepted limit data. A rejected write does not replace it.
 func (s *Service) Limit() LimitData {
 	if s == nil {

@@ -1,11 +1,14 @@
 package eebusfacade
 
 import (
+	"slices"
 	"testing"
 	"time"
 
 	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	spinemodel "github.com/Project-Helianthus/helianthus-spine-go/model"
+	"github.com/Project-Helianthus/helianthus-spine-go/spine"
+	spineutil "github.com/Project-Helianthus/helianthus-spine-go/util"
 )
 
 func TestOutputPowerLimitApprovalDeadline(t *testing.T) {
@@ -148,4 +151,86 @@ func TestOutputPowerLimitConfiguredWriteOrder(t *testing.T) {
 		t.Fatal("second handler did not run")
 	}
 	assertPowerLimitValue(t, h, 2000, true)
+}
+
+func TestOutputPowerLimitConfiguredFailsafeTransaction(t *testing.T) {
+	for _, tc := range []struct {
+		entity string
+		kind   PowerLimitKind
+	}{
+		{"EVSE", PowerLimitKindConsumption},
+		{"Inverter", PowerLimitKindProduction},
+	} {
+		t.Run(tc.entity, func(t *testing.T) {
+			h, _ := newPowerLimitHarness(t, tc.entity, tc.kind)
+			const durationName = spinemodel.DeviceConfigurationKeyNameTypeFailsafeDurationMinimum
+			powerName := powerLimitFailsafeName(tc.kind)
+			events := make(chan PowerLimitEvent, 4)
+			handler := func(event PowerLimitEvent) PowerLimitAnswer {
+				events <- event
+				return PowerLimitAnswer{Answered: true, Approve: event.Signal == PowerLimitSignalFailsafeLimit || event.Duration >= 2*time.Hour}
+			}
+			if err := h.node.ServeConfiguredPowerLimit("a", tc.kind, handler, PowerLimitConfiguration{Watts: 6000, Duration: 2 * time.Hour}); err != nil {
+				t.Fatal(err)
+			}
+			for _, duration := range []time.Duration{time.Hour, 4 * time.Hour} {
+				writeFailsafePair(t, h, powerName, 5000, duration)
+				wantCode, wantWatts, wantDuration := spinemodel.ErrorNumberTypeCommandRejected, float64(6000), 2*time.Hour
+				if duration >= 2*time.Hour {
+					wantCode, wantWatts, wantDuration = spinemodel.ErrorNumberTypeNoError, 5000, duration
+				}
+				assertPowerLimitResult(t, h.sink, h.counter, wantCode)
+				if got := len(events); got != 1 {
+					t.Fatalf("handler received %d events for one write, want 1", got)
+				}
+				event := <-events
+				if event.Watts != 5000 || event.Duration != duration || !event.Changeable || event.WriteApprovalDeadline.IsZero() {
+					t.Fatalf("handler did not receive the whole write: %+v", event)
+				}
+				if watts, period := powerLimitStoredNumber(t, h.entity, powerName), powerLimitStoredDuration(t, h.entity, durationName); watts != wantWatts || period != wantDuration {
+					t.Fatalf("published failsafe = %g W, %v, want %g W, %v", watts, period, wantWatts, wantDuration)
+				}
+			}
+		})
+	}
+}
+
+func writeFailsafePair(t *testing.T, h *powerLimitHarness, powerName spinemodel.DeviceConfigurationKeyNameType, watts float64, duration time.Duration) {
+	t.Helper()
+	feature := h.entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeDeviceConfiguration, spinemodel.RoleTypeServer)
+	const function = spinemodel.FunctionTypeDeviceConfigurationKeyValueListData
+	data, err := spine.LocalFeatureDataCopyOfType[*spinemodel.DeviceConfigurationKeyValueListDataType](feature, function)
+	if err != nil {
+		t.Fatal(err)
+	}
+	powerKey := powerLimitKeyID(t, h.entity, powerName)
+	durationKey := powerLimitKeyID(t, h.entity, spinemodel.DeviceConfigurationKeyNameTypeFailsafeDurationMinimum)
+	rows := slices.Clone(data.DeviceConfigurationKeyValueData)
+	for i := range rows {
+		row := &rows[i]
+		switch *row.KeyId {
+		case powerKey:
+			row.Value = &spinemodel.DeviceConfigurationKeyValueValueType{ScaledNumber: spinemodel.NewScaledNumberType(watts)}
+		case durationKey:
+			row.Value = &spinemodel.DeviceConfigurationKeyValueValueType{Duration: spinemodel.NewDurationType(duration)}
+		}
+	}
+	h.counter++
+	remote := spine.NewFeatureRemote(2, h.guard, spinemodel.FeatureTypeTypeDeviceConfiguration, spinemodel.RoleTypeClient)
+	msg := &spineapi.Message{
+		RequestHeader: &spinemodel.HeaderType{
+			AddressSource: remote.Address(), AddressDestination: feature.Address(),
+			MsgCounter: spineutil.Ptr(h.counter), AckRequest: spineutil.Ptr(true),
+		},
+		CmdClassifier: spinemodel.CmdClassifierTypeWrite,
+		FeatureRemote: remote,
+		DeviceRemote:  h.remote,
+		EntityRemote:  h.guard,
+		Cmd: spinemodel.CmdType{DeviceConfigurationKeyValueListData: &spinemodel.DeviceConfigurationKeyValueListDataType{
+			DeviceConfigurationKeyValueData: rows,
+		}},
+	}
+	if err := feature.HandleMessage(msg); err != nil {
+		t.Fatal(err)
+	}
 }

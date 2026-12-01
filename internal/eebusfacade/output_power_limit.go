@@ -37,6 +37,8 @@ const (
 	PowerLimitSignalFailsafeLimit PowerLimitSignal = "failsafe limit"
 	// PowerLimitSignalFailsafeDuration is a failsafe duration minimum write.
 	PowerLimitSignalFailsafeDuration PowerLimitSignal = "failsafe duration"
+	// PowerLimitSignalFailsafePair carries both failsafe values from one write.
+	PowerLimitSignalFailsafePair PowerLimitSignal = "failsafe pair"
 	// PowerLimitSignalHeartbeat is a heartbeat notification.
 	PowerLimitSignalHeartbeat PowerLimitSignal = "heartbeat"
 )
@@ -494,21 +496,7 @@ func (record *powerLimitRecord) approveConfigurationLocked(msg *spineapi.Message
 		return
 	}
 	if record.configured.Load() {
-		record.mu.Lock()
-		handler := record.handler
-		record.mu.Unlock()
-		for _, note := range parsed {
-			answer := handler(PowerLimitEvent{
-				Address: record.address, Kind: record.kind, Signal: note.signal,
-				Watts: note.watts, Duration: note.duration, Changeable: note.changeable,
-				WriteApprovalDeadline: msg.WriteApprovalDeadline,
-			})
-			if !answer.Answered || !answer.Approve {
-				record.voteFeature(featureType, msg, false)
-				return
-			}
-		}
-		record.voteFeature(featureType, msg, true)
+		record.voteFeature(featureType, msg, record.approveConfiguredFailsafe(msg, parsed))
 		return
 	}
 	prior := record.configurationNoted.Swap(true)
@@ -529,6 +517,32 @@ func (record *powerLimitRecord) approveConfigurationLocked(msg *spineapi.Message
 	if !matched && !prior && !batteryApproved {
 		record.configurationNoted.Store(false)
 	}
+}
+
+func (record *powerLimitRecord) approveConfiguredFailsafe(msg *spineapi.Message, notes []powerLimitNote) bool {
+	if len(notes) == 0 {
+		return true
+	}
+	event := PowerLimitEvent{
+		Address: record.address, Kind: record.kind, Signal: notes[0].signal,
+		Changeable: true, WriteApprovalDeadline: msg.WriteApprovalDeadline,
+	}
+	if len(notes) == 2 {
+		event.Signal = PowerLimitSignalFailsafePair
+	}
+	for _, note := range notes {
+		event.Changeable = event.Changeable && note.changeable
+		if note.signal == PowerLimitSignalFailsafeLimit {
+			event.Watts = note.watts
+		} else {
+			event.Duration = note.duration
+		}
+	}
+	record.mu.Lock()
+	handler := record.handler
+	record.mu.Unlock()
+	answer := handler(event)
+	return answer.Answered && answer.Approve
 }
 
 // Compare the effective list so partial selectors and complete replacements
