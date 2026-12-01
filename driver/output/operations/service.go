@@ -316,6 +316,12 @@ func (s *Service) clause(id string) string {
 	return "LPC-" + id
 }
 
+// PowerLimitSource selects failsafe power inputs and reports whether the capture
+// admits the setting route. Admission requires exactly one qualified, available
+// capability on a qualified, available service for the inverter or the EVSE's
+// unique connector. For production, the source can include a usable nominal
+// maximum from the capture. The source includes a supplied fallback only if it
+// is a valid, nonnegative quantity in whole watts.
 func (c Capture) PowerLimitSource(resource string, use UseCase, declared *semreg.Quantity) (Source, bool) {
 	target, definition, family := resource, definitionRef(packPV, capabilityProductionLimit), "inverter"
 	switch use {

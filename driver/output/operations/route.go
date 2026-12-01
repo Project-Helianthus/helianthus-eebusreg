@@ -176,6 +176,11 @@ func (r *Relay) PeerWrite(ctx context.Context, ops semdriver.ScopedOperations, c
 	})
 }
 
+// PeerLimit relays one addressed consumption or production write through ops.
+// It uses the absolute SPINE write approval deadline, bounded by any earlier
+// caller deadline. The remaining time sets the request timeout. A zero or
+// expired approval deadline holds the call. An inactive write sends the
+// operation's typed release argument.
 func (r *Relay) PeerLimit(ctx context.Context, ops semdriver.ScopedOperations, capture Capture, resource string, use UseCase, write LimitWrite, deadline time.Time) (Outcome, error) {
 	if r == nil {
 		return Outcome{}, errRelay
