@@ -25,7 +25,7 @@ func participationFixture() ParticipationContributionV1 {
 		Configuration: ParticipationConfigurationV1{
 			Contract: ParticipationContractV1, Revision: 1, LocalParticipant: strings.Repeat("1", 32), Enabled: true,
 			Listener: ParticipationListenerV1{Interface: "synthetic0", Address: netip.MustParseAddrPort("192.0.2.10:4711")},
-			Bindings: []ParticipationBindingV1{{ID: strings.Repeat("2", 32), PeerParticipant: strings.Repeat("3", 32), LocalCapability: strings.Repeat("4", 32), PeerCapability: strings.Repeat("5", 32), Selection: strings.Repeat("6", 32), Direction: ParticipationDirectionV1Send, Permissions: []ParticipationPermissionV1{ParticipationPermissionV1Observe, ParticipationPermissionV1Control}}},
+			Bindings: []ParticipationBindingV1{{ID: strings.Repeat("2", 32), PeerParticipant: strings.Repeat("3", 32), LocalCapability: strings.Repeat("4", 32), PeerCapability: strings.Repeat("5", 32), Selection: ParticipationSelection{ResourceID: "resource:fixture:charger", ElementID: "evse.ac.voltage", ElementVersion: "1.0.0", PackID: "helianthus.pack.evse", PackVersion: "1.0.0"}, Direction: ParticipationDirectionV1Send, Permissions: []ParticipationPermissionV1{ParticipationPermissionV1Observe, ParticipationPermissionV1Control}}},
 		},
 		AppliedRevision: 1, ObservedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), ListenerState: ParticipationStateV1Active,
 		Bindings: []ParticipationBindingObservationV1{{ConfigurationRevision: 1, ID: strings.Repeat("2", 32), State: ParticipationStateV1Active, PeerOnline: true, Trusted: true, Compatibility: ParticipationCompatibilityV1Compatible, Admission: ParticipationAdmissionV1Promoted, Negotiated: true, Granted: []ParticipationPermissionV1{ParticipationPermissionV1Observe, ParticipationPermissionV1Control}, ControlOutcome: ParticipationControlOutcomeV1NotRequested, Failure: ParticipationFailureV1None,
@@ -170,7 +170,9 @@ func TestParticipationContractChangesCannotReassignBinding(t *testing.T) {
 		{"peer", func(c *ParticipationConfigurationV1) { c.Bindings[0].PeerParticipant = strings.Repeat("9", 32) }},
 		{"local capability", func(c *ParticipationConfigurationV1) { c.Bindings[0].LocalCapability = strings.Repeat("9", 32) }},
 		{"peer capability", func(c *ParticipationConfigurationV1) { c.Bindings[0].PeerCapability = strings.Repeat("9", 32) }},
-		{"selection", func(c *ParticipationConfigurationV1) { c.Bindings[0].Selection = strings.Repeat("9", 32) }},
+		{"selection", func(c *ParticipationConfigurationV1) {
+			c.Bindings[0].Selection.ResourceID = "resource:fixture:replacement"
+		}},
 		{"direction", func(c *ParticipationConfigurationV1) { c.Bindings[0].Direction = ParticipationDirectionV1Receive }},
 		{"local identity", func(c *ParticipationConfigurationV1) { c.LocalParticipant = strings.Repeat("9", 32) }},
 		{"stale revision", func(c *ParticipationConfigurationV1) { c.Revision = previous.Revision }},
@@ -274,7 +276,7 @@ func TestParticipationContractLossAndAdmissionFailClosed(t *testing.T) {
 		t.Fatal("unknown compatibility is active")
 	}
 	s = participationFixture()
-	s.Bindings[0].Losses = []ParticipationLossV1{{NativePath: "/devices/0/observations/0", Code: ParticipationLossCodeV1Omitted}}
+	s.Bindings[0].Losses = []ParticipationLossV1{{TargetID: "target:fixture", TargetVersion: "1.0.0", NativePath: "/devices/0/observations/0", Code: ParticipationLossCodeV1Omitted}}
 	if err := s.Validate(); err != nil {
 		t.Fatal(err)
 	}

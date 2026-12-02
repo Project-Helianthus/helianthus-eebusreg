@@ -235,6 +235,12 @@ control endpoint or executable command is defined here. A retained control outco
 is historical, not a current grant. Accepted control means peer acceptance only,
 not verified effect; rejected or uncertain control is an error with `rejected` or `outcome_unknown`, never successful operation.
 
+A binding selects one versioned common catalog member on a canonical resource.
+The selection includes the resource ID, element ID and version, and the pack ID
+and version for a pack-owned element. The validator checks catalog membership
+and resource ID syntax. A live driver resolves that resource in its installation
+before applying the binding.
+
 `ParticipationProvenanceV1` retains the existing redacted evidence envelope
 (capture/data timestamps, object digests and validated content hash) and observed
 SHIP transport/SPINE data-model versions (null means unknown).
@@ -242,9 +248,9 @@ A null envelope represents unavailable evidence; active state requires a hashed
 envelope. Evidence/loss collections are bounded at 256 records. Native
 snapshots and the existing protected admin views retain full native detail under
 their own authorization/redaction boundary. A non-null `Losses` array is the
-producer's explicit semantic projection assessment: empty means assessed with no
-reported loss, while null means unassessed. Each loss has a native observation
-path and `omitted`, `transformed` or `unknown` code. An unassessed, unknown or
+producer's assessment for a declared target: empty means assessed with no
+reported loss, while null means unassessed. Each loss names the target and its
+version, a native observation path, and an `omitted`, `transformed` or `unknown` code. An unassessed, unknown or
 absent loss report is kept with its value and blocks neither the active state nor
 control eligibility; a loss whose `ControlSafe` is false is reported and does not
 condition control eligibility. `ControlSafe` comes from the owning qualification,
