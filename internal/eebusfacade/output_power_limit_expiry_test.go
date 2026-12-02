@@ -234,3 +234,18 @@ func writeFailsafePair(t *testing.T, h *powerLimitHarness, powerName spinemodel.
 		t.Fatal(err)
 	}
 }
+
+func TestOutputPowerLimitRejectsScaleOnlyActiveValue(t *testing.T) {
+	h, recorder := newPowerLimitHarness(t, "EVSE", PowerLimitKindConsumption)
+	seedPowerLimit(t, h, 2500, true)
+	recorder.answer = PowerLimitAnswer{Answered: true, Approve: true}
+	h.writeSelected(t, spinemodel.LoadControlLimitDataType{
+		Value:         &spinemodel.ScaledNumberType{Scale: spineutil.Ptr(spinemodel.ScaleType(0))},
+		IsLimitActive: spineutil.Ptr(true),
+	})
+	assertPowerLimitResult(t, h.sink, h.counter, spinemodel.ErrorNumberTypeCommandRejected)
+	if got := recorder.count(); got != 0 {
+		t.Fatalf("malformed active value reached the setting handler %d times", got)
+	}
+	assertPowerLimitValue(t, h, 2500, true)
+}

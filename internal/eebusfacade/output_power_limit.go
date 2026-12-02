@@ -121,13 +121,16 @@ func (n *OutputNode) ServePowerLimit(address string, kind PowerLimitKind, handle
 	return n.servePowerLimit(address, kind, handler, nil)
 }
 
-// PowerLimitConfiguration holds the initial failsafe power and minimum duration.
+// PowerLimitConfiguration holds the initial failsafe power in watts and the
+// minimum failsafe duration, which must be between two and twenty-four hours.
 type PowerLimitConfiguration struct {
 	Watts    float64
 	Duration time.Duration
 }
 
-// ServeConfiguredPowerLimit serves a power limit with initial failsafe configuration.
+// ServeConfiguredPowerLimit serves a power limit and installs the supplied
+// configuration when the service first becomes configured. Rebinding a
+// configured service replaces its handler and preserves the current settings.
 func (n *OutputNode) ServeConfiguredPowerLimit(address string, kind PowerLimitKind, handler PowerLimitHandler, config PowerLimitConfiguration) error {
 	return n.servePowerLimit(address, kind, handler, &config)
 }
@@ -448,7 +451,8 @@ func (record *powerLimitRecord) onLimitWrite(msg *spineapi.Message) {
 	}
 
 	limit := limitFromItem(item)
-	if limit.active && (item.Value == nil || (record.kind == PowerLimitKindConsumption && limit.watts < 0)) {
+	if limit.active && (item.Value == nil || item.Value.Number == nil ||
+		(record.kind == PowerLimitKindConsumption && limit.watts < 0)) {
 		record.voteFeature(spinemodel.FeatureTypeTypeLoadControl, msg, false)
 		return
 	}
