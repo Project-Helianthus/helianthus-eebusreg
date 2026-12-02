@@ -58,7 +58,10 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 		return preparedCut{omissions: omissionsOf(ref, hierarchy.Cut, composition.Cut)}, errCutMismatch
 	}
 	body := unionBodies(hierarchy, composition)
-	omissions := omissionsOf(ref, hierarchy.Cut, composition.Cut)
+	classifications, omissions, err := readThermalClassification(ctx, input, ref, body.resources, hierarchy.Cut, composition.Cut)
+	if err != nil {
+		return preparedCut{omissions: omissions}, err
+	}
 	omitted := omissionSet(omissions)
 	kinds := resourceKinds(body.resources)
 	current := currentResources(body.resources, omitted)
@@ -76,20 +79,11 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 		kind := string(resource.Resource.Kind)
 		id := string(resource.Resource.ResourceID)
 		facts := factsFor(body.facts, id, omitted)
-		family := familyFor(kind, id, facts)
+		classification := facts
 		if kind == "resource.terminal_unit" {
-			// The composition lens admits the resource. Its AC type belongs to the thermal control plane.
-			request := lensRequest(lensThermal, 0, graph.EntryPoint{Kind: graph.EntryResource, Resource: resource.Resource.ResourceID})
-			thermal, err := readLens(ctx, input, ref, request)
-			if err != nil {
-				return preparedCut{}, err
-			}
-			thermalOmissions := omissionsOf(ref, hierarchy.Cut, composition.Cut, thermal.Cut)
-			if !sameCut(ref, thermal.Cut) {
-				return preparedCut{omissions: thermalOmissions}, errCutMismatch
-			}
-			family = familyFor(kind, id, factsFor(thermal.Facts, id, omissionSet(thermalOmissions)))
+			classification = factsFor(classifications[resource.Resource.ResourceID], id, omitted)
 		}
+		family := familyFor(kind, id, classification)
 		if family == "" {
 			continue
 		}
