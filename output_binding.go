@@ -125,6 +125,7 @@ type boundEntity struct {
 	powerLimit   any
 	render       func() error
 	vehicleFacts []LensFact
+	heatingFacts []LensFact
 }
 
 // LensResult is an admitted lens result. It carries no SPINE type.
@@ -305,7 +306,7 @@ func (b *OutputBinding) apply(result LensResult, relay powerLimitRelay) []string
 	if result.Family == "ev" && !result.Overlapping {
 		return slices.Clone(b.gaps[result.ResourceID])
 	}
-	if result.Family == "heat pump" {
+	if result.Family == "heat pump" || publishesHeatingTemperature(result.Family) {
 		return append(announcementLoss(result), b.gaps[result.ResourceID]...)
 	}
 	return announcementLoss(result)
@@ -314,6 +315,9 @@ func (b *OutputBinding) apply(result LensResult, relay powerLimitRelay) []string
 func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay) error {
 	if result.Family == "heat pump" {
 		return b.serveHeatPump(result.ResourceID, result.Overlapping)
+	}
+	if publishesHeatingTemperature(result.Family) {
+		return b.serveHeatingTemperature(result)
 	}
 	if result.Overlapping || (result.Family != "charger" && result.Family != "inverter" && result.Family != "pv string" && result.Family != "ev") {
 		return nil

@@ -1,6 +1,9 @@
 package base
 
 import (
+	"slices"
+
+	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
 )
@@ -32,4 +35,19 @@ func familyFor(kind, id string, facts []graph.LensFact) string {
 		}
 	}
 	return outputFamilies[kind]
+}
+
+func noteAbsentHeatingTemperature(result *eebusruntime.LensResult) {
+	var element string
+	switch result.Family {
+	case "room":
+		element = "thermal.room.measurement_air_temperature"
+	case "dhw":
+		element = "thermal.measurement.dhw_temperature"
+	default:
+		return
+	}
+	if !slices.Contains(result.Elements, element) && !slices.Contains(result.MissingElements, element) {
+		result.MissingElements = append(result.MissingElements, element)
+	}
 }

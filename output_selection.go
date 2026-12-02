@@ -218,7 +218,7 @@ func (b *OutputBinding) applyVehicle(result LensResult) error {
 		return err
 	}
 	entity := b.byResource[result.ResourceID]
-	result.Facts = retainVehicleFacts(entity.vehicleFacts, result.Facts)
+	result.Facts = retainScopedFacts(entity.vehicleFacts, result.Facts)
 	result.MissingElements = slices.Clone(result.MissingElements)
 	entity.vehicleFacts = result.Facts
 	entity.render = func() error { return b.serveVehicle(result) }
@@ -238,8 +238,8 @@ func (b *OutputBinding) serveVehicle(result LensResult) error {
 	return nil
 }
 
-func retainVehicleFacts(previous, update []LensFact) []LensFact {
-	// Match the leaf's element and phase key. Keep duplicates from the same
+func retainScopedFacts(previous, update []LensFact) []LensFact {
+	// Match the element and phase key. Keep duplicates from the same
 	// update so the leaf still treats that scope as ambiguous on replay.
 	type scope struct{ element, phase string }
 	replaced := make(map[scope]struct{}, len(update))
@@ -266,14 +266,14 @@ func vehicleLeafFacts(input []LensFact) []vehicleLeafFact {
 	facts := make([]vehicleLeafFact, 0, len(input))
 	for _, fact := range input {
 		facts = append(facts, vehicleLeafFact{
-			Element: fact.Element, Phase: fact.Phase, Value: vehicleLeafValue(fact),
+			Element: fact.Element, Phase: fact.Phase, Value: lensFactValue(fact),
 			Assertion: semreg.AssertionKind(fact.Quality.Assertion),
 		})
 	}
 	return facts
 }
 
-func vehicleLeafValue(fact LensFact) semreg.Value {
+func lensFactValue(fact LensFact) semreg.Value {
 	value := semreg.Value{Kind: semreg.ValueKind(fact.Value.Kind)}
 	switch value.Kind {
 	case semreg.ValueQuantity:

@@ -144,6 +144,9 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 			item.facts = append(item.facts, vehicleConnectorFacts(item.id, parent, relations, energy, sessionOmissions)...)
 		}
 		result := convertDraft(item, parent, cited, enabled)
+		if ref.Completeness == graph.CutComplete {
+			noteAbsentHeatingTemperature(&result)
+		}
 		prepared.grouping[result.ResourceID] = grouping
 		prepared.assets[result.ResourceID] = item.asset
 		result.LensAdmitted = item.kind != "resource.vehicle" || partial || cited
