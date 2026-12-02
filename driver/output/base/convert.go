@@ -144,15 +144,19 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 	results := make([]eebusruntime.LensResult, 0, len(drafts))
 	for _, item := range drafts {
 		parent, cited, grouping := parentOf(item.id, item.kind, relations, parentKinds)
-		if !observationsComplete && item.kind == "resource.room" && !cited {
-			prepared.seen[item.id] = struct{}{}
-			continue
-		}
 		if energy, ok := energyByEVSE[parent]; item.kind == "resource.vehicle" && ok {
 			sessionOmissions := omissionSet(omissionsOf(append(cuts, energy.Cut)...))
 			item.facts = append(item.facts, vehicleConnectorFacts(item.id, parent, relations, energy, sessionOmissions)...)
 		}
 		result := convertDraft(item, parent, cited, enabled)
+		if !observationsComplete && item.kind == "resource.room" && !cited {
+			const temperature = "thermal.room.measurement_air_temperature"
+			prepared.seen[item.id] = struct{}{}
+			if !slices.Contains(result.Elements, temperature) && !slices.Contains(result.MissingElements, temperature) {
+				continue
+			}
+			result.RetainParent = true
+		}
 		if observationsComplete {
 			noteAbsentHeatingTemperature(&result)
 		}

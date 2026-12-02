@@ -130,11 +130,13 @@ type boundEntity struct {
 
 // LensResult is an admitted lens result. It carries no SPINE type.
 // Facts are the promoted SemReg elements of that resource. MemberSum is the
-// same-cut member sum of an EVSE, when the cut asked for one.
+// same-cut member sum of an EVSE, when the cut asked for one. RetainParent
+// applies observations only to an existing entity when its hierarchy is unknown.
 type LensResult struct {
 	Family           string
 	ResourceID       string
 	ParentResourceID string
+	RetainParent     bool
 	LensAdmitted     bool
 	RuntimeEnabled   bool
 	InputDimension   bool
@@ -276,6 +278,9 @@ func (b *OutputBinding) apply(result LensResult, relay powerLimitRelay) []string
 	outputBindingGate.Lock()
 	defer outputBindingGate.Unlock()
 	node := b.liveNodeLocked()
+	if existing, ok := b.byResource[result.ResourceID]; result.RetainParent && (!ok || existing.withdrawn) {
+		return nil
+	}
 	delete(b.gaps, result.ResourceID)
 	if entity := b.byResource[result.ResourceID]; entity.setting != nil {
 		entity.setting = nil
@@ -616,7 +621,7 @@ func (b *OutputBinding) ensureEntity(result LensResult) error {
 		parent = result.ParentResourceID
 	}
 	if exists && !existing.withdrawn {
-		if existing.parent == parent {
+		if result.RetainParent || existing.parent == parent {
 			return nil
 		}
 		return b.reparentEntity(result.ResourceID, parent)

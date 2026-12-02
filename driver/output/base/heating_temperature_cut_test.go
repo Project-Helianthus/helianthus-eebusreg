@@ -78,6 +78,27 @@ func TestIncompleteHeatingEvidenceKeepsRoomWithoutCitedHierarchy(t *testing.T) {
 	}
 }
 
+func TestIncompleteRoomHierarchyKeepsExplicitTemperatureInvalidation(t *testing.T) {
+	const element = "thermal.room.measurement_air_temperature"
+	ref := cutRef("missing-room-parent-with-temperature", graph.CutPartial)
+	fact := powerFact("room", "", "0", "1.0.0")
+	fact.Definition.ID = element
+	fact.Key.FactID = element
+	fact.AssetID = "asset-room"
+	fact.Candidates = nil
+	script := newFeedScript(ref)
+	script.setLens(ref, lensHierarchy, graph.LensResult{Cut: ref,
+		Resources: []graph.LensResource{lensResource("room", "resource.room", "asset-room")},
+		Facts:     []graph.LensFact{fact},
+	})
+	script.setLens(ref, lensComposition, graph.LensResult{Cut: ref})
+	prepared := mustPrepare(t, script, ref, true)
+	result, ok := resultByID(prepared.results, "room")
+	if !ok || !result.RetainParent || !slices.Contains(result.MissingElements, element) {
+		t.Fatalf("explicit temperature invalidation lost with omitted room parent: %+v", prepared)
+	}
+}
+
 func TestOutdoorTemperatureKeepsItsResourceWhenAReadingSourceIsOmitted(t *testing.T) {
 	ref := cutRef("omitted-outdoor-source", graph.CutComplete)
 	ref.NotIncluded = []graph.NotIncludedAsset{{AssetID: "asset-sensor", Reason: graph.NotIncludedSourceUnavailable}}

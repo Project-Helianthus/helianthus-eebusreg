@@ -86,8 +86,31 @@ func TestOutputBindingServesAdmittedHeatingTemperatures(t *testing.T) {
 			binding.Apply(result)
 			result.Facts = nil
 			result.MissingElements = []string{test.element}
+			if test.family == "room" {
+				result.ParentResourceID = ""
+				result.ContainsCited = false
+				result.RetainParent = true
+				unadmitted := result
+				unadmitted.ResourceID = "room-without-hierarchy"
+				binding.Apply(unadmitted)
+				if binding.EntityPresent(unadmitted.ResourceID) {
+					t.Fatal("incomplete hierarchy created a new room")
+				}
+			}
 			if losses := binding.Apply(result); !slices.Contains(losses, test.element) || heatingUseCaseAvailable(t, peer, address, test.actor, test.useCase) {
 				t.Fatalf("invalidated temperature losses %v, use case still available %v", losses, heatingUseCaseAvailable(t, peer, address, test.actor, test.useCase))
+			}
+			if got := peer.discover(t)[test.kind]; len(got) != 1 || !slices.Equal(got[0], address) {
+				t.Fatalf("temperature invalidation moved entity %v to %v", address, got)
+			}
+			if test.family == "room" {
+				result.Facts = readings
+				result.MissingElements = nil
+				if losses := binding.Apply(result); len(losses) != 0 || !heatingUseCaseAvailable(t, peer, address, test.actor, test.useCase) {
+					t.Fatalf("known reading on retained hierarchy was not announced: %v", losses)
+				}
+				currentWire := peer.discovery(t).server(t, address, "Measurement")
+				assertHeatingTemperature(t, peer, currentWire, test.want)
 			}
 		})
 	}
