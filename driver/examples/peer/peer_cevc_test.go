@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"sync"
 	"testing"
+	"time"
 
 	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	"github.com/Project-Helianthus/helianthus-spine-go/model"
@@ -41,23 +42,36 @@ type cevcLink struct {
 	writer shipapi.ShipConnectionDataWriterInterface
 }
 
-func newCEVCLink(t *testing.T) *cevcLink {
+func newCEVCLink(t *testing.T, beforeSend func([]byte) <-chan struct{}) *cevcLink {
 	t.Helper()
 	l := &cevcLink{queue: make(chan []byte, 1024), done: make(chan struct{})}
 	t.Cleanup(func() { close(l.done) })
 	writer := shipmocks.NewShipConnectionDataWriterInterface(t)
 	writer.EXPECT().WriteShipMessageWithPayload("mock.Anything").Run(func(message []byte) {
 		copied := append([]byte(nil), message...)
+		var replied <-chan struct{}
+		if beforeSend != nil {
+			replied = beforeSend(copied)
+		}
 		select {
 		case l.queue <- copied:
 		case <-l.done:
+			return
+		}
+		if replied != nil {
+			select {
+			case <-replied:
+			case <-l.done:
+			case <-time.After(5 * time.Second):
+				t.Error("incentive read did not return a correlated reply")
+			}
 		}
 	}).Return().Maybe()
 	l.writer = writer
 	return l
 }
 
-func (l *cevcLink) deliver(to shipapi.ShipConnectionDataReaderInterface, observe bool) {
+func (l *cevcLink) deliver(to shipapi.ShipConnectionDataReaderInterface, observe bool, afterDelivery func([]byte)) {
 	go func() {
 		for {
 			select {
@@ -66,6 +80,9 @@ func (l *cevcLink) deliver(to shipapi.ShipConnectionDataReaderInterface, observe
 					l.observe(message)
 				}
 				to.HandleShipPayloadMessage(message)
+				if afterDelivery != nil {
+					afterDelivery(message)
+				}
 			case <-l.done:
 				return
 			}
@@ -90,6 +107,47 @@ func (l *cevcLink) Recorded() []model.CmdType {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return append([]model.CmdType(nil), l.cmds...)
+}
+
+type cevcIncentiveReplies struct {
+	mu      sync.Mutex
+	pending map[model.MsgCounterType]chan struct{}
+}
+
+func (r *cevcIncentiveReplies) expect(message []byte) <-chan struct{} {
+	var datagram model.Datagram
+	if json.Unmarshal(message, &datagram) != nil {
+		return nil
+	}
+	frame := datagram.Datagram
+	if frame.Header.MsgCounter == nil || frame.Header.CmdClassifier == nil ||
+		*frame.Header.CmdClassifier != model.CmdClassifierTypeRead {
+		return nil
+	}
+	for _, cmd := range frame.Payload.Cmd {
+		if cmd.IncentiveTableDescriptionData != nil || cmd.IncentiveTableData != nil {
+			done := make(chan struct{})
+			r.mu.Lock()
+			r.pending[*frame.Header.MsgCounter] = done
+			r.mu.Unlock()
+			return done
+		}
+	}
+	return nil
+}
+
+func (r *cevcIncentiveReplies) received(message []byte) {
+	var datagram model.Datagram
+	if json.Unmarshal(message, &datagram) != nil || datagram.Datagram.Header.MsgCounterReference == nil {
+		return
+	}
+	counter := *datagram.Datagram.Header.MsgCounterReference
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if done := r.pending[counter]; done != nil {
+		delete(r.pending, counter)
+		close(done)
+	}
 }
 
 type cevcSeed struct {
@@ -229,12 +287,15 @@ func newCEVCFixture(t *testing.T, seed cevcSeed) *cevcFixture {
 	tableServer.SetData(model.FunctionTypeIncentiveTableDescriptionData, &model.IncentiveTableDescriptionDataType{IncentiveTableDescription: seed.tariffs})
 	tableServer.SetData(model.FunctionTypeIncentiveTableData, &model.IncentiveTableDataType{IncentiveTable: seed.values})
 
-	toPeer := newCEVCLink(t)
-	toLocal := newCEVCLink(t)
+	// Complete incentive reads before the transport writer returns. This
+	// exercises the fast-response path on every repeated native refresh.
+	replies := cevcIncentiveReplies{pending: map[model.MsgCounterType]chan struct{}{}}
+	toPeer := newCEVCLink(t, replies.expect)
+	toLocal := newCEVCLink(t, nil)
 	readerOfPeer := local.SetupRemoteDevice("cevc-peer", toPeer.writer)
 	readerOfLocal := peerDevice.SetupRemoteDevice("cevc-local", toLocal.writer)
-	toPeer.deliver(readerOfLocal, true)
-	toLocal.deliver(readerOfPeer, false)
+	toPeer.deliver(readerOfLocal, true, nil)
+	toLocal.deliver(readerOfPeer, false, replies.received)
 
 	var remote spineapi.EntityRemoteInterface
 	eventually(t, "the remote advertises both scenarios", func() bool {
@@ -302,12 +363,12 @@ func (f *cevcFixture) refreshSeries(t *testing.T, ready func() bool) {
 	eventually(t, "the client holds the series", ready)
 }
 
-func (f *cevcFixture) refreshIncentive(t *testing.T, ready func() bool) {
+func (f *cevcFixture) refreshIncentive(t *testing.T, stage string, ready func() bool) {
 	t.Helper()
 	if err := f.table.Request(); err != nil {
-		t.Fatal(err)
+		t.Fatalf("%s readback request: %v", stage, err)
 	}
-	eventually(t, "the client holds the incentive table", ready)
+	eventually(t, "the client holds the incentive table after "+stage, ready)
 }
 
 func (f *cevcFixture) seriesSeeded() bool {
