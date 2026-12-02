@@ -58,7 +58,8 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 		return preparedCut{omissions: omissionsOf(ref, hierarchy.Cut, composition.Cut)}, errCutMismatch
 	}
 	body := unionBodies(hierarchy, composition)
-	classifications, omissions, err := readThermalClassification(ctx, input, ref, body.resources, hierarchy.Cut, composition.Cut)
+	classifications, cuts, err := readThermalClassification(ctx, input, ref, body.resources, hierarchy.Cut, composition.Cut)
+	omissions := omissionsOf(cuts...)
 	if err != nil {
 		return preparedCut{omissions: omissions}, err
 	}
@@ -118,7 +119,7 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 			return preparedCut{}, err
 		}
 		if !sameCut(ref, energy.Cut) {
-			return preparedCut{omissions: omissionsOf(ref, hierarchy.Cut, composition.Cut, energy.Cut)}, errCutMismatch
+			return preparedCut{omissions: omissionsOf(append(cuts, energy.Cut)...)}, errCutMismatch
 		}
 		energyByEVSE[drafts[index].id] = energy
 		selected := energyFacts(energy, drafts[index].id, kinds, omitted)
@@ -139,7 +140,7 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 	for _, item := range drafts {
 		parent, cited, grouping := parentOf(item.id, item.kind, relations, parentKinds)
 		if energy, ok := energyByEVSE[parent]; item.kind == "resource.vehicle" && ok {
-			sessionOmissions := omissionSet(omissionsOf(ref, hierarchy.Cut, composition.Cut, energy.Cut))
+			sessionOmissions := omissionSet(omissionsOf(append(cuts, energy.Cut)...))
 			item.facts = append(item.facts, vehicleConnectorFacts(item.id, parent, relations, energy, sessionOmissions)...)
 		}
 		result := convertDraft(item, parent, cited, enabled)

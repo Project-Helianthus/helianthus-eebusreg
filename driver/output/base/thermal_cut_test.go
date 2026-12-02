@@ -58,3 +58,20 @@ func TestThermalOmissionRetainsPreviouslyPublishedHeatPump(t *testing.T) {
 		t.Fatal("complete cut without a classification or omission retained the former heat pump")
 	}
 }
+
+func TestThermalOmissionWithholdsVehiclePhaseFromSameCut(t *testing.T) {
+	script, ref := mixedScript()
+	topology := mixedTopology(ref)
+	topology.Resources = append(topology.Resources, lensResource("heat-pump", "resource.terminal_unit", "asset-heat-pump"))
+	script.setLens(ref, lensHierarchy, topology)
+	script.setLens(ref, lensComposition, topology)
+	thermal := ref
+	thermal.NotIncluded = oneGap("asset-phase-a", graph.NotIncludedSourceUnavailable)
+	script.setLens(ref, lensThermal, graph.LensResult{Cut: thermal})
+
+	prepared := mustPrepare(t, script, ref, true)
+	vehicle, present := resultByID(prepared.results, "vehicle-1")
+	if !present || len(vehicle.Facts) != 1 || vehicle.Facts[0].Phase != "b" {
+		t.Fatalf("vehicle facts must keep only the available phase b: %+v", vehicle.Facts)
+	}
+}

@@ -8,7 +8,7 @@ import (
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
 )
 
-func readThermalClassification(ctx context.Context, input semdriver.SemanticInput, ref graph.CutRef, resources []graph.LensResource, hierarchy, composition graph.CutRef) (map[semreg.ResourceID][]graph.LensFact, []AssetGap, error) {
+func readThermalClassification(ctx context.Context, input semdriver.SemanticInput, ref graph.CutRef, resources []graph.LensResource, hierarchy, composition graph.CutRef) (map[semreg.ResourceID][]graph.LensFact, []graph.CutRef, error) {
 	cuts := []graph.CutRef{ref, hierarchy, composition}
 	current := currentResources(resources, omissionSet(omissionsOf(cuts...)))
 	classifications := make(map[semreg.ResourceID][]graph.LensFact)
@@ -21,13 +21,13 @@ func readThermalClassification(ctx context.Context, input semdriver.SemanticInpu
 		request := lensRequest(lensThermal, 0, graph.EntryPoint{Kind: graph.EntryResource, Resource: id})
 		thermal, err := readLens(ctx, input, ref, request)
 		if err != nil {
-			return nil, omissionsOf(cuts...), err
+			return nil, cuts, err
 		}
 		cuts = append(cuts, thermal.Cut)
 		if !sameCut(ref, thermal.Cut) {
-			return nil, omissionsOf(cuts...), errCutMismatch
+			return nil, cuts, errCutMismatch
 		}
 		classifications[id] = thermal.Facts
 	}
-	return classifications, omissionsOf(cuts...), nil
+	return classifications, cuts, nil
 }
