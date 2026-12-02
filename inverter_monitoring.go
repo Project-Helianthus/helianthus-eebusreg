@@ -285,3 +285,16 @@ func monitoringHas(values []string, want string) bool {
 	}
 	return false
 }
+
+// withExtensionElements returns a copy of the result whose elements also list
+// each scenario element an extension element of its family fills.
+func withExtensionElements(result LensResult) LensResult {
+	result.Elements = extensionElements(result.Family, result.Elements, result.MissingElements)
+	return result
+}
+
+// extensionLoss names each scenario element of the entity that the result
+// does not fill with its extension element.
+func extensionLoss(result LensResult) []string {
+	return extensionLosses(result.Family, result.Elements, result.MissingElements)
+}

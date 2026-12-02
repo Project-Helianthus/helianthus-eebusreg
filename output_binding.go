@@ -488,19 +488,6 @@ func (b *OutputBinding) PowerLimitFallbacks() []OutputPowerLimitFallback {
 	return append([]OutputPowerLimitFallback(nil), b.fallbacks...)
 }
 
-// withExtensionElements returns a copy of the result whose elements also list
-// each scenario element an extension element of its family fills.
-func withExtensionElements(result LensResult) LensResult {
-	result.Elements = extensionElements(result.Family, result.Elements, result.MissingElements)
-	return result
-}
-
-// extensionLoss names each scenario element of the entity that the result
-// does not fill with its extension element.
-func extensionLoss(result LensResult) []string {
-	return extensionLosses(result.Family, result.Elements, result.MissingElements)
-}
-
 func readOutputNode[T any](b *OutputBinding, read func(shipNode) T) (zero T) {
 	outputBindingGate.Lock()
 	defer outputBindingGate.Unlock()
