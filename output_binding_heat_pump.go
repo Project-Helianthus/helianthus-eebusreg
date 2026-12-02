@@ -1,6 +1,7 @@
 package eebusruntime
 
 import (
+	"errors"
 	"slices"
 	"time"
 
@@ -94,10 +95,10 @@ func (b *OutputBinding) serveHeatingTemperature(result LensResult) error {
 	}
 	entity.render = func() error {
 		loss, err := heating.ServeTemperature(b.node, entity.address, facts)
-		if result.Family == "dhw" && err == nil {
-			modeLoss, modeErr := heating.ServeDHWMode(b.node, entity.address, facts)
+		if result.Family == "room" || result.Family == "dhw" {
+			modeLoss, modeErr := heating.ServeSystemFunctionModes(b.node, entity.address, facts)
 			loss = append(loss, modeLoss...)
-			err = modeErr
+			err = errors.Join(err, modeErr)
 		}
 		delete(b.gaps, result.ResourceID)
 		b.recordGaps(result.ResourceID, loss)

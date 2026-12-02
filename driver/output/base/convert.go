@@ -296,8 +296,8 @@ func convertDraft(item draft, parent string, cited, enabled bool) eebusruntime.L
 			dimensionText(fact.Key, "thermal.dimension.system") != item.id) {
 			continue
 		}
-		if (element == "thermal.mode.dhw" || element == "thermal.mode.dhw_supported") &&
-			(item.family != "dhw" || dimensionText(fact.Key, "thermal.dimension.dhw") != item.id) {
+		modeFamily, modeDimension := heatingModeScope(element)
+		if modeFamily != "" && (item.family != modeFamily || dimensionText(fact.Key, modeDimension) != item.id) {
 			continue
 		}
 		value, quality, ok := promotedValue(fact)
@@ -310,7 +310,7 @@ func convertDraft(item draft, parent string, cited, enabled bool) eebusruntime.L
 		if element != "" {
 			promoted[element] = struct{}{}
 		}
-		if (item.kind == "resource.vehicle" || element == "thermal.mode.dhw") && value.Kind == semreg.ValueSymbol &&
+		if (item.kind == "resource.vehicle" || modeFamily != "") && value.Kind == semreg.ValueSymbol &&
 			(value.Symbol == nil || !value.Symbol.Known || value.Symbol.Namespace != semreg.DefinitionID(element)) {
 			// Keep the update at its scope with an empty token so it can clear the prior value.
 			value.Symbol = nil
