@@ -6,25 +6,19 @@ import (
 	"net/netip"
 	"reflect"
 	"slices"
-	"sync"
 	"testing"
 	"time"
 	"unsafe"
 
-	"github.com/Project-Helianthus/helianthus-eebus-go/features/server"
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
 	eebusdriver "github.com/Project-Helianthus/helianthus-eebusreg/driver"
-	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/offlinepeer"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/host"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/runtime/call"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/runtime/life"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/operation"
-	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
-	spinemodel "github.com/Project-Helianthus/helianthus-spine-go/model"
-	"github.com/Project-Helianthus/helianthus-spine-go/spine"
-	spineutil "github.com/Project-Helianthus/helianthus-spine-go/util"
 )
 
 func TestSecondHostPowerLimitRoutesAddressedWrites(t *testing.T) {
@@ -76,56 +70,53 @@ func TestSecondHostPowerLimitRoutesAddressedWrites(t *testing.T) {
 	if err := site.WaitInitial(ctx); err != nil {
 		t.Fatal(err)
 	}
-	wire := newSecondHostWire(t, factory.local)
+	wire := factory.runtime.GridGuard(t)
 	inverter, evse := secondHostPowerCases()
 	t.Run("inverter", func(t *testing.T) {
-		admitSecondHostInverter(t, ctx, factory.node, startup.binding, owners, inverter)
-		assertSecondHostPeerLimit(t, ctx, factory, startup.binding, owners, &wire, inverter)
+		admitSecondHostInverter(t, ctx, factory.runtime, startup.binding, owners, inverter)
+		assertSecondHostPeerLimit(t, ctx, factory, startup.binding, owners, wire, inverter)
 	})
 	t.Run("heat pump", func(t *testing.T) {
-		assertSecondHostHeatPump(t, ctx, factory, startup.binding, owners, &wire)
+		assertSecondHostHeatPump(t, ctx, factory, startup.binding, owners, wire)
 	})
 	t.Run("evse", func(t *testing.T) {
-		assertSecondHostPeerLimit(t, ctx, factory, startup.binding, owners, &wire, evse)
-		assertSecondHostRetiredOwner(t, ctx, site, startup, owners, &wire, evse)
+		assertSecondHostPeerLimit(t, ctx, factory, startup.binding, owners, wire, evse)
+		assertSecondHostRetiredOwner(t, ctx, site, startup, owners, wire, evse)
 	})
 }
 
 type secondHostPowerCase struct {
 	instance                  semdriver.InstanceKey
 	resource, target          string
-	kind                      spinemodel.UseCaseNameType
-	direction                 spinemodel.EnergyDirectionType
+	direction                 eebusruntime.PowerLimitDirection
 	watts                     float64
 	operation, argument, unit semreg.DefinitionID
 	number                    semreg.Decimal
 }
 
 func secondHostPowerCases() (inverter, evse secondHostPowerCase) {
-	inverter = secondHostPowerCase{"inverter", "resource:inverter:solar", "resource:inverter:solar", spinemodel.UseCaseNameTypeLimitationOfPowerProduction,
-		spinemodel.EnergyDirectionTypeProduce, -5000, "pv.operation.set_active_power_limit", "pv.limit.active_power", "unit.watt", semreg.Decimal{Coefficient: "5", Exponent10: 3}}
-	evse = secondHostPowerCase{"evse", "resource:evse:01", "resource:connector:01", spinemodel.UseCaseNameTypeLimitationOfPowerConsumption,
-		spinemodel.EnergyDirectionTypeConsume, 11000, "evse.operation.set_allocated_current", "evse.limit.allocated_current", "unit.ampere", semreg.Decimal{Coefficient: "15"}}
+	inverter = secondHostPowerCase{"inverter", "resource:inverter:solar", "resource:inverter:solar", eebusruntime.PowerLimitDirectionProduction, -5000, "pv.operation.set_active_power_limit", "pv.limit.active_power", "unit.watt", semreg.Decimal{Coefficient: "5", Exponent10: 3}}
+	evse = secondHostPowerCase{"evse", "resource:evse:01", "resource:connector:01", eebusruntime.PowerLimitDirectionConsumption, 11000, "evse.operation.set_allocated_current", "evse.limit.allocated_current", "unit.ampere", semreg.Decimal{Coefficient: "15"}}
 	return inverter, evse
 }
 
-func assertSecondHostHeatPump(t *testing.T, ctx context.Context, factory *secondHostPeerFactory, binding *eebusruntime.OutputBinding, owners *eebusruntime.SecondHostPowerOwnerFactory, wire *secondHostWire) {
+func assertSecondHostHeatPump(t *testing.T, ctx context.Context, factory *secondHostPeerFactory, binding *eebusruntime.OutputBinding, owners *eebusruntime.SecondHostPowerOwnerFactory, wire *offlinepeer.Peer) {
 	t.Helper()
 	const resource = "resource:heat-pump:01"
 	address := waitSecondHostEntity(t, ctx, binding, resource)
-	if !factory.node.HasUseCaseSupport(address, spinemodel.UseCaseActorTypeControllableSystem, spinemodel.UseCaseNameTypeLimitationOfPowerConsumption) {
+	if !factory.runtime.HasPowerLimit(address, eebusruntime.PowerLimitDirectionConsumption) {
 		t.Fatalf("heat pump missing addressed LPC: %v", binding.MonitoringLoss(resource))
 	}
-	entity := secondHostNativeEntity(t, factory.local, binding, resource)
-	if entity.EntityType() != spinemodel.EntityTypeTypeHeatPumpAppliance {
-		t.Fatalf("heat pump bound to %s", entity.EntityType())
+	entity := secondHostNativeEntity(t, wire, binding, resource)
+	if !entity.IsHeatPump() {
+		t.Fatal("the heating target is not a heat-pump entity")
 	}
-	target := wire.bind(t, entity, spinemodel.EnergyDirectionTypeConsume)
+	target := wire.Bind(t, entity, eebusruntime.PowerLimitDirectionConsumption)
 	for _, active := range []bool{true, false} {
 		before := len(owners.PeerDispatches("heat-pump"))
-		code, original := wire.write(t, ctx, target, 2473.5, active)
+		code, original := wire.Write(t, ctx, target, 2473.5, active)
 		calls := owners.PeerDispatches("heat-pump")
-		if code != spinemodel.ErrorNumberTypeNoError || len(calls) != before+1 {
+		if code != offlinepeer.Accepted || len(calls) != before+1 {
 			t.Fatalf("heating LPC active=%t, result=%d, owner calls=%d, want code 0 and %d calls", active, code, len(calls), before+1)
 		}
 		call := calls[before]
@@ -150,11 +141,11 @@ func assertSecondHostQuantity(t *testing.T, argument semreg.TypedField, id, unit
 	}
 }
 
-func admitSecondHostInverter(t *testing.T, ctx context.Context, node *eebusfacade.OutputNode, binding *eebusruntime.OutputBinding, owners *eebusruntime.SecondHostPowerOwnerFactory, test secondHostPowerCase) {
+func admitSecondHostInverter(t *testing.T, ctx context.Context, node *offlinepeer.Runtime, binding *eebusruntime.OutputBinding, owners *eebusruntime.SecondHostPowerOwnerFactory, test secondHostPowerCase) {
 	t.Helper()
 	address := waitSecondHostEntity(t, ctx, binding, test.resource)
 	served := func() bool {
-		return node.HasUseCaseSupport(address, spinemodel.UseCaseActorTypeControllableSystem, test.kind)
+		return node.HasPowerLimit(address, test.direction)
 	}
 	if served() || len(owners.PeerDispatches(test.instance)) != 0 {
 		t.Fatal("an unqualified inverter route exposed an LPC/LPP control")
@@ -194,29 +185,29 @@ func waitSecondHost(t *testing.T, ctx context.Context, reached func() bool) {
 	}
 }
 
-func assertSecondHostPeerLimit(t *testing.T, ctx context.Context, factory *secondHostPeerFactory, binding *eebusruntime.OutputBinding, owners *eebusruntime.SecondHostPowerOwnerFactory, wire *secondHostWire, test secondHostPowerCase) {
+func assertSecondHostPeerLimit(t *testing.T, ctx context.Context, factory *secondHostPeerFactory, binding *eebusruntime.OutputBinding, owners *eebusruntime.SecondHostPowerOwnerFactory, wire *offlinepeer.Peer, test secondHostPowerCase) {
 	t.Helper()
 	address := waitSecondHostEntity(t, ctx, binding, test.resource)
-	if !factory.node.HasUseCaseSupport(address, spinemodel.UseCaseActorTypeControllableSystem, test.kind) {
-		t.Fatalf("%s is not served for %s (%v)", test.resource, test.kind, binding.MonitoringLoss(test.resource))
+	if !factory.runtime.HasPowerLimit(address, test.direction) {
+		t.Fatalf("%s has no %s power limit (%v)", test.resource, test.direction, binding.MonitoringLoss(test.resource))
 	}
-	entity := secondHostNativeEntity(t, factory.local, binding, test.resource)
-	target := wire.bind(t, entity, test.direction)
-	wire.heartbeat(entity)
+	entity := secondHostNativeEntity(t, wire, binding, test.resource)
+	target := wire.Bind(t, entity, test.direction)
+	wire.Heartbeat(entity)
 	var acceptedRoute operation.Route
 	for _, vote := range []struct {
 		refuse, active bool
-		want           spinemodel.ErrorNumberType
+		want           int
 	}{
-		{false, true, spinemodel.ErrorNumberTypeNoError},
-		{true, true, spinemodel.ErrorNumberTypeCommandRejected},
-		{false, false, spinemodel.ErrorNumberTypeNoError},
+		{false, true, offlinepeer.Accepted},
+		{true, true, offlinepeer.CommandRejected},
+		{false, false, offlinepeer.Accepted},
 	} {
 		before := len(owners.PeerDispatches(test.instance))
 		if vote.refuse {
 			owners.RefuseNextPeerWrite(test.instance)
 		}
-		code, deadline := wire.write(t, ctx, target, test.watts, vote.active)
+		code, deadline := wire.Write(t, ctx, target, test.watts, vote.active)
 		calls := owners.PeerDispatches(test.instance)
 		if code != vote.want || len(calls) != before+1 {
 			t.Fatalf("%s active=%t refusal=%t, result=%d owner calls=%d, want %d/%d", test.resource, vote.active, vote.refuse, code, len(calls), vote.want, before+1)
@@ -232,7 +223,7 @@ func assertSecondHostPeerLimit(t *testing.T, ctx context.Context, factory *secon
 	}
 }
 
-func assertSecondHostRetiredOwner(t *testing.T, ctx context.Context, site *host.Site, startup secondHostPeerStartup, owners *eebusruntime.SecondHostPowerOwnerFactory, wire *secondHostWire, test secondHostPowerCase) {
+func assertSecondHostRetiredOwner(t *testing.T, ctx context.Context, site *host.Site, startup secondHostPeerStartup, owners *eebusruntime.SecondHostPowerOwnerFactory, wire *offlinepeer.Peer, test secondHostPowerCase) {
 	t.Helper()
 	ref := life.Ref{Driver: owners.Kind(), Instance: test.instance}
 	status, err := site.Snapshot(ref)
@@ -265,13 +256,13 @@ func assertSecondHostRetiredOwner(t *testing.T, ctx context.Context, site *host.
 		owner := eebusruntime.SecondHostBoundPowerOwner(startup.binding, test.resource)
 		return owner != "" && owner != originalOwner
 	})
-	entity := secondHostNativeEntity(t, wire.local, startup.binding, test.resource)
-	target := wire.bind(t, entity, test.direction)
-	wire.heartbeat(entity)
-	code, deadline := wire.write(t, ctx, target, test.watts, true)
+	entity := secondHostNativeEntity(t, wire, startup.binding, test.resource)
+	target := wire.Bind(t, entity, test.direction)
+	wire.Heartbeat(entity)
+	code, deadline := wire.Write(t, ctx, target, test.watts, true)
 	wantCalls := len(calls) + 1
 	calls = owners.PeerDispatches(test.instance)
-	if code != spinemodel.ErrorNumberTypeNoError || len(calls) != wantCalls {
+	if code != offlinepeer.Accepted || len(calls) != wantCalls {
 		t.Fatalf("successor route result %d, peer calls %d", code, len(calls))
 	}
 	successor := calls[len(calls)-1]
@@ -307,13 +298,13 @@ func assertSecondHostDispatch(t *testing.T, observed eebusruntime.SecondHostPowe
 
 func assertSecondHostDeadline(t *testing.T, observed eebusruntime.SecondHostPowerDispatch, native <-chan time.Time) {
 	t.Helper()
-	if request := observed.Dispatch.Request; request.Timeout <= 0 || request.Timeout > secondHostApprovalTimeout || observed.Deadline.IsZero() {
+	if request := observed.Dispatch.Request; request.Timeout <= 0 || request.Timeout > offlinepeer.ApprovalTimeout || observed.Deadline.IsZero() {
 		t.Fatalf("invalid owner budget %v, deadline %v", request.Timeout, observed.Deadline)
 	}
 	var original time.Time
 	select {
 	case original = <-native:
-	case <-time.After(secondHostApprovalTimeout):
+	case <-time.After(offlinepeer.ApprovalTimeout):
 		t.Fatal("native approval did not deliver an original deadline")
 	}
 	if original.IsZero() || !observed.Deadline.Equal(original) {
@@ -346,8 +337,7 @@ func waitSecondHostEntity(t *testing.T, ctx context.Context, binding *eebusrunti
 
 type secondHostPeerFactory struct {
 	*eebusdriver.Factory
-	node    *eebusfacade.OutputNode
-	local   spineapi.DeviceLocalInterface
+	runtime *offlinepeer.Runtime
 	started chan secondHostPeerStartup
 }
 
@@ -362,27 +352,17 @@ type secondHostPeerInstance struct {
 	started chan secondHostPeerStartup
 }
 
-type secondHostPreparedRuntime struct {
-	eebusruntime.Runtime
-	node *eebusfacade.OutputNode
-}
-
 func newSecondHostPeerFactory(t *testing.T) *secondHostPeerFactory {
 	t.Helper()
-	service, err := eebusfacade.NewPreparedOutputService(eebusfacade.RuntimeConfig{
-		Interface: "offline-peer", ListenAddress: netip.MustParseAddrPort("127.0.0.1:4814"), ListenPort: 4814,
-	}, "00112233445566778899aabbccddee31")
-	if err != nil {
-		t.Fatal(err)
+	return &secondHostPeerFactory{
+		Factory: eebusdriver.NewFactory(), runtime: offlinepeer.NewRuntime(t),
+		started: make(chan secondHostPeerStartup, 1),
 	}
-	t.Cleanup(service.Shutdown)
-	backend := eebusfacade.NewOutputServiceBackend(service)
-	t.Cleanup(func() { _ = backend.Close() })
-	node, err := eebusfacade.OpenOutputNode(backend)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return &secondHostPeerFactory{Factory: eebusdriver.NewFactory(), node: node, local: service.LocalDevice(), started: make(chan secondHostPeerStartup, 1)}
+}
+
+func secondHostNativeEntity(t *testing.T, wire *offlinepeer.Peer, binding *eebusruntime.OutputBinding, resource string) offlinepeer.Entity {
+	t.Helper()
+	return wire.Entity(t, binding.ParentAddress(resource), binding.EntityAddress(resource))
 }
 
 func (factory *secondHostPeerFactory) Construct(ctx context.Context, plan semdriver.InstancePlan) (semdriver.Instance, error) {
@@ -393,7 +373,7 @@ func (factory *secondHostPeerFactory) Construct(ctx context.Context, plan semdri
 	// The production factory still owns startup. Only its network transport
 	// is replaced to keep the addressed SPINE fixture offline.
 	runtime := secondHostInstanceField(instance, "runtime")
-	runtime.Set(reflect.ValueOf(&secondHostPreparedRuntime{node: factory.node}))
+	runtime.Set(reflect.ValueOf(factory.runtime))
 	return &secondHostPeerInstance{Instance: instance, started: factory.started}, nil
 }
 
@@ -407,184 +387,4 @@ func (instance *secondHostPeerInstance) Start(ctx context.Context, session semdr
 func secondHostInstanceField(instance semdriver.Instance, name string) reflect.Value {
 	field := reflect.ValueOf(instance).Elem().FieldByName(name)
 	return reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem()
-}
-
-func (*secondHostPreparedRuntime) Start(context.Context) error { return nil }
-func (*secondHostPreparedRuntime) Shutdown() error             { return nil }
-
-func (runtime *secondHostPreparedRuntime) OutputNode() (*eebusfacade.OutputNode, error) {
-	return runtime.node, nil
-}
-
-func (*secondHostPreparedRuntime) Snapshot() (eebusruntime.SnapshotV1, error) {
-	return eebusruntime.SnapshotV1{}, nil
-}
-
-type secondHostWire struct {
-	local             spineapi.DeviceLocalInterface
-	counter           spinemodel.MsgCounterType
-	remote            spineapi.DeviceRemoteInterface
-	client            *spinemodel.FeatureAddressType
-	replies           secondHostWireSink
-	observedApprovals map[spineapi.FeatureLocalInterface]*sync.Map
-}
-
-type secondHostWireSink chan []byte
-
-func (s secondHostWireSink) WriteShipMessageWithPayload(message []byte) {
-	s <- append([]byte(nil), message...)
-}
-
-func newSecondHostWire(t *testing.T, local spineapi.DeviceLocalInterface) secondHostWire {
-	t.Helper()
-	replies := make(secondHostWireSink, 20)
-	remote := spine.NewDeviceRemote(local, "0102030405060708091011121314151617181920", spine.NewSender(replies))
-	device := spinemodel.AddressDeviceType("offline-grid-guard")
-	addr := spinemodel.EntityAddressType{Device: &device, Entity: []spinemodel.AddressEntityType{1}}
-	client := spinemodel.FeatureAddressType{Device: &device, Entity: addr.Entity, Feature: spineutil.Ptr(spinemodel.AddressFeatureType(1))}
-	discovery := &spinemodel.NodeManagementDetailedDiscoveryDataType{
-		DeviceInformation: &spinemodel.NodeManagementDetailedDiscoveryDeviceInformationType{
-			Description: &spinemodel.NetworkManagementDeviceDescriptionDataType{DeviceAddress: &spinemodel.DeviceAddressType{Device: &device}},
-		},
-		EntityInformation: []spinemodel.NodeManagementDetailedDiscoveryEntityInformationType{{
-			Description: &spinemodel.NetworkManagementEntityDescriptionDataType{
-				EntityAddress: &addr, EntityType: spineutil.Ptr(spinemodel.EntityTypeTypeGridGuard),
-			},
-		}},
-		FeatureInformation: []spinemodel.NodeManagementDetailedDiscoveryFeatureInformationType{{
-			Description: &spinemodel.NetworkManagementFeatureDescriptionDataType{
-				FeatureAddress: &client, FeatureType: spineutil.Ptr(spinemodel.FeatureTypeTypeLoadControl), Role: spineutil.Ptr(spinemodel.RoleTypeClient),
-			},
-		}},
-	}
-	entities, err := remote.AddEntityAndFeatures(true, discovery)
-	if err != nil || len(entities) != 1 {
-		t.Fatalf("discover offline grid guard: %v", err)
-	}
-	remote.UpdateDevice(discovery.DeviceInformation.Description)
-	entities[0].UpdateDeviceAddress(*remote.Address())
-	local.AddRemoteDeviceForSki(remote.Ski(), remote)
-	return secondHostWire{local: local, remote: remote, client: &client, replies: replies, observedApprovals: make(map[spineapi.FeatureLocalInterface]*sync.Map)}
-}
-
-func secondHostNativeEntity(t *testing.T, local spineapi.DeviceLocalInterface, binding *eebusruntime.OutputBinding, resource string) spineapi.EntityLocalInterface {
-	t.Helper()
-	var addresses []spinemodel.AddressEntityType
-	for _, letter := range []string{binding.ParentAddress(resource), binding.EntityAddress(resource)} {
-		if letter != "" {
-			var value spinemodel.AddressEntityType
-			for _, r := range letter {
-				value = value*26 + spinemodel.AddressEntityType(r-'a') + 1
-			}
-			addresses = append(addresses, value+1)
-		}
-	}
-	for _, candidate := range local.Entities() {
-		if addr := candidate.Address(); addr != nil && reflect.DeepEqual(addr.Entity, addresses) {
-			return candidate
-		}
-	}
-	t.Fatalf("missing addressed SPINE entity for %s at %v", resource, addresses)
-	return nil
-}
-
-func (wire *secondHostWire) heartbeat(entity spineapi.EntityLocalInterface) {
-	feature := entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeDeviceDiagnosis, spinemodel.RoleTypeServer)
-	classifier := spinemodel.CmdClassifierTypeNotify
-	spine.Events.Publish(spineapi.EventPayload{
-		Ski: wire.remote.Ski(), EventType: spineapi.EventTypeDataChange, ChangeType: spineapi.ElementChangeUpdate,
-		Device: wire.remote, Entity: wire.remote.Entity(wire.client.Entity), LocalFeature: feature,
-		Function: spinemodel.FunctionTypeDeviceDiagnosisHeartbeatData, CmdClassifier: &classifier,
-		Data: &spinemodel.DeviceDiagnosisHeartbeatDataType{},
-	})
-}
-
-const secondHostApprovalTimeout = 5 * time.Second
-
-type secondHostWireTarget struct {
-	feature   spineapi.FeatureLocalInterface
-	id        *spinemodel.LoadControlLimitIdType
-	approvals *sync.Map
-}
-
-func (wire *secondHostWire) bind(t *testing.T, entity spineapi.EntityLocalInterface, direction spinemodel.EnergyDirectionType) secondHostWireTarget {
-	t.Helper()
-	load, err := server.NewLoadControl(entity)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rows, err := load.GetLimitDescriptionsForFilter(spinemodel.LoadControlLimitDescriptionDataType{
-		LimitDirection: &direction, ScopeType: spineutil.Ptr(spinemodel.ScopeTypeTypeActivePowerLimit),
-	})
-	if err != nil || len(rows) != 1 || rows[0].LimitId == nil {
-		t.Fatalf("read addressed limit description: %v, %d rows", err, len(rows))
-	}
-	feature := entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeLoadControl, spinemodel.RoleTypeServer)
-	binding := spine.NewNodeManagementBindingRequestCallType(wire.client, feature.Address(), spinemodel.FeatureTypeTypeLoadControl)
-	if err := wire.local.BindingManager().AddBinding(wire.remote, *binding.BindingRequest); err != nil {
-		t.Fatal(err)
-	}
-	approvals := wire.observedApprovals[feature]
-	if approvals == nil {
-		approvals = observeSecondHostApprovals(t, feature)
-		wire.observedApprovals[feature] = approvals
-	}
-	return secondHostWireTarget{feature: feature, id: rows[0].LimitId, approvals: approvals}
-}
-
-func observeSecondHostApprovals(t *testing.T, feature spineapi.FeatureLocalInterface) *sync.Map {
-	t.Helper()
-	feature.SetWriteApprovalTimeout(secondHostApprovalTimeout)
-	approvals := &sync.Map{}
-	if err := feature.AddWriteApprovalCallback(func(msg *spineapi.Message) {
-		if counter := msg.RequestHeader.MsgCounter; counter != nil {
-			if observer, ok := approvals.LoadAndDelete(*counter); ok {
-				observer.(chan time.Time) <- msg.WriteApprovalDeadline
-			}
-		}
-		feature.ApproveOrDenyWrite(msg, spinemodel.ErrorType{ErrorNumber: spinemodel.ErrorNumberTypeNoError})
-	}); err != nil {
-		t.Fatal(err)
-	}
-	return approvals
-}
-
-func (wire *secondHostWire) write(t *testing.T, ctx context.Context, target secondHostWireTarget, watts float64, active bool) (spinemodel.ErrorNumberType, <-chan time.Time) {
-	t.Helper()
-	wire.counter++
-	counter := wire.counter
-	deadline := make(chan time.Time, 1)
-	target.approvals.Store(counter, deadline)
-	payload := spinemodel.Datagram{Datagram: spinemodel.DatagramType{
-		Header: spinemodel.HeaderType{AddressSource: wire.client, AddressDestination: target.feature.Address(), MsgCounter: &counter, CmdClassifier: spineutil.Ptr(spinemodel.CmdClassifierTypeWrite), AckRequest: spineutil.Ptr(true)},
-		Payload: spinemodel.PayloadType{Cmd: []spinemodel.CmdType{{LoadControlLimitListData: &spinemodel.LoadControlLimitListDataType{
-			LoadControlLimitData: []spinemodel.LoadControlLimitDataType{{LimitId: target.id, IsLimitActive: &active, IsLimitChangeable: spineutil.Ptr(true), Value: spinemodel.NewScaledNumberType(watts), TimePeriod: &spinemodel.TimePeriodType{EndTime: spinemodel.NewAbsoluteOrRelativeTimeTypeFromDuration(30 * time.Second)}}},
-		}}}},
-	}}
-	message, err := json.Marshal(payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := wire.remote.HandleSpineMesssage(message); err != nil {
-		t.Fatal(err)
-	}
-	for {
-		select {
-		case response := <-wire.replies:
-			var reply spinemodel.Datagram
-			if err := json.Unmarshal(response, &reply); err != nil {
-				t.Fatal(err)
-			}
-			if ref := reply.Datagram.Header.MsgCounterReference; ref == nil || *ref != counter {
-				continue
-			}
-			for _, command := range reply.Datagram.Payload.Cmd {
-				if result := command.ResultData; result != nil && result.ErrorNumber != nil {
-					return *result.ErrorNumber, deadline
-				}
-			}
-		case <-ctx.Done():
-			t.Fatalf("addressed write response: %v", ctx.Err())
-		}
-	}
 }
