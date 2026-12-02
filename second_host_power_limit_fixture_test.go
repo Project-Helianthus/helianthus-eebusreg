@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -15,6 +16,22 @@ import (
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/packs/energymanagement"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/packs/thermal"
 )
+
+// SecondHostPowerHeartbeatObserved reports whether the addressed fixture's
+// power-limit machine has processed a peer heartbeat.
+func SecondHostPowerHeartbeatObserved(binding *OutputBinding, resource string) bool {
+	limit := readOutputNode(binding, func(shipNode) *boundPowerLimit {
+		limit, _ := binding.byResource[resource].powerLimit.(*boundPowerLimit)
+		return limit
+	})
+	if limit == nil {
+		return false
+	}
+	limit.mu.Lock()
+	defer limit.mu.Unlock()
+	// The production callback records the heartbeat while holding this lock.
+	return reflect.ValueOf(limit.service).Elem().FieldByName("heartbeatSeen").Bool()
+}
 
 const secondHostPowerOwnerKind = "power-limit-fixture"
 
