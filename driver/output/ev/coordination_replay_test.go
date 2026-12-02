@@ -13,10 +13,24 @@ import (
 	"github.com/Project-Helianthus/helianthus-spine-go/spine"
 )
 
-type coordinationWire chan []byte
+type coordinationResult struct {
+	counter model.MsgCounterType
+	code    model.ErrorNumberType
+}
 
-func (wire coordinationWire) WriteShipMessageWithPayload(message []byte) {
-	wire <- append([]byte(nil), message...)
+type coordinationWire struct {
+	spineapi.SenderInterface
+	results chan coordinationResult
+}
+
+func (wire *coordinationWire) ResultSuccess(header *model.HeaderType, _ *model.FeatureAddressType) error {
+	wire.results <- coordinationResult{*header.MsgCounter, model.ErrorNumberTypeNoError}
+	return nil
+}
+
+func (wire *coordinationWire) ResultError(header *model.HeaderType, _ *model.FeatureAddressType, result *model.ErrorType) error {
+	wire.results <- coordinationResult{*header.MsgCounter, result.ErrorNumber}
+	return nil
 }
 
 func TestAddressedUnnumberedTariffWrite(t *testing.T) {
@@ -39,7 +53,7 @@ func TestAddressedUnnumberedTariffWrite(t *testing.T) {
 	if err := writeData(feature, tariffValues, committed); err != nil {
 		t.Fatal(err)
 	}
-	wire := make(coordinationWire, 8)
+	wire := &coordinationWire{results: make(chan coordinationResult, 8)}
 	client, remote := bindCoordinationReplay(t, entity, feature, kind, wire)
 
 	type ownerCall struct {
@@ -91,9 +105,9 @@ func TestAddressedUnnumberedTariffWrite(t *testing.T) {
 	}
 }
 
-func bindCoordinationReplay(t *testing.T, entity spineapi.EntityLocalInterface, feature spineapi.FeatureLocalInterface, kind model.FeatureTypeType, wire coordinationWire) (*model.FeatureAddressType, *spine.DeviceRemote) {
+func bindCoordinationReplay(t *testing.T, entity spineapi.EntityLocalInterface, feature spineapi.FeatureLocalInterface, kind model.FeatureTypeType, wire *coordinationWire) (*model.FeatureAddressType, *spine.DeviceRemote) {
 	t.Helper()
-	remote := spine.NewDeviceRemote(entity.Device(), "synthetic-coordination-peer", spine.NewSender(wire))
+	remote := spine.NewDeviceRemote(entity.Device(), "synthetic-coordination-peer", wire)
 	remote.UpdateDevice(&model.NetworkManagementDeviceDescriptionDataType{
 		DeviceAddress: &model.DeviceAddressType{Device: ptr(model.AddressDeviceType("synthetic-coordination-peer"))},
 	})
@@ -109,7 +123,7 @@ func bindCoordinationReplay(t *testing.T, entity spineapi.EntityLocalInterface, 
 	return client.Address(), remote
 }
 
-func replayCoordinationWrite(t *testing.T, remote *spine.DeviceRemote, wire coordinationWire, client *model.FeatureAddressType, feature spineapi.FeatureLocalInterface, counter model.MsgCounterType, command model.CmdType) model.ErrorNumberType {
+func replayCoordinationWrite(t *testing.T, remote *spine.DeviceRemote, wire *coordinationWire, client *model.FeatureAddressType, feature spineapi.FeatureLocalInterface, counter model.MsgCounterType, command model.CmdType) model.ErrorNumberType {
 	t.Helper()
 	request := model.Datagram{Datagram: model.DatagramType{
 		Header: model.HeaderType{AddressSource: client, AddressDestination: feature.Address(), MsgCounter: &counter,
@@ -127,19 +141,9 @@ func replayCoordinationWrite(t *testing.T, remote *spine.DeviceRemote, wire coor
 	defer cancel()
 	for {
 		select {
-		case data := <-wire:
-			var response model.Datagram
-			if err := json.Unmarshal(data, &response); err != nil {
-				t.Fatal(err)
-			}
-			ref := response.Datagram.Header.MsgCounterReference
-			if ref == nil || *ref != counter {
-				continue
-			}
-			for _, cmd := range response.Datagram.Payload.Cmd {
-				if cmd.ResultData != nil && cmd.ResultData.ErrorNumber != nil {
-					return *cmd.ResultData.ErrorNumber
-				}
+		case result := <-wire.results:
+			if result.counter == counter {
+				return result.code
 			}
 		case <-ctx.Done():
 			t.Fatal("no addressed SPINE result")
@@ -171,7 +175,7 @@ func TestAddressedCurveGroupAndScopedDelete(t *testing.T) {
 	if err := writeData(feature, function, committed); err != nil {
 		t.Fatal(err)
 	}
-	wire := make(coordinationWire, 8)
+	wire := &coordinationWire{results: make(chan coordinationResult, 8)}
 	client, remote := bindCoordinationReplay(t, entity, feature, kind, wire)
 	calls := make(chan map[semreg.DefinitionID]semreg.Value, 3)
 	feature.target.Write = func(_ context.Context, definition semreg.DefinitionRef, args []semreg.TypedField, budget operations.Budget, _, _ string) (operations.Outcome, error) {
