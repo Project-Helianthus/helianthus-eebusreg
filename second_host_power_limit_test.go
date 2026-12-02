@@ -421,11 +421,12 @@ func (*secondHostPreparedRuntime) Snapshot() (eebusruntime.SnapshotV1, error) {
 }
 
 type secondHostWire struct {
-	local   spineapi.DeviceLocalInterface
-	counter spinemodel.MsgCounterType
-	remote  spineapi.DeviceRemoteInterface
-	client  *spinemodel.FeatureAddressType
-	replies secondHostWireSink
+	local             spineapi.DeviceLocalInterface
+	counter           spinemodel.MsgCounterType
+	remote            spineapi.DeviceRemoteInterface
+	client            *spinemodel.FeatureAddressType
+	replies           secondHostWireSink
+	observedApprovals map[spineapi.FeatureLocalInterface]*sync.Map
 }
 
 type secondHostWireSink chan []byte
@@ -463,7 +464,7 @@ func newSecondHostWire(t *testing.T, local spineapi.DeviceLocalInterface) second
 	remote.UpdateDevice(discovery.DeviceInformation.Description)
 	entities[0].UpdateDeviceAddress(*remote.Address())
 	local.AddRemoteDeviceForSki(remote.Ski(), remote)
-	return secondHostWire{local: local, remote: remote, client: &client, replies: replies}
+	return secondHostWire{local: local, remote: remote, client: &client, replies: replies, observedApprovals: make(map[spineapi.FeatureLocalInterface]*sync.Map)}
 }
 
 func secondHostNativeEntity(t *testing.T, local spineapi.DeviceLocalInterface, binding *eebusruntime.OutputBinding, resource string) spineapi.EntityLocalInterface {
@@ -519,11 +520,21 @@ func (wire *secondHostWire) bind(t *testing.T, entity spineapi.EntityLocalInterf
 		t.Fatalf("read addressed limit description: %v, %d rows", err, len(rows))
 	}
 	feature := entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeLoadControl, spinemodel.RoleTypeServer)
-	feature.SetWriteApprovalTimeout(secondHostApprovalTimeout)
 	binding := spine.NewNodeManagementBindingRequestCallType(wire.client, feature.Address(), spinemodel.FeatureTypeTypeLoadControl)
 	if err := wire.local.BindingManager().AddBinding(wire.remote, *binding.BindingRequest); err != nil {
 		t.Fatal(err)
 	}
+	approvals := wire.observedApprovals[feature]
+	if approvals == nil {
+		approvals = observeSecondHostApprovals(t, feature)
+		wire.observedApprovals[feature] = approvals
+	}
+	return secondHostWireTarget{feature: feature, id: rows[0].LimitId, approvals: approvals}
+}
+
+func observeSecondHostApprovals(t *testing.T, feature spineapi.FeatureLocalInterface) *sync.Map {
+	t.Helper()
+	feature.SetWriteApprovalTimeout(secondHostApprovalTimeout)
 	approvals := &sync.Map{}
 	if err := feature.AddWriteApprovalCallback(func(msg *spineapi.Message) {
 		if counter := msg.RequestHeader.MsgCounter; counter != nil {
@@ -535,7 +546,7 @@ func (wire *secondHostWire) bind(t *testing.T, entity spineapi.EntityLocalInterf
 	}); err != nil {
 		t.Fatal(err)
 	}
-	return secondHostWireTarget{feature: feature, id: rows[0].LimitId, approvals: approvals}
+	return approvals
 }
 
 func (wire *secondHostWire) write(t *testing.T, ctx context.Context, target secondHostWireTarget, watts float64, active bool) (spinemodel.ErrorNumberType, <-chan time.Time) {
