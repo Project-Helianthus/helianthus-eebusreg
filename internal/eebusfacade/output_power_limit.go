@@ -116,16 +116,18 @@ type powerLimitRecord struct {
 	configured         atomic.Bool
 }
 
-// ServePowerLimit serves the controllable system of the selected use case on the
+// ServePowerLimit serves the selected controllable-system use case on the addressed entity.
 func (n *OutputNode) ServePowerLimit(address string, kind PowerLimitKind, handler PowerLimitHandler) error {
 	return n.servePowerLimit(address, kind, handler, nil)
 }
 
+// PowerLimitConfiguration holds the initial failsafe power and minimum duration.
 type PowerLimitConfiguration struct {
 	Watts    float64
 	Duration time.Duration
 }
 
+// ServeConfiguredPowerLimit serves a power limit with initial failsafe configuration.
 func (n *OutputNode) ServeConfiguredPowerLimit(address string, kind PowerLimitKind, handler PowerLimitHandler, config PowerLimitConfiguration) error {
 	return n.servePowerLimit(address, kind, handler, &config)
 }
@@ -681,6 +683,7 @@ func (record *powerLimitRecord) applyFailsafe(config PowerLimitConfiguration) er
 	return record.consumption.SetFailsafeDurationMinimum(config.Duration, true)
 }
 
+// WithdrawPowerLimit removes the selected use case and stops its event handler.
 func (n *OutputNode) WithdrawPowerLimit(address string, kind PowerLimitKind) error {
 	if value, ok := powerLimitNodes.Load(n); ok {
 		state := value.(*powerLimitNodeState)
