@@ -193,7 +193,16 @@ func assertSecondHostPeerLimit(t *testing.T, ctx context.Context, factory *secon
 	}
 	entity := secondHostNativeEntity(t, wire, binding, test.resource)
 	target := wire.Bind(t, entity, test.direction)
+	if test.direction == eebusruntime.PowerLimitDirectionProduction {
+		code, _ := wire.Write(t, ctx, target, test.watts, true)
+		if code != offlinepeer.CommandRejected || len(owners.PeerDispatches(test.instance)) != 0 {
+			t.Fatalf("inverter write before the first heartbeat reached the owner or returned %d", code)
+		}
+	}
 	wire.Heartbeat(entity)
+	waitSecondHost(t, ctx, func() bool {
+		return eebusruntime.SecondHostPowerHeartbeatObserved(binding, test.resource)
+	})
 	var acceptedRoute operation.Route
 	for _, vote := range []struct {
 		refuse, active bool
