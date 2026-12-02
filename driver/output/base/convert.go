@@ -296,6 +296,10 @@ func convertDraft(item draft, parent string, cited, enabled bool) eebusruntime.L
 			dimensionText(fact.Key, "thermal.dimension.system") != item.id) {
 			continue
 		}
+		if (element == "thermal.mode.dhw" || element == "thermal.mode.dhw_supported") &&
+			(item.family != "dhw" || dimensionText(fact.Key, "thermal.dimension.dhw") != item.id) {
+			continue
+		}
 		value, quality, ok := promotedValue(fact)
 		if !ok {
 			if element != "" {
@@ -306,7 +310,7 @@ func convertDraft(item draft, parent string, cited, enabled bool) eebusruntime.L
 		if element != "" {
 			promoted[element] = struct{}{}
 		}
-		if item.kind == "resource.vehicle" && value.Kind == semreg.ValueSymbol &&
+		if (item.kind == "resource.vehicle" || element == "thermal.mode.dhw") && value.Kind == semreg.ValueSymbol &&
 			(value.Symbol == nil || !value.Symbol.Known || value.Symbol.Namespace != semreg.DefinitionID(element)) {
 			// Keep the update at its scope with an empty token so it can clear the prior value.
 			value.Symbol = nil
@@ -315,7 +319,7 @@ func convertDraft(item draft, parent string, cited, enabled bool) eebusruntime.L
 			Element:   element,
 			Phase:     dimensionText(fact.Key, dimensionPhase),
 			Connector: dimensionText(fact.Key, dimensionConnector),
-			Value:     lensValue(value),
+			Value:     lensValue(element, value),
 			Unit:      quantityUnit(value),
 			Quality:   lensQuality(quality),
 		})
@@ -681,42 +685,6 @@ func evaluationFor(rows []semreg.EvaluatedFact, id semreg.CandidateID) (semreg.E
 		}
 	}
 	return semreg.EvaluatedFact{}, false
-}
-
-func lensValue(value semreg.Value) eebusruntime.LensValue {
-	out := eebusruntime.LensValue{Kind: string(value.Kind)}
-	if value.Quantity != nil {
-		out.Coefficient = value.Quantity.Number.Coefficient
-		out.Exponent = value.Quantity.Number.Exponent10
-	}
-	if value.Boolean != nil {
-		out.Boolean = *value.Boolean
-	}
-	if value.Text != nil {
-		out.Text = *value.Text
-	}
-	if value.Symbol != nil {
-		out.Symbol = value.Symbol.Token
-	}
-	return out
-}
-
-func lensQuality(quality semreg.Quality) eebusruntime.LensQuality {
-	return eebusruntime.LensQuality{
-		Assertion:     string(quality.Assertion),
-		Qualification: string(quality.Qualification),
-		Promotion:     string(quality.Promotion),
-		Validity:      string(quality.Validity),
-		Availability:  string(quality.Availability),
-		Freshness:     string(quality.Freshness),
-	}
-}
-
-func quantityUnit(value semreg.Value) string {
-	if value.Quantity == nil {
-		return ""
-	}
-	return string(value.Quantity.Unit)
 }
 
 // rewritePhaseDimensions replaces an opaque phase resource id with the phase

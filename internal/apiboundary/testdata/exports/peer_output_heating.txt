@@ -1,2 +1,3 @@
 func Serve
+func ServeDHWMode
 func ServeTemperature

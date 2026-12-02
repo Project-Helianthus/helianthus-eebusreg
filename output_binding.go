@@ -183,6 +183,7 @@ type LensValue struct {
 	Boolean     bool
 	Text        string
 	Symbol      string
+	Symbols     []string
 }
 
 // LensQuality keeps the SemReg quality axes as independent strings.

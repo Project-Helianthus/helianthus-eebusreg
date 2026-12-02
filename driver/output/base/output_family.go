@@ -55,7 +55,7 @@ func noteAbsentObservations(result *eebusruntime.LensResult) {
 	case "room":
 		elements = []string{"thermal.room.measurement_air_temperature"}
 	case "dhw":
-		elements = []string{"thermal.measurement.dhw_temperature"}
+		elements = []string{"thermal.measurement.dhw_temperature", "thermal.mode.dhw", "thermal.mode.dhw_supported"}
 	case "pv string":
 		if result.InputDimension {
 			return

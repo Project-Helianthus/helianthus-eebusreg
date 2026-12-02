@@ -247,6 +247,9 @@ func retainScopedFacts(previous, update []LensFact) []LensFact {
 		replaced[scope{fact.Element, fact.Phase}] = struct{}{}
 	}
 	facts := slices.Clone(update)
+	for index := range facts {
+		facts[index].Value.Symbols = slices.Clone(facts[index].Value.Symbols)
+	}
 	for _, fact := range previous {
 		if _, present := replaced[scope{fact.Element, fact.Phase}]; !present {
 			facts = append(facts, fact)
@@ -284,6 +287,13 @@ func lensFactValue(fact LensFact) semreg.Value {
 		value.Boolean = &fact.Value.Boolean
 	case semreg.ValueText:
 		value.Text = &fact.Value.Text
+	case semreg.ValueSymbols:
+		for _, raw := range fact.Value.Symbols {
+			token := strings.TrimPrefix(raw, fact.Element+".")
+			if token != "" {
+				value.Symbols = append(value.Symbols, semreg.Symbol{Namespace: semreg.DefinitionID(fact.Element), Token: token, Known: true})
+			}
+		}
 	case semreg.ValueSymbol:
 		token := strings.TrimPrefix(fact.Value.Symbol, fact.Element+".")
 		value.Symbol = &semreg.Symbol{
