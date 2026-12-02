@@ -1,0 +1,234 @@
+package ev
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
+	"github.com/Project-Helianthus/helianthus-spine-go/model"
+	"github.com/Project-Helianthus/helianthus-spine-go/spine"
+)
+
+type coordinationWire chan []byte
+
+func (wire coordinationWire) WriteShipMessageWithPayload(message []byte) {
+	wire <- append([]byte(nil), message...)
+}
+
+func TestAddressedUnnumberedTariffWrite(t *testing.T) {
+	_, entity := preparedVehicle(t)
+	kind := model.FeatureTypeTypeIncentiveTable
+	feature := &tariffFeature{
+		FeatureLocalInterface: spine.NewFeatureLocal(entity.NextFeatureId(), entity, kind, model.RoleTypeServer),
+		entity:                entity,
+		descriptions:          map[tariffKey]incentiveRow{{tariff: 2, tier: 1, boundary: 1, incentive: 1}: incentives[1]},
+		writable:              map[uint]bool{2: true},
+	}
+	feature.AddFunctionType(tariffValues, true, true)
+	if err := feature.AddWriteApprovalCallback(feature.onWrite); err != nil {
+		t.Fatal(err)
+	}
+	entity.AddFeature(feature)
+	committed := &model.IncentiveTableDataType{IncentiveTable: []model.IncentiveTableType{{
+		Tariff: &model.TariffDataType{TariffId: ptr(model.TariffIdType(2))},
+	}}}
+	if err := writeData(feature, tariffValues, committed); err != nil {
+		t.Fatal(err)
+	}
+	wire := make(coordinationWire, 8)
+	client, remote := bindCoordinationReplay(t, entity, feature, kind, wire)
+
+	type ownerCall struct {
+		id     semreg.DefinitionID
+		args   []semreg.TypedField
+		budget operations.Budget
+	}
+	calls := make(chan ownerCall, 2)
+	feature.owner.Write = func(_ context.Context, definition semreg.DefinitionRef, args []semreg.TypedField, budget operations.Budget, _, _ string) (operations.Outcome, error) {
+		calls <- ownerCall{definition.ID, args, budget}
+		return operations.Outcome{Reply: operations.ReplyACK}, nil
+	}
+	table := committed.IncentiveTable[0]
+	members := []model.IncentiveTableTierType{{
+		Boundary:  []model.TierBoundaryDataType{{LowerBoundaryValue: scaledNumber(0, 0)}},
+		Incentive: []model.IncentiveDataType{{Value: scaledNumber(35, 0)}},
+	}}
+	table.IncentiveSlot = []model.IncentiveTableIncentiveSlotType{
+		{Tier: members, TimeInterval: &model.TimeTableDataType{StartTime: &model.AbsoluteOrRecurringTimeType{Relative: model.NewDurationType(0)}}},
+		{Tier: members, TimeInterval: &model.TimeTableDataType{
+			StartTime: &model.AbsoluteOrRecurringTimeType{Relative: model.NewDurationType(time.Minute)},
+			EndTime:   &model.AbsoluteOrRecurringTimeType{Relative: model.NewDurationType(2 * time.Minute)},
+		}},
+	}
+	cmd := model.CmdType{IncentiveTableData: &model.IncentiveTableDataType{IncentiveTable: []model.IncentiveTableType{table}}}
+	if code := replayCoordinationWrite(t, remote, wire, client, feature, 1, cmd); code != model.ErrorNumberTypeNoError {
+		t.Fatalf("grouped tariff wire result = %d", code)
+	}
+	select {
+	case call := <-calls:
+		if call.id != "evse.operation."+incentiveOperation || call.budget.Absolute.IsZero() || len(call.args) != 3 ||
+			call.args[1].Value.Records == nil || len(*call.args[1].Value.Records) != 2 {
+			t.Fatalf("unexpected owner call: %+v", call)
+		}
+	default:
+		t.Fatal("wire acknowledged without an owner call")
+	}
+	table.IncentiveSlot[1].TimeInterval.TimeSlotId = ptr(model.TimeSlotIdType(0))
+	if code := replayCoordinationWrite(t, remote, wire, client, feature, 2, cmd); code != model.ErrorNumberTypeCommandRejected {
+		t.Fatalf("mixed numbering wire result = %d", code)
+	}
+	if len(calls) != 0 {
+		t.Fatal("mixed numbering reached the owner")
+	}
+	output := readFeature(t, entity, kind, model.CmdType{IncentiveTableData: &model.IncentiveTableDataType{}})
+	if output.IncentiveTableData == nil || len(output.IncentiveTableData.IncentiveTable) != 1 ||
+		len(output.IncentiveTableData.IncentiveTable[0].IncentiveSlot) != 0 {
+		t.Fatalf("wire write changed committed data before owner publication: %+v", output.IncentiveTableData)
+	}
+}
+
+func bindCoordinationReplay(t *testing.T, entity spineapi.EntityLocalInterface, feature spineapi.FeatureLocalInterface, kind model.FeatureTypeType, wire coordinationWire) (*model.FeatureAddressType, *spine.DeviceRemote) {
+	t.Helper()
+	remote := spine.NewDeviceRemote(entity.Device(), "synthetic-coordination-peer", spine.NewSender(wire))
+	remote.UpdateDevice(&model.NetworkManagementDeviceDescriptionDataType{
+		DeviceAddress: &model.DeviceAddressType{Device: ptr(model.AddressDeviceType("synthetic-coordination-peer"))},
+	})
+	actor := spine.NewEntityRemote(remote, model.EntityTypeTypeCEM, []model.AddressEntityType{1})
+	client := spine.NewFeatureRemote(1, actor, kind, model.RoleTypeClient)
+	actor.AddFeature(client)
+	remote.AddEntity(actor)
+	if err := entity.Device().BindingManager().AddBinding(remote, model.BindingManagementRequestCallType{
+		ClientAddress: client.Address(), ServerAddress: feature.Address(), ServerFeatureType: ptr(kind),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return client.Address(), remote
+}
+
+func replayCoordinationWrite(t *testing.T, remote *spine.DeviceRemote, wire coordinationWire, client *model.FeatureAddressType, feature spineapi.FeatureLocalInterface, counter model.MsgCounterType, command model.CmdType) model.ErrorNumberType {
+	t.Helper()
+	request := model.Datagram{Datagram: model.DatagramType{
+		Header: model.HeaderType{AddressSource: client, AddressDestination: feature.Address(), MsgCounter: &counter,
+			CmdClassifier: ptr(model.CmdClassifierTypeWrite), AckRequest: ptr(true)},
+		Payload: model.PayloadType{Cmd: []model.CmdType{command}},
+	}}
+	data, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := remote.HandleSpineMesssage(data); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	for {
+		select {
+		case data := <-wire:
+			var response model.Datagram
+			if err := json.Unmarshal(data, &response); err != nil {
+				t.Fatal(err)
+			}
+			ref := response.Datagram.Header.MsgCounterReference
+			if ref == nil || *ref != counter {
+				continue
+			}
+			for _, cmd := range response.Datagram.Payload.Cmd {
+				if cmd.ResultData != nil && cmd.ResultData.ErrorNumber != nil {
+					return *cmd.ResultData.ErrorNumber
+				}
+			}
+		case <-ctx.Done():
+			t.Fatal("no addressed SPINE result")
+		}
+	}
+}
+
+func TestAddressedCurveGroupAndScopedDelete(t *testing.T) {
+	_, entity := preparedVehicle(t)
+	kind := model.FeatureTypeTypeTimeSeries
+	function := model.FunctionTypeTimeSeriesListData
+	const seriesID model.TimeSeriesIdType = 2
+	feature := &seriesFeature{
+		FeatureLocalInterface: spine.NewFeatureLocal(entity.NextFeatureId(), entity, kind, model.RoleTypeServer),
+		entity:                entity,
+		curves:                map[model.TimeSeriesIdType]bool{seriesID: true},
+	}
+	feature.AddFunctionType(function, true, true)
+	if err := feature.AddWriteApprovalCallback(feature.onWrite); err != nil {
+		t.Fatal(err)
+	}
+	entity.AddFeature(feature)
+	committed := &model.TimeSeriesListDataType{TimeSeriesData: []model.TimeSeriesDataType{{
+		TimeSeriesId: ptr(seriesID),
+		TimeSeriesSlot: []model.TimeSeriesSlotType{{
+			TimeSeriesSlotId: ptr(model.TimeSeriesSlotIdType(1)), Duration: model.NewDurationType(time.Minute), MaxValue: scaledNumber(31, 2),
+		}},
+	}}}
+	if err := writeData(feature, function, committed); err != nil {
+		t.Fatal(err)
+	}
+	wire := make(coordinationWire, 8)
+	client, remote := bindCoordinationReplay(t, entity, feature, kind, wire)
+	calls := make(chan map[semreg.DefinitionID]semreg.Value, 3)
+	feature.target.Write = func(_ context.Context, definition semreg.DefinitionRef, args []semreg.TypedField, budget operations.Budget, _, _ string) (operations.Outcome, error) {
+		fields := make(map[semreg.DefinitionID]semreg.Value, len(args))
+		if definition.ID == "evse.operation."+curveOperation && !budget.Absolute.IsZero() {
+			for _, field := range args {
+				fields[field.ID] = field.Value
+			}
+		}
+		calls <- fields
+		return operations.Outcome{Reply: operations.ReplyACK}, nil
+	}
+	relative := model.NewAbsoluteOrRelativeTimeTypeFromDuration
+	series := model.TimeSeriesDataType{
+		TimeSeriesId: ptr(seriesID), TimePeriod: &model.TimePeriodType{StartTime: relative(0), EndTime: relative(2 * time.Minute)},
+		TimeSeriesSlot: []model.TimeSeriesSlotType{
+			{TimeSeriesSlotId: ptr(model.TimeSeriesSlotIdType(0)), TimePeriod: &model.TimePeriodType{StartTime: relative(0)}, MaxValue: scaledNumber(31, 2)},
+			{TimeSeriesSlotId: ptr(model.TimeSeriesSlotIdType(1)), TimePeriod: &model.TimePeriodType{StartTime: relative(time.Minute), EndTime: relative(2 * time.Minute)}, MaxValue: scaledNumber(32, 2)},
+		},
+	}
+	command := model.CmdType{TimeSeriesListData: &model.TimeSeriesListDataType{TimeSeriesData: []model.TimeSeriesDataType{series}}}
+	if code := replayCoordinationWrite(t, remote, wire, client, feature, 1, command); code != model.ErrorNumberTypeNoError {
+		t.Fatalf("group curve wire result = %d", code)
+	}
+	call := receiveCoordinationCall(t, calls)
+	if group := call["evse.coordination.curve.records"].Records; group == nil || len(*group) != 3 {
+		t.Fatalf("group curve reached owner with %+v", call)
+	}
+	command.TimeSeriesListData.TimeSeriesData[0].TimeSeriesSlot = []model.TimeSeriesSlotType{{
+		TimeSeriesSlotId: ptr(model.TimeSeriesSlotIdType(0)), TimePeriod: &model.TimePeriodType{StartTime: relative(0), EndTime: relative(2 * time.Minute)}, MaxValue: scaledNumber(31, 2),
+	}}
+	if code := replayCoordinationWrite(t, remote, wire, client, feature, 2, command); code != model.ErrorNumberTypeCommandRejected || len(calls) != 0 {
+		t.Fatalf("unfiltered omission reached owner or returned %d", code)
+	}
+	command = model.CmdType{
+		TimeSeriesListData: &model.TimeSeriesListDataType{},
+		Filter: []model.FilterType{{
+			CmdControl:                  &model.CmdControlType{Delete: &model.ElementTagType{}},
+			TimeSeriesListDataSelectors: &model.TimeSeriesListDataSelectorsType{TimeSeriesId: ptr(seriesID), TimeSeriesSlotId: ptr(model.TimeSeriesSlotIdType(1))},
+		}},
+	}
+	if code := replayCoordinationWrite(t, remote, wire, client, feature, 3, command); code != model.ErrorNumberTypeNoError {
+		t.Fatalf("scoped curve delete wire result = %d", code)
+	}
+	call = receiveCoordinationCall(t, calls)
+	if present, id := call["evse.coordination.curve.slots_present"].Boolean, call["evse.coordination.key.series_slot"].Quantity; present == nil || *present || id == nil || id.Number.Coefficient != "1" {
+		t.Fatalf("scoped delete reached owner with %+v", call)
+	}
+}
+
+func receiveCoordinationCall(t *testing.T, calls <-chan map[semreg.DefinitionID]semreg.Value) map[semreg.DefinitionID]semreg.Value {
+	t.Helper()
+	select {
+	case call := <-calls:
+		return call
+	default:
+		t.Fatal("wire acknowledged without an owner call")
+		return nil
+	}
+}

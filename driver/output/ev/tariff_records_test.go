@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	"github.com/Project-Helianthus/helianthus-spine-go/model"
 )
 
@@ -35,6 +36,15 @@ func TestUnnumberedTariffRetainsUnobservedNativeFields(t *testing.T) {
 		values[0][0].Value.Quantity.Number.Exponent10 != -2 {
 		t.Fatalf("unexpected boundaries and incentive: %+v, %+v", boundaries, values)
 	}
+	published, ok := publishedTariffIntervals([]semreg.FieldRecord{record}, 2, feature.descriptions)
+	if !ok || len(published) != 1 || published[0].TimeInterval == nil ||
+		published[0].TimeInterval.TimeTableId != nil || published[0].TimeInterval.TimeSlotId != nil ||
+		published[0].TimeInterval.EndTime != nil || published[0].Tier[0].Tier != nil ||
+		published[0].Tier[0].Boundary[0].BoundaryId != nil || published[0].Tier[0].Incentive[0].IncentiveId != nil ||
+		number(published[0].Tier[0].Incentive[0].Value) != 35 {
+		t.Fatalf("publication changed native shape: %+v", published)
+	}
+
 	slot.TimeInterval.TimeSlotId = ptr(model.TimeSlotIdType(0))
 	if _, ok := feature.unnumberedInterval(2, slot); ok {
 		t.Fatal("accepted explicit numbering in an unnumbered tariff list")

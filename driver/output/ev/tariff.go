@@ -71,7 +71,7 @@ func tariffFacts(facts []fact) map[tariffFactKey]semreg.Value {
 		case "description_record", "values_record":
 			selectors = append(selectors, "tier", "boundary", "incentive")
 			destinations = append(destinations, &key.tier, &key.boundary, &key.incentive)
-		case "description_present", "update_requested", "values_present":
+		case "description_present", "update_requested", "values_present", "interval_records":
 		default:
 			continue
 		}
@@ -149,6 +149,10 @@ func publishTariff(entity spineapi.EntityLocalInterface, facts []fact, routes ro
 				}
 			}
 		}
+		aggregate := selected[tariffFactKey{field: "interval_records", tariffKey: key.tariffKey}].Records
+		if aggregate != nil {
+			description.TariffDescription.SlotIdSupport = ptr(false)
+		}
 		descriptions.IncentiveTableDescription = append(descriptions.IncentiveTableDescription, description)
 		writable[key.tariff] = writeDescription && writeValues
 		if writeDescription && writeValues {
@@ -158,6 +162,13 @@ func publishTariff(entity spineapi.EntityLocalInterface, facts []fact, routes ro
 			continue
 		}
 		table := model.IncentiveTableType{Tariff: &model.TariffDataType{TariffId: &id}}
+		if aggregate != nil {
+			if slots, ok := publishedTariffIntervals(*aggregate, key.tariff, registry); ok {
+				table.IncentiveSlot = slots
+				values.IncentiveTable = append(values.IncentiveTable, table)
+			}
+			continue
+		}
 		for _, record := range keys {
 			lookup := record.tariffKey
 			lookup.table, lookup.slot = 0, 0
