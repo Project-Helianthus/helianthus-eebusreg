@@ -592,6 +592,8 @@ func attachServerFeature(entity spineapi.EntityLocalInterface, featureType spine
 		_, err = server.NewElectricalConnection(entity)
 	case spinemodel.FeatureTypeTypeLoadControl:
 		_, err = server.NewLoadControl(entity)
+	case spinemodel.FeatureTypeTypeHvac:
+		return attachDHWMonitoringFeature(entity)
 	case spinemodel.FeatureTypeTypeDeviceDiagnosis:
 		if entity.FeatureOfTypeAndRole(featureType, spinemodel.RoleTypeServer) == nil {
 			return errOutputNode
@@ -704,6 +706,8 @@ func serverFeatureType(name string) (spinemodel.FeatureTypeType, bool) {
 		return spinemodel.FeatureTypeTypeDeviceClassification, true
 	case "device configuration":
 		return spinemodel.FeatureTypeTypeDeviceConfiguration, true
+	case "hvac":
+		return spinemodel.FeatureTypeTypeHvac, true
 	case "setpoint":
 		return spinemodel.FeatureTypeTypeSetpoint, true
 	default:
