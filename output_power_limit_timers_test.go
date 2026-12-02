@@ -352,6 +352,7 @@ func TestPowerLimitOwnerAcceptedFailsafePowerUpdatesActiveObligation(t *testing.
 				reconcileTimerTest(limit, start.Add(120*time.Second))
 			}
 			assertTimerTestPower(t, dispatched, -815)
+			limit.startTimer()
 			limit.handle(eebusfacade.PowerLimitEvent{Kind: limit.kind, Signal: eebusfacade.PowerLimitSignalHeartbeat})
 			for _, event := range []eebusfacade.PowerLimitEvent{
 				{Kind: limit.kind, Signal: eebusfacade.PowerLimitSignalFailsafeLimit, Watts: 900, Changeable: true},
