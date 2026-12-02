@@ -293,3 +293,40 @@ func TestPowerLimitOwnerUncertainPeerActivationRetainsReleaseOwnership(t *testin
 		})
 	}
 }
+
+func TestPowerLimitOwnerExpiryInterruptsSupersededActiveCall(t *testing.T) {
+	start := time.Unix(1000, 0)
+	service := openTimerTestService(t, start)
+	entered, finished := make(chan struct{}), make(chan struct{})
+	var releases int
+	limit := timerTestBinding(t, service, func(ctx context.Context, write operations.LimitWrite) (operations.Outcome, error) {
+		if !write.Active {
+			releases++
+			return operations.Outcome{Reply: operations.ReplyACK}, nil
+		}
+		close(entered)
+		<-ctx.Done()
+		return operations.Outcome{Delivery: operation.DeliveryUnknown}, ctx.Err()
+	})
+	limit.queueFailsafe(service.Obligation(), limit.kind)
+	go func() {
+		reconcileTimerTest(limit, start)
+		close(finished)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("startup failsafe never reached the owner")
+	}
+	expiry := start.Add(120 * time.Second)
+	reconcileTimerTest(limit, expiry)
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("expiry did not cancel the superseded active call")
+	}
+	reconcileTimerTest(limit, expiry)
+	if releases != 1 {
+		t.Fatalf("release dispatches = %d, want 1", releases)
+	}
+}

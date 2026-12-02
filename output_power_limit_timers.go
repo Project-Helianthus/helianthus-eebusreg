@@ -92,15 +92,24 @@ func (m *powerLimitMachine) queueFailsafe(obligation operations.Obligation, kind
 	if kind == eebusfacade.PowerLimitKindProduction {
 		watts = -watts
 	}
+	m.interruptDispatchLocked()
 	m.pending = &operations.LimitWrite{Active: true, WireWatts: watts}
 }
 
 func (m *powerLimitMachine) queueRelease(decision operations.Decision) {
 	if decision.Release {
+		m.interruptDispatchLocked()
 		m.pending = nil
 		if m.owned || (m.inFlight != nil && m.inFlight.Active) {
 			m.pending = &operations.LimitWrite{}
 		}
+	}
+}
+
+func (m *powerLimitMachine) interruptDispatchLocked() {
+	if m.interrupt != nil {
+		m.interrupt()
+		m.interrupt = nil
 	}
 }
 

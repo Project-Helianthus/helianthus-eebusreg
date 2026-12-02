@@ -148,9 +148,9 @@ func (limit *boundPowerLimit) handle(event eebusfacade.PowerLimitEvent) eebusfac
 	if event.Address != limit.address || event.Kind != limit.kind {
 		return eebusfacade.PowerLimitAnswer{}
 	}
-	now := time.Now()
 	limit.mu.Lock()
 	defer limit.mu.Unlock()
+	now := time.Now()
 	if limit.ctx != nil {
 		if limit.ctx.Err() != nil {
 			return eebusfacade.PowerLimitAnswer{}
@@ -223,10 +223,7 @@ func (limit *boundPowerLimit) evaluate(now time.Time, event eebusfacade.PowerLim
 	}
 	var outcome operations.Outcome
 	request.Route = func() operations.RouteResult {
-		if limit.interrupt != nil {
-			limit.interrupt()
-			limit.interrupt = nil
-		}
+		limit.interruptDispatchLocked()
 		outcome, _ = limit.write(request, event.WriteApprovalDeadline)
 		return outcome.Result
 	}
