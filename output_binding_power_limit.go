@@ -27,6 +27,12 @@ type outputPowerLimitFeed interface {
 	PowerLimitFor(string, operations.UseCase) (operations.Capture, powerLimitWrite)
 }
 
+type powerLimitOwnerWrite = func(context.Context, operations.LimitWrite) (operations.Outcome, error)
+
+type outputPowerLimitOwnerFeed interface {
+	PowerLimitOwnerFor(string, operations.UseCase) (context.Context, string, powerLimitOwnerWrite)
+}
+
 func (b *OutputBinding) settingFeed() outputSettingFeed {
 	switch feed := b.operations.(type) {
 	case outputSettingFeed:
@@ -41,15 +47,27 @@ func (b *OutputBinding) settingFeed() outputSettingFeed {
 }
 
 type powerLimitMachine struct {
-	mu      sync.Mutex
-	service *operations.Service
+	mu          sync.Mutex
+	service     *operations.Service
+	pending     *operations.LimitWrite
+	owned       bool
+	inFlight    *operations.LimitWrite
+	interrupt   context.CancelFunc
+	current     *boundPowerLimit
+	peerVersion uint64
 }
 
 type boundPowerLimit struct {
 	*powerLimitMachine
-	address string
-	kind    eebusfacade.PowerLimitKind
-	write   powerLimitWrite
+	address   string
+	kind      eebusfacade.PowerLimitKind
+	write     powerLimitWrite
+	ownerKey  string
+	owner     powerLimitOwnerWrite
+	ctx       context.Context
+	cancel    context.CancelFunc
+	timer     *time.Timer
+	attempted *operations.LimitWrite
 }
 
 func (b *OutputBinding) serveBoundPowerLimit(result LensResult, kind eebusfacade.PowerLimitKind) (bool, string, bool) {
@@ -62,7 +80,9 @@ func (b *OutputBinding) serveBoundPowerLimit(result LensResult, kind eebusfacade
 	use := operations.UseCase(kind)
 	capture, write := feed.PowerLimitFor(result.ResourceID, use)
 	source, admitted := capture.PowerLimitSource(result.ResourceID, use, b.declaredPowerLimit(result.ResourceID, use))
+	previous, _ := entity.powerLimit.(*boundPowerLimit)
 	if write == nil || !admitted {
+		previous.retire()
 		if err := node.WithdrawPowerLimit(entity.address, kind); err != nil {
 			return false, err.Error(), true
 		}
@@ -70,9 +90,14 @@ func (b *OutputBinding) serveBoundPowerLimit(result LensResult, kind eebusfacade
 		b.byResource[result.ResourceID] = entity
 		return false, "power limit operation unavailable", true
 	}
-	previous, _ := entity.powerLimit.(*boundPowerLimit)
+	var parent context.Context
+	var ownerKey string
+	var owner powerLimitOwnerWrite
+	if feed, ok := b.operations.(outputPowerLimitOwnerFeed); ok {
+		parent, ownerKey, owner = feed.PowerLimitOwnerFor(result.ResourceID, use)
+	}
 	var machine *powerLimitMachine
-	if previous != nil {
+	if previous != nil && previous.ownerKey == ownerKey {
 		machine = previous.powerLimitMachine
 	} else {
 		service, err := operations.Open(b.directory, result.ResourceID, use, source, time.Now())
@@ -86,13 +111,25 @@ func (b *OutputBinding) serveBoundPowerLimit(result LensResult, kind eebusfacade
 			return false, service.Loss(), true
 		}
 		machine = &powerLimitMachine{service: service}
+		if owner != nil {
+			machine.queueFailsafe(service.Obligation(), kind)
+		}
 	}
-	limit := &boundPowerLimit{powerLimitMachine: machine, address: entity.address, kind: kind, write: write}
+	limit := &boundPowerLimit{
+		powerLimitMachine: machine, address: entity.address, kind: kind,
+		write: write, ownerKey: ownerKey, owner: owner,
+	}
+	if owner != nil {
+		limit.ctx, limit.cancel = context.WithCancel(parent)
+	}
 	failsafe := machine.service.Failsafe()
 	config := eebusfacade.PowerLimitConfiguration{Watts: float64(failsafe.Watts), Duration: failsafe.Duration}
 	if err := node.ServeConfiguredPowerLimit(entity.address, kind, limit.handle, config); err != nil {
+		limit.retire()
 		return false, err.Error(), true
 	}
+	previous.retire()
+	go limit.startTimer()
 	entity.powerLimit = limit
 	b.byResource[result.ResourceID] = entity
 	return true, "", true
@@ -114,53 +151,91 @@ func (limit *boundPowerLimit) handle(event eebusfacade.PowerLimitEvent) eebusfac
 	limit.mu.Lock()
 	defer limit.mu.Unlock()
 	now := time.Now()
+	if limit.ctx != nil {
+		if limit.ctx.Err() != nil {
+			return eebusfacade.PowerLimitAnswer{}
+		}
+		defer func() { limit.armTimerLocked(limit.readyLocked()) }()
+	}
+	if limit.owner != nil {
+		limit.observeLocked(now)
+	}
+	previous := limit.service.Obligation()
 	switch event.Signal {
 	case eebusfacade.PowerLimitSignalHeartbeat:
-		_, _ = limit.service.Heartbeat(now)
+		decision, err := limit.service.Heartbeat(now)
+		if err == nil && limit.owner != nil {
+			limit.queueDecision(previous.State, decision)
+		}
 	case eebusfacade.PowerLimitSignalFailsafeLimit:
 		if watts, ok := powerLimitWatts(event.Watts); ok && event.Changeable {
 			decision, err := limit.service.WriteFailsafePower(now, watts)
-			return eebusfacade.PowerLimitAnswer{Answered: true, Approve: err == nil && decision.Reply == operations.ReplyACK}
+			return limit.finishFailsafeWrite(previous, decision, err)
 		}
 	case eebusfacade.PowerLimitSignalFailsafeDuration:
 		if event.Changeable {
 			decision, err := limit.service.WriteFailsafeDuration(now, event.Duration)
-			return eebusfacade.PowerLimitAnswer{Answered: true, Approve: err == nil && decision.Reply == operations.ReplyACK}
+			return limit.finishFailsafeWrite(previous, decision, err)
 		}
 	case eebusfacade.PowerLimitSignalFailsafePair:
 		watts, ok := powerLimitWatts(event.Watts)
 		if ok && event.Changeable {
 			decision, err := limit.service.WriteFailsafePair(now, watts, event.Duration)
-			return eebusfacade.PowerLimitAnswer{Answered: true, Approve: err == nil && decision.Reply == operations.ReplyACK}
+			return limit.finishFailsafeWrite(previous, decision, err)
 		}
 	case eebusfacade.PowerLimitSignalLimit:
-		decision := limit.evaluate(now, event)
+		decision, outcome := limit.evaluate(now, event)
+		if limit.owner != nil {
+			if decision.Reply == operations.ReplyACK {
+				limit.peerVersion++
+				limit.pending, limit.owned = nil, event.Active
+			} else {
+				if event.Active && mayHaveApplied(outcome) {
+					limit.peerVersion++
+					limit.owned = true
+				}
+				limit.queueDecision(previous.State, decision)
+			}
+		}
 		return eebusfacade.PowerLimitAnswer{Answered: true, Approve: decision.Reply == operations.ReplyACK}
 	}
 	return eebusfacade.PowerLimitAnswer{}
 }
 
-func (limit *boundPowerLimit) evaluate(now time.Time, event eebusfacade.PowerLimitEvent) operations.Decision {
+func (limit *boundPowerLimit) finishFailsafeWrite(previous operations.Obligation, decision operations.Decision, err error) eebusfacade.PowerLimitAnswer {
+	approved := err == nil && decision.Reply == operations.ReplyACK
+	if err == nil && limit.owner != nil {
+		limit.queueDecision(previous.State, decision)
+		if approved && previous.State == decision.State && previous.Watts != decision.Obligation.Watts {
+			limit.queueFailsafe(decision.Obligation, limit.kind)
+		}
+	}
+	return eebusfacade.PowerLimitAnswer{Answered: true, Approve: approved}
+}
+
+func (limit *boundPowerLimit) evaluate(now time.Time, event eebusfacade.PowerLimitEvent) (operations.Decision, operations.Outcome) {
 	if !now.Before(event.WriteApprovalDeadline) || !event.ActivePresent {
-		return operations.Decision{Reply: operations.ReplyNACK, Report: operations.ReportUnknown}
+		return operations.Decision{Reply: operations.ReplyNACK, Report: operations.ReportUnknown}, operations.Outcome{}
 	}
 	request := operations.LimitWrite{Active: event.Active, Duration: event.Duration}
 	if event.Active {
 		watts, ok := powerLimitWatts(event.Watts)
 		if !ok {
-			return operations.Decision{Reply: operations.ReplyNACK, Report: operations.ReportUnknown}
+			return operations.Decision{Reply: operations.ReplyNACK, Report: operations.ReportUnknown}, operations.Outcome{}
 		}
 		request.WireWatts = watts
 	}
+	var outcome operations.Outcome
 	request.Route = func() operations.RouteResult {
-		outcome, _ := limit.write(request, event.WriteApprovalDeadline)
+		limit.interruptDispatchLocked()
+		outcome, _ = limit.write(request, event.WriteApprovalDeadline)
 		return outcome.Result
 	}
 	decision, err := limit.service.WriteLimit(now, request)
 	if err != nil {
-		return operations.Decision{Reply: operations.ReplyNACK, Report: operations.ReportUnknown}
+		return operations.Decision{Reply: operations.ReplyNACK, Report: operations.ReportUnknown}, operations.Outcome{}
 	}
-	return decision
+	return decision, outcome
 }
 
 func powerLimitWatts(watts float64) (int64, bool) {
