@@ -620,6 +620,11 @@ func TestOutputBindingFollowsReplacedNode(t *testing.T) {
 		t.Fatalf("loss %v", loss)
 	}
 	address := binding.EntityAddress("north")
+	lifetime, cancelOwner := context.WithCancel(context.Background())
+	t.Cleanup(cancelOwner)
+	entity := binding.byResource["north"]
+	entity.powerLimit = &boundPowerLimit{ctx: lifetime, cancel: cancelOwner}
+	binding.byResource["north"] = entity
 	if address == "" || len(first.added) != 1 {
 		t.Fatalf("first node additions %v", first.added)
 	}
@@ -637,6 +642,9 @@ func TestOutputBindingFollowsReplacedNode(t *testing.T) {
 	current = second
 	if types := binding.EntityTypes(); len(types) != 1 || types[0] != "CEM" {
 		t.Fatalf("new node types before a lens result %v", types)
+	}
+	if lifetime.Err() != context.Canceled {
+		t.Fatal("the replaced node still owns its power-limit lifetime")
 	}
 	if loss := binding.Apply(outputBindingInverter("north")); len(loss) != 0 {
 		t.Fatalf("loss on the new node %v", loss)

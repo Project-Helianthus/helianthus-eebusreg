@@ -160,12 +160,12 @@ func (limit *boundPowerLimit) handle(event eebusfacade.PowerLimitEvent) eebusfac
 	if limit.owner != nil {
 		limit.observeLocked(now)
 	}
-	previous := limit.service.State()
+	previous := limit.service.Obligation()
 	switch event.Signal {
 	case eebusfacade.PowerLimitSignalHeartbeat:
 		decision, err := limit.service.Heartbeat(now)
 		if err == nil && limit.owner != nil {
-			limit.queueDecision(previous, decision)
+			limit.queueDecision(previous.State, decision)
 		}
 	case eebusfacade.PowerLimitSignalFailsafeLimit:
 		if watts, ok := powerLimitWatts(event.Watts); ok && event.Changeable {
@@ -194,7 +194,7 @@ func (limit *boundPowerLimit) handle(event eebusfacade.PowerLimitEvent) eebusfac
 					limit.peerVersion++
 					limit.owned = true
 				}
-				limit.queueDecision(previous, decision)
+				limit.queueDecision(previous.State, decision)
 			}
 		}
 		return eebusfacade.PowerLimitAnswer{Answered: true, Approve: decision.Reply == operations.ReplyACK}
@@ -202,11 +202,15 @@ func (limit *boundPowerLimit) handle(event eebusfacade.PowerLimitEvent) eebusfac
 	return eebusfacade.PowerLimitAnswer{}
 }
 
-func (limit *boundPowerLimit) finishFailsafeWrite(previous operations.State, decision operations.Decision, err error) eebusfacade.PowerLimitAnswer {
+func (limit *boundPowerLimit) finishFailsafeWrite(previous operations.Obligation, decision operations.Decision, err error) eebusfacade.PowerLimitAnswer {
+	approved := err == nil && decision.Reply == operations.ReplyACK
 	if err == nil && limit.owner != nil {
-		limit.queueDecision(previous, decision)
+		limit.queueDecision(previous.State, decision)
+		if approved && previous.State == decision.State && previous.Watts != decision.Obligation.Watts {
+			limit.queueFailsafe(decision.Obligation, limit.kind)
+		}
 	}
-	return eebusfacade.PowerLimitAnswer{Answered: true, Approve: err == nil && decision.Reply == operations.ReplyACK}
+	return eebusfacade.PowerLimitAnswer{Answered: true, Approve: approved}
 }
 
 func (limit *boundPowerLimit) evaluate(now time.Time, event eebusfacade.PowerLimitEvent) (operations.Decision, operations.Outcome) {

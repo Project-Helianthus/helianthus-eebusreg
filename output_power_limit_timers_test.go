@@ -330,3 +330,50 @@ func TestPowerLimitOwnerExpiryInterruptsSupersededActiveCall(t *testing.T) {
 		t.Fatalf("release dispatches = %d, want 1", releases)
 	}
 }
+
+func TestPowerLimitOwnerAcceptedFailsafePowerUpdatesActiveObligation(t *testing.T) {
+	for _, state := range []operations.State{operations.StateInit, operations.StateFailsafe} {
+		t.Run(string(state), func(t *testing.T) {
+			start := time.Now().Add(-time.Second)
+			if state == operations.StateFailsafe {
+				start = start.Add(-120 * time.Second)
+			}
+			service := openTimerTestService(t, start)
+			dispatched := make(chan operations.LimitWrite, 4)
+			limit := timerTestBinding(t, service, func(_ context.Context, write operations.LimitWrite) (operations.Outcome, error) {
+				dispatched <- write
+				return operations.Outcome{Reply: operations.ReplyACK}, nil
+			})
+			if state == operations.StateInit {
+				limit.queueFailsafe(service.Obligation(), limit.kind)
+				reconcileTimerTest(limit, start)
+			} else {
+				acceptTimerTestLimit(t, service, start, 0)
+				reconcileTimerTest(limit, start.Add(120*time.Second))
+			}
+			assertTimerTestPower(t, dispatched, -815)
+			limit.handle(eebusfacade.PowerLimitEvent{Kind: limit.kind, Signal: eebusfacade.PowerLimitSignalHeartbeat})
+			for _, event := range []eebusfacade.PowerLimitEvent{
+				{Kind: limit.kind, Signal: eebusfacade.PowerLimitSignalFailsafeLimit, Watts: 900, Changeable: true},
+				{Kind: limit.kind, Signal: eebusfacade.PowerLimitSignalFailsafePair, Watts: 950, Duration: 4 * time.Hour, Changeable: true},
+			} {
+				if answer := limit.handle(event); !answer.Approve {
+					t.Fatalf("configuration was rejected: %+v", answer)
+				}
+				assertTimerTestPower(t, dispatched, -int64(event.Watts))
+			}
+		})
+	}
+}
+
+func assertTimerTestPower(t *testing.T, dispatched <-chan operations.LimitWrite, watts int64) {
+	t.Helper()
+	select {
+	case write := <-dispatched:
+		if !write.Active || write.WireWatts != watts {
+			t.Fatalf("failsafe dispatch = %+v, want %d W", write, watts)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("failsafe dispatch of %d W was not received", watts)
+	}
+}

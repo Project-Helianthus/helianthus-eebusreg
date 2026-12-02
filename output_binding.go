@@ -233,8 +233,8 @@ func NewOutputBinding(runtime Runtime, directory string) (*OutputBinding, error)
 }
 
 // liveNodeLocked resolves this runtime's node on every call. A replaced service
-// releases the old node's charger publication cache, forgets entities added on
-// that node, and keeps stored addresses. A failed lookup leaves the held node.
+// retires its power-limit calls, releases its charger publication cache and
+// keeps stored addresses. A failed lookup leaves the held node.
 func (b *OutputBinding) liveNodeLocked() shipNode {
 	if b == nil {
 		return nil
@@ -244,6 +244,10 @@ func (b *OutputBinding) liveNodeLocked() shipNode {
 		return nil
 	}
 	if node != b.node {
+		for _, entity := range b.byResource {
+			limit, _ := entity.powerLimit.(*boundPowerLimit)
+			limit.retire()
+		}
 		releaseReplacedChargerNode(b.node)
 		b.byResource = map[string]boundEntity{}
 		b.order = nil
