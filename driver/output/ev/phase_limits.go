@@ -50,22 +50,31 @@ func evDefinition(id string) semreg.DefinitionRef {
 }
 
 func hasCapability(target setting, resource, id string) bool {
+	return qualifiedVehicleCapability(target, resource, id) != nil
+}
+
+func qualifiedVehicleCapability(target setting, resource, id string) *semreg.CapabilityInstance {
 	ref := evDefinition("evse.capability." + id)
 	snapshot := target.Capture.Snapshot
-	count := 0
-	for _, capability := range snapshot.Capabilities {
+	var matched *semreg.CapabilityInstance
+	for i := range snapshot.Capabilities {
+		capability := &snapshot.Capabilities[i]
 		if capability.Definition != ref || capability.Availability != semreg.AvailabilityAvailable ||
 			capability.Qualification != semreg.QualificationQualified {
 			continue
 		}
 		for _, service := range snapshot.Services {
-			if service.InstanceID == capability.ServiceInstance && service.Resource != nil && string(*service.Resource) == resource &&
-				service.Availability == semreg.AvailabilityAvailable && service.Qualification == semreg.QualificationQualified {
-				count++
+			if service.InstanceID != capability.ServiceInstance || service.Resource == nil || string(*service.Resource) != resource ||
+				service.Availability != semreg.AvailabilityAvailable || service.Qualification != semreg.QualificationQualified {
+				continue
 			}
+			if matched != nil {
+				return nil
+			}
+			matched = capability
 		}
 	}
-	return count == 1
+	return matched
 }
 
 func publishPhaseLimits(entity spineapi.EntityLocalInterface, facts map[factKey]fact, owner routes, ready map[scenarioKey]bool) error {

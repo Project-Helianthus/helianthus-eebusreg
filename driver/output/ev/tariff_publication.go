@@ -117,3 +117,14 @@ func publishedTariffIncentive(fields map[string]semreg.Value, key tariffKey, bou
 	}
 	return wireIncentive(fields["tariff."+row.field], row)
 }
+
+func tariffSlotIDSupport(owner *semreg.CapabilityInstance, aggregate bool) *bool {
+	if owner != nil {
+		for _, constraint := range owner.Constraints {
+			if constraint.ID == semreg.DefinitionID(coordination+"tariff.slot_ids_supported") && constraint.Value.Boolean != nil {
+				return constraint.Value.Boolean
+			}
+		}
+	}
+	return ptr(!aggregate)
+}

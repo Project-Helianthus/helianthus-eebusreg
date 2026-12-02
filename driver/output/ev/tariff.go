@@ -119,7 +119,8 @@ func publishTariff(entity spineapi.EntityLocalInterface, facts []fact, routes ro
 	selected := tariffFacts(facts)
 	owner := routes.Settings[routes.Owner]
 	writeDescription := owner.Write != nil && hasCapability(owner, routes.Owner, tariffOperation)
-	writeValues := owner.Write != nil && hasCapability(owner, routes.Owner, incentiveOperation)
+	valuesCapability := qualifiedVehicleCapability(owner, routes.Owner, incentiveOperation)
+	writeValues := owner.Write != nil && valuesCapability != nil
 	retained := routes.Partial && owner.Capture.Snapshot.AssetID == "" && prior != nil
 	readDescription := hasCapability(owner, routes.Owner, "read.vehicle_tariff_description") || retained
 	readValues := hasCapability(owner, routes.Owner, "read.vehicle_incentives") || retained
@@ -139,7 +140,6 @@ func publishTariff(entity spineapi.EntityLocalInterface, facts []fact, routes ro
 		id := model.TariffIdType(key.tariff)
 		description := model.IncentiveTableDescriptionType{TariffDescription: &model.TariffDescriptionDataType{
 			TariffId: &id, ScopeType: ptr(model.ScopeTypeTypeSimpleIncentiveTable), TariffWriteable: ptr(writeDescription && writeValues),
-			SlotIdSupport:  ptr(true),
 			UpdateRequired: selected[tariffFactKey{field: "update_requested", tariffKey: key.tariffKey}].Boolean,
 		}}
 		if *present {
@@ -150,9 +150,7 @@ func publishTariff(entity spineapi.EntityLocalInterface, facts []fact, routes ro
 			}
 		}
 		aggregate := selected[tariffFactKey{field: "interval_records", tariffKey: key.tariffKey}].Records
-		if aggregate != nil {
-			description.TariffDescription.SlotIdSupport = ptr(false)
-		}
+		description.TariffDescription.SlotIdSupport = tariffSlotIDSupport(valuesCapability, aggregate != nil)
 		descriptions.IncentiveTableDescription = append(descriptions.IncentiveTableDescription, description)
 		writable[key.tariff] = writeDescription && writeValues
 		if writeDescription && writeValues {
@@ -163,10 +161,16 @@ func publishTariff(entity spineapi.EntityLocalInterface, facts []fact, routes ro
 		}
 		table := model.IncentiveTableType{Tariff: &model.TariffDataType{TariffId: &id}}
 		if aggregate != nil {
+			if *description.TariffDescription.SlotIdSupport {
+				continue
+			}
 			if slots, ok := publishedTariffIntervals(*aggregate, key.tariff, registry); ok {
 				table.IncentiveSlot = slots
 				values.IncentiveTable = append(values.IncentiveTable, table)
 			}
+			continue
+		}
+		if !*description.TariffDescription.SlotIdSupport {
 			continue
 		}
 		for _, record := range keys {
