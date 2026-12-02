@@ -20,7 +20,11 @@ func (limit *boundPowerLimit) startTimer() {
 	})
 	limit.mu.Lock()
 	defer limit.mu.Unlock()
-	limit.armTimerLocked(limit.pending != nil && limit.pending != limit.attempted)
+	if limit.ctx.Err() != nil {
+		return
+	}
+	limit.current = limit
+	limit.armTimerLocked(limit.readyLocked())
 }
 
 func (limit *boundPowerLimit) retire() {
@@ -57,7 +61,9 @@ func (limit *boundPowerLimit) armTimerLocked(ready bool) {
 			return
 		}
 		limit.reconcileLocked(time.Now())
-		limit.armTimerLocked(false)
+		if limit.timer == timer {
+			limit.armTimerLocked(limit.readyLocked())
+		}
 	})
 	limit.timer = timer
 }
@@ -68,6 +74,10 @@ func (limit *boundPowerLimit) observeLocked(at time.Time) {
 	if err != nil {
 		return
 	}
+	limit.queueDecision(previous, decision)
+}
+
+func (limit *boundPowerLimit) queueDecision(previous operations.State, decision operations.Decision) {
 	if previous != decision.State && decision.State == operations.StateFailsafe {
 		limit.queueFailsafe(decision.Obligation, limit.kind)
 	}
@@ -75,6 +85,9 @@ func (limit *boundPowerLimit) observeLocked(at time.Time) {
 }
 
 func (m *powerLimitMachine) queueFailsafe(obligation operations.Obligation, kind eebusfacade.PowerLimitKind) {
+	if !obligation.InForce || obligation.Kind != operations.ObligationKindFailsafe {
+		return
+	}
 	watts := obligation.Watts
 	if kind == eebusfacade.PowerLimitKindProduction {
 		watts = -watts
@@ -85,33 +98,65 @@ func (m *powerLimitMachine) queueFailsafe(obligation operations.Obligation, kind
 func (m *powerLimitMachine) queueRelease(decision operations.Decision) {
 	if decision.Release {
 		m.pending = nil
-		if m.owned {
+		if m.owned || (m.inFlight != nil && m.inFlight.Active) {
 			m.pending = &operations.LimitWrite{}
 		}
 	}
 }
 
+func (limit *boundPowerLimit) readyLocked() bool {
+	return limit.inFlight == nil && limit.pending != nil && limit.pending != limit.attempted
+}
+
 func (limit *boundPowerLimit) reconcileLocked(at time.Time) {
 	limit.observeLocked(at)
-	if limit.pending == nil || limit.pending == limit.attempted {
+	if !limit.readyLocked() {
 		return
 	}
-	limit.attempted = limit.pending
-	write := *limit.pending
-	outcome, err := limit.owner(limit.ctx, write)
-	if err == nil && outcome.Reply == operations.ReplyACK {
-		limit.owned, limit.pending = write.Active, nil
-		return
+	attempt := limit.pending
+	limit.attempted, limit.inFlight = attempt, attempt
+	peerVersion := limit.peerVersion
+	ctx, cancel := context.WithCancel(limit.ctx)
+	limit.interrupt = cancel
+	if limit.timer != nil {
+		limit.armTimerLocked(false)
 	}
-	if outcome.Held {
-		// No owner contact: a later cut can rebind the same owner. Keep the
-		// desired value without creating a retry timer.
-		return
+	limit.mu.Unlock()
+	outcome, err := limit.owner(ctx, *attempt)
+	cancel()
+	limit.mu.Lock()
+	interrupted := limit.interrupt == nil
+	limit.inFlight, limit.interrupt = nil, nil
+
+	// A later finite peer write has already settled ownership.
+	if peerVersion == limit.peerVersion {
+		switch {
+		case err == nil && outcome.Reply == operations.ReplyACK:
+			limit.owned = attempt.Active
+		case attempt.Active && mayHaveApplied(outcome):
+			limit.owned = true
+		}
 	}
-	if write.Active && (outcome.Delivery == operation.DeliveryUnknown ||
-		outcome.Delivery == operation.DeliverySent && outcome.Result == operations.RouteResultUnknown) {
-		limit.owned = true
+	if limit.pending == attempt {
+		switch {
+		case outcome.Delivery == operation.DeliverySent, outcome.Delivery == operation.DeliveryUnknown,
+			err == nil && outcome.Reply == operations.ReplyACK:
+			limit.pending = nil
+		case interrupted:
+			// A peer event interrupted this attempt. Resume the transition
+			// only if the peer write did not settle it and nothing was sent.
+			limit.attempted = nil
+		}
 	}
-	// An uncertain result might have been sent. Do not replay that request.
-	limit.pending = nil
+	if !limit.owned && limit.pending != nil && !limit.pending.Active {
+		limit.pending = nil
+	}
+	if current := limit.current; current != nil && current.readyLocked() {
+		current.armTimerLocked(true)
+	}
+}
+
+func mayHaveApplied(outcome operations.Outcome) bool {
+	return outcome.Delivery == operation.DeliveryUnknown ||
+		outcome.Delivery == operation.DeliverySent && outcome.Result == operations.RouteResultUnknown
 }

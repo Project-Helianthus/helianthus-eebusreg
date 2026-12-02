@@ -2,11 +2,13 @@ package eebusruntime
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/operation"
 )
 
 func TestPowerLimitOwnerTimerReleasesWithoutPeerTraffic(t *testing.T) {
@@ -41,16 +43,16 @@ func TestPowerLimitOwnerHeartbeatLossAndFailsafeRelease(t *testing.T) {
 	})
 	limit.owned = true
 	lost := start.Add(120 * time.Second)
-	limit.reconcileLocked(lost.Add(-time.Nanosecond))
+	reconcileTimerTest(limit, lost.Add(-time.Nanosecond))
 	if len(dispatched) != 0 {
 		t.Fatalf("dispatch before heartbeat absence: %+v", dispatched)
 	}
-	limit.reconcileLocked(lost)
-	limit.reconcileLocked(lost.Add(time.Second))
+	reconcileTimerTest(limit, lost)
+	reconcileTimerTest(limit, lost.Add(time.Second))
 	if len(dispatched) != 1 || !dispatched[0].Active || dispatched[0].WireWatts != -815 {
 		t.Fatalf("heartbeat loss did not apply production failsafe once: %+v", dispatched)
 	}
-	limit.reconcileLocked(lost.Add(2 * time.Hour))
+	reconcileTimerTest(limit, lost.Add(2*time.Hour))
 	if len(dispatched) != 2 || dispatched[1].Active {
 		t.Fatalf("failsafe timer did not release: %+v", dispatched)
 	}
@@ -88,7 +90,7 @@ func TestPowerLimitOwnerTimerCannotReleaseAnUnownedLimit(t *testing.T) {
 		t.Fatalf("unowned init limit reached the executor: %+v", write)
 		return operations.Outcome{}, nil
 	})
-	limit.reconcileLocked(start.Add(120 * time.Second))
+	reconcileTimerTest(limit, start.Add(120*time.Second))
 }
 
 func openTimerTestService(t *testing.T, at time.Time) *operations.Service {
@@ -138,12 +140,12 @@ func TestPowerLimitOwnerTimerRetainsRevokedCutDecisionForReplacement(t *testing.
 		if write.Active {
 			t.Fatal("an expired limit was still active")
 		}
-		return operations.Outcome{Held: true}, nil
+		return operations.Outcome{Delivery: operation.DeliveryNotSent}, errors.New("owner unavailable")
 	})
 	stale.owned = true
 	expired := start.Add(time.Minute)
-	stale.reconcileLocked(expired)
-	stale.reconcileLocked(expired.Add(time.Second))
+	reconcileTimerTest(stale, expired)
+	reconcileTimerTest(stale, expired.Add(time.Second))
 	if staleCalls != 1 || stale.pending == nil {
 		t.Fatalf("revoked cut replayed locally or lost the pending transition: %d", staleCalls)
 	}
@@ -155,8 +157,139 @@ func TestPowerLimitOwnerTimerRetainsRevokedCutDecisionForReplacement(t *testing.
 		return operations.Outcome{Reply: operations.ReplyACK}, nil
 	})
 	fresh.powerLimitMachine = stale.powerLimitMachine
-	fresh.reconcileLocked(expired.Add(2 * time.Second))
+	reconcileTimerTest(fresh, expired.Add(2*time.Second))
 	if freshCalls != 1 || fresh.pending != nil {
 		t.Fatalf("fresh owner did not settle the earlier release: %d", freshCalls)
+	}
+}
+
+func reconcileTimerTest(limit *boundPowerLimit, at time.Time) {
+	limit.mu.Lock()
+	defer limit.mu.Unlock()
+	limit.reconcileLocked(at)
+}
+
+func TestPowerLimitOwnerStalledTimerAllowsHeartbeatAndFinitePeerWrite(t *testing.T) {
+	now := time.Now()
+	service := openTimerTestService(t, now.Add(-time.Second))
+	entered, stopped := make(chan struct{}), make(chan struct{})
+	limit := timerTestBinding(t, service, func(ctx context.Context, _ operations.LimitWrite) (operations.Outcome, error) {
+		close(entered)
+		<-ctx.Done()
+		close(stopped)
+		return operations.Outcome{Delivery: operation.DeliveryNotSent}, ctx.Err()
+	})
+	limit.queueFailsafe(service.Obligation(), limit.kind)
+	limit.write = func(_ operations.LimitWrite, deadline time.Time) (operations.Outcome, error) {
+		select {
+		case <-stopped:
+			return operations.Outcome{Result: operations.RouteResultProtocolAck}, nil
+		case <-time.After(time.Until(deadline)):
+			return operations.Outcome{}, errors.New("peer approval expired")
+		}
+	}
+	limit.startTimer()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("startup failsafe never reached the owner")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		limit.handle(eebusfacade.PowerLimitEvent{Kind: limit.kind, Signal: eebusfacade.PowerLimitSignalHeartbeat})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("heartbeat was blocked by the local call")
+	}
+	deadline := time.Now().Add(time.Second)
+	answer := limit.handle(eebusfacade.PowerLimitEvent{
+		Kind: limit.kind, Signal: eebusfacade.PowerLimitSignalLimit,
+		ActivePresent: true, Active: true, Watts: -3000, WriteApprovalDeadline: deadline,
+	})
+	if !answer.Approve || !time.Now().Before(deadline) {
+		t.Fatalf("finite peer request did not settle on time: %+v", answer)
+	}
+}
+
+func TestPowerLimitOwnerShortenedFailsafeDispatchesRelease(t *testing.T) {
+	now := time.Now()
+	start := now.Add(-130 * time.Minute)
+	service := openTimerTestService(t, start)
+	if _, err := service.Heartbeat(start); err != nil {
+		t.Fatal(err)
+	}
+	if decision, err := service.WriteFailsafeDuration(start, 3*time.Hour); err != nil || decision.Reply != operations.ReplyACK {
+		t.Fatalf("set three-hour fixture failsafe: %+v %v", decision, err)
+	}
+	acceptTimerTestLimit(t, service, start, 0)
+	dispatched := make(chan operations.LimitWrite, 2)
+	limit := timerTestBinding(t, service, func(_ context.Context, write operations.LimitWrite) (operations.Outcome, error) {
+		dispatched <- write
+		return operations.Outcome{Reply: operations.ReplyACK}, nil
+	})
+	reconcileTimerTest(limit, start.Add(120*time.Second))
+	if write := <-dispatched; !write.Active {
+		t.Fatalf("failed to establish owned failsafe: %+v", write)
+	}
+	limit.handle(eebusfacade.PowerLimitEvent{Kind: limit.kind, Signal: eebusfacade.PowerLimitSignalHeartbeat})
+	answer := limit.handle(eebusfacade.PowerLimitEvent{
+		Kind: limit.kind, Signal: eebusfacade.PowerLimitSignalFailsafeDuration,
+		Duration: 2 * time.Hour, Changeable: true,
+	})
+	if !answer.Approve {
+		t.Fatalf("shorter failsafe duration was rejected: %+v", answer)
+	}
+	select {
+	case write := <-dispatched:
+		if write.Active {
+			t.Fatalf("shortened failsafe did not release: %+v", write)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("shortened failsafe did not dispatch")
+	}
+}
+
+func TestPowerLimitOwnerUncertainPeerActivationRetainsReleaseOwnership(t *testing.T) {
+	for _, delivery := range []operation.DeliveryState{operation.DeliveryNotSent, operation.DeliverySent, operation.DeliveryUnknown} {
+		t.Run(string(delivery), func(t *testing.T) {
+			start := time.Now().Add(-time.Second)
+			service := openTimerTestService(t, start)
+			if _, err := service.Heartbeat(start); err != nil {
+				t.Fatal(err)
+			}
+			var releases int
+			limit := timerTestBinding(t, service, func(_ context.Context, write operations.LimitWrite) (operations.Outcome, error) {
+				if write.Active {
+					return operations.Outcome{Delivery: operation.DeliveryNotSent}, errors.New("failsafe executor unavailable")
+				}
+				releases++
+				return operations.Outcome{Reply: operations.ReplyACK}, nil
+			})
+			limit.write = func(_ operations.LimitWrite, _ time.Time) (operations.Outcome, error) {
+				return operations.Outcome{Delivery: delivery, Result: operations.RouteResultUnknown}, nil
+			}
+			answer := limit.handle(eebusfacade.PowerLimitEvent{
+				Kind: limit.kind, Signal: eebusfacade.PowerLimitSignalLimit,
+				Active: true, ActivePresent: true, Watts: -3000,
+				WriteApprovalDeadline: time.Now().Add(time.Second),
+			})
+			if !answer.Answered || answer.Approve {
+				t.Fatalf("uncertain peer write was not NACKed: %+v", answer)
+			}
+			lost := start.Add(120 * time.Second)
+			reconcileTimerTest(limit, lost)
+			reconcileTimerTest(limit, lost.Add(2*time.Hour))
+			want := 1
+			if delivery == operation.DeliveryNotSent {
+				want = 0
+			}
+			if releases != want {
+				t.Fatalf("release dispatches = %d, want %d", releases, want)
+			}
+		})
 	}
 }
