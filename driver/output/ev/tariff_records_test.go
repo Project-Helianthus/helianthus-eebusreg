@@ -34,7 +34,7 @@ func TestUnnumberedTariffRetainsUnobservedNativeFields(t *testing.T) {
 	}
 	boundaries := *tiers[0][0].Value.Records
 	values := *tiers[0][1].Value.Records
-	if len(boundaries) != 1 || len(boundaries[0]) != 2 || len(values) != 1 || len(values[0]) != 1 ||
+	if len(boundaries) != 1 || len(boundaries[0]) != 1 || len(values) != 1 || len(values[0]) != 1 ||
 		values[0][0].Value.Quantity == nil || values[0][0].Value.Quantity.Number.Coefficient != "35" ||
 		values[0][0].Value.Quantity.Number.Exponent10 != -2 {
 		t.Fatalf("unexpected boundaries and incentive: %+v, %+v", boundaries, values)

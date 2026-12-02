@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/coordinationtest"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	"github.com/Project-Helianthus/helianthus-spine-go/model"
@@ -64,6 +65,9 @@ func TestAddressedUnnumberedTariffWrite(t *testing.T) {
 	calls := make(chan ownerCall, 2)
 	feature.owner.Write = func(_ context.Context, definition semreg.DefinitionRef, args []semreg.TypedField, budget operations.Budget, _, _ string) (operations.Outcome, error) {
 		calls <- ownerCall{definition.ID, args, budget}
+		if err := coordinationtest.ValidateVehicleEffects(definition, args); err != nil {
+			return operations.Outcome{}, err
+		}
 		return operations.Outcome{Reply: operations.ReplyACK}, nil
 	}
 	table := committed.IncentiveTable[0]
@@ -186,6 +190,9 @@ func TestAddressedCurveGroupAndScopedDelete(t *testing.T) {
 			}
 		}
 		calls <- fields
+		if err := coordinationtest.ValidateVehicleEffects(definition, args); err != nil {
+			return operations.Outcome{}, err
+		}
 		return operations.Outcome{Reply: operations.ReplyACK}, nil
 	}
 	relative := model.NewAbsoluteOrRelativeTimeTypeFromDuration

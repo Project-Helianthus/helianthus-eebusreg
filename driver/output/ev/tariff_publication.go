@@ -79,12 +79,12 @@ func publishedTariffTier(fields map[string]semreg.Value, tariff uint, count int,
 	for _, record := range *boundaries {
 		fields := tariffRecordFields(record)
 		id, ok := publishedTariffMember[model.TierBoundaryIdType](fields["key.boundary"], len(*boundaries))
-		if !ok || !recordSymbol(fields, "boundary_kind", "power") {
+		if !ok {
 			return tier, false
 		}
 		low, high := fields["tariff.lower_power"], fields["tariff.upper_power"]
 		lower, upper := scaled(low, quantityRow{"unit.watt", identity}), scaled(high, quantityRow{"unit.watt", identity})
-		if (low.Kind != "" && lower == nil) || (high.Kind != "" && upper == nil) {
+		if (lower == nil && upper == nil) || (low.Kind != "" && lower == nil) || (high.Kind != "" && upper == nil) {
 			return tier, false
 		}
 		tier.Boundary = append(tier.Boundary, model.TierBoundaryDataType{BoundaryId: id, LowerBoundaryValue: lower, UpperBoundaryValue: upper})

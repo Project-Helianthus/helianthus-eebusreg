@@ -118,7 +118,6 @@ func unnumberedPowerBoundary(boundary model.TierBoundaryDataType, count int) (se
 	if boundary.BoundaryId != nil {
 		record = append(record, coordinationField("key.boundary", unsignedValue(uint(*boundary.BoundaryId))))
 	}
-	record = append(record, tariffSymbol("boundary_kind", "power"))
 	for _, endpoint := range []struct {
 		field string
 		value *model.ScaledNumberType
@@ -132,7 +131,7 @@ func unnumberedPowerBoundary(boundary model.TierBoundaryDataType, count int) (se
 		}
 		record = append(record, coordinationField(endpoint.field, value))
 	}
-	return record, true
+	return record, boundary.LowerBoundaryValue != nil || boundary.UpperBoundaryValue != nil
 }
 
 func (f *tariffFeature) unnumberedIncentive(key tariffKey, boundaries []model.TierBoundaryDataType, incentive model.IncentiveDataType) (semreg.TypedField, bool) {
