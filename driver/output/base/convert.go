@@ -149,16 +149,15 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 			item.facts = append(item.facts, vehicleConnectorFacts(item.id, parent, relations, energy, sessionOmissions)...)
 		}
 		result := convertDraft(item, parent, cited, enabled)
-		if !observationsComplete && item.kind == "resource.room" && !cited {
-			const temperature = "thermal.room.measurement_air_temperature"
+		if !observationsComplete && !cited && retainsObservationHierarchy(result) {
 			prepared.seen[item.id] = struct{}{}
-			if !slices.Contains(result.Elements, temperature) && !slices.Contains(result.MissingElements, temperature) {
+			if !hasRetainedHierarchyObservation(result) {
 				continue
 			}
 			result.RetainParent = true
 		}
 		if observationsComplete {
-			noteAbsentHeatingTemperature(&result)
+			noteAbsentObservations(&result)
 		}
 		prepared.grouping[result.ResourceID] = grouping
 		prepared.assets[result.ResourceID] = item.asset

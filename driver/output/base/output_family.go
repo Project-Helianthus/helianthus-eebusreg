@@ -37,17 +37,37 @@ func familyFor(kind, id string, facts []graph.LensFact) string {
 	return outputFamilies[kind]
 }
 
-func noteAbsentHeatingTemperature(result *eebusruntime.LensResult) {
-	var element string
+func retainsObservationHierarchy(result eebusruntime.LensResult) bool {
+	return result.Family == "room" || result.Family == "pv string" && !result.InputDimension
+}
+
+func hasRetainedHierarchyObservation(result eebusruntime.LensResult) bool {
+	if result.Family == "pv string" {
+		return len(result.Facts) > 0 || len(result.MissingElements) > 0
+	}
+	const temperature = "thermal.room.measurement_air_temperature"
+	return slices.Contains(result.Elements, temperature) || slices.Contains(result.MissingElements, temperature)
+}
+
+func noteAbsentObservations(result *eebusruntime.LensResult) {
+	var elements []string
 	switch result.Family {
 	case "room":
-		element = "thermal.room.measurement_air_temperature"
+		elements = []string{"thermal.room.measurement_air_temperature"}
 	case "dhw":
-		element = "thermal.measurement.dhw_temperature"
-	default:
-		return
+		elements = []string{"thermal.measurement.dhw_temperature"}
+	case "pv string":
+		if result.InputDimension {
+			return
+		}
+		elements = []string{
+			"pv.string.power", "pv.string.current", "pv.string.voltage",
+			"pv.dc.energy", "pv.string.insulation_resistance", "pv.string.temperature",
+		}
 	}
-	if !slices.Contains(result.Elements, element) && !slices.Contains(result.MissingElements, element) {
-		result.MissingElements = append(result.MissingElements, element)
+	for _, element := range elements {
+		if !slices.Contains(result.Elements, element) && !slices.Contains(result.MissingElements, element) {
+			result.MissingElements = append(result.MissingElements, element)
+		}
 	}
 }
