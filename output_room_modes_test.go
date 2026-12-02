@@ -79,6 +79,18 @@ func TestOutputBindingServesRoomModesIndependently(t *testing.T) {
 		t.Fatal("heating did not recover independently")
 	}
 	assertRoomModeRelations(t, peer, wire, [][]uint{{1, 3}, {6, 8}})
+	result.Facts = nil
+	result.MissingElements = []string{heating, cooling}
+	binding.Apply(result)
+	if active(heatCase) || active(coolCase) {
+		t.Fatal("neither function should be announced after complete mode loss")
+	}
+	for _, feature := range peer.discovery(t).FeatureInformation {
+		desc := feature.Description
+		if desc.Type == "HVAC" && desc.Role == "server" && slices.Equal(desc.Address.Entity, address) {
+			t.Fatal("HVAC feature still visible after removing its last use case")
+		}
+	}
 }
 
 func roomModeFacts(element, current string, supported ...string) []eebusruntime.LensFact {
