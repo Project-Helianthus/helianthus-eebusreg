@@ -116,15 +116,28 @@ func TestOutputCutRetainsFamilyHierarchy(t *testing.T) {
 			containsRelation("other-system", "unknown-inverter", "asset-other"),
 			containsRelation("omitted-system", "omitted-inverter", "asset-omitted"),
 		},
-		Facts: []graph.LensFact{outdoor, stringEnergy, inputPower,
-			acType("heat-pump", "thermal.configuration.ac_type.heat_pump_inverter"),
-			acType("cooling-unit", "thermal.configuration.ac_type.cooling_inverter"),
-		},
+		Facts: []graph.LensFact{outdoor, stringEnergy, inputPower},
 	}
 	script := newFeedScript(ref)
 	script.setLens(ref, lensHierarchy, page)
 	script.setLens(ref, lensComposition, page)
+	script.setLens(ref, "lens.thermal", graph.LensResult{Cut: ref, Facts: []graph.LensFact{
+		acType("heat-pump", "thermal.configuration.ac_type.heat_pump_inverter"),
+		acType("cooling-unit", "thermal.configuration.ac_type.cooling_inverter"),
+	}})
 	prepared := mustPrepare(t, script, ref, true)
+	thermalEntries := map[semreg.ResourceID]bool{}
+	for _, request := range script.Requests() {
+		if request.Lens == lensThermal {
+			if request.Entry.Kind != graph.EntryResource || request.Depth != 0 {
+				t.Fatalf("thermal classification request was not scoped to one resource: %+v", request)
+			}
+			thermalEntries[request.Entry.Resource] = true
+		}
+	}
+	if len(thermalEntries) != 2 || !thermalEntries["heat-pump"] || !thermalEntries["cooling-unit"] {
+		t.Fatalf("thermal classification requests = %v", thermalEntries)
+	}
 	for _, tc := range []struct{ id, family, parent string }{
 		{"pv-system", "pv", ""},
 		{"pv-inverter", "inverter", "pv-system"},

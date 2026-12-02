@@ -16,6 +16,7 @@ const (
 	lensHierarchy   = "lens.installation_hierarchy"
 	lensComposition = "lens.equipment_composition"
 	lensEnergy      = "lens.energy_flow"
+	lensThermal     = "lens.thermal"
 	// Depths are the catalog max_depth of each lens. A deeper request is rejected.
 	depthHierarchy   = 16
 	depthComposition = 8
@@ -76,6 +77,19 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 		id := string(resource.Resource.ResourceID)
 		facts := factsFor(body.facts, id, omitted)
 		family := familyFor(kind, id, facts)
+		if kind == "resource.terminal_unit" {
+			// The composition lens admits the resource. Its AC type belongs to the thermal control plane.
+			request := lensRequest(lensThermal, 0, graph.EntryPoint{Kind: graph.EntryResource, Resource: resource.Resource.ResourceID})
+			thermal, err := readLens(ctx, input, ref, request)
+			if err != nil {
+				return preparedCut{}, err
+			}
+			thermalOmissions := omissionsOf(ref, hierarchy.Cut, composition.Cut, thermal.Cut)
+			if !sameCut(ref, thermal.Cut) {
+				return preparedCut{omissions: thermalOmissions}, errCutMismatch
+			}
+			family = familyFor(kind, id, factsFor(thermal.Facts, id, omissionSet(thermalOmissions)))
+		}
 		if family == "" {
 			continue
 		}
