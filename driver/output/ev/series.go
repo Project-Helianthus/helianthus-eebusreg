@@ -311,8 +311,14 @@ func (f *seriesFeature) onWrite(msg *spineapi.Message) {
 }
 
 func (f *seriesFeature) write(msg *spineapi.Message) model.ErrorType {
-	if !boundEVPeer(f.entity, f, msg) || msg.Cmd.TimeSeriesListData == nil || len(msg.Cmd.TimeSeriesListData.TimeSeriesData) != 1 ||
-		msg.FilterDelete != nil || (msg.FilterPartial != nil && !reflect.DeepEqual(msg.FilterPartial, model.NewFilterTypePartial())) {
+	if !boundEVPeer(f.entity, f, msg) || msg.Cmd.TimeSeriesListData == nil {
+		return rejected("vehicle maximum-power curve write")
+	}
+	if msg.FilterDelete != nil {
+		return f.deleteCurve(msg)
+	}
+	if len(msg.Cmd.TimeSeriesListData.TimeSeriesData) != 1 ||
+		(msg.FilterPartial != nil && !reflect.DeepEqual(msg.FilterPartial, model.NewFilterTypePartial())) {
 		return rejected("vehicle maximum-power curve write")
 	}
 	row := msg.Cmd.TimeSeriesListData.TimeSeriesData[0]
@@ -321,6 +327,9 @@ func (f *seriesFeature) write(msg *spineapi.Message) model.ErrorType {
 		return rejected("vehicle maximum-power curve selector")
 	}
 	committed := f.committedSeries(*row.TimeSeriesId)
+	if len(row.TimeSeriesSlot) != 0 && row.TimeSeriesSlot[0].TimePeriod != nil {
+		return f.writeCurvePeriods(msg, row, committed)
+	}
 	slot, ok := curveWriteSlot(row.TimeSeriesSlot, committed.TimeSeriesSlot)
 	if !ok {
 		return rejected("vehicle maximum-power curve selector")
@@ -363,10 +372,33 @@ func (f *seriesFeature) write(msg *spineapi.Message) model.ErrorType {
 		coordinationField("curve.maximum_power", maximum),
 		coordinationField("curve.slots_present", semreg.Value{Kind: semreg.ValueBoolean, Boolean: ptr(true)}),
 	}
+	return f.dispatchCurve(msg, args)
+}
+
+func (f *seriesFeature) deleteCurve(msg *spineapi.Message) model.ErrorType {
+	filter, err := msg.FilterDelete.Data()
+	if err != nil || filter.Elements != nil || msg.FilterPartial != nil || len(msg.Cmd.TimeSeriesListData.TimeSeriesData) != 0 {
+		return rejected("vehicle maximum-power curve delete")
+	}
+	selector, ok := filter.Selector.(*model.TimeSeriesListDataSelectorsType)
+	if !ok || selector.TimeSeriesId == nil || !f.curves[*selector.TimeSeriesId] {
+		return rejected("vehicle maximum-power curve delete selector")
+	}
+	args := []semreg.TypedField{
+		coordinationField("key.series", unsignedValue(uint(*selector.TimeSeriesId))),
+		coordinationField("curve.slots_present", semreg.Value{Kind: semreg.ValueBoolean, Boolean: ptr(false)}),
+	}
+	if selector.TimeSeriesSlotId != nil {
+		args = append(args, coordinationField("key.series_slot", unsignedValue(uint(*selector.TimeSeriesSlotId))))
+	}
+	return f.dispatchCurve(msg, args)
+}
+
+func (f *seriesFeature) dispatchCurve(msg *spineapi.Message, args []semreg.TypedField) model.ErrorType {
 	outcome := dispatchEV(f.target, msg, curveOperation, "CEVC-sc2", args)
 	if outcome.ErrorNumber == model.ErrorNumberTypeNoError {
 		msg.Cmd.TimeSeriesListData = localData[*model.TimeSeriesListDataType](f, model.FunctionTypeTimeSeriesListData)
-		msg.FilterPartial = nil
+		msg.FilterPartial, msg.FilterDelete = nil, nil
 	}
 	return outcome
 }
@@ -392,7 +424,7 @@ func curveWriteSlot(requested, committed []model.TimeSeriesSlotType) (model.Time
 	var changed model.TimeSeriesSlotType
 	published := map[model.TimeSeriesSlotIdType]model.TimeSeriesSlotType{}
 	for _, slot := range committed {
-		published[*slot.TimeSeriesSlotId] = slot
+		published[curveSlotID(slot)] = slot
 	}
 	for _, slot := range requested {
 		if slot.TimeSeriesSlotId == nil {
@@ -416,7 +448,7 @@ func curveWriteSlot(requested, committed []model.TimeSeriesSlotType) (model.Time
 }
 
 func sameCurveSlot(slot, previous model.TimeSeriesSlotType) bool {
-	if slot.Duration == nil {
+	if slot.Duration == nil || previous.Duration == nil {
 		return false
 	}
 	duration, err := slot.Duration.GetTimeDuration()

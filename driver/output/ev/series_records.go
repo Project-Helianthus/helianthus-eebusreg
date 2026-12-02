@@ -1,0 +1,98 @@
+package ev
+
+import (
+	"reflect"
+	"time"
+
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
+	"github.com/Project-Helianthus/helianthus-spine-go/model"
+)
+
+func (f *seriesFeature) writeCurvePeriods(msg *spineapi.Message, row, committed model.TimeSeriesDataType) model.ErrorType {
+	if !reflect.DeepEqual(row, model.TimeSeriesDataType{
+		TimeSeriesId: row.TimeSeriesId, TimePeriod: row.TimePeriod, TimeSeriesSlot: row.TimeSeriesSlot,
+	}) || row.TimePeriod.EndTime == nil {
+		return rejected("vehicle maximum-power curve period fields")
+	}
+	start, startErr := row.TimePeriod.StartTime.GetTimeDuration()
+	end, endErr := row.TimePeriod.EndTime.GetTimeDuration()
+	if startErr != nil || endErr != nil || start < 0 || end <= start {
+		return rejected("vehicle maximum-power curve period")
+	}
+	records, covered, valid := curvePeriodRecords(row.TimeSeriesSlot, end-start)
+	if !valid {
+		return rejected("vehicle maximum-power curve slot periods")
+	}
+	if msg.FilterPartial == nil {
+		for _, current := range committed.TimeSeriesSlot {
+			if _, retained := covered[curveSlotID(current)]; !retained {
+				return rejected("vehicle maximum-power curve unfiltered omission")
+			}
+		}
+	}
+	records = append([]semreg.FieldRecord{{
+		coordinationField("curve.end", secondsValue(end)),
+		coordinationField("curve.start", secondsValue(start)),
+	}}, records...)
+	args := []semreg.TypedField{
+		coordinationField("key.series", unsignedValue(uint(*row.TimeSeriesId))),
+		coordinationField("curve.records", semreg.Value{Kind: semreg.ValueRecords, Records: &records}),
+		coordinationField("curve.slots_present", semreg.Value{Kind: semreg.ValueBoolean, Boolean: ptr(true)}),
+	}
+	return f.dispatchCurve(msg, args)
+}
+
+func curveSlotID(slot model.TimeSeriesSlotType) model.TimeSeriesSlotIdType {
+	if slot.TimeSeriesSlotId != nil {
+		return *slot.TimeSeriesSlotId
+	}
+	return 0
+}
+
+func curvePeriodRecords(slots []model.TimeSeriesSlotType, span time.Duration) ([]semreg.FieldRecord, map[model.TimeSeriesSlotIdType]struct{}, bool) {
+	records := make([]semreg.FieldRecord, 0, len(slots))
+	covered := make(map[model.TimeSeriesSlotIdType]struct{}, len(slots))
+	var offset time.Duration
+	for i, slot := range slots {
+		id := curveSlotID(slot)
+		if _, seen := covered[id]; seen || (i > 0 && id <= curveSlotID(slots[i-1])) {
+			return nil, nil, false
+		}
+		start, end, ok := curveSlotPeriod(slot, slots[i+1:])
+		if !ok || start != offset || end > span {
+			return nil, nil, false
+		}
+		maximum := wireQuantity(slot.MaxValue, "unit.watt")
+		if maximum.Quantity == nil || *slot.MaxValue.Number < 0 {
+			return nil, nil, false
+		}
+		record := semreg.FieldRecord{
+			coordinationField("key.series_slot", unsignedValue(uint(id))),
+			coordinationField("curve.duration", secondsValue(end-start)),
+			coordinationField("curve.maximum_power", maximum),
+		}
+		records = append(records, record)
+		covered[id] = struct{}{}
+		offset = end
+	}
+	return records, covered, offset == span
+}
+
+func curveSlotPeriod(slot model.TimeSeriesSlotType, rest []model.TimeSeriesSlotType) (time.Duration, time.Duration, bool) {
+	if slot.TimePeriod == nil || slot.TimePeriod.StartTime == nil || !reflect.DeepEqual(slot, model.TimeSeriesSlotType{
+		TimeSeriesSlotId: slot.TimeSeriesSlotId, TimePeriod: slot.TimePeriod, MaxValue: slot.MaxValue,
+	}) {
+		return 0, 0, false
+	}
+	endTime := slot.TimePeriod.EndTime
+	if endTime == nil && len(rest) != 0 && rest[0].TimePeriod != nil {
+		endTime = rest[0].TimePeriod.StartTime
+	}
+	if endTime == nil {
+		return 0, 0, false
+	}
+	start, startErr := slot.TimePeriod.StartTime.GetTimeDuration()
+	end, endErr := endTime.GetTimeDuration()
+	return start, end, startErr == nil && endErr == nil && end > start
+}

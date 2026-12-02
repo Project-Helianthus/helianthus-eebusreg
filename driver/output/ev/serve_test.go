@@ -116,6 +116,38 @@ func TestVehicleCurveWriteUsesSeriesPeriod(t *testing.T) {
 			}
 		})
 	}
+	t.Run("scoped deletion and approval deadline", func(t *testing.T) {
+		deadline := time.Now().Add(time.Second)
+		calls := 0
+		feature.target.Write = func(_ context.Context, operation semreg.DefinitionRef, args []semreg.TypedField, budget operations.Budget, _, _ string) (operations.Outcome, error) {
+			calls++
+			want := []semreg.TypedField{
+				coordinationField("key.series", unsignedValue(uint(seriesID))),
+				coordinationField("curve.slots_present", semreg.Value{Kind: semreg.ValueBoolean, Boolean: ptr(false)}),
+				coordinationField("key.series_slot", unsignedValue(uint(slotID))),
+			}
+			if operation.ID != "evse.operation."+curveOperation || !reflect.DeepEqual(args, want) || budget.Absolute != deadline {
+				t.Fatalf("unexpected owner call: %s, %+v, %+v", operation.ID, args, budget)
+			}
+			return operations.Outcome{Reply: operations.ReplyACK}, nil
+		}
+		msg := &spineapi.Message{EntityRemote: actor, FeatureRemote: client, WriteApprovalDeadline: deadline,
+			FilterDelete: &model.FilterType{TimeSeriesListDataSelectors: &model.TimeSeriesListDataSelectorsType{
+				TimeSeriesId: ptr(seriesID), TimeSeriesSlotId: ptr(slotID),
+			}},
+			Cmd: model.CmdType{TimeSeriesListData: &model.TimeSeriesListDataType{}},
+		}
+		compound := *msg
+		compound.FilterPartial = model.NewFilterTypePartial()
+		if result := feature.write(&compound); result.ErrorNumber == model.ErrorNumberTypeNoError || calls != 0 {
+			t.Fatalf("compound request returned %s and invoked owner %d times", result.String(), calls)
+		}
+		if result := feature.write(msg); result.ErrorNumber != model.ErrorNumberTypeNoError || calls != 1 || msg.FilterDelete != nil ||
+			!reflect.DeepEqual(msg.Cmd.TimeSeriesListData, committed) {
+			t.Fatalf("scoped deletion returned %s and invoked owner %d times", result.String(), calls)
+		}
+	})
+
 }
 
 func TestServeHasGodoc(t *testing.T) {
