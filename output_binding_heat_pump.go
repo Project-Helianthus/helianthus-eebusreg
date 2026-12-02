@@ -1,6 +1,7 @@
 package eebusruntime
 
 import (
+	"slices"
 	"time"
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/heating"
@@ -44,4 +45,25 @@ func (b *OutputBinding) serveHeatPump(resource string, overlapping bool) error {
 	}
 	b.byResource[resource] = entity
 	return entity.render()
+}
+
+// MonitoringLoss returns the missing elements, scenarios and server features
+// recorded when the binding last applied the resource's use cases.
+func (b *OutputBinding) MonitoringLoss(resourceID string) []string {
+	outputBindingGate.Lock()
+	defer outputBindingGate.Unlock()
+	if b.liveNodeLocked() == nil {
+		return nil
+	}
+	return slices.Clone(b.gaps[resourceID])
+}
+
+func (b *OutputBinding) recordGaps(resourceID string, loss []string) {
+	if len(loss) == 0 {
+		return
+	}
+	if b.gaps == nil {
+		b.gaps = map[string][]string{}
+	}
+	b.gaps[resourceID] = append([]string(nil), loss...)
 }
