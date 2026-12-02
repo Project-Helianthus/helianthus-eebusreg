@@ -26,6 +26,12 @@
 // Unknown, including a missing route, is a negative acknowledgement and is
 // not reported as success.
 //
+// A caller schedules the protocol's next transition and observes its current
+// obligation. A local timer action can use the current setting owner's
+// call-bound route, tied to the output's cancellation. The protocol timers
+// never supply the execution deadline of a peer write. An inbound write uses
+// the pending SPINE approval's original finite deadline.
+//
 // The package adds no confirmation step. Failsafe power and failsafe duration
 // minimum values accepted from the energy guard are stored in the binding
 // directory and loaded by the next service opened on that directory for the

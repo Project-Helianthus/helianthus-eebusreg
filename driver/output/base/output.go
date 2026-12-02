@@ -115,6 +115,8 @@ func (o *Output) StartOutput(ctx context.Context, input semdriver.SemanticInput,
 		return errors.New("output is unavailable")
 	}
 	defer o.dropState()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	session := newOutputSession(operations)
 	if o.binding != nil {
 		var feed any = session.settingFor
@@ -344,5 +346,30 @@ func (s retainedOutputSession) PowerLimitFor(resource string, use operations.Use
 	dispatch := settingDispatch{ScopedOperations: s.port, session: s.outputSession, cut: cut}
 	return capture, func(write operations.LimitWrite, deadline time.Time) (operations.Outcome, error) {
 		return s.relay.PeerLimit(s.ctx, dispatch, capture, resource, use, write, deadline)
+	}
+}
+
+// PowerLimitOwnerFor binds a local timer write to the owner in the current cut.
+// The binding chooses the lifespan of the individual in-process call.
+func (s retainedOutputSession) PowerLimitOwnerFor(resource string, use operations.UseCase) (context.Context, string, func(context.Context, operations.LimitWrite) (operations.Outcome, error)) {
+	cut := s.current.Load()
+	if cut == nil {
+		return nil, "", nil
+	}
+	capture, ok := cut.byResource[resource]
+	if !ok {
+		return nil, "", nil
+	}
+	owner, ok := capture.PowerLimitOwnerKey(resource, use)
+	if !ok {
+		return nil, "", nil
+	}
+	dispatch := settingDispatch{ScopedOperations: s.port, session: s.outputSession, cut: cut}
+	return s.ctx, owner, func(ctx context.Context, write operations.LimitWrite) (operations.Outcome, error) {
+		outcome, err := s.relay.CallBoundLimit(ctx, dispatch, capture, resource, use, write)
+		if outcome.Reason == settingTargetReason {
+			outcome.Held = true
+		}
+		return outcome, err
 	}
 }

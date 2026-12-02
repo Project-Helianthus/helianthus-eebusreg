@@ -25,9 +25,11 @@ const StateUnlimitedAutonomous
 const StateUnlimitedControlled
 const UseCaseConsumption
 const UseCaseProduction
+func Capture.PowerLimitOwnerKey
 func Capture.PowerLimitSource
 func NewRelay
 func Open
+func Relay.CallBoundLimit
 func Relay.Consumption
 func Relay.PeerLimit
 func Relay.PeerWrite
@@ -36,6 +38,7 @@ func Service.Failsafe
 func Service.Heartbeat
 func Service.Limit
 func Service.Loss
+func Service.NextTransition
 func Service.Obligation
 func Service.Observe
 func Service.Started

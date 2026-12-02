@@ -408,6 +408,8 @@ func (b *OutputBinding) removeEntity(node shipNode, resource string) error {
 		return errExistingNode
 	}
 	entity := b.byResource[resource]
+	limit, _ := entity.powerLimit.(*boundPowerLimit)
+	limit.retire()
 	if err := remover.RemoveEntity(entity.address); err != nil {
 		return err
 	}
