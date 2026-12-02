@@ -316,7 +316,7 @@ func assertSecondHostDeadline(t *testing.T, observed eebusruntime.SecondHostPowe
 	case <-time.After(secondHostApprovalTimeout):
 		t.Fatal("native approval did not deliver an original deadline")
 	}
-	if elapsed := observed.Deadline.Sub(original); original.IsZero() || elapsed < -50*time.Millisecond || elapsed > 50*time.Millisecond {
+	if original.IsZero() || !observed.Deadline.Equal(original) {
 		t.Fatalf("owner deadline %v differs from native deadline %v", observed.Deadline, original)
 	}
 }
