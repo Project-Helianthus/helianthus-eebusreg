@@ -176,6 +176,17 @@ func monitoringWithdraw(outcome monitoringOutcome, gap string) monitoringOutcome
 // applyInverterPowerLimit serves production limits on a real output node.
 // A fake node, a missing entity or a refused service leaves the recorded losses.
 func (b *OutputBinding) applyInverterPowerLimit(result LensResult, outcome monitoringOutcome, relay powerLimitRelay) monitoringOutcome {
+	if b != nil {
+		if served, gap, routed := b.serveBoundPowerLimit(result, eebusfacade.PowerLimitKindProduction); routed {
+			if gap != "" {
+				outcome.Loss = append(outcome.Loss, gap)
+			}
+			if served {
+				outcome.Loss = monitoringClearNamed(outcome.Loss, inverterServedPowerLimitLosses())
+			}
+			return outcome
+		}
+	}
 	node, address, ok := inverterPowerLimitTarget(b, result)
 	if !ok {
 		return outcome

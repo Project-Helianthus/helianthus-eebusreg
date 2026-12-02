@@ -122,6 +122,7 @@ type boundEntity struct {
 	parent           string
 	withdrawn        bool
 	setting          any
+	powerLimit       any
 	render           func() error
 	vehicleFacts     []vehicleLeafFact
 	vehiclePhases    map[string]string
@@ -234,8 +235,8 @@ func NewOutputBinding(runtime Runtime, directory string) (*OutputBinding, error)
 }
 
 // liveNodeLocked resolves this runtime's node on every call. A replaced service
-// releases the old node's charger publication cache, forgets entities added on
-// that node, and keeps stored addresses. A failed lookup leaves the held node.
+// retires its power-limit calls, releases its charger publication cache and
+// keeps stored addresses. A failed lookup leaves the held node.
 func (b *OutputBinding) liveNodeLocked() shipNode {
 	if b == nil {
 		return nil
@@ -245,6 +246,10 @@ func (b *OutputBinding) liveNodeLocked() shipNode {
 		return nil
 	}
 	if node != b.node {
+		for _, entity := range b.byResource {
+			limit, _ := entity.powerLimit.(*boundPowerLimit)
+			limit.retire()
+		}
 		releaseReplacedChargerNode(b.node)
 		b.byResource = map[string]boundEntity{}
 		b.order = nil
@@ -330,7 +335,15 @@ func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay, or
 		switch result.Family {
 		case "charger":
 			served := withExtensionElements(result)
-			b.recordGaps(result.ResourceID, holdChargerConsumption(relay, served, b.serveChargerOutput(served).Loss))
+			loss := b.serveChargerOutput(served).Loss
+			if _, gap, routed := b.serveBoundPowerLimit(served, eebusfacade.PowerLimitKindConsumption); routed {
+				if gap != "" {
+					loss = append(loss, gap)
+				}
+			} else {
+				loss = holdChargerConsumption(relay, served, loss)
+			}
+			b.recordGaps(result.ResourceID, loss)
 			return nil
 		default:
 			return b.applyInverterMonitoring(result, relay)
@@ -392,7 +405,7 @@ func (b *OutputBinding) withdraw(resourceID, kind string) error {
 		return err
 	}
 	entity = b.byResource[resourceID]
-	entity.render, entity.setting = nil, nil
+	entity.render, entity.setting, entity.powerLimit = nil, nil, nil
 	entity.vehicleFacts, entity.vehiclePhases, entity.vehicleConnector = nil, nil, ""
 	b.byResource[resourceID] = entity
 	delete(b.gaps, resourceID)
@@ -405,6 +418,8 @@ func (b *OutputBinding) removeEntity(node shipNode, resource string) error {
 		return errExistingNode
 	}
 	entity := b.byResource[resource]
+	limit, _ := entity.powerLimit.(*boundPowerLimit)
+	limit.retire()
 	if err := remover.RemoveEntity(entity.address); err != nil {
 		return err
 	}

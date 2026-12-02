@@ -37,25 +37,28 @@ const (
 	PowerLimitSignalFailsafeLimit PowerLimitSignal = "failsafe limit"
 	// PowerLimitSignalFailsafeDuration is a failsafe duration minimum write.
 	PowerLimitSignalFailsafeDuration PowerLimitSignal = "failsafe duration"
+	// PowerLimitSignalFailsafePair carries both failsafe values from one write.
+	PowerLimitSignalFailsafePair PowerLimitSignal = "failsafe pair"
 	// PowerLimitSignalHeartbeat is a heartbeat notification.
 	PowerLimitSignalHeartbeat PowerLimitSignal = "heartbeat"
 )
 
 // PowerLimitEvent is one signal from the controllable-system use case at an entity address.
 type PowerLimitEvent struct {
-	Address       string
-	Kind          PowerLimitKind
-	Signal        PowerLimitSignal
-	Active        bool
-	Watts         float64
-	Duration      time.Duration
-	Changeable    bool
-	ActivePresent bool
-	WattValue     *spinemodel.ScaledNumberType
-	WrittenPeriod *spinemodel.TimePeriodType
+	Address               string
+	Kind                  PowerLimitKind
+	Signal                PowerLimitSignal
+	Active                bool
+	Watts                 float64
+	Duration              time.Duration
+	Changeable            bool
+	ActivePresent         bool
+	WattValue             *spinemodel.ScaledNumberType
+	WrittenPeriod         *spinemodel.TimePeriodType
+	WriteApprovalDeadline time.Time
 }
 
-// PowerLimitAnswer is the handler decision for a limit write.
+// PowerLimitAnswer is the handler decision for a pending write.
 type PowerLimitAnswer struct {
 	Answered bool
 	Approve  bool
@@ -105,14 +108,34 @@ type powerLimitRecord struct {
 	production         *lpp.LPP
 	stopped            atomic.Bool
 	mu                 sync.Mutex
+	writeMu            sync.Mutex
 	failsafeMu         sync.Mutex
 	notesMu            sync.Mutex
 	notes              []powerLimitNote
 	configurationNoted atomic.Bool
+	configured         atomic.Bool
 }
 
-// ServePowerLimit serves the controllable system of the selected use case on the
+// ServePowerLimit serves the selected controllable-system use case on the addressed entity.
 func (n *OutputNode) ServePowerLimit(address string, kind PowerLimitKind, handler PowerLimitHandler) error {
+	return n.servePowerLimit(address, kind, handler, nil)
+}
+
+// PowerLimitConfiguration holds the initial failsafe power in watts and the
+// minimum failsafe duration, which must be between two and twenty-four hours.
+type PowerLimitConfiguration struct {
+	Watts    float64
+	Duration time.Duration
+}
+
+// ServeConfiguredPowerLimit serves a power limit and installs the supplied
+// configuration when the service first becomes configured. Rebinding a
+// configured service replaces its handler and preserves the current settings.
+func (n *OutputNode) ServeConfiguredPowerLimit(address string, kind PowerLimitKind, handler PowerLimitHandler, config PowerLimitConfiguration) error {
+	return n.servePowerLimit(address, kind, handler, &config)
+}
+
+func (n *OutputNode) servePowerLimit(address string, kind PowerLimitKind, handler PowerLimitHandler, config *PowerLimitConfiguration) error {
 	entity, ok := n.boundPowerLimit(address, kind, handler)
 	if !ok {
 		return errOutputNode
@@ -133,6 +156,10 @@ func (n *OutputNode) ServePowerLimit(address string, kind PowerLimitKind, handle
 	if current != nil && current.entity == entity && current.kind == kind && !current.stopped.Load() {
 		n.mu.Lock()
 		ready := current.boundLocked() && powerLimitReady(entity, kind)
+		if ready && config != nil && !current.configured.Load() {
+			ready = current.applyFailsafe(*config) == nil
+			current.configured.Store(ready)
+		}
 		if ready {
 			current.mu.Lock()
 			current.handler = handler
@@ -152,7 +179,7 @@ func (n *OutputNode) ServePowerLimit(address string, kind PowerLimitKind, handle
 	}
 	state.mu.Unlock()
 
-	record, err := n.startPowerLimit(address, entity, kind, handler)
+	record, err := n.startPowerLimit(address, entity, kind, handler, config)
 	if err == nil && powerLimitPublishGate != nil {
 		powerLimitPublishGate()
 	}
@@ -185,7 +212,7 @@ func (n *OutputNode) boundPowerLimit(address string, kind PowerLimitKind, handle
 	}
 	return entity, true
 }
-func (n *OutputNode) startPowerLimit(address string, entity spineapi.EntityLocalInterface, kind PowerLimitKind, handler PowerLimitHandler) (*powerLimitRecord, error) {
+func (n *OutputNode) startPowerLimit(address string, entity spineapi.EntityLocalInterface, kind PowerLimitKind, handler PowerLimitHandler, config *PowerLimitConfiguration) (*powerLimitRecord, error) {
 	if powerLimitStartGate != nil {
 		powerLimitStartGate()
 	}
@@ -218,6 +245,10 @@ func (n *OutputNode) startPowerLimit(address string, entity spineapi.EntityLocal
 	}
 	if err == nil && nominal {
 		err = record.applyAdmittedNominal(watts)
+	}
+	if err == nil && config != nil {
+		err = record.applyFailsafe(*config)
+		record.configured.Store(err == nil)
 	}
 	if err != nil {
 		record.stopped.Store(true)
@@ -284,9 +315,13 @@ func (n *OutputNode) deliverPowerLimit(record *powerLimitRecord, event eebusapi.
 	}
 	switch event {
 	case lpc.DataUpdateFailsafeConsumptionActivePowerLimit, lpp.DataUpdateFailsafeProductionActivePowerLimit:
-		notifyPowerLimit(record, handler, PowerLimitSignalFailsafeLimit)
+		if !record.configured.Load() {
+			notifyPowerLimit(record, handler, PowerLimitSignalFailsafeLimit)
+		}
 	case lpc.DataUpdateFailsafeDurationMinimum, lpp.DataUpdateFailsafeDurationMinimum:
-		notifyPowerLimit(record, handler, PowerLimitSignalFailsafeDuration)
+		if !record.configured.Load() {
+			notifyPowerLimit(record, handler, PowerLimitSignalFailsafeDuration)
+		}
 	case lpc.DataUpdateHeartbeat, lpp.DataUpdateHeartbeat:
 		notifyPowerLimit(record, handler, PowerLimitSignalHeartbeat)
 	default:
@@ -359,6 +394,10 @@ func (n *OutputNode) approveInverterConfiguration(address string, entity spineap
 	if production != nil && production.entity == entity {
 		production.failsafeMu.Lock()
 		defer production.failsafeMu.Unlock()
+		if production.configured.Load() {
+			production.writeMu.Lock()
+			defer production.writeMu.Unlock()
+		}
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -398,6 +437,10 @@ func setApprovalCallback(feature spineapi.FeatureLocalInterface, callback spinea
 	return nil
 }
 func (record *powerLimitRecord) onLimitWrite(msg *spineapi.Message) {
+	if record.configured.Load() {
+		record.writeMu.Lock()
+		defer record.writeMu.Unlock()
+	}
 	n := record.node
 	n.mu.Lock()
 	item, valid := record.limitWriteLocked(msg)
@@ -408,7 +451,8 @@ func (record *powerLimitRecord) onLimitWrite(msg *spineapi.Message) {
 	}
 
 	limit := limitFromItem(item)
-	if record.kind == PowerLimitKindConsumption && limit.active && limit.watts < 0 {
+	if limit.active && (item.Value == nil || item.Value.Number == nil ||
+		(record.kind == PowerLimitKindConsumption && limit.watts < 0)) {
 		record.voteFeature(spinemodel.FeatureTypeTypeLoadControl, msg, false)
 		return
 	}
@@ -419,7 +463,8 @@ func (record *powerLimitRecord) onLimitWrite(msg *spineapi.Message) {
 		Address: record.address, Kind: record.kind, Signal: PowerLimitSignalLimit,
 		Active: limit.active, Watts: limit.watts, Duration: limit.duration,
 		ActivePresent: item.IsLimitActive != nil, WattValue: item.Value,
-		WrittenPeriod: writtenPowerLimitPeriod(msg, *item.LimitId),
+		WrittenPeriod:         writtenPowerLimitPeriod(msg, *item.LimitId),
+		WriteApprovalDeadline: msg.WriteApprovalDeadline,
 	})
 
 	n.mu.Lock()
@@ -431,6 +476,10 @@ func (record *powerLimitRecord) onLimitWrite(msg *spineapi.Message) {
 func (record *powerLimitRecord) onConfigurationWrite(msg *spineapi.Message) {
 	record.failsafeMu.Lock()
 	defer record.failsafeMu.Unlock()
+	if record.configured.Load() {
+		record.writeMu.Lock()
+		defer record.writeMu.Unlock()
+	}
 	record.node.mu.Lock()
 	defer record.node.mu.Unlock()
 	record.approveConfigurationLocked(msg, false)
@@ -452,6 +501,10 @@ func (record *powerLimitRecord) approveConfigurationLocked(msg *spineapi.Message
 		record.voteFeature(featureType, msg, false)
 		return
 	}
+	if record.configured.Load() {
+		record.voteFeature(featureType, msg, record.approveConfiguredFailsafe(msg, parsed))
+		return
+	}
 	prior := record.configurationNoted.Swap(true)
 	for _, note := range parsed {
 		record.pushNote(note)
@@ -470,6 +523,32 @@ func (record *powerLimitRecord) approveConfigurationLocked(msg *spineapi.Message
 	if !matched && !prior && !batteryApproved {
 		record.configurationNoted.Store(false)
 	}
+}
+
+func (record *powerLimitRecord) approveConfiguredFailsafe(msg *spineapi.Message, notes []powerLimitNote) bool {
+	if len(notes) == 0 {
+		return true
+	}
+	event := PowerLimitEvent{
+		Address: record.address, Kind: record.kind, Signal: notes[0].signal,
+		Changeable: true, WriteApprovalDeadline: msg.WriteApprovalDeadline,
+	}
+	if len(notes) == 2 {
+		event.Signal = PowerLimitSignalFailsafePair
+	}
+	for _, note := range notes {
+		event.Changeable = event.Changeable && note.changeable
+		if note.signal == PowerLimitSignalFailsafeLimit {
+			event.Watts = note.watts
+		} else {
+			event.Duration = note.duration
+		}
+	}
+	record.mu.Lock()
+	handler := record.handler
+	record.mu.Unlock()
+	answer := handler(event)
+	return answer.Answered && answer.Approve
 }
 
 // Compare the effective list so partial selectors and complete replacements
@@ -595,6 +674,36 @@ func (record *powerLimitRecord) voteFeature(featureType spinemodel.FeatureTypeTy
 	}
 	feature.ApproveOrDenyWrite(msg, result)
 }
+func (record *powerLimitRecord) applyFailsafe(config PowerLimitConfiguration) error {
+	if record.production != nil {
+		if err := record.production.SetFailsafeProductionActivePowerLimit(config.Watts, true); err != nil {
+			return err
+		}
+		return record.production.SetFailsafeDurationMinimum(config.Duration, true)
+	}
+	if err := record.consumption.SetFailsafeConsumptionActivePowerLimit(config.Watts, true); err != nil {
+		return err
+	}
+	return record.consumption.SetFailsafeDurationMinimum(config.Duration, true)
+}
+
+// WithdrawPowerLimit removes the selected use case and stops its event handler.
+func (n *OutputNode) WithdrawPowerLimit(address string, kind PowerLimitKind) error {
+	if value, ok := powerLimitNodes.Load(n); ok {
+		state := value.(*powerLimitNodeState)
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		for state.busy[address] {
+			state.wake.Wait()
+		}
+		if record := state.records[address]; record != nil && record.kind == kind {
+			record.stop()
+			delete(state.records, address)
+		}
+	}
+	return n.WithdrawUseCase(address, spinemodel.UseCaseActorTypeControllableSystem, powerLimitUseCaseName(kind))
+}
+
 func (record *powerLimitRecord) applyAdmittedNominal(watts float64) error {
 	var err error
 	if record.production != nil {

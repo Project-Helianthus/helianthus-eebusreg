@@ -1,7 +1,6 @@
 package eebusruntime
 
 import (
-	"context"
 	"encoding/json"
 	"maps"
 	"slices"
@@ -11,7 +10,6 @@ import (
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
-	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 )
 
 // The selected results are applied on the facade node of the running runtime
@@ -223,8 +221,8 @@ func (b *OutputBinding) applyVehicle(result LensResult, original *LensResult) er
 	facts := vehicleLeafFacts(result.Facts)
 	targets := vehicleTargets{Owner: result.ResourceID, Settings: map[string]vehicleSetting{}}
 	var connector string
-	if feed, ok := b.operations.(outputSessionFeed); ok && original != nil {
-		typed, phases, scope, partial, settingFor := feed.VehicleFor(original)
+	if feed := b.vehicleFeed(); feed != nil && original != nil {
+		typed, phases, scope, partial, settingFor := feed(original)
 		connector, targets.Phases, targets.Partial = scope, phases, partial
 		if settingFor != nil {
 			for _, resource := range phases {
@@ -314,28 +312,21 @@ func retainVehicleFacts(previous, update []vehicleLeafFact, partial, sameConnect
 	return update
 }
 
-type settingWrite = func(context.Context, semreg.DefinitionRef, []semreg.TypedField, operations.Budget, string, string) (operations.Outcome, error)
-
-type outputSetting struct {
-	Capture operations.Capture
-	Write   settingWrite
-}
-
-// The feed returns the retained port and, for an admitted resource, its capture
-// and writer. An empty resource asks only for the port.
-type outputSettingFeed = func(string) (semdriver.ScopedOperations, operations.Capture, settingWrite)
-
 type outputSessionFeed = struct {
 	SettingFor outputSettingFeed
-	VehicleFor func(*LensResult) ([]vehicleLeafFact, map[string]string, string, bool, outputSettingFeed)
+	VehicleFor vehicleFeed
 }
 
-func (b *OutputBinding) settingFeed() outputSettingFeed {
+type vehicleFeed = func(*LensResult) ([]vehicleLeafFact, map[string]string, string, bool, outputSettingFeed)
+
+func (b *OutputBinding) vehicleFeed() vehicleFeed {
 	switch feed := b.operations.(type) {
+	case interface {
+		VehicleFor(*LensResult) ([]vehicleLeafFact, map[string]string, string, bool, outputSettingFeed)
+	}:
+		return feed.VehicleFor
 	case outputSessionFeed:
-		return feed.SettingFor
-	case outputSettingFeed:
-		return feed
+		return feed.VehicleFor
 	default:
 		return nil
 	}

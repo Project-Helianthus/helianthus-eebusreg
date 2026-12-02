@@ -7,6 +7,8 @@ import (
 	"sync"
 	"time"
 	"unicode"
+
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 )
 
 var (
@@ -215,6 +217,51 @@ func (s *Service) Failsafe() Failsafe {
 	}
 }
 
+// WriteFailsafePair accepts both failsafe values in one configuration write.
+func (s *Service) WriteFailsafePair(at time.Time, watts int64, duration time.Duration) (Decision, error) {
+	if s == nil {
+		return Decision{}, errAbsent
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	saved := s.snapshot()
+	if err := s.begin(at); err != nil {
+		return Decision{}, err
+	}
+	if !s.withinEvaluation(at) {
+		decision := s.take(ReplyNACK, ReportRejected, false, false)
+		decision.Reason = reasonNotEvaluated
+		return decision, nil
+	}
+	if watts < 0 || !durationInRange(duration) {
+		decision := s.take(ReplyNACK, ReportRejected, false, true)
+		decision.Clause = s.clause("003/2")
+		decision.Reason = reasonDuration
+		if watts < 0 {
+			decision.Reason = reasonWireSign
+		}
+		decision.KeptPrevious = true
+		return decision, nil
+	}
+	if err := s.persistRecord(func(record *storedRecord) {
+		*record = storedRecord{hasPower: true, power: watts, hasDuration: true, duration: duration}
+	}); err != nil {
+		s.undoUnreportedWrite(saved)
+		return Decision{}, err
+	}
+
+	s.failsafeWatts, s.failsafeDuration = watts, duration
+	s.powerOrigin, s.durationOrigin = OriginEnergyGuard, OriginEnergyGuard
+	if s.failsafeDeadline(at) {
+		s.enterAutonomous("922")
+	}
+	decision := s.take(ReplyACK, ReportAccepted, false, true)
+	if decision.Clause == "" {
+		decision.Clause = s.clause("002/2")
+	}
+	return decision, nil
+}
+
 // Limit returns the accepted limit data. A rejected write does not replace it.
 func (s *Service) Limit() LimitData {
 	if s == nil {
@@ -267,4 +314,65 @@ func (s *Service) clause(id string) string {
 		return "LPP-" + id
 	}
 	return "LPC-" + id
+}
+
+// PowerLimitSource selects failsafe power inputs and reports whether the capture
+// admits the setting route. Admission requires exactly one qualified, available
+// capability on a qualified, available service for the inverter or the EVSE's
+// unique connector. For production, the source can include a usable nominal
+// maximum from the capture. The source includes a supplied fallback only if it
+// is a valid, nonnegative quantity in whole watts.
+func (c Capture) PowerLimitSource(resource string, use UseCase, declared *semreg.Quantity) (Source, bool) {
+	target, definition, family := resource, definitionRef(packPV, capabilityProductionLimit), "inverter"
+	switch use {
+	case UseCaseConsumption:
+		connector, _, stop := oneConnector(c.Snapshot, resource)
+		if stop {
+			return Source{}, false
+		}
+		target, definition, family = connector, definitionRef(packEVSE, capabilityAllocatedCurrent), "EVSE"
+	case UseCaseProduction:
+	default:
+		return Source{}, false
+	}
+	_, admitted := admittedCapability(c.Snapshot, definition, target)
+	source := Source{Family: family}
+	if admitted && use == UseCaseProduction {
+		source.Nominal = c.productionNominal(resource)
+	}
+	if declared != nil && declared.Number.Validate() == nil {
+		number, ok := quantityRat(semreg.Value{Kind: semreg.ValueQuantity, Quantity: declared}, unitWatt)
+		if watts, whole := ratInt(number); ok && whole && watts >= 0 {
+			source.Declared = &watts
+		}
+	}
+	return source, admitted
+}
+
+func (c Capture) productionNominal(resource string) *int64 {
+	const fact = "pv.nameplate.production_nominal_maximum"
+	view, err := evaluateCapture(c)
+	if err != nil {
+		return nil
+	}
+	var nominal *int64
+	for _, envelope := range c.Snapshot.Facts {
+		key := envelope.Key
+		if key.PackID != packPV || key.PackVersion != packVersion || key.FactID != fact {
+			continue
+		}
+		if target, ok := dimensionText(key, "pv.dimension.inverter"); !ok || target != resource {
+			continue
+		}
+		number, ok := oneQuantity(envelope, view, fact, unitWatt)
+		watts, whole := ratInt(number)
+		if !ok || !whole || watts < 0 {
+			continue
+		}
+		if nominal != nil {
+			return nil
+		}
+		nominal = &watts
+	}
+	return nominal
 }

@@ -54,13 +54,21 @@ type settingDispatch struct {
 
 // Invoke checks the cut after the relay has acquired the owner flight.
 func (d settingDispatch) Invoke(ctx context.Context, request semdriver.OperationRequest) (semdriver.OperationResult, error) {
+	return d.invoke(ctx, request, d.ScopedOperations.Invoke)
+}
+
+func (d settingDispatch) InvokeCallBound(ctx context.Context, request semdriver.OperationRequest) (semdriver.OperationResult, error) {
+	return d.invoke(ctx, request, d.ScopedOperations.InvokeCallBound)
+}
+
+func (d settingDispatch) invoke(ctx context.Context, request semdriver.OperationRequest, send func(context.Context, semdriver.OperationRequest) (semdriver.OperationResult, error)) (semdriver.OperationResult, error) {
 	if d.session.current.Load() != d.cut {
 		return semdriver.OperationResult{
 			Status:   semdriver.OperationStatus(operations.RouteResultUnknown),
 			Delivery: operation.DeliveryNotSent, Reason: settingTargetReason,
 		}, nil
 	}
-	return d.ScopedOperations.Invoke(ctx, request)
+	return send(ctx, request)
 }
 
 func newOutputSession(port semdriver.ScopedOperations) *outputSession {
