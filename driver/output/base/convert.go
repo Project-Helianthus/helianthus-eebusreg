@@ -149,7 +149,7 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 			item.facts = append(item.facts, vehicleConnectorFacts(item.id, parent, relations, energy, sessionOmissions)...)
 		}
 		result := convertDraft(item, parent, cited, enabled)
-		if !observationsComplete && !cited && retainsObservationHierarchy(result) {
+		if !observationsComplete && !cited && retainsObservationHierarchy(result, grouping) {
 			prepared.seen[item.id] = struct{}{}
 			if !hasRetainedHierarchyObservation(result) {
 				continue

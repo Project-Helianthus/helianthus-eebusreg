@@ -13,13 +13,15 @@ func TestPVStringCutPreservesOmissionAndCarriesExplicitInvalidation(t *testing.T
 	for _, test := range []struct {
 		name       string
 		coverage   graph.Completeness
-		withParent bool
+		parents    int
 		invalid    bool
+		wantRetain bool
 		wantLoss   bool
 	}{
-		{"complete absence", graph.CutComplete, true, false, true},
-		{"partial absence", graph.CutPartial, true, false, false},
-		{"partial invalidation with omitted parent", graph.CutPartial, false, true, true},
+		{"complete absence", graph.CutComplete, 1, false, false, true},
+		{"partial absence", graph.CutPartial, 1, false, false, false},
+		{"partial invalidation with omitted parent", graph.CutPartial, 0, true, true, true},
+		{"partial ambiguous parents", graph.CutPartial, 2, true, false, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ref := cutRef(test.name, test.coverage)
@@ -27,8 +29,12 @@ func TestPVStringCutPreservesOmissionAndCarriesExplicitInvalidation(t *testing.T
 				lensResource("array-string", "resource.pv_string", "asset-string"),
 				lensResource("inverter", "resource.inverter", "asset-inverter"),
 			}}
-			if test.withParent {
+			if test.parents > 0 {
 				page.Relations = []graph.LensRelation{containsRelation("inverter", "array-string", "asset-inverter")}
+			}
+			if test.parents == 2 {
+				page.Resources = append(page.Resources, lensResource("other-inverter", "resource.inverter", "other-asset"))
+				page.Relations = append(page.Relations, containsRelation("other-inverter", "array-string", "other-asset"))
 			}
 			if test.invalid {
 				fact := powerFact("array-string", "", "1", "1.0.0")
@@ -44,7 +50,7 @@ func TestPVStringCutPreservesOmissionAndCarriesExplicitInvalidation(t *testing.T
 			script.setLens(ref, lensComposition, graph.LensResult{Cut: ref})
 			prepared := mustPrepare(t, script, ref, true)
 			result, ok := resultByID(prepared.results, "array-string")
-			if !ok || result.RetainParent != !test.withParent || slices.Contains(result.MissingElements, current) != test.wantLoss {
+			if !ok || result.RetainParent != test.wantRetain || result.ContainsCited != (test.parents == 1) || slices.Contains(result.MissingElements, current) != test.wantLoss {
 				t.Fatalf("PV string result %+v", result)
 			}
 		})

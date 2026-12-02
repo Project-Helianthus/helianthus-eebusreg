@@ -37,8 +37,8 @@ func familyFor(kind, id string, facts []graph.LensFact) string {
 	return outputFamilies[kind]
 }
 
-func retainsObservationHierarchy(result eebusruntime.LensResult) bool {
-	return result.Family == "room" || result.Family == "pv string" && !result.InputDimension
+func retainsObservationHierarchy(result eebusruntime.LensResult, grouping string) bool {
+	return result.Family == "room" || result.Family == "pv string" && !result.InputDimension && grouping == "missing"
 }
 
 func hasRetainedHierarchyObservation(result eebusruntime.LensResult) bool {
