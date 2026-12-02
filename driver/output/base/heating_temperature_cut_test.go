@@ -48,3 +48,17 @@ func TestHeatingTemperatureCutOnlyClearsCompleteAbsence(t *testing.T) {
 		})
 	}
 }
+
+func TestPartialHeatingCutDoesNotReparentRoomWithoutCitedHierarchy(t *testing.T) {
+	ref := cutRef("missing-room-parent", graph.CutPartial)
+	page := graph.LensResult{Cut: ref,
+		Resources: []graph.LensResource{lensResource("room", "resource.room", "asset-room")},
+	}
+	script := newFeedScript(ref)
+	script.setLens(ref, lensHierarchy, page)
+	script.setLens(ref, lensComposition, graph.LensResult{Cut: ref})
+	prepared := mustPrepare(t, script, ref, true)
+	if result, present := resultByID(prepared.results, "room"); present {
+		t.Fatalf("partial cut would reparent a room without its cited heating parent: %+v", result)
+	}
+}

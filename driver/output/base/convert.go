@@ -139,6 +139,9 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 	results := make([]eebusruntime.LensResult, 0, len(drafts))
 	for _, item := range drafts {
 		parent, cited, grouping := parentOf(item.id, item.kind, relations, parentKinds)
+		if partial && item.kind == "resource.room" && !cited {
+			continue
+		}
 		if energy, ok := energyByEVSE[parent]; item.kind == "resource.vehicle" && ok {
 			sessionOmissions := omissionSet(omissionsOf(append(cuts, energy.Cut)...))
 			item.facts = append(item.facts, vehicleConnectorFacts(item.id, parent, relations, energy, sessionOmissions)...)

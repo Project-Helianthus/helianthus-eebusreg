@@ -411,6 +411,7 @@ func (b *OutputBinding) withdraw(resourceID, kind string) error {
 	entity = b.byResource[resourceID]
 	entity.render, entity.setting, entity.powerLimit = nil, nil, nil
 	entity.vehicleFacts = nil
+	entity.heatingFacts = nil
 	b.byResource[resourceID] = entity
 	delete(b.gaps, resourceID)
 	return nil

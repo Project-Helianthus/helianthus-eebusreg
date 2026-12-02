@@ -71,9 +71,20 @@ func TestOutputBindingServesAdmittedHeatingTemperatures(t *testing.T) {
 			}
 			wire := peer.discovery(t).server(t, address, "Measurement")
 			assertHeatingTemperature(t, peer, wire, test.want)
+			readings := result.Facts
 			result.Facts = nil
 			binding.Apply(result)
 			assertHeatingTemperature(t, peer, wire, test.want)
+			if err := binding.Withdraw(result.ResourceID); err != nil {
+				t.Fatal(err)
+			}
+			if losses := binding.Apply(result); !slices.Contains(losses, test.element) ||
+				heatingUseCaseAvailable(t, peer, address, test.actor, test.useCase) {
+				t.Fatalf("readmission with no temperature published an old reading: %v", losses)
+			}
+			result.Facts = readings
+			binding.Apply(result)
+			result.Facts = nil
 			result.MissingElements = []string{test.element}
 			if losses := binding.Apply(result); !slices.Contains(losses, test.element) || heatingUseCaseAvailable(t, peer, address, test.actor, test.useCase) {
 				t.Fatalf("invalidated temperature losses %v, use case still available %v", losses, heatingUseCaseAvailable(t, peer, address, test.actor, test.useCase))
