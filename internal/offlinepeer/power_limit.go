@@ -19,17 +19,20 @@ import (
 	spineutil "github.com/Project-Helianthus/helianthus-spine-go/util"
 )
 
+// Native SPINE result codes used by the fixture.
 const (
 	Accepted        = int(spinemodel.ErrorNumberTypeNoError)
 	CommandRejected = int(spinemodel.ErrorNumberTypeCommandRejected)
 )
 
+// Runtime wraps a prepared native output service for replay without sockets.
 type Runtime struct {
 	eebusruntime.Runtime
 	node  *eebusfacade.OutputNode
 	local spineapi.DeviceLocalInterface
 }
 
+// NewRuntime prepares the output service and arranges its cleanup.
 func NewRuntime(t *testing.T) *Runtime {
 	t.Helper()
 	service, err := eebusfacade.NewPreparedOutputService(eebusfacade.RuntimeConfig{
@@ -48,6 +51,7 @@ func NewRuntime(t *testing.T) *Runtime {
 	return &Runtime{node: node, local: service.LocalDevice()}
 }
 
+// HasPowerLimit reports whether the addressed entity announces that native limit.
 func (r *Runtime) HasPowerLimit(address string, direction eebusruntime.PowerLimitDirection) bool {
 	name := spinemodel.UseCaseNameTypeLimitationOfPowerConsumption
 	if nativeDirection(direction) == spinemodel.EnergyDirectionTypeProduce {
@@ -66,25 +70,33 @@ func nativeDirection(direction eebusruntime.PowerLimitDirection) spinemodel.Ener
 	panic("unsupported offline peer direction")
 }
 
+// Entity identifies a native entity in the replay topology.
 type Entity struct {
 	native spineapi.EntityLocalInterface
 }
 
+// IsHeatPump checks the entity type announced to the peer.
 func (e Entity) IsHeatPump() bool {
 	return e.native.EntityType() == spinemodel.EntityTypeTypeHeatPumpAppliance
 }
 
+// Start leaves the prepared service offline.
 func (*Runtime) Start(context.Context) error { return nil }
-func (*Runtime) Shutdown() error             { return nil }
 
+// Shutdown leaves teardown to the test cleanup.
+func (*Runtime) Shutdown() error { return nil }
+
+// OutputNode supplies the prepared native node to the regular output binding.
 func (runtime *Runtime) OutputNode() (*eebusfacade.OutputNode, error) {
 	return runtime.node, nil
 }
 
+// Snapshot returns the empty inbound view for this output replay.
 func (*Runtime) Snapshot() (eebusruntime.SnapshotV1, error) {
 	return eebusruntime.SnapshotV1{}, nil
 }
 
+// Peer carries the synthetic device, transport and approval observations.
 type Peer struct {
 	local             spineapi.DeviceLocalInterface
 	counter           spinemodel.MsgCounterType
@@ -100,6 +112,7 @@ func (s wireSink) WriteShipMessageWithPayload(message []byte) {
 	s <- append([]byte(nil), message...)
 }
 
+// GridGuard connects a synthetic grid guard to the prepared native node.
 func (r *Runtime) GridGuard(t *testing.T) *Peer {
 	local := r.local
 	t.Helper()
@@ -133,6 +146,7 @@ func (r *Runtime) GridGuard(t *testing.T) *Peer {
 	return &Peer{local: local, remote: remote, client: &client, replies: replies, observedApprovals: make(map[spineapi.FeatureLocalInterface]*sync.Map)}
 }
 
+// Entity finds the local native entity at the reported output address.
 func (wire *Peer) Entity(t *testing.T, parent, address string) Entity {
 	t.Helper()
 	var addresses []spinemodel.AddressEntityType
@@ -154,6 +168,7 @@ func (wire *Peer) Entity(t *testing.T, parent, address string) Entity {
 	return Entity{}
 }
 
+// Heartbeat publishes the peer heartbeat event for the attached entity.
 func (wire *Peer) Heartbeat(entity Entity) {
 	feature := entity.native.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeDeviceDiagnosis, spinemodel.RoleTypeServer)
 	classifier := spinemodel.CmdClassifierTypeNotify
@@ -165,14 +180,17 @@ func (wire *Peer) Heartbeat(entity Entity) {
 	})
 }
 
+// ApprovalTimeout is the native approval interval configured for this fixture.
 const ApprovalTimeout = 5 * time.Second
 
+// Target identifies the native limit list element selected by Bind.
 type Target struct {
 	feature   spineapi.FeatureLocalInterface
 	id        *spinemodel.LoadControlLimitIdType
 	approvals *sync.Map
 }
 
+// Bind installs a native peer binding and resolves the matching limit.
 func (wire *Peer) Bind(t *testing.T, entity Entity, direction eebusruntime.PowerLimitDirection) Target {
 	t.Helper()
 	load, err := server.NewLoadControl(entity.native)
@@ -215,6 +233,7 @@ func observeSecondHostApprovals(t *testing.T, feature spineapi.FeatureLocalInter
 	return approvals
 }
 
+// Write sends an addressed SPINE frame and returns its result and approval deadline.
 func (wire *Peer) Write(t *testing.T, ctx context.Context, target Target, watts float64, active bool) (int, <-chan time.Time) {
 	t.Helper()
 	wire.counter++

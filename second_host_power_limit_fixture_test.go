@@ -2,6 +2,7 @@ package eebusruntime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -148,7 +149,7 @@ func (owner *secondHostPowerOwner) Start(ctx context.Context, session semdriver.
 	if err != nil {
 		return err
 	}
-	defer tx.Abort(ctx)
+	defer func() { startErr = errors.Join(startErr, tx.Abort(context.WithoutCancel(ctx))) }()
 	batch := secondHostPowerBatch(owner.plant)
 	if owner.deferRoute {
 		batch.CapabilityUpserts = nil
@@ -175,7 +176,7 @@ func (owner *secondHostPowerOwner) Start(ctx context.Context, session semdriver.
 	return nil
 }
 
-func (f *SecondHostPowerOwnerFactory) PublishDeferredRoute(ctx context.Context, instance semdriver.InstanceKey) error {
+func (f *SecondHostPowerOwnerFactory) PublishDeferredRoute(ctx context.Context, instance semdriver.InstanceKey) (publishErr error) {
 	owner := f.owners[instance]
 	var publication secondHostOwnerPublication
 	select {
@@ -187,7 +188,7 @@ func (f *SecondHostPowerOwnerFactory) PublishDeferredRoute(ctx context.Context, 
 	if err != nil {
 		return err
 	}
-	defer tx.Abort(ctx)
+	defer func() { publishErr = errors.Join(publishErr, tx.Abort(context.WithoutCancel(ctx))) }()
 	if err := tx.Stage(semreg.PublicationBatch{CapabilityUpserts: owner.plant.snapshot.Capabilities}); err != nil {
 		return err
 	}
