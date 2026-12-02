@@ -125,15 +125,18 @@ type boundEntity struct {
 	powerLimit   any
 	render       func() error
 	vehicleFacts []LensFact
+	heatingFacts []LensFact
 }
 
 // LensResult is an admitted lens result. It carries no SPINE type.
 // Facts are the promoted SemReg elements of that resource. MemberSum is the
-// same-cut member sum of an EVSE, when the cut asked for one.
+// same-cut member sum of an EVSE, when the cut asked for one. RetainParent
+// applies observations only to an existing entity when its hierarchy is unknown.
 type LensResult struct {
 	Family           string
 	ResourceID       string
 	ParentResourceID string
+	RetainParent     bool
 	LensAdmitted     bool
 	RuntimeEnabled   bool
 	InputDimension   bool
@@ -275,6 +278,9 @@ func (b *OutputBinding) apply(result LensResult, relay powerLimitRelay) []string
 	outputBindingGate.Lock()
 	defer outputBindingGate.Unlock()
 	node := b.liveNodeLocked()
+	if existing, ok := b.byResource[result.ResourceID]; result.RetainParent && (!ok || existing.withdrawn) {
+		return nil
+	}
 	delete(b.gaps, result.ResourceID)
 	if entity := b.byResource[result.ResourceID]; entity.setting != nil {
 		entity.setting = nil
@@ -305,7 +311,7 @@ func (b *OutputBinding) apply(result LensResult, relay powerLimitRelay) []string
 	if result.Family == "ev" && !result.Overlapping {
 		return slices.Clone(b.gaps[result.ResourceID])
 	}
-	if result.Family == "heat pump" {
+	if result.Family == "heat pump" || publishesHeatingTemperature(result.Family) {
 		return append(announcementLoss(result), b.gaps[result.ResourceID]...)
 	}
 	return announcementLoss(result)
@@ -314,6 +320,9 @@ func (b *OutputBinding) apply(result LensResult, relay powerLimitRelay) []string
 func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay) error {
 	if result.Family == "heat pump" {
 		return b.serveHeatPump(result.ResourceID, result.Overlapping)
+	}
+	if publishesHeatingTemperature(result.Family) {
+		return b.serveHeatingTemperature(result)
 	}
 	if result.Overlapping || (result.Family != "charger" && result.Family != "inverter" && result.Family != "pv string" && result.Family != "ev") {
 		return nil
@@ -407,6 +416,7 @@ func (b *OutputBinding) withdraw(resourceID, kind string) error {
 	entity = b.byResource[resourceID]
 	entity.render, entity.setting, entity.powerLimit = nil, nil, nil
 	entity.vehicleFacts = nil
+	entity.heatingFacts = nil
 	b.byResource[resourceID] = entity
 	delete(b.gaps, resourceID)
 	return nil
@@ -611,7 +621,7 @@ func (b *OutputBinding) ensureEntity(result LensResult) error {
 		parent = result.ParentResourceID
 	}
 	if exists && !existing.withdrawn {
-		if existing.parent == parent {
+		if result.RetainParent || existing.parent == parent {
 			return nil
 		}
 		return b.reparentEntity(result.ResourceID, parent)
