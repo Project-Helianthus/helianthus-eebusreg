@@ -55,8 +55,12 @@ func TestOutputBindingOnRuntimeNode(t *testing.T) {
 		Family: "pv string", ResourceID: "east", ParentResourceID: "north",
 		LensAdmitted: true, RuntimeEnabled: true, ContainsCited: true,
 	})
-	if len(loss) != 0 {
-		t.Fatalf("string loss %v", loss)
+	wantStringLoss := []string{"pv.string.power", "pv.string.current", "pv.string.voltage"}
+	if !reflect.DeepEqual(loss, wantStringLoss) {
+		t.Fatalf("string loss %v, want %v", loss, wantStringLoss)
+	}
+	if node.HasUseCaseSupport(binding.EntityAddress("east"), "PVString", "monitoringOfPvString") {
+		t.Fatal("PV String was announced with no admitted measurements")
 	}
 	all := service.LocalDevice().Entities()
 	if len(all) != entities+2 {
