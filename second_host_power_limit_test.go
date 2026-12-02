@@ -199,10 +199,7 @@ func assertSecondHostPeerLimit(t *testing.T, ctx context.Context, factory *secon
 			t.Fatalf("inverter write before the first heartbeat reached the owner or returned %d", code)
 		}
 	}
-	wire.Heartbeat(entity)
-	waitSecondHost(t, ctx, func() bool {
-		return eebusruntime.SecondHostPowerHeartbeatObserved(binding, test.resource)
-	})
+	publishAndWaitForSecondHostHeartbeat(t, ctx, binding, wire, entity, test.resource)
 	var acceptedRoute operation.Route
 	for _, vote := range []struct {
 		refuse, active bool
@@ -267,7 +264,7 @@ func assertSecondHostRetiredOwner(t *testing.T, ctx context.Context, site *host.
 	})
 	entity := secondHostNativeEntity(t, wire, startup.binding, test.resource)
 	target := wire.Bind(t, entity, test.direction)
-	wire.Heartbeat(entity)
+	publishAndWaitForSecondHostHeartbeat(t, ctx, startup.binding, wire, entity, test.resource)
 	code, deadline := wire.Write(t, ctx, target, test.watts, true)
 	wantCalls := len(calls) + 1
 	calls = owners.PeerDispatches(test.instance)
@@ -279,6 +276,14 @@ func assertSecondHostRetiredOwner(t *testing.T, ctx context.Context, site *host.
 	if successor.Dispatch.Route == original.Route {
 		t.Fatalf("successor reused the retired route: %+v", original.Route)
 	}
+}
+
+func publishAndWaitForSecondHostHeartbeat(t *testing.T, ctx context.Context, binding *eebusruntime.OutputBinding, wire *offlinepeer.Peer, entity offlinepeer.Entity, resource string) {
+	t.Helper()
+	wire.Heartbeat(entity)
+	waitSecondHost(t, ctx, func() bool {
+		return eebusruntime.SecondHostPowerHeartbeatObserved(binding, resource)
+	})
 }
 
 func assertSecondHostDispatch(t *testing.T, observed eebusruntime.SecondHostPowerDispatch, original <-chan time.Time, test secondHostPowerCase, active bool) {
