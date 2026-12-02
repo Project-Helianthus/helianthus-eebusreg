@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
@@ -21,9 +22,10 @@ type fact = struct {
 }
 
 type route = struct {
-	Snapshot  semreg.Snapshot
-	Resource  string
-	PeerWrite func(semreg.Snapshot, string, semreg.DefinitionRef, []semreg.TypedField, string, string) (bool, string)
+	Snapshot       semreg.Snapshot
+	Resource       string
+	PeerWrite      func(semreg.Snapshot, string, semreg.DefinitionRef, []semreg.TypedField, string, string) (bool, string)
+	PeerLimitWrite func(semreg.DefinitionRef, []semreg.TypedField, string, string, time.Time) bool
 }
 
 type heatingFeature struct {
@@ -52,6 +54,9 @@ type settings struct {
 // SemReg units, peer actor, and scenario. Returning true accepts the write and
 // updates the published setting. Returning false rejects it with the supplied
 // reason and preserves the setting. A nil callback rejects writes.
+//
+// A heat pump uses PeerLimitWrite for its exact power-limit operation. It
+// receives the original native approval deadline.
 //
 // The returned strings identify publication losses. An error may follow a
 // partial update. Values and use cases already published remain in effect.

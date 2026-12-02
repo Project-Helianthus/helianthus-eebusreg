@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
@@ -26,7 +27,7 @@ func energyLimitRef(id semreg.DefinitionID) semreg.DefinitionRef {
 }
 
 func serveHeatPumpLimit(node *eebusfacade.OutputNode, address string, entity spineapi.EntityLocalInterface, owner route) ([]string, error) {
-	admitted := owner.PeerWrite != nil && advertised(owner, energyLimitRef("energy.capability.set_consumption_limit"))
+	admitted := owner.PeerLimitWrite != nil && advertised(owner, energyLimitRef("energy.capability.set_consumption_limit"))
 	published := heatPumpLimitSupport(entity)
 	if !admitted {
 		losses := []string{"heating consumption-limit operation unknown"}
@@ -85,13 +86,13 @@ func heatPumpLimitHandler(owner route) eebusfacade.PowerLimitHandler {
 			return eebusfacade.PowerLimitAnswer{}
 		}
 		answer := eebusfacade.PowerLimitAnswer{Answered: true}
-		if owner.PeerWrite == nil {
+		if owner.PeerLimitWrite == nil || !time.Now().Before(event.WriteApprovalDeadline) {
 			return answer
 		}
 		args := consumptionLimitArguments(event)
 		if args != nil {
-			answer.Approve, _ = owner.PeerWrite(owner.Snapshot, owner.Resource, energyLimitRef("energy.operation.set_consumption_limit"),
-				args, "EnergyGuard", "LPC-sc1")
+			answer.Approve = owner.PeerLimitWrite(energyLimitRef("energy.operation.set_consumption_limit"),
+				args, "EnergyGuard", "LPC-sc1", event.WriteApprovalDeadline)
 		}
 		return answer
 	}

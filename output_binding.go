@@ -305,10 +305,16 @@ func (b *OutputBinding) apply(result LensResult, relay powerLimitRelay) []string
 	if result.Family == "ev" && !result.Overlapping {
 		return slices.Clone(b.gaps[result.ResourceID])
 	}
+	if result.Family == "heat pump" {
+		return append(announcementLoss(result), b.gaps[result.ResourceID]...)
+	}
 	return announcementLoss(result)
 }
 
 func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay) error {
+	if result.Family == "heat pump" {
+		return b.serveHeatPump(result.ResourceID, result.Overlapping)
+	}
 	if result.Overlapping || (result.Family != "charger" && result.Family != "inverter" && result.Family != "pv string" && result.Family != "ev") {
 		return nil
 	}
