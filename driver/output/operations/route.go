@@ -121,6 +121,8 @@ type relayCall struct {
 	consumption bool
 	activeWire  bool
 	peer        bool
+	peerLimit   bool
+	callBound   bool
 	arguments   []semreg.TypedField
 	budget      Budget
 	declared    bool
@@ -175,21 +177,84 @@ func (r *Relay) PeerWrite(ctx context.Context, ops semdriver.ScopedOperations, c
 	})
 }
 
+// PeerLimit relays one addressed consumption or production write through ops.
+// It uses the absolute SPINE write approval deadline, bounded by any earlier
+// caller deadline. The remaining time sets the request timeout. A zero or
+// expired approval deadline holds the call. An inactive write sends the
+// operation's typed release argument.
+func (r *Relay) PeerLimit(ctx context.Context, ops semdriver.ScopedOperations, capture Capture, resource string, use UseCase, write LimitWrite, deadline time.Time) (Outcome, error) {
+	if r == nil {
+		return Outcome{}, errRelay
+	}
+	if deadline.IsZero() {
+		return heldOutcome(), nil
+	}
+	call := limitCall(resource, use, write)
+	call.budget, call.peerLimit = Budget{Absolute: deadline}, true
+	return r.relay(ctx, ops, capture, call)
+}
+
+// CallBoundLimit reconciles one local consumption or production limit through
+// a live cancellable caller, outside the pending approval of a peer write.
+// A lifetime with an absolute deadline cannot run this path.
+func (r *Relay) CallBoundLimit(ctx context.Context, ops semdriver.ScopedOperations, capture Capture, resource string, use UseCase, write LimitWrite) (Outcome, error) {
+	if r == nil {
+		return Outcome{}, errRelay
+	}
+	call := limitCall(resource, use, write)
+	call.callBound = true
+	return r.relay(ctx, ops, capture, call)
+}
+
+// PowerLimitOwnerKey identifies the admitted owner and its generation for a
+// resource's consumption or production limit. A new generation is a new owner
+// even if the resource ID stayed the same.
+func (c Capture) PowerLimitOwnerKey(resource string, use UseCase) (string, bool) {
+	call := limitCall(resource, use, LimitWrite{})
+	if call.capability == "" {
+		return "", false
+	}
+	if _, stop := prepareCall(c, &call); stop {
+		return "", false
+	}
+	request, _, stop := requestFor(c, call, 0)
+	if stop {
+		return "", false
+	}
+	return ownerKey(request), true
+}
+
+func limitCall(resource string, use UseCase, write LimitWrite) relayCall {
+	call := relayCall{resource: resource, watts: write.WireWatts, release: !write.Active}
+	switch use {
+	case UseCaseConsumption:
+		call.operation = definitionRef(packEVSE, operationAllocatedCurrent)
+		call.capability, call.consumption = capabilityAllocatedCurrent, true
+	case UseCaseProduction:
+		call.operation = definitionRef(packPV, operationProductionLimit)
+		call.capability, call.target, call.activeWire = capabilityProductionLimit, resource, write.Active
+	}
+	return call
+}
+
 func (r *Relay) relay(ctx context.Context, ops semdriver.ScopedOperations, capture Capture, call relayCall) (Outcome, error) {
+	if call.capability == "" {
+		return unknownOutcome(reasonCapability), nil
+	}
 	if outcome, stop := refusedSign(call); stop {
 		return outcome, nil
 	}
-	if call.budget.Timeout <= 0 {
+	if !call.peerLimit && !call.callBound && call.budget.Timeout <= 0 {
 		return heldOutcome(), nil
 	}
 	if ctx == nil {
 		return unknownOutcome(reasonContext), nil
 	}
-	bound, timeout, cancel, ok := bindBudget(ctx, call.budget)
+	bound, timeout, cancel, ok := call.bindBudget(ctx)
+	defer cancel()
 	if !ok {
 		return heldOutcome(), nil
 	}
-	defer cancel()
 	if outcome, stop := prepareCall(capture, &call); stop {
 		return outcome, nil
 	}
@@ -197,7 +262,7 @@ func (r *Relay) relay(ctx context.Context, ops semdriver.ScopedOperations, captu
 	if stop {
 		return outcome, nil
 	}
-	if call.peer {
+	if call.peer || call.peerLimit {
 		return r.sendPeer(bound, ops, call, request)
 	}
 	return r.sendOwned(bound, ops, call, request)
@@ -225,6 +290,14 @@ func (r *Relay) sendPeer(ctx context.Context, ops semdriver.ScopedOperations, ca
 			r.finish(key, flight, arg, argumentKeep)
 			return heldOutcome(), nil
 		}
+		if call.peerLimit {
+			deadline, _ := ctx.Deadline()
+			request.Timeout = min(request.Timeout, time.Until(deadline))
+			if request.Timeout <= 0 {
+				r.finish(key, flight, arg, argumentKeep)
+				return heldOutcome(), nil
+			}
+		}
 		result, err := ops.Invoke(ctx, request)
 		r.finish(key, flight, arg, argumentMemoryFor(result, err))
 		return finishOutcome(call, result, err), err
@@ -235,7 +308,7 @@ func (r *Relay) sendOwned(ctx context.Context, ops semdriver.ScopedOperations, c
 	key := ownerKey(request)
 	arg := argumentKey(request.Arguments)
 	for {
-		unchanged, flight, owned := r.claim(key, arg, true)
+		unchanged, flight, owned := r.claim(key, arg, !call.callBound)
 		if unchanged {
 			return unchangedOutcome(call.declared, call.inputs), nil
 		}
@@ -254,7 +327,11 @@ func (r *Relay) sendOwned(ctx context.Context, ops semdriver.ScopedOperations, c
 			}
 			return heldOutcome(), nil
 		}
-		result, err := ops.Invoke(ctx, request)
+		invoke := ops.Invoke
+		if call.callBound {
+			invoke = ops.InvokeCallBound
+		}
+		result, err := invoke(ctx, request)
 		r.finish(key, flight, arg, argumentMemoryFor(result, err))
 		return finishOutcome(call, result, err), err
 	}
@@ -266,7 +343,7 @@ func finishOutcome(call relayCall, result semdriver.OperationResult, err error) 
 	mapped.inputs = call.inputs
 	mapped.KernelOutcome = result.KernelOutcome
 	mapped.Delivery = result.Delivery
-	mapped.Sent = err == nil && (!call.peer || result.Delivery != operation.DeliveryNotSent)
+	mapped.Sent = err == nil && (result.Delivery != operation.DeliveryNotSent || (!call.peer && !call.peerLimit && !call.callBound))
 	return mapped
 }
 
@@ -400,7 +477,18 @@ func unchangedOutcome(declared bool, inputs []int64) Outcome {
 	return Outcome{Result: RouteResultAccepted, Report: ReportAccepted, Reply: ReplyACK, Reason: reasonUnchanged, Declared: declared, inputs: inputs}
 }
 
-func bindBudget(ctx context.Context, budget Budget) (context.Context, time.Duration, func(), bool) {
+func (call relayCall) bindBudget(ctx context.Context) (context.Context, time.Duration, func(), bool) {
+	budget := call.budget
+	if call.callBound {
+		_, deadline := ctx.Deadline()
+		return ctx, 0, func() {}, !deadline && ctx.Done() != nil && ctx.Err() == nil
+	}
+	if call.peerLimit {
+		bound, cancel := context.WithDeadline(ctx, budget.Absolute)
+		deadline, _ := bound.Deadline()
+		remaining := time.Until(deadline)
+		return bound, remaining, cancel, remaining > 0 && bound.Err() == nil
+	}
 	timeout := budget.Timeout
 	cancel := func() {}
 	if !budget.Absolute.IsZero() {

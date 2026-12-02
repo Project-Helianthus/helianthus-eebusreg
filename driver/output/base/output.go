@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
+
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
@@ -112,9 +115,15 @@ func (o *Output) StartOutput(ctx context.Context, input semdriver.SemanticInput,
 		return errors.New("output is unavailable")
 	}
 	defer o.dropState()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	session := newOutputSession(operations)
 	if o.binding != nil {
-		o.binding.RetainSession(session.settingFor, o.fallbacks)
+		var feed any = session.settingFor
+		if operations != nil {
+			feed = retainedOutputSession{session, ctx}
+		}
+		o.binding.RetainSession(feed, o.fallbacks)
 		defer session.current.Store(nil)
 	}
 	if input == nil {
@@ -314,4 +323,53 @@ type preparedCut struct {
 	omissions []AssetGap
 	partial   bool
 	note      string
+}
+
+type retainedOutputSession struct {
+	*outputSession
+	ctx context.Context
+}
+
+func (s retainedOutputSession) SettingFor(resource string) (semdriver.ScopedOperations, operations.Capture, settingWrite) {
+	return s.settingFor(resource)
+}
+
+func (s retainedOutputSession) PowerLimitFor(resource string, use operations.UseCase) (operations.Capture, func(operations.LimitWrite, time.Time) (operations.Outcome, error)) {
+	cut := s.current.Load()
+	if cut == nil {
+		return operations.Capture{}, nil
+	}
+	capture, ok := cut.byResource[resource]
+	if !ok {
+		return operations.Capture{}, nil
+	}
+	dispatch := settingDispatch{ScopedOperations: s.port, session: s.outputSession, cut: cut}
+	return capture, func(write operations.LimitWrite, deadline time.Time) (operations.Outcome, error) {
+		return s.relay.PeerLimit(s.ctx, dispatch, capture, resource, use, write, deadline)
+	}
+}
+
+// PowerLimitOwnerFor binds a local timer write to the owner in the current cut.
+// The binding chooses the lifespan of the individual in-process call.
+func (s retainedOutputSession) PowerLimitOwnerFor(resource string, use operations.UseCase) (context.Context, string, func(context.Context, operations.LimitWrite) (operations.Outcome, error)) {
+	cut := s.current.Load()
+	if cut == nil {
+		return nil, "", nil
+	}
+	capture, ok := cut.byResource[resource]
+	if !ok {
+		return nil, "", nil
+	}
+	owner, ok := capture.PowerLimitOwnerKey(resource, use)
+	if !ok {
+		return nil, "", nil
+	}
+	dispatch := settingDispatch{ScopedOperations: s.port, session: s.outputSession, cut: cut}
+	return s.ctx, owner, func(ctx context.Context, write operations.LimitWrite) (operations.Outcome, error) {
+		outcome, err := s.relay.CallBoundLimit(ctx, dispatch, capture, resource, use, write)
+		if outcome.Reason == settingTargetReason {
+			outcome.Held = true
+		}
+		return outcome, err
+	}
 }
