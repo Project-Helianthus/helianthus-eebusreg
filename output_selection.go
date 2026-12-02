@@ -228,7 +228,7 @@ func (b *OutputBinding) applyVehicle(result LensResult) error {
 
 func (b *OutputBinding) serveVehicle(result LensResult) error {
 	entity := b.byResource[result.ResourceID]
-	loss, err := ev.Serve(b.node, entity.address, b.byResource[entity.parent].address, vehicleLeafFacts(result.Facts))
+	loss, err := ev.Serve(b.node, entity.address, b.byResource[entity.parent].address, publicationLeafFacts(result.Facts))
 	loss = append(loss, result.MissingElements...)
 	slices.Sort(loss)
 	b.recordGaps(result.ResourceID, slices.Compact(loss))
@@ -255,17 +255,17 @@ func retainScopedFacts(previous, update []LensFact) []LensFact {
 	return facts
 }
 
-type vehicleLeafFact = struct {
+type publicationLeafFact = struct {
 	Element   string
 	Phase     string
 	Value     semreg.Value
 	Assertion semreg.AssertionKind
 }
 
-func vehicleLeafFacts(input []LensFact) []vehicleLeafFact {
-	facts := make([]vehicleLeafFact, 0, len(input))
+func publicationLeafFacts(input []LensFact) []publicationLeafFact {
+	facts := make([]publicationLeafFact, 0, len(input))
 	for _, fact := range input {
-		facts = append(facts, vehicleLeafFact{
+		facts = append(facts, publicationLeafFact{
 			Element: fact.Element, Phase: fact.Phase, Value: lensFactValue(fact),
 			Assertion: semreg.AssertionKind(fact.Quality.Assertion),
 		})

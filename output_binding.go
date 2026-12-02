@@ -117,15 +117,16 @@ type OutputBinding struct {
 }
 
 type boundEntity struct {
-	kind         string
-	address      string
-	parent       string
-	withdrawn    bool
-	setting      any
-	powerLimit   any
-	render       func() error
-	vehicleFacts []LensFact
-	heatingFacts []LensFact
+	kind          string
+	address       string
+	parent        string
+	withdrawn     bool
+	setting       any
+	powerLimit    any
+	render        func() error
+	vehicleFacts  []LensFact
+	heatingFacts  []LensFact
+	pvStringFacts []LensFact
 }
 
 // LensResult is an admitted lens result. It carries no SPINE type.
@@ -278,8 +279,15 @@ func (b *OutputBinding) apply(result LensResult, relay powerLimitRelay) []string
 	outputBindingGate.Lock()
 	defer outputBindingGate.Unlock()
 	node := b.liveNodeLocked()
-	if existing, ok := b.byResource[result.ResourceID]; result.RetainParent && (!ok || existing.withdrawn) {
-		return nil
+	if result.RetainParent {
+		existing, ok := b.byResource[result.ResourceID]
+		if !ok || existing.withdrawn {
+			return nil
+		}
+		if result.Family == "pv string" {
+			result.ParentResourceID = existing.parent
+			result.ContainsCited = existing.parent != ""
+		}
 	}
 	delete(b.gaps, result.ResourceID)
 	if entity := b.byResource[result.ResourceID]; entity.setting != nil {
@@ -287,6 +295,11 @@ func (b *OutputBinding) apply(result LensResult, relay powerLimitRelay) []string
 		b.byResource[result.ResourceID] = entity
 	}
 	if !b.admitted(result) {
+		if native, ok := node.(*eebusfacade.OutputNode); ok && result.Family == "pv string" {
+			if err := b.withdrawPVString(native, result.ResourceID); err != nil {
+				return applyLoss(err)
+			}
+		}
 		return announcementLoss(result)
 	}
 	if node == nil {
@@ -308,7 +321,8 @@ func (b *OutputBinding) apply(result LensResult, relay powerLimitRelay) []string
 	if err := b.serveEntity(result, relay); err != nil {
 		return applyLoss(err)
 	}
-	if result.Family == "ev" && !result.Overlapping {
+	_, native := node.(*eebusfacade.OutputNode)
+	if !result.Overlapping && (result.Family == "ev" || native && result.Family == "pv string") {
 		return slices.Clone(b.gaps[result.ResourceID])
 	}
 	if result.Family == "heat pump" || publishesHeatingTemperature(result.Family) {
@@ -329,6 +343,9 @@ func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay) er
 	}
 	if result.Family == "ev" {
 		return b.applyVehicle(result)
+	}
+	if _, native := b.node.(*eebusfacade.OutputNode); native && result.Family == "pv string" {
+		return b.applyPVString(result)
 	}
 	result.Elements = slices.Clone(result.Elements)
 	result.MissingElements = slices.Clone(result.MissingElements)
@@ -417,6 +434,7 @@ func (b *OutputBinding) withdraw(resourceID, kind string) error {
 	entity.render, entity.setting, entity.powerLimit = nil, nil, nil
 	entity.vehicleFacts = nil
 	entity.heatingFacts = nil
+	entity.pvStringFacts = nil
 	b.byResource[resourceID] = entity
 	delete(b.gaps, resourceID)
 	return nil
@@ -468,19 +486,6 @@ func (b *OutputBinding) PowerLimitFallbacks() []OutputPowerLimitFallback {
 	outputBindingGate.Lock()
 	defer outputBindingGate.Unlock()
 	return append([]OutputPowerLimitFallback(nil), b.fallbacks...)
-}
-
-// withExtensionElements returns a copy of the result whose elements also list
-// each scenario element an extension element of its family fills.
-func withExtensionElements(result LensResult) LensResult {
-	result.Elements = extensionElements(result.Family, result.Elements, result.MissingElements)
-	return result
-}
-
-// extensionLoss names each scenario element of the entity that the result
-// does not fill with its extension element.
-func extensionLoss(result LensResult) []string {
-	return extensionLosses(result.Family, result.Elements, result.MissingElements)
 }
 
 func readOutputNode[T any](b *OutputBinding, read func(shipNode) T) (zero T) {
