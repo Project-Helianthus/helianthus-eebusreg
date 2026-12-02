@@ -22,7 +22,7 @@ type diagnosisRow struct {
 
 var peerDiagnoses = []diagnosisRow{
 	{opev, model.UseCaseActorTypeEnergyGuard, "energy_guard", 2, 3, 4 * time.Second},
-	{oscev, model.UseCaseActorTypeCEM, "", 2, 3, 4 * time.Second},
+	{oscev, model.UseCaseActorTypeCEM, "cem", 2, 3, 4 * time.Second},
 	{cevc, model.UseCaseActorTypeEnergyGuard, "energy_guard", 5, 7, 60 * time.Second},
 	{cevc, model.UseCaseActorTypeEnergyBroker, "energy_broker", 6, 8, 60 * time.Second},
 }
@@ -61,9 +61,6 @@ func servePeerDiagnosis(entity spineapi.EntityLocalInterface, facts []fact, read
 				}
 			}
 		}
-		if row.role == "" {
-			continue
-		}
 		roleFacts := diagnosisFacts(facts, row.role)
 		stamp := roleFacts["timestamp"].Time
 		timeout := durationSeconds(roleFacts["timeout"])
@@ -74,8 +71,10 @@ func servePeerDiagnosis(entity spineapi.EntityLocalInterface, facts []fact, read
 			}
 		}
 		state := roleFacts["operating_state"].Symbol
-		if row.useCase == opev && state != nil && state.Known && state.Namespace == coordination+"peer.operating_state" &&
-			(state.Token == "normal_operation" || state.Token == "failure") {
+		code := roleFacts["last_error_code"]
+		if state != nil && state.Known && state.Namespace == coordination+"peer.operating_state" &&
+			(state.Token == "normal_operation" || state.Token == "failure") &&
+			(row.useCase != cevc || code.Kind == semreg.ValueText && code.Text != nil) {
 			ready[scenarioKey{row.useCase, row.state}] = true
 		}
 	}

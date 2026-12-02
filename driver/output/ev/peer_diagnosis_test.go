@@ -72,6 +72,35 @@ func TestVehiclePeerDiagnosisUsesDistinctRoles(t *testing.T) {
 	}
 }
 
+func TestVehiclePeerDiagnosisRequiresCodeOnlyForCoordinatedCharging(t *testing.T) {
+	_, vehicle := preparedVehicle(t)
+	syntheticDiagnosticPeer(t, vehicle.Device(), "synthetic-guard", model.UseCaseActorTypeEnergyGuard, []model.UseCaseSupportType{
+		diagnosisSupport(cevc, 5, 7),
+	})
+	syntheticDiagnosticPeer(t, vehicle.Device(), "synthetic-broker", model.UseCaseActorTypeEnergyBroker, []model.UseCaseSupportType{
+		diagnosisSupport(cevc, 6, 8),
+	})
+	syntheticDiagnosticPeer(t, vehicle.Device(), "synthetic-cem", model.UseCaseActorTypeCEM, []model.UseCaseSupportType{
+		diagnosisSupport(oscev, 2, 3),
+	})
+	guard := diagnosisFixture("energy_guard", "4")
+	code := guard[3]
+	key := *code.Key
+	code.Element = coordination + "peer.last_error_code"
+	key.FactID = semreg.DefinitionID(code.Element)
+	code.Key = &key
+	code.Value = semreg.Value{Kind: semreg.ValueText, Text: ptr("")}
+	facts := append(guard, code)
+	facts = append(facts, diagnosisFixture("energy_broker", "6")...)
+	facts = append(facts, diagnosisFixture("cem", "4")...)
+	ready := map[scenarioKey]bool{{oscev, 1}: true, {cevc, 2}: true}
+	servePeerDiagnosis(vehicle, facts, ready)
+	if !ready[scenarioKey{oscev, 2}] || !ready[scenarioKey{oscev, 3}] ||
+		!ready[scenarioKey{cevc, 7}] || ready[scenarioKey{cevc, 8}] {
+		t.Fatalf("diagnosis presence crossed peer roles: %v", ready)
+	}
+}
+
 func diagnosisSupport(name model.UseCaseNameType, scenarios ...model.UseCaseScenarioSupportType) model.UseCaseSupportType {
 	return model.UseCaseSupportType{
 		UseCaseName: &name, UseCaseVersion: ptr(model.SpecificationVersionType("1.0.1")),
