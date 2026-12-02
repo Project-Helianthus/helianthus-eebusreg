@@ -23,6 +23,57 @@ func TestPeerWritePreservesOmittedAndZeroDCDuration(t *testing.T) {
 	})
 }
 
+func TestPeerWriteReplyFollowsOwnerOutcome(t *testing.T) {
+	writers := []struct {
+		ref             semreg.DefinitionRef
+		actor, scenario string
+		arguments       []semreg.TypedField
+	}{
+		{
+			peerDefinition(packStorage, "storage.operation.set_dc_power"), "CEM", "COB-012",
+			[]semreg.TypedField{
+				quantityArgument("storage.setpoint.dc_power", -146, unitWatt),
+				booleanArgument("storage.setpoint.active", true),
+				quantityArgument("storage.setpoint.duration", 30, "unit.second"),
+			},
+		},
+		{
+			peerDefinition(packStorage, "storage.operation.set_charge_limit"), "CEM", "COB-022",
+			[]semreg.TypedField{quantityArgument("storage.limit.charge_power", 151, unitWatt)},
+		},
+		{
+			definitionRef(packThermal, "thermal.room.operation_set_temperature"), "HVACController", "CRHT-sc1",
+			[]semreg.TypedField{quantityArgument("thermal.room.setpoint_temperature_setpoint", 294, "unit.kelvin")},
+		},
+	}
+	cases := []struct {
+		result RouteResult
+		reply  Reply
+		report Report
+	}{
+		{RouteResultAccepted, ReplyACK, ReportAccepted},
+		{RouteResultProtocolAck, ReplyACK, ReportAccepted},
+		{RouteResultReadbackConfirmed, ReplyACK, ReportApplied},
+		{RouteResultFailed, ReplyNACK, ReportRejected},
+		{RouteResultUnknown, ReplyNACK, ReportUnknown},
+	}
+	for _, writer := range writers {
+		for _, tc := range cases {
+			t.Run(string(writer.ref.ID)+"/"+string(tc.result), func(t *testing.T) {
+				fixture := newPeerRoute(writer.ref)
+				fixture.ops.status = string(tc.result)
+				outcome, err := fixture.invoke(writer.ref, writer.arguments, writer.actor, writer.scenario)
+				if err != nil || outcome.Result != tc.result || outcome.Report != tc.report || outcome.Reply != tc.reply {
+					t.Fatalf("outcome %+v, error %v", outcome, err)
+				}
+				if calls := fixture.ops.count(); calls != 1 {
+					t.Fatalf("owner calls %d, want 1", calls)
+				}
+			})
+		}
+	}
+}
+
 func TestPeerWriteHeatPumpLimit(t *testing.T) {
 	ref := definitionRef("helianthus.pack.energy_management", "energy.operation.set_consumption_limit")
 	power := quantityArgument("energy.limit.consumption_active_power", 3219, unitWatt)
@@ -219,6 +270,8 @@ func newPeerRoute(ref semreg.DefinitionRef) peerRouteFixture {
 	switch ref.ID {
 	case "storage.operation.set_dc_power":
 		capability = "storage.capability.set_dc_power"
+	case "storage.operation.set_charge_limit":
+		capability = "storage.capability.set_charge_limit"
 	case "storage.operation.set_default_ac_power":
 		capability = "storage.capability.set_default_ac_power"
 	case "storage.operation.set_default_dc_power":
