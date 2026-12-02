@@ -54,17 +54,27 @@ func TestHeatingTemperatureCutOnlyClearsCompleteAbsence(t *testing.T) {
 	}
 }
 
-func TestPartialHeatingCutDoesNotReparentRoomWithoutCitedHierarchy(t *testing.T) {
-	ref := cutRef("missing-room-parent", graph.CutPartial)
-	page := graph.LensResult{Cut: ref,
-		Resources: []graph.LensResource{lensResource("room", "resource.room", "asset-room")},
-	}
-	script := newFeedScript(ref)
-	script.setLens(ref, lensHierarchy, page)
-	script.setLens(ref, lensComposition, graph.LensResult{Cut: ref})
-	prepared := mustPrepare(t, script, ref, true)
-	if result, present := resultByID(prepared.results, "room"); present {
-		t.Fatalf("partial cut would reparent a room without its cited heating parent: %+v", result)
+func TestIncompleteHeatingEvidenceKeepsRoomWithoutCitedHierarchy(t *testing.T) {
+	for _, completeness := range []graph.Completeness{graph.CutPartial, graph.CutComplete} {
+		t.Run(string(completeness), func(t *testing.T) {
+			ref := cutRef("missing-room-parent", completeness)
+			if completeness == graph.CutComplete {
+				ref.NotIncluded = []graph.NotIncludedAsset{{AssetID: "asset-relation", Reason: graph.NotIncludedSourceUnavailable}}
+			}
+			page := graph.LensResult{Cut: ref,
+				Resources: []graph.LensResource{lensResource("room", "resource.room", "asset-room")},
+			}
+			script := newFeedScript(ref)
+			script.setLens(ref, lensHierarchy, page)
+			script.setLens(ref, lensComposition, graph.LensResult{Cut: ref})
+			prepared := mustPrepare(t, script, ref, true)
+			if _, keep := prepared.seen["room"]; !keep {
+				t.Fatal("omitted relation source did not retain the existing room")
+			}
+			if result, present := resultByID(prepared.results, "room"); present {
+				t.Fatalf("omitted relation source would reparent a room without its cited heating parent: %+v", result)
+			}
+		})
 	}
 }
 

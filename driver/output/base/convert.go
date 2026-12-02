@@ -145,6 +145,7 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 	for _, item := range drafts {
 		parent, cited, grouping := parentOf(item.id, item.kind, relations, parentKinds)
 		if !observationsComplete && item.kind == "resource.room" && !cited {
+			prepared.seen[item.id] = struct{}{}
 			continue
 		}
 		if energy, ok := energyByEVSE[parent]; item.kind == "resource.vehicle" && ok {
