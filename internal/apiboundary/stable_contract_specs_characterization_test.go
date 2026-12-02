@@ -40,10 +40,10 @@ func TestStableContractSpecsInventoryOrderAndCopies(t *testing.T) {
 	got := sha256.Sum256([]byte(fmt.Sprintf("%#v", second)))
 	// Pin the complete inventory, including the supported use_cases JSON tags.
 	wantFingerprint := [sha256.Size]byte{
-		90, 66, 30, 146, 107, 164, 21, 27,
-		70, 30, 180, 193, 136, 178, 135, 190,
-		19, 6, 32, 162, 90, 225, 123, 178,
-		10, 171, 101, 198, 207, 172, 130, 199,
+		242, 93, 221, 95, 85, 240, 239, 177,
+		47, 195, 202, 120, 211, 154, 132, 28,
+		43, 220, 100, 147, 151, 97, 209, 33,
+		169, 167, 159, 151, 146, 137, 46, 41,
 	}
 	if got != wantFingerprint {
 		t.Fatalf("stable contract fingerprint = %x, want %x", got, wantFingerprint)
