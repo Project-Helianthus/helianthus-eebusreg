@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/operation"
@@ -31,10 +32,11 @@ func TestHeatPumpLimitPeer(t *testing.T) {
 	ops := &scopedFixture{result: semdriver.OperationResult{Status: "accepted", Delivery: operation.DeliverySent}}
 	relay := operations.NewRelay()
 	owner := route{Snapshot: snapshot, Resource: "resource:g",
-		PeerWrite: func(snapshot semreg.Snapshot, resource string, ref semreg.DefinitionRef, args []semreg.TypedField, actor, scenario string) (bool, string) {
+		PeerLimitWrite: func(ref semreg.DefinitionRef, args []semreg.TypedField, actor, scenario string, deadline time.Time) bool {
+			budget := operations.Budget{Absolute: deadline, Timeout: time.Until(deadline)}
 			outcome, err := relay.PeerWrite(context.Background(), ops, operations.Capture{Snapshot: snapshot},
-				ref, args, resource, operations.Budget{Timeout: time.Second}, actor, scenario)
-			return err == nil && outcome.Reply == operations.ReplyACK, outcome.Reason
+				ref, args, "resource:g", budget, actor, scenario)
+			return err == nil && outcome.Reply == operations.ReplyACK
 		},
 	}
 	if losses := serveHeating(t, node, "g", nil, owner); len(losses) != 0 {
@@ -160,4 +162,34 @@ func heatPumpQuantity(id, coefficient string, exponent int32, unit string) semre
 	return semreg.TypedField{ID: semreg.DefinitionID(id), Value: semreg.Value{Kind: semreg.ValueQuantity,
 		Quantity: &semreg.Quantity{Unit: semreg.DefinitionID(unit), Number: semreg.Decimal{Coefficient: coefficient, Exponent10: exponent}},
 	}}
+}
+
+func TestHeatPumpLimitForwardsOnlyTheOriginalOpenDeadline(t *testing.T) {
+	const operationID = "energy.operation.set_consumption_limit"
+	now := time.Now()
+	original := now.Add(time.Second)
+	calls := 0
+	handler := heatPumpLimitHandler(route{
+		PeerLimitWrite: func(ref semreg.DefinitionRef, args []semreg.TypedField, actor, scenario string, deadline time.Time) bool {
+			calls++
+			if ref.ID != operationID || len(args) != 2 || actor != "EnergyGuard" || scenario != "LPC-sc1" || !deadline.Equal(original) {
+				t.Fatalf("wrong native write scope or deadline: %v %v %q %q %v", ref, args, actor, scenario, deadline)
+			}
+			return true
+		},
+	})
+	event := eebusfacade.PowerLimitEvent{
+		Signal: eebusfacade.PowerLimitSignalLimit, ActivePresent: true, Active: true, WattValue: scaled(24735, -1),
+	}
+	if answer := handler(event); !answer.Answered || answer.Approve || calls != 0 {
+		t.Fatalf("missing deadline: %+v, calls %d", answer, calls)
+	}
+	event.WriteApprovalDeadline = now.Add(-time.Second)
+	if answer := handler(event); !answer.Answered || answer.Approve || calls != 0 {
+		t.Fatalf("expired deadline: %+v, calls %d", answer, calls)
+	}
+	event.WriteApprovalDeadline = original
+	if answer := handler(event); !answer.Answered || !answer.Approve || calls != 1 {
+		t.Fatalf("current deadline: %+v, calls %d", answer, calls)
+	}
 }

@@ -305,10 +305,16 @@ func (b *OutputBinding) apply(result LensResult, relay powerLimitRelay) []string
 	if result.Family == "ev" && !result.Overlapping {
 		return slices.Clone(b.gaps[result.ResourceID])
 	}
+	if result.Family == "heat pump" {
+		return append(announcementLoss(result), b.gaps[result.ResourceID]...)
+	}
 	return announcementLoss(result)
 }
 
 func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay) error {
+	if result.Family == "heat pump" {
+		return b.serveHeatPump(result.ResourceID, result.Overlapping)
+	}
 	if result.Overlapping || (result.Family != "charger" && result.Family != "inverter" && result.Family != "pv string" && result.Family != "ev") {
 		return nil
 	}
@@ -465,27 +471,6 @@ func withExtensionElements(result LensResult) LensResult {
 // does not fill with its extension element.
 func extensionLoss(result LensResult) []string {
 	return extensionLosses(result.Family, result.Elements, result.MissingElements)
-}
-
-// MonitoringLoss returns the missing elements, scenarios and server features
-// recorded when the binding last applied the resource's use cases.
-func (b *OutputBinding) MonitoringLoss(resourceID string) []string {
-	outputBindingGate.Lock()
-	defer outputBindingGate.Unlock()
-	if b.liveNodeLocked() == nil {
-		return nil
-	}
-	return slices.Clone(b.gaps[resourceID])
-}
-
-func (b *OutputBinding) recordGaps(resourceID string, loss []string) {
-	if len(loss) == 0 {
-		return
-	}
-	if b.gaps == nil {
-		b.gaps = map[string][]string{}
-	}
-	b.gaps[resourceID] = append([]string(nil), loss...)
 }
 
 func readOutputNode[T any](b *OutputBinding, read func(shipNode) T) (zero T) {

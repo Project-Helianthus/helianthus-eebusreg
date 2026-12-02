@@ -16,6 +16,7 @@ const (
 	lensHierarchy   = "lens.installation_hierarchy"
 	lensComposition = "lens.equipment_composition"
 	lensEnergy      = "lens.energy_flow"
+	lensThermal     = "lens.thermal"
 	// Depths are the catalog max_depth of each lens. A deeper request is rejected.
 	depthHierarchy   = 16
 	depthComposition = 8
@@ -57,7 +58,11 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 		return preparedCut{omissions: omissionsOf(ref, hierarchy.Cut, composition.Cut)}, errCutMismatch
 	}
 	body := unionBodies(hierarchy, composition)
-	omissions := omissionsOf(ref, hierarchy.Cut, composition.Cut)
+	classifications, cuts, err := readThermalClassification(ctx, input, ref, body.resources, hierarchy.Cut, composition.Cut)
+	omissions := omissionsOf(cuts...)
+	if err != nil {
+		return preparedCut{omissions: omissions}, err
+	}
 	omitted := omissionSet(omissions)
 	kinds := resourceKinds(body.resources)
 	current := currentResources(body.resources, omitted)
@@ -75,7 +80,11 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 		kind := string(resource.Resource.Kind)
 		id := string(resource.Resource.ResourceID)
 		facts := factsFor(body.facts, id, omitted)
-		family := familyFor(kind, id, facts)
+		classification := facts
+		if kind == "resource.terminal_unit" {
+			classification = factsFor(classifications[resource.Resource.ResourceID], id, omitted)
+		}
+		family := familyFor(kind, id, classification)
 		if family == "" {
 			continue
 		}
@@ -110,7 +119,7 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 			return preparedCut{}, err
 		}
 		if !sameCut(ref, energy.Cut) {
-			return preparedCut{omissions: omissionsOf(ref, hierarchy.Cut, composition.Cut, energy.Cut)}, errCutMismatch
+			return preparedCut{omissions: omissionsOf(append(cuts, energy.Cut)...)}, errCutMismatch
 		}
 		energyByEVSE[drafts[index].id] = energy
 		selected := energyFacts(energy, drafts[index].id, kinds, omitted)
@@ -131,7 +140,7 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 	for _, item := range drafts {
 		parent, cited, grouping := parentOf(item.id, item.kind, relations, parentKinds)
 		if energy, ok := energyByEVSE[parent]; item.kind == "resource.vehicle" && ok {
-			sessionOmissions := omissionSet(omissionsOf(ref, hierarchy.Cut, composition.Cut, energy.Cut))
+			sessionOmissions := omissionSet(omissionsOf(append(cuts, energy.Cut)...))
 			item.facts = append(item.facts, vehicleConnectorFacts(item.id, parent, relations, energy, sessionOmissions)...)
 		}
 		result := convertDraft(item, parent, cited, enabled)
@@ -145,35 +154,6 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 	}
 	prepared.results = orderResults(results)
 	return prepared, nil
-}
-
-func familyFor(kind, id string, facts []graph.LensFact) string {
-	switch kind {
-	case "resource.thermal_system":
-		for _, fact := range facts {
-			if elementID(fact) == "thermal.measurement.outdoor_air_temperature" &&
-				dimensionText(fact.Key, "thermal.dimension.system") == id {
-				return "outdoor temperature"
-			}
-		}
-	case "resource.terminal_unit":
-		for _, fact := range facts {
-			if elementID(fact) != "thermal.configuration.ac_type" ||
-				dimensionText(fact.Key, "thermal.dimension.terminal_unit") != id {
-				continue
-			}
-			value, _, ok := promotedValue(fact)
-			if !ok || value.Kind != semreg.ValueSymbol || value.Symbol == nil || !value.Symbol.Known ||
-				value.Symbol.Namespace != fact.Definition.ID {
-				continue
-			}
-			switch value.Symbol.Token {
-			case "thermal.configuration.ac_type.heat_pump_fixed", "thermal.configuration.ac_type.heat_pump_inverter":
-				return "heat pump"
-			}
-		}
-	}
-	return outputFamilies[kind]
 }
 
 type draft struct {
