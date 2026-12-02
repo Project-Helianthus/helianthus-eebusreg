@@ -68,9 +68,9 @@ func curvePeriodRecords(slots []model.TimeSeriesSlotType, span time.Duration) ([
 			return nil, nil, false
 		}
 		record := semreg.FieldRecord{
-			coordinationField("key.series_slot", unsignedValue(uint(id))),
 			coordinationField("curve.duration", secondsValue(end-start)),
 			coordinationField("curve.maximum_power", maximum),
+			coordinationField("key.series_slot", unsignedValue(uint(id))),
 		}
 		records = append(records, record)
 		covered[id] = struct{}{}
@@ -95,4 +95,33 @@ func curveSlotPeriod(slot model.TimeSeriesSlotType, rest []model.TimeSeriesSlotT
 	start, startErr := slot.TimePeriod.StartTime.GetTimeDuration()
 	end, endErr := endTime.GetTimeDuration()
 	return start, end, startErr == nil && endErr == nil && end > start
+}
+
+func publishedCurveRecords(records []semreg.FieldRecord, period *model.TimePeriodType, facts map[seriesFactKey]semreg.Value, id model.TimeSeriesIdType) ([]model.TimeSeriesSlotType, *model.TimePeriodType) {
+	slots := make([]model.TimeSeriesSlotType, 0, len(records))
+	for _, record := range records {
+		fields := make(map[semreg.DefinitionID]semreg.Value, len(record))
+		for _, field := range record {
+			fields[field.ID] = field.Value
+		}
+		get := func(field string) semreg.Value { return fields[semreg.DefinitionID(coordination+field)] }
+		slot, ok := indexValue(get("key.series_slot"))
+		if !ok {
+			start, end := relativeSeconds(get("curve.start")), relativeSeconds(get("curve.end"))
+			period = &model.TimePeriodType{StartTime: start, EndTime: end}
+			continue
+		}
+		slotID := model.TimeSeriesSlotIdType(slot)
+		present := seriesValue(facts, id, slotID, "curve.slot_present").Boolean
+		if present != nil && !*present {
+			continue
+		}
+		maximum := scaled(get("curve.maximum_power"), quantityRow{"unit.watt", identity})
+		duration := durationSeconds(get("curve.duration"))
+		if maximum == nil || duration == nil {
+			return nil, period
+		}
+		slots = append(slots, model.TimeSeriesSlotType{TimeSeriesSlotId: &slotID, Duration: duration, MaxValue: maximum})
+	}
+	return slots, period
 }

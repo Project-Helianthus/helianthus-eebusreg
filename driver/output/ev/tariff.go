@@ -388,10 +388,18 @@ func (f *tariffFeature) writeValues(msg *spineapi.Message) model.ErrorType {
 		return f.deleteValues(msg)
 	}
 	rows := msg.Cmd.IncentiveTableData.IncentiveTable
-	if len(rows) != 1 || rows[0].Tariff == nil || rows[0].Tariff.TariffId == nil || len(rows[0].IncentiveSlot) != 1 {
+	if len(rows) != 1 || rows[0].Tariff == nil || rows[0].Tariff.TariffId == nil || len(rows[0].IncentiveSlot) == 0 {
 		return rejected("vehicle incentive selector")
 	}
-	tariff, slot := rows[0].Tariff, rows[0].IncentiveSlot[0]
+	table := rows[0]
+	first := table.IncentiveSlot[0].TimeInterval
+	if first == nil || (first.TimeTableId == nil && first.TimeSlotId == nil) {
+		return f.writeUnnumberedValues(msg, table)
+	}
+	if len(table.IncentiveSlot) != 1 {
+		return rejected("vehicle incentive selector")
+	}
+	tariff, slot := table.Tariff, table.IncentiveSlot[0]
 	if !f.writable[uint(*tariff.TariffId)] || len(tariff.ActiveTierId) != 0 || slot.TimeInterval == nil || len(slot.Tier) != 1 {
 		return rejected("vehicle incentive fields")
 	}

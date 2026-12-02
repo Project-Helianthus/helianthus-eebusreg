@@ -119,7 +119,12 @@ func (o *Output) StartOutput(ctx context.Context, input semdriver.SemanticInput,
 	defer cancel()
 	session := newOutputSession(operations)
 	if o.binding != nil {
-		o.binding.RetainSession(retainedOutputSession{session, ctx}, o.fallbacks)
+		feed := retainedSettingSession{session}
+		if operations == nil {
+			o.binding.RetainSession(feed, o.fallbacks)
+		} else {
+			o.binding.RetainSession(retainedOutputSession{feed, ctx}, o.fallbacks)
+		}
 		defer session.current.Store(nil)
 	}
 	if input == nil {
@@ -322,16 +327,20 @@ type preparedCut struct {
 	note      string
 }
 
-type retainedOutputSession struct {
+type retainedSettingSession struct {
 	*outputSession
+}
+
+type retainedOutputSession struct {
+	retainedSettingSession
 	ctx context.Context
 }
 
-func (s retainedOutputSession) SettingFor(resource string) (semdriver.ScopedOperations, operations.Capture, settingWrite) {
+func (s retainedSettingSession) SettingFor(resource string) (semdriver.ScopedOperations, operations.Capture, settingWrite) {
 	return s.settingFor(resource)
 }
 
-func (s retainedOutputSession) VehicleFor(lens *eebusruntime.LensResult) ([]vehicleFact, map[string]string, string, bool, settingFeed) {
+func (s retainedSettingSession) VehicleFor(lens *eebusruntime.LensResult) ([]vehicleFact, map[string]string, string, bool, settingFeed) {
 	return s.vehicleFor(lens)
 }
 

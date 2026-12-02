@@ -135,7 +135,7 @@ func seriesFacts(facts []fact) map[seriesFactKey]semreg.Value {
 			continue
 		}
 		slot, hasSlot := dimensionIndex(input.Key, "series_slot")
-		slotField := field == "curve.slot_record" ||
+		slotField := field == "curve.slot_record" || field == "curve.slot_present" ||
 			(strings.HasPrefix(field, "plan.") && field != "plan.start" && field != "plan.end")
 		if slotField != hasSlot || (!hasSlot && len(input.Key.Dimensions) != 2) || (hasSlot && len(input.Key.Dimensions) != 3) {
 			continue
@@ -203,6 +203,9 @@ func seriesEntry(facts map[seriesFactKey]semreg.Value, row seriesRow, id model.T
 		present := get("slots_present")
 		if present.Boolean != nil && *present.Boolean {
 			result.TimeSeriesSlot = curveSlots(facts, id)
+			if records := get("records").Records; records != nil {
+				result.TimeSeriesSlot, result.TimePeriod = publishedCurveRecords(*records, result.TimePeriod, facts, id)
+			}
 		}
 	case 4:
 		result.TimeSeriesSlot = planSlots(facts, id)
@@ -214,6 +217,10 @@ func curveSlots(facts map[seriesFactKey]semreg.Value, id model.TimeSeriesIdType)
 	var slots []model.TimeSeriesSlotType
 	for key, value := range facts {
 		if key.field != "curve.slot_record" || key.id != id || value.Text == nil {
+			continue
+		}
+		present := seriesValue(facts, id, key.slot, "curve.slot_present").Boolean
+		if present != nil && !*present {
 			continue
 		}
 		record := coordinationRecord(value)
