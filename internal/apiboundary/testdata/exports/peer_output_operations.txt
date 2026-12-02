@@ -25,6 +25,7 @@ const StateUnlimitedAutonomous
 const StateUnlimitedControlled
 const UseCaseConsumption
 const UseCaseProduction
+func Capture.MatchesSettingRoute
 func Capture.PowerLimitOwnerKey
 func Capture.PowerLimitSource
 func NewRelay

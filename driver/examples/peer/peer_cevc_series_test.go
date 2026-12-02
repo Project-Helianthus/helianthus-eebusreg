@@ -12,7 +12,7 @@ import (
 func TestPeerCEVCTimeSeriesLimit(t *testing.T) {
 	f := newCEVCFixture(t, cevcStandardSeed())
 	f.refreshSeries(t, f.seriesSeeded)
-	f.refreshIncentive(t, f.incentiveSeeded)
+	f.refreshIncentive(t, "initial read", f.incentiveSeeded)
 	cevcSeriesUnbound(t, f)
 	f.bindSeries(t)
 	before := f.peerSeries(t, cevcSeries)

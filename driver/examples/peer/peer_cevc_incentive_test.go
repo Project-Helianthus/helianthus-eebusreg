@@ -12,7 +12,7 @@ import (
 func TestPeerCEVCIncentiveTable(t *testing.T) {
 	f := newCEVCFixture(t, cevcStandardSeed())
 	f.refreshSeries(t, f.seriesSeeded)
-	f.refreshIncentive(t, f.incentiveSeeded)
+	f.refreshIncentive(t, "initial read", f.incentiveSeeded)
 	cevcIncentiveUnbound(t, f)
 	f.bindIncentive(t)
 	before := f.incentiveRead(t, cevcTariff)
@@ -141,7 +141,7 @@ func cevcIncentiveRejectsForeignEntry(t *testing.T, f *cevcFixture) {
 func cevcIncentiveRejectsData(t *testing.T, seed cevcSeed, want error, ready func(*cevcFixture) bool) {
 	t.Helper()
 	f := newCEVCFixture(t, seed)
-	f.refreshIncentive(t, func() bool { return ready(f) })
+	f.refreshIncentive(t, "initial read", func() bool { return ready(f) })
 	f.bindIncentive(t)
 	sel := f.incentiveSelector()
 	if _, err := f.table.WriteDescription(sel, cevcWrittenDescription()); !errors.Is(err, want) {
@@ -196,7 +196,7 @@ func cevcWriteDescription(t *testing.T, f *cevcFixture, written model.IncentiveT
 		t.Fatalf("description receipt tariff %d", receipt.TariffID)
 	}
 	cevcAck(t, f.table.Result, receipt.Counter)
-	f.refreshIncentive(t, func() bool {
+	f.refreshIncentive(t, "description write", func() bool {
 		got, err := f.table.Readback(cevcTariff)
 		return err == nil && got.Description != nil && got.Description.TariffDescription != nil && got.Description.TariffDescription.Label != nil && *got.Description.TariffDescription.Label == "written-one"
 	})
@@ -216,7 +216,7 @@ func cevcWriteValues(t *testing.T, f *cevcFixture, written model.IncentiveTableT
 		t.Fatal(err)
 	}
 	cevcAck(t, f.table.Result, receipt.Counter)
-	f.refreshIncentive(t, func() bool {
+	f.refreshIncentive(t, "value write", func() bool {
 		got, err := f.table.Readback(cevcTariff)
 		return err == nil && got.Values != nil && len(got.Values.IncentiveSlot) == 1 && got.Values.IncentiveSlot[0].TimeInterval != nil && got.Values.IncentiveSlot[0].TimeInterval.TimeTableId != nil && *got.Values.IncentiveSlot[0].TimeInterval.TimeTableId == 4
 	})
@@ -236,7 +236,7 @@ func cevcInverseValues(t *testing.T, f *cevcFixture, description model.Incentive
 		t.Fatal(err)
 	}
 	cevcAck(t, f.table.Result, receipt.Counter)
-	f.refreshIncentive(t, func() bool {
+	f.refreshIncentive(t, "value inverse", func() bool {
 		got, err := f.table.Readback(cevcTariff)
 		return err == nil && got.Description != nil && got.Values == nil
 	})
@@ -257,7 +257,7 @@ func cevcInverseDescription(t *testing.T, f *cevcFixture, beforeOther CEVCIncent
 		t.Fatal(err)
 	}
 	cevcAck(t, f.table.Result, receipt.Counter)
-	f.refreshIncentive(t, func() bool {
+	f.refreshIncentive(t, "description inverse", func() bool {
 		got, err := f.table.Readback(cevcTariff)
 		return err == nil && got.Description == nil && got.Values == nil
 	})

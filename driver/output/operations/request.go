@@ -38,6 +38,15 @@ func requestFor(capture Capture, call relayCall, timeout time.Duration) (semdriv
 	}, Outcome{}, false
 }
 
+// MatchesSettingRoute reports whether dispatch would select the capability of route
+// for the given definition and resource.
+func (c Capture) MatchesSettingRoute(definition semreg.DefinitionRef, resource string, route operation.Route) bool {
+	capability, ok := admittedCapability(c.Snapshot, definition, resource)
+	return ok && capability.InstanceID == route.CapabilityInstance &&
+		capability.ServiceInstance == route.ServiceInstance && capability.BindingID == route.BindingID &&
+		capability.SourceEpochID == route.SourceEpochID && capability.DriverGeneration == route.DriverGeneration
+}
+
 func admittedCapability(snapshot semreg.Snapshot, definition semreg.DefinitionRef, resource string) (semreg.CapabilityInstance, bool) {
 	services := map[semreg.ServiceInstanceID]semreg.ServiceInstance{}
 	for _, service := range snapshot.Services {

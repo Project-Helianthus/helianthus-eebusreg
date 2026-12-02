@@ -14,9 +14,10 @@ import (
 )
 
 type settingCut struct {
-	byResource map[string]operations.Capture
-	vehicles   map[*eebusruntime.LensResult]vehicleCut
-	partial    bool
+	byResource     map[string]operations.Capture
+	heatPumpLimits map[string]int
+	vehicles       map[*eebusruntime.LensResult]vehicleCut
+	partial        bool
 }
 
 type vehicleCut struct {
@@ -87,6 +88,7 @@ func (s *outputSession) retain(cut semdriver.SemanticCut, assets map[string]stri
 			}
 		}
 	}
+	current.heatPumpLimits = heatPumpLimitRoutes(cut.SettingRoutes, current.byResource)
 	s.current.Store(current)
 }
 

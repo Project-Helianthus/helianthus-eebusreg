@@ -165,6 +165,7 @@ func (o *Output) StartOutput(ctx context.Context, input semdriver.SemanticInput,
 			if err := o.applyCut(ctx, input, cut, session); err != nil {
 				return err
 			}
+			cursor = semdriver.Cursor{}
 			continue
 		}
 		for _, commit := range changes.Commits {
