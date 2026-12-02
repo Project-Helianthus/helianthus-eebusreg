@@ -210,6 +210,19 @@ func TestAddressedCurveGroupAndScopedDelete(t *testing.T) {
 	if code := replayCoordinationWrite(t, remote, wire, client, feature, 2, command); code != model.ErrorNumberTypeCommandRejected || len(calls) != 0 {
 		t.Fatalf("unfiltered omission reached owner or returned %d", code)
 	}
+	command.Filter = []model.FilterType{*model.NewFilterTypePartial()}
+	if code := replayCoordinationWrite(t, remote, wire, client, feature, 3, command); code != model.ErrorNumberTypeCommandRejected || len(calls) != 0 {
+		t.Fatalf("partial period omission reached owner or returned %d", code)
+	}
+	command.Filter = nil
+	command.TimeSeriesListData.TimeSeriesData[0].TimeSeriesSlot = series.TimeSeriesSlot
+	for index, period := range []*model.TimePeriodType{nil, {EndTime: relative(2 * time.Minute)}} {
+		command.TimeSeriesListData.TimeSeriesData[0].TimePeriod = period
+		counter := model.MsgCounterType(4 + index)
+		if code := replayCoordinationWrite(t, remote, wire, client, feature, counter, command); code != model.ErrorNumberTypeCommandRejected || len(calls) != 0 {
+			t.Fatalf("malformed period reached owner or returned %d", code)
+		}
+	}
 	command = model.CmdType{
 		TimeSeriesListData: &model.TimeSeriesListDataType{},
 		Filter: []model.FilterType{{
@@ -217,7 +230,7 @@ func TestAddressedCurveGroupAndScopedDelete(t *testing.T) {
 			TimeSeriesListDataSelectors: &model.TimeSeriesListDataSelectorsType{TimeSeriesId: ptr(seriesID), TimeSeriesSlotId: ptr(model.TimeSeriesSlotIdType(1))},
 		}},
 	}
-	if code := replayCoordinationWrite(t, remote, wire, client, feature, 3, command); code != model.ErrorNumberTypeNoError {
+	if code := replayCoordinationWrite(t, remote, wire, client, feature, 6, command); code != model.ErrorNumberTypeNoError {
 		t.Fatalf("scoped curve delete wire result = %d", code)
 	}
 	call = receiveCoordinationCall(t, calls)

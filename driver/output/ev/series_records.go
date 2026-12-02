@@ -24,11 +24,11 @@ func (f *seriesFeature) writeCurvePeriods(msg *spineapi.Message, row, committed 
 	if !valid {
 		return rejected("vehicle maximum-power curve slot periods")
 	}
-	if msg.FilterPartial == nil {
-		for _, current := range committed.TimeSeriesSlot {
-			if _, retained := covered[curveSlotID(current)]; !retained {
-				return rejected("vehicle maximum-power curve unfiltered omission")
-			}
+	// Relative positions describe the complete span. Keeping an unlisted
+	// committed slot would add a duration outside that span.
+	for _, current := range committed.TimeSeriesSlot {
+		if _, retained := covered[curveSlotID(current)]; !retained {
+			return rejected("vehicle maximum-power curve period omission")
 		}
 	}
 	records = append([]semreg.FieldRecord{{
