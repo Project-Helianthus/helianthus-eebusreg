@@ -16,6 +16,7 @@ import (
 	eebusdriver "github.com/Project-Helianthus/helianthus-eebusreg/driver"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/host"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/runtime/call"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/runtime/life"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
@@ -85,8 +86,8 @@ func TestSecondHostPowerLimitRoutesAddressedWrites(t *testing.T) {
 		assertSecondHostHeatPump(t, ctx, factory, startup.binding, owners, &wire)
 	})
 	t.Run("evse", func(t *testing.T) {
-		target := assertSecondHostPeerLimit(t, ctx, factory, startup.binding, owners, &wire, evse)
-		assertSecondHostRetiredOwner(t, ctx, site, startup.binding, owners, &wire, target, evse)
+		assertSecondHostPeerLimit(t, ctx, factory, startup.binding, owners, &wire, evse)
+		assertSecondHostRetiredOwner(t, ctx, site, startup, owners, &wire, evse)
 	})
 }
 
@@ -193,7 +194,7 @@ func waitSecondHost(t *testing.T, ctx context.Context, reached func() bool) {
 	}
 }
 
-func assertSecondHostPeerLimit(t *testing.T, ctx context.Context, factory *secondHostPeerFactory, binding *eebusruntime.OutputBinding, owners *eebusruntime.SecondHostPowerOwnerFactory, wire *secondHostWire, test secondHostPowerCase) secondHostWireTarget {
+func assertSecondHostPeerLimit(t *testing.T, ctx context.Context, factory *secondHostPeerFactory, binding *eebusruntime.OutputBinding, owners *eebusruntime.SecondHostPowerOwnerFactory, wire *secondHostWire, test secondHostPowerCase) {
 	t.Helper()
 	address := waitSecondHostEntity(t, ctx, binding, test.resource)
 	if !factory.node.HasUseCaseSupport(address, spinemodel.UseCaseActorTypeControllableSystem, test.kind) {
@@ -221,38 +222,63 @@ func assertSecondHostPeerLimit(t *testing.T, ctx context.Context, factory *secon
 			t.Fatalf("%s active=%t refusal=%t, result=%d owner calls=%d, want %d/%d", test.resource, vote.active, vote.refuse, code, len(calls), vote.want, before+1)
 		}
 		assertSecondHostDispatch(t, calls[before], deadline, test, vote.active)
+		// Boolean release has no effect fact, so the exact scoped route
+		// is the common resource identity across active and release writes.
 		if acceptedRoute == (operation.Route{}) {
 			acceptedRoute = calls[before].Dispatch.Route
 		} else if calls[before].Dispatch.Route != acceptedRoute {
 			t.Fatalf("peer write changed the addressed setting route: %+v, want %+v", calls[before].Dispatch.Route, acceptedRoute)
 		}
 	}
-	return target
 }
 
-func assertSecondHostRetiredOwner(t *testing.T, ctx context.Context, site *host.Site, binding *eebusruntime.OutputBinding, owners *eebusruntime.SecondHostPowerOwnerFactory, wire *secondHostWire, target secondHostWireTarget, test secondHostPowerCase) {
+func assertSecondHostRetiredOwner(t *testing.T, ctx context.Context, site *host.Site, startup secondHostPeerStartup, owners *eebusruntime.SecondHostPowerOwnerFactory, wire *secondHostWire, test secondHostPowerCase) {
 	t.Helper()
 	ref := life.Ref{Driver: owners.Kind(), Instance: test.instance}
 	status, err := site.Snapshot(ref)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if eebusruntime.SecondHostBoundPowerOwner(binding, test.resource) == "" {
+	epoch, generation := status.Epoch, status.Generation
+	originalOwner := eebusruntime.SecondHostBoundPowerOwner(startup.binding, test.resource)
+	if originalOwner == "" {
 		t.Fatal("no original bound owner")
 	}
-	if _, err := site.SetDesired(ctx, ref, life.MethodStop, status.DesiredRevision); err != nil {
+	calls := owners.PeerDispatches(test.instance)
+	original := calls[0].Dispatch
+	if _, err := site.SetDesired(ctx, ref, life.MethodRestart, status.DesiredRevision); err != nil {
 		t.Fatal(err)
 	}
 	waitSecondHost(t, ctx, func() bool {
 		status, err = site.Snapshot(ref)
-		return err == nil && status.ObservedState == life.ObservedStopped
+		return err == nil && status.ObservedState == life.ObservedRunning && (status.Epoch != epoch || status.Generation > generation)
 	})
-	before := len(owners.PeerDispatches(test.instance))
-	code, _ := wire.write(t, ctx, target, test.watts, true)
-	if code == spinemodel.ErrorNumberTypeNoError || len(owners.PeerDispatches(test.instance)) != before {
-		t.Fatalf("a stale route invoked the retired generation, result %d", code)
+	result, err := startup.session.ScopedOperations().Invoke(ctx, original.Request)
+	if err != nil || result.Delivery != operation.DeliveryNotSent || result.Reason != call.ReasonNoRoute {
+		t.Fatalf("retired generation request: %+v, %v", result, err)
 	}
-
+	if got := len(owners.PeerDispatches(test.instance)); got != len(calls) {
+		t.Fatalf("retired route reached an executor: calls %d, want %d", got, len(calls))
+	}
+	// The production output binding must converge on the live generation.
+	waitSecondHost(t, ctx, func() bool {
+		owner := eebusruntime.SecondHostBoundPowerOwner(startup.binding, test.resource)
+		return owner != "" && owner != originalOwner
+	})
+	entity := secondHostNativeEntity(t, wire.local, startup.binding, test.resource)
+	target := wire.bind(t, entity, test.direction)
+	wire.heartbeat(entity)
+	code, deadline := wire.write(t, ctx, target, test.watts, true)
+	wantCalls := len(calls) + 1
+	calls = owners.PeerDispatches(test.instance)
+	if code != spinemodel.ErrorNumberTypeNoError || len(calls) != wantCalls {
+		t.Fatalf("successor route result %d, peer calls %d", code, len(calls))
+	}
+	successor := calls[len(calls)-1]
+	assertSecondHostDispatch(t, successor, deadline, test, true)
+	if successor.Dispatch.Route == original.Route {
+		t.Fatalf("successor reused the retired route: %+v", original.Route)
+	}
 }
 
 func assertSecondHostDispatch(t *testing.T, observed eebusruntime.SecondHostPowerDispatch, original <-chan time.Time, test secondHostPowerCase, active bool) {
@@ -327,6 +353,7 @@ type secondHostPeerFactory struct {
 
 type secondHostPeerStartup struct {
 	binding *eebusruntime.OutputBinding
+	session semdriver.Session
 	err     error
 }
 
@@ -373,7 +400,7 @@ func (factory *secondHostPeerFactory) Construct(ctx context.Context, plan semdri
 func (instance *secondHostPeerInstance) Start(ctx context.Context, session semdriver.Session) error {
 	err := instance.Instance.Start(ctx, session)
 	binding, _ := secondHostInstanceField(instance.Instance, "binding").Interface().(*eebusruntime.OutputBinding)
-	instance.started <- secondHostPeerStartup{binding: binding, err: err}
+	instance.started <- secondHostPeerStartup{binding: binding, session: session, err: err}
 	return err
 }
 
