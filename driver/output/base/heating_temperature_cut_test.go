@@ -14,14 +14,19 @@ func TestHeatingTemperatureCutOnlyClearsCompleteAbsence(t *testing.T) {
 		name      string
 		cut       graph.Completeness
 		withValue bool
+		omitted   bool
 		missing   bool
 	}{
-		{"complete with value", graph.CutComplete, true, false},
-		{"complete without value", graph.CutComplete, false, true},
-		{"partial without value", graph.CutPartial, false, false},
+		{"complete with value", graph.CutComplete, true, false, false},
+		{"complete without value", graph.CutComplete, false, false, true},
+		{"partial without value", graph.CutPartial, false, false, false},
+		{"complete with omitted sources", graph.CutComplete, false, true, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ref := cutRef(test.name, test.cut)
+			if test.omitted {
+				ref.NotIncluded = []graph.NotIncludedAsset{{AssetID: "asset-sensor", Reason: graph.NotIncludedSourceUnavailable}}
+			}
 			page := graph.LensResult{Cut: ref,
 				Resources: []graph.LensResource{lensResource("dhw", "resource.domestic_hot_water", "asset-dhw")},
 			}
@@ -60,5 +65,23 @@ func TestPartialHeatingCutDoesNotReparentRoomWithoutCitedHierarchy(t *testing.T)
 	prepared := mustPrepare(t, script, ref, true)
 	if result, present := resultByID(prepared.results, "room"); present {
 		t.Fatalf("partial cut would reparent a room without its cited heating parent: %+v", result)
+	}
+}
+
+func TestOutdoorTemperatureKeepsItsResourceWhenAReadingSourceIsOmitted(t *testing.T) {
+	ref := cutRef("omitted-outdoor-source", graph.CutComplete)
+	ref.NotIncluded = []graph.NotIncludedAsset{{AssetID: "asset-sensor", Reason: graph.NotIncludedSourceUnavailable}}
+	page := graph.LensResult{Cut: ref,
+		Resources: []graph.LensResource{lensResource("thermal", "resource.thermal_system", "asset-thermal")},
+	}
+	script := newFeedScript(ref)
+	script.setLens(ref, lensHierarchy, page)
+	script.setLens(ref, lensComposition, graph.LensResult{Cut: ref})
+	prepared := mustPrepare(t, script, ref, true)
+	if _, keep := prepared.seen["thermal"]; !keep {
+		t.Fatal("omitted reading source would withdraw the existing outdoor sensor")
+	}
+	if result, present := resultByID(prepared.results, "thermal"); present {
+		t.Fatalf("omitted reading source would announce a new outdoor sensor: %+v", result)
 	}
 }

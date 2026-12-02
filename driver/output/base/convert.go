@@ -68,6 +68,7 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 	current := currentResources(body.resources, omitted)
 	parentKinds := resourceKinds(current)
 	partial := ref.Completeness == graph.CutPartial
+	observationsComplete := ref.Completeness == graph.CutComplete && len(omissions) == 0
 	prepared := preparedCut{
 		grouping:  map[string]string{},
 		assets:    map[string]string{},
@@ -86,6 +87,10 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 		}
 		family := familyFor(kind, id, classification)
 		if family == "" {
+			if kind == "resource.thermal_system" && !observationsComplete {
+				// The outdoor reading may belong to a source omitted from the cut.
+				prepared.seen[id] = struct{}{}
+			}
 			continue
 		}
 		drafts = append(drafts, draft{
@@ -139,7 +144,7 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 	results := make([]eebusruntime.LensResult, 0, len(drafts))
 	for _, item := range drafts {
 		parent, cited, grouping := parentOf(item.id, item.kind, relations, parentKinds)
-		if partial && item.kind == "resource.room" && !cited {
+		if !observationsComplete && item.kind == "resource.room" && !cited {
 			continue
 		}
 		if energy, ok := energyByEVSE[parent]; item.kind == "resource.vehicle" && ok {
@@ -147,7 +152,7 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 			item.facts = append(item.facts, vehicleConnectorFacts(item.id, parent, relations, energy, sessionOmissions)...)
 		}
 		result := convertDraft(item, parent, cited, enabled)
-		if ref.Completeness == graph.CutComplete {
+		if observationsComplete {
 			noteAbsentHeatingTemperature(&result)
 		}
 		prepared.grouping[result.ResourceID] = grouping
