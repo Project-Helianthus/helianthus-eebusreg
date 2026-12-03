@@ -2,6 +2,7 @@ package base
 
 import (
 	"context"
+	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
 	"testing"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
@@ -33,6 +34,11 @@ func TestRoomHeatingModeRequiresOneCurrentAddressedRoute(t *testing.T) {
 	stale.Route.DriverGeneration = "3"
 	cut := semdriver.SemanticCut{Snapshots: []semreg.Snapshot{snapshot}}
 	assets := map[string]string{room: string(snapshot.AssetID)}
+	observed := eebusruntime.LensQuality{Assertion: "observed", Freshness: "fresh"}
+	result := eebusruntime.LensResult{Family: "room", ResourceID: room, RuntimeEnabled: true, LensAdmitted: true, Facts: []eebusruntime.LensFact{
+		{Element: "thermal.room.mode_zone", Quality: observed, Value: eebusruntime.LensValue{Kind: "symbol", Symbol: "off"}},
+		{Element: "thermal.room.mode_zone_supported", Quality: observed, Value: eebusruntime.LensValue{Kind: "symbols", Symbols: []string{"off", "on"}}},
+	}}
 	session := retainedOutputSession{newOutputSession(&settingPort{}), context.Background()}
 	for _, test := range []struct {
 		name   string
@@ -47,7 +53,7 @@ func TestRoomHeatingModeRequiresOneCurrentAddressedRoute(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			cut.SettingRoutes = test.routes
-			session.retain(cut, assets)
+			session.retain(cut, preparedCut{assets: assets, results: []eebusruntime.LensResult{result}})
 			if found := session.RoomHeatingModeFor(room) != nil; found != test.want {
 				t.Fatalf("room heating writer present %t, want %t", found, test.want)
 			}

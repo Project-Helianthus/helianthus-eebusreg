@@ -258,6 +258,11 @@ func assertVehicleCommissioning(t *testing.T, peer *vehicleReader, address []uin
 
 func startVehicleOutput(t *testing.T, input *vehicleCutInput) (*eebusservicebridge.Service, *base.Output) {
 	t.Helper()
+	return startOutputWithOperations(t, input, nil)
+}
+
+func startOutputWithOperations(t *testing.T, input *vehicleCutInput, operations semdriver.ScopedOperations) (*eebusservicebridge.Service, *base.Output) {
+	t.Helper()
 	address := netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, 2, 1}), 4951)
 	raw, err := json.Marshal(eebusruntime.Config{
 		Enabled: true, StateRoot: t.TempDir(), Interface: "fixture-vehicle",
@@ -291,6 +296,7 @@ func startVehicleOutput(t *testing.T, input *vehicleCutInput) (*eebusservicebrid
 	vehicleFixtureField(instance, "runtime").Set(reflect.ValueOf(&vehicleOfflineRuntime{node: node}))
 	session := &vehicleSession{
 		PairingSessionSurface: eebusservicebridge.NewPairingSessionSurface(vehicleNative{}).WithInput(input),
+		operations:            operations,
 	}
 	if err := instance.Start(context.Background(), session); err != nil {
 		t.Fatal(err)
@@ -325,11 +331,12 @@ func (*vehicleOfflineRuntime) Shutdown() error                           { retur
 
 type vehicleSession struct {
 	eebusservicebridge.PairingSessionSurface
+	operations semdriver.ScopedOperations
 }
 
-func (*vehicleSession) ScopedOperations() semdriver.ScopedOperations { return nil }
-func (*vehicleSession) Publisher() semdriver.Publisher               { return nil }
-func (*vehicleSession) Calendar() semdriver.Calendar                 { return nil }
+func (s *vehicleSession) ScopedOperations() semdriver.ScopedOperations { return s.operations }
+func (*vehicleSession) Publisher() semdriver.Publisher                 { return nil }
+func (*vehicleSession) Calendar() semdriver.Calendar                   { return nil }
 func (*vehicleSession) Prepare(func(*semreg.PublicationBatch)) (semreg.PublicationBatch, error) {
 	return semreg.PublicationBatch{}, nil
 }
@@ -354,6 +361,7 @@ type vehicleCut = semdriver.SemanticCut
 
 type vehicleCutInput struct {
 	pages       map[semreg.Digest]graph.LensResult
+	commits     map[semreg.Digest]semdriver.SemanticCut
 	energyPages map[semreg.Digest]graph.LensResult
 	next        chan semdriver.SemanticCut
 	resume      chan struct{}
@@ -523,11 +531,17 @@ func (i *vehicleCutInput) settled(t *testing.T) {
 }
 func (i *vehicleCutInput) advance(t *testing.T, name semreg.Digest) {
 	t.Helper()
-	i.next <- semdriver.SemanticCut{Ref: i.pages[name].Cut}
+	i.next <- i.cut(name)
 	i.settled(t)
 }
 func (i *vehicleCutInput) Capture(context.Context, semdriver.Filter) (vehicleCut, error) {
-	return semdriver.SemanticCut{Ref: i.pages["bare"].Cut}, nil
+	return i.cut("bare"), nil
+}
+func (i *vehicleCutInput) cut(name semreg.Digest) semdriver.SemanticCut {
+	if cut, ok := i.commits[name]; ok {
+		return cut
+	}
+	return semdriver.SemanticCut{Ref: i.pages[name].Cut}
 }
 func (i *vehicleCutInput) Resume(ctx context.Context, _ semdriver.Cursor, _ semdriver.Filter) (semdriver.Changes, error) {
 	select {

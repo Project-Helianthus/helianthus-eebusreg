@@ -70,6 +70,11 @@ func (feature *roomHeatingModeFeature) Information() *model.NodeManagementDetail
 	return information
 }
 
+func (feature *roomHeatingModeFeature) AllowsUnboundWrite(function model.FunctionType, peer spineapi.FeatureRemoteInterface) bool {
+	// CRHSF V1.0.0 §3.4.1.1 discourages binding for scenario 1.
+	return function == roomModeFunction && peer.Type() == model.FeatureTypeTypeHvac && feature.route.Load() != nil
+}
+
 func (feature *roomHeatingModeFeature) completeModeWrite(msg *spineapi.Message) {
 	feature.CompleteExternalWrite(msg, feature.dispatchModeWrite(msg))
 }
@@ -77,7 +82,6 @@ func (feature *roomHeatingModeFeature) completeModeWrite(msg *spineapi.Message) 
 func (feature *roomHeatingModeFeature) dispatchModeWrite(msg *spineapi.Message) model.ErrorType {
 	route := feature.route.Load()
 	if route == nil || !configurationPeer(msg) || msg.FeatureRemote.Type() != model.FeatureTypeTypeHvac ||
-		!feature.Device().BindingManager().HasLocalFeatureRemoteBinding(feature.Address(), msg.FeatureRemote.Address()) ||
 		feature.Device().Entity(feature.Entity().Address().Entity) != feature.Entity() ||
 		feature.Entity().FeatureOfTypeAndRole(model.FeatureTypeTypeHvac, model.RoleTypeServer) != feature {
 		return reject("room heating mode route is unavailable")

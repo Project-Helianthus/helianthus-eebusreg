@@ -6,6 +6,7 @@ import (
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	model "github.com/Project-Helianthus/helianthus-spine-go/model"
 )
 
@@ -46,6 +47,16 @@ func TestManagedRoomHeatingModeUsesExternalOwnerWithoutChangingObservations(t *t
 	b := featurePeer(t, node, "d", model.FeatureTypeTypeHvac)
 	a.bind(t)
 	b.bind(t)
+	deadlines := make(chan time.Time, 4)
+	for _, peer := range []*offlinePeer{a, b} {
+		server := peer.server
+		if err := server.AddWriteApprovalCallback(func(msg *spineapi.Message) {
+			deadlines <- msg.WriteApprovalDeadline
+			server.ApproveOrDenyWrite(msg, model.ErrorType{})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	writeMode := func(system model.HvacSystemFunctionIdType, value model.HvacOperationModeIdType) model.CmdType {
 		return model.CmdType{
 			Filter: []model.FilterType{*model.NewFilterTypePartial()},
@@ -59,11 +70,11 @@ func TestManagedRoomHeatingModeUsesExternalOwnerWithoutChangingObservations(t *t
 		if result := peer.write(t, writeMode(1, 2)); result.ErrorNumber != model.ErrorNumberTypeNoError {
 			t.Fatalf("bound peer write: %v", result)
 		}
-		observed := <-calls
+		observed, nativeDeadline := <-calls, <-deadlines
 		if observed.room != []string{"c", "d"}[i] || observed.ref.ID != "thermal.room.operation_set_zone_mode" ||
 			len(observed.args) != 1 || observed.args[0].ID != mode || observed.args[0].Value.Symbol == nil ||
 			observed.args[0].Value.Symbol.Token != "on" || !observed.budget.Absolute.After(started) ||
-			observed.budget.Timeout <= 0 || observed.actor != "ConfigurationAppliance" || observed.scenario != "CRHSF-sc1" {
+			!observed.budget.Absolute.Equal(nativeDeadline) || observed.budget.Timeout <= 0 || observed.actor != "ConfigurationAppliance" || observed.scenario != "CRHSF-sc1" {
 			t.Fatalf("wrong addressed owner input: %+v", observed)
 		}
 		peer.read(t, model.CmdType{HvacSystemFunctionListData: &model.HvacSystemFunctionListDataType{}})

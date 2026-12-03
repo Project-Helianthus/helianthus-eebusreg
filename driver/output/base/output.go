@@ -196,7 +196,7 @@ func (o *Output) applyCut(ctx context.Context, input semdriver.SemanticInput, cu
 		for _, overrun := range prepared.overruns {
 			overrun.Live = live
 		}
-		session.retain(cut, prepared.assets, prepared.overruns)
+		session.retain(cut, prepared)
 		losses = o.binding.ApplyCut(prepared.results)
 	}
 	if blockBeforeRecord != nil {

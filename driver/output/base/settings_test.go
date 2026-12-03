@@ -79,7 +79,7 @@ func TestOutputSettingRejectsQueuedWriteAfterCutRevocation(t *testing.T) {
 	release := sync.OnceFunc(func() { close(port.release) })
 	t.Cleanup(release)
 	session := newOutputSession(port)
-	session.retain(semdriver.SemanticCut{Snapshots: []semreg.Snapshot{snapshot}}, assets, nil)
+	session.retain(semdriver.SemanticCut{Snapshots: []semreg.Snapshot{snapshot}}, preparedCut{assets: assets})
 	_, _, write := session.settingFor("room")
 	if write == nil {
 		t.Fatal("missing admitted setting")
@@ -112,7 +112,7 @@ func TestOutputSettingRejectsQueuedWriteAfterCutRevocation(t *testing.T) {
 
 	cut := semdriver.SemanticCut{Snapshots: []semreg.Snapshot{snapshot}}
 	cut.Ref.NotIncluded = []graph.NotIncludedAsset{{AssetID: snapshot.AssetID, Reason: graph.NotIncludedSourceUnavailable}}
-	session.retain(cut, assets, nil)
+	session.retain(cut, preparedCut{assets: assets})
 	release()
 	firstReply, secondReply := <-first, <-second
 	if firstReply.err != nil || firstReply.outcome.Reply != operations.ReplyACK || !firstReply.outcome.Sent {
@@ -181,7 +181,7 @@ func TestOutputSettingFollowsScopedCut(t *testing.T) {
 	east.Services = append(decoy.Services, east.Services...)
 	east.Capabilities = append(decoy.Capabilities, east.Capabilities...)
 	cut := semdriver.SemanticCut{Snapshots: []semreg.Snapshot{west, east}}
-	session.retain(cut, assets, nil)
+	session.retain(cut, preparedCut{assets: assets})
 	_, _, writeEast := session.settingFor("east")
 	_, _, writeWest := session.settingFor("west")
 	if writeEast == nil || writeWest == nil {
@@ -215,7 +215,7 @@ func TestOutputSettingFollowsScopedCut(t *testing.T) {
 	}
 
 	cut.Ref.NotIncluded = []graph.NotIncludedAsset{{AssetID: east.AssetID, Reason: graph.NotIncludedSourceUnavailable}}
-	session.retain(cut, assets, nil)
+	session.retain(cut, preparedCut{assets: assets})
 	if _, _, write := session.settingFor("east"); write != nil {
 		t.Fatal("omitted resource still has a setting")
 	}
@@ -232,7 +232,7 @@ func TestOutputSettingFollowsScopedCut(t *testing.T) {
 	retired.Resources = append([]semreg.Resource(nil), west.Resources...)
 	retired.Resources[0].State = semreg.ResourceWithdrawn
 	for _, cuts := range [][]semreg.Snapshot{{retired}, {west, west}, {east}} {
-		session.retain(semdriver.SemanticCut{Snapshots: cuts}, assets, nil)
+		session.retain(semdriver.SemanticCut{Snapshots: cuts}, preparedCut{assets: assets})
 		if _, _, write := session.settingFor("west"); write != nil {
 			t.Fatal("unadmitted snapshot selected for west")
 		}
