@@ -46,6 +46,11 @@ type hvacPeer struct {
 
 func newHVACPeer(t *testing.T, local spineapi.DeviceLocalInterface) hvacPeer {
 	t.Helper()
+	return newThermalPeer(t, local, model.FeatureTypeTypeHvac)
+}
+
+func newThermalPeer(t *testing.T, local spineapi.DeviceLocalInterface, kind model.FeatureTypeType) hvacPeer {
+	t.Helper()
 	replies := make(wireSink, 64)
 	remote := spine.NewDeviceRemote(local, "0203040506070809010111213141516171819202", spine.NewSender(replies))
 	device := model.AddressDeviceType("offline-hvac-monitor")
@@ -63,7 +68,7 @@ func newHVACPeer(t *testing.T, local spineapi.DeviceLocalInterface) hvacPeer {
 		}},
 		FeatureInformation: []model.NodeManagementDetailedDiscoveryFeatureInformationType{{
 			Description: &model.NetworkManagementFeatureDescriptionDataType{
-				FeatureAddress: client, FeatureType: util.Ptr(model.FeatureTypeTypeHvac), Role: util.Ptr(model.RoleTypeClient),
+				FeatureAddress: client, FeatureType: &kind, Role: util.Ptr(model.RoleTypeClient),
 			},
 		}},
 	}
