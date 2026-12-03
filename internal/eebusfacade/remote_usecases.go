@@ -323,6 +323,7 @@ func (useCases *remoteUseCases) stop() {
 		return
 	}
 	useCases.stopped = true
+	useCases.deferred = deferredRemoteObservations{}
 	clients := useCases.clients
 	useCases.mu.Unlock()
 	_ = spine.Events.Unsubscribe(useCases)
@@ -401,19 +402,28 @@ func (useCases *remoteUseCases) entityRemoved(payload spineapi.EventPayload) {
 	}
 	_, key := remoteEntityKey(payload.Entity.Address().Entity)
 	useCases.mu.Lock()
-	remote := useCases.remotes[ski]
-	if useCases.stopped || remote == nil {
+	if useCases.stopped {
 		useCases.mu.Unlock()
 		return
 	}
+	remote := useCases.remotes[ski]
+	if remote != nil {
+		remote.removeEntity(key)
+	}
+	if useCases.deferred.ski == ski {
+		useCases.deferred.remote.removeEntity(key)
+	}
+	useCases.mu.Unlock()
+	if remote != nil && useCases.publish != nil {
+		useCases.publish(useCases, ski)
+	}
+}
+
+func (remote *remoteRetainedRemote) removeEntity(key string) {
 	for existing := range remote.entities {
 		if existing == key || strings.HasPrefix(existing, key+".") {
 			delete(remote.entities, existing)
 		}
-	}
-	useCases.mu.Unlock()
-	if useCases.publish != nil {
-		useCases.publish(useCases, ski)
 	}
 }
 
