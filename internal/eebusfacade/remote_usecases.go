@@ -380,9 +380,9 @@ func (useCases *remoteUseCases) HandleEvent(payload spineapi.EventPayload) {
 		useCases.mu.Unlock()
 		return
 	}
-	var index uint64
-	if useCases.session != nil {
-		index, _ = useCases.session(ski)
+	index, connected := useCases.session(ski)
+	if !connected || index == 0 {
+		return
 	}
 	value := remoteRetainedValue{at: useCases.now(), source: source, session: index}
 	for _, entity := range useCases.record(ski, payload, value) {
