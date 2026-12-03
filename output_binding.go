@@ -411,6 +411,15 @@ func (b *OutputBinding) ApplyCut(results []LensResult) [][]string {
 		}
 		losses[index] = b.applyResult(result, heldPowerLimitRelay, &results[index])
 	}
+	if len(copied) != 0 {
+		node := readOutputNode(b, func(node shipNode) *eebusfacade.OutputNode {
+			output, _ := node.(*eebusfacade.OutputNode)
+			return output
+		})
+		if node != nil {
+			node.ReconcileOutputSubscriptions()
+		}
+	}
 	return losses
 }
 
