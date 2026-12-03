@@ -42,13 +42,14 @@ type SecondHostPowerOwnerFactory struct {
 }
 
 type secondHostPowerOwner struct {
-	plant       routerPlant
-	setting     *semdriver.SettingRoute
-	unregister  func()
-	executor    secondHostOwnerExecutor
-	t           *testing.T
-	deferRoute  bool
-	publication chan secondHostOwnerPublication
+	plant              routerPlant
+	setting            *semdriver.SettingRoute
+	additionalSettings []semdriver.SettingRoute
+	unregister         func()
+	executor           secondHostOwnerExecutor
+	t                  *testing.T
+	deferRoute         bool
+	publication        chan secondHostOwnerPublication
 }
 
 type secondHostOwnerPublication struct {
@@ -166,6 +167,18 @@ func (owner *secondHostPowerOwner) Start(ctx context.Context, session semdriver.
 		return err
 	}
 	owner.unregister = unregister
+	settings := []semdriver.SettingRoute{route}
+	for _, additional := range owner.additionalSettings {
+		additional.For.Subject.Bridge = root.Bridge
+		additional.Owner.For, additional.Owner.Producer = additional.For, root
+		cleanup, err := session.RegisterExecutor(additional, &owner.executor)
+		if err != nil {
+			return err
+		}
+		prior := owner.unregister
+		owner.unregister = func() { cleanup(); prior() }
+		settings = append(settings, additional)
+	}
 	tx, err := session.Publisher().Begin(ctx)
 	if err != nil {
 		return err
@@ -184,8 +197,10 @@ func (owner *secondHostPowerOwner) Start(ctx context.Context, session semdriver.
 		return err
 	}
 	if !owner.deferRoute {
-		if err := tx.DeclareSettingRoute(route); err != nil {
-			return err
+		for _, setting := range settings {
+			if err := tx.DeclareSettingRoute(setting); err != nil {
+				return err
+			}
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {

@@ -32,6 +32,9 @@ func (reader *runtimeServiceReader) deferCandidateConnection(service eebusapi.Se
 	facade.mu.Lock()
 	connection := facade.connections[ski]
 	facade.mu.Unlock()
+	if connection == nil {
+		return true
+	}
 	reader.handoff.mu.Lock()
 	defer reader.handoff.mu.Unlock()
 	if pending := reader.handoff.pending; pending != nil && pending.connection == connection && pending.ski == ski {
@@ -85,7 +88,7 @@ func (reader *runtimeServiceReader) publishDeferredSHIPConnection() {
 	reader.handoff.pending = nil
 	reader.observation.admitRemoteConnection(pending.service, pending.ski, pending.generation)
 	reader.observation.ServiceShipIDUpdate(pending.ski, pending.shipID)
-	reader.observation.clearDeferredMonitoringSession(pending.ski)
+	reader.observation.admitDeferredMonitoring(pending.ski, pending.generation)
 }
 
 func (handler *runtimeServiceHandler) reserveDeferredMonitoringSession(ski string) (uint64, error) {
@@ -102,11 +105,25 @@ func (handler *runtimeServiceHandler) reserveDeferredMonitoringSession(ski strin
 
 func (handler *runtimeServiceHandler) clearDeferredMonitoringSession(ski string) {
 	handler.mu.Lock()
-	defer handler.mu.Unlock()
 	if handler.deferredMonitoringSKI == ski {
 		handler.deferredMonitoringSKI = ""
 		handler.deferredMonitoringGeneration = 0
 	}
+	useCases := handler.remoteUseCases
+	handler.mu.Unlock()
+	if useCases != nil {
+		useCases.discardDeferred(ski)
+	}
+}
+
+func (handler *runtimeServiceHandler) admitDeferredMonitoring(ski string, generation uint64) {
+	handler.mu.Lock()
+	useCases := handler.remoteUseCases
+	handler.mu.Unlock()
+	if useCases != nil {
+		useCases.admitDeferred(ski, generation)
+	}
+	handler.clearDeferredMonitoringSession(ski)
 }
 
 func (handler *runtimeServiceHandler) deferredMonitoringSession(ski string) uint64 {

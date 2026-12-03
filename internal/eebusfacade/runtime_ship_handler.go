@@ -21,10 +21,11 @@ type runtimeDeviceProvider interface {
 }
 
 type runtimeServiceHandler struct {
-	mu        sync.Mutex
-	publishMu sync.Mutex
-	spineWG   sync.WaitGroup
-	spineWork sync.WaitGroup
+	mu                       sync.Mutex
+	publishMu                sync.Mutex
+	qualifiedConfigurationMu sync.Mutex
+	spineWG                  sync.WaitGroup
+	spineWork                sync.WaitGroup
 
 	runtimeID                    string
 	localSKI                     string
@@ -53,6 +54,7 @@ type runtimeServiceHandler struct {
 	rawFeatures                  *rawFeatureRuntimeBridge
 	remoteTransport              RemoteTransportFunc
 	remoteSource                 RemoteSourceFunc
+	remoteUseCases               *remoteUseCases
 }
 
 func newRuntimeServiceHandler(config RuntimeConfig, localSKI string, now func() time.Time) (*runtimeServiceHandler, error) {

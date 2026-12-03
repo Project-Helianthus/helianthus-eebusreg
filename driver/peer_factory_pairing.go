@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"reflect"
 	"strconv"
 	"strings"
@@ -77,11 +78,14 @@ type pairingCallResult struct {
 	Code          string `json:"code,omitempty"`
 }
 
-func (instance *peerInstance) transportContext(ctx context.Context) context.Context {
+func (instance *peerInstance) transportContext(ctx context.Context, monitoring *peerMonitoring) context.Context {
 	ctx = eebusfacade.WithRemoteTransport(ctx, func(notice eebusfacade.RemoteTransportNotice) {
 		instance.onTransport(notice.Kind, notice.SKI)
 	})
 	return eebusfacade.WithRemoteSource(ctx, func(notice eebusfacade.RemoteSourceNotice) {
+		if err := monitoring.source(notice); err != nil {
+			slog.Error("eeBUS monitoring publication failed")
+		}
 		instance.onSource(notice)
 	})
 }
@@ -350,6 +354,12 @@ func (instance *peerInstance) untrustRemote(ctx context.Context, raw []byte) ([]
 	})
 	if failure == nil {
 		instance.withdrawRemote(args.SKI)
+		instance.mu.Lock()
+		monitoring := instance.monitoring
+		instance.mu.Unlock()
+		if err := monitoring.revoke(ctx, normalizeSKI(args.SKI)); err != nil {
+			slog.Error("eeBUS monitoring withdrawal failed")
+		}
 	}
 	return encodeAdminResult(result.StateRevision, string(result.Outcome), result.Replayed, "", failure)
 }

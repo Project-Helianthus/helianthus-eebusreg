@@ -69,6 +69,7 @@ func (handler *runtimeServiceHandler) bindTrustAdminProjection(coordinator *firs
 		if handler.durablePairing != nil {
 			handler.durablePairing()
 		}
+		handler.reconcileQualifiedConfigurationTrust()
 	})
 	if err != nil {
 		handler.mu.Lock()

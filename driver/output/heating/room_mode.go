@@ -27,6 +27,8 @@ type roomModeRoutes map[model.HvacSystemFunctionIdType]roomModeRoute
 type roomModeFeature struct {
 	*spine.FeatureLocal
 	routes           atomic.Pointer[roomModeRoutes]
+	overrunControl   atomic.Pointer[dhwOverrunControl]
+	overrunPublished atomic.Bool
 	setpointRelation atomic.Bool
 	setpointIDs      map[roomSetpointIdentity]model.SetpointIdType
 }
@@ -45,7 +47,11 @@ func newRoomModeFeature(entity spineapi.EntityLocalInterface) (*roomModeFeature,
 	} {
 		raw.AddFunctionType(function, true, function == roomModeFunction)
 	}
-	if err := raw.AddWriteApprovalCallback(feature.completeModeWrite); err != nil {
+	if entity.EntityType() == dhw {
+		raw.AddFunctionType(dhwOverrunDescriptionFunction, true, false)
+		raw.AddFunctionType(dhwOverrunStatusFunction, true, true)
+	}
+	if err := raw.AddWriteApprovalCallback(feature.completeHVACWrite); err != nil {
 		return nil, err
 	}
 	entity.AddFeature(feature)
@@ -56,10 +62,18 @@ func (feature *roomModeFeature) Operations() map[model.FunctionType]spineapi.Ope
 	operations := feature.FeatureLocal.Operations()
 	writable := feature.routes.Load() != nil
 	relation := feature.setpointRelation.Load()
-	if !writable || !relation {
+	if !writable || !relation || feature.Entity().EntityType() == dhw {
 		operations = maps.Clone(operations)
 		if !writable {
 			operations[roomModeFunction] = spine.NewOperations(true, false, false, false)
+		}
+		if feature.Entity().EntityType() == dhw {
+			if !feature.overrunPublished.Load() {
+				delete(operations, dhwOverrunDescriptionFunction)
+				delete(operations, dhwOverrunStatusFunction)
+			} else if feature.overrunControl.Load() == nil {
+				operations[dhwOverrunStatusFunction] = spine.NewOperations(true, false, false, false)
+			}
 		}
 		if !relation {
 			delete(operations, roomSetpointRelation)
@@ -87,19 +101,30 @@ func (feature *roomModeFeature) Information() *model.NodeManagementDetailedDisco
 }
 
 func (feature *roomModeFeature) AllowsUnboundWrite(function model.FunctionType, peer spineapi.FeatureRemoteInterface) bool {
-	// CRHSF and CRCSF V1.0.0 §3.4.1.1 discourage binding for scenario 1.
-	return function == roomModeFunction && peer.Type() == model.FeatureTypeTypeHvac && feature.routes.Load() != nil
+	if peer.Type() != model.FeatureTypeTypeHvac {
+		return false
+	}
+	return (function == roomModeFunction && feature.routes.Load() != nil) ||
+		(function == dhwOverrunStatusFunction && feature.overrunControl.Load() != nil)
 }
 
-func (feature *roomModeFeature) completeModeWrite(msg *spineapi.Message) {
+func (feature *roomModeFeature) completeHVACWrite(msg *spineapi.Message) {
+	if msg.Cmd.HvacOverrunListData != nil {
+		feature.CompleteExternalWrite(msg, feature.dispatchDHWOverrun(msg))
+		return
+	}
 	feature.CompleteExternalWrite(msg, feature.dispatchModeWrite(msg))
+}
+
+func (feature *roomModeFeature) currentConfigurationPeer(msg *spineapi.Message) bool {
+	return configurationPeer(msg) && msg.FeatureRemote.Type() == model.FeatureTypeTypeHvac &&
+		feature.Device().Entity(feature.Entity().Address().Entity) == feature.Entity() &&
+		feature.Entity().FeatureOfTypeAndRole(model.FeatureTypeTypeHvac, model.RoleTypeServer) == feature
 }
 
 func (feature *roomModeFeature) dispatchModeWrite(msg *spineapi.Message) model.ErrorType {
 	routes := feature.routes.Load()
-	if routes == nil || !configurationPeer(msg) || msg.FeatureRemote.Type() != model.FeatureTypeTypeHvac ||
-		feature.Device().Entity(feature.Entity().Address().Entity) != feature.Entity() ||
-		feature.Entity().FeatureOfTypeAndRole(model.FeatureTypeTypeHvac, model.RoleTypeServer) != feature {
+	if routes == nil || !feature.currentConfigurationPeer(msg) {
 		return reject("mode route is unavailable")
 	}
 	list := msg.Cmd.HvacSystemFunctionListData
