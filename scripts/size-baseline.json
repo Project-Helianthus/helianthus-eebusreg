@@ -101,7 +101,7 @@
       "path": "internal/eebusfacade/first_trust_predial.go",
       "symbol": "<file>",
       "metric": "file_lines",
-      "value": 1178
+      "value": 1134
     },
     {
       "path": "internal/eebusfacade/operator_admin_v1.go",
