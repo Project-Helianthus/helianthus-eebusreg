@@ -54,6 +54,9 @@ func awaitHVACResult(t *testing.T, ctx context.Context, replies wireSink, counte
 			}
 			for _, cmd := range reply.Datagram.Payload.Cmd {
 				if cmd.ResultData != nil && cmd.ResultData.ErrorNumber != nil {
+					if *cmd.ResultData.ErrorNumber != model.ErrorNumberTypeNoError && cmd.ResultData.Description != nil {
+						t.Logf("native SPINE rejection: %s", *cmd.ResultData.Description)
+					}
 					return int(*cmd.ResultData.ErrorNumber)
 				}
 			}

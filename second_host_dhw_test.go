@@ -69,7 +69,7 @@ func TestSecondHostDHWRoutesExactTemperatureSetting(t *testing.T) {
 		expiry := make(chan time.Time, 1)
 		write := native.SetpointWrite(t, func(deadline time.Time) { expiry <- deadline })
 		if result := write(ctx, 2, 52, true); result != offlinepeer.Accepted {
-			t.Fatalf("native write for %s returned %d", name, result)
+			t.Fatalf("native write for %s returned %d (approval observed: %t, owner calls: %d)", name, result, len(expiry) > 0, len(owners.PeerDispatches(semdriver.InstanceKey(name))))
 		}
 		dispatches := owners.PeerDispatches(semdriver.InstanceKey(name))
 		if len(dispatches) != 1 {
