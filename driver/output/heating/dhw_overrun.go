@@ -35,12 +35,15 @@ func overrunIsActive(status model.HvacOverrunStatusType) bool {
 func publishDHWOverrun(feature spineapi.FeatureLocalInterface, systemID model.HvacSystemFunctionIdType, status model.HvacOverrunStatusType, notifyCompletion, changeable bool) error {
 	const descriptionFunction = model.FunctionTypeHvacOverrunDescriptionListData
 	const statusFunction = model.FunctionTypeHvacOverrunListData
-	if status == "" && !slices.Contains(feature.Functions(), statusFunction) {
-		return nil
-	}
 	if status == "" {
-		return errors.Join(writeData(feature, descriptionFunction, &model.HvacOverrunDescriptionListDataType{}),
-			writeData(feature, statusFunction, &model.HvacOverrunListDataType{}))
+		var clearDescription, clearStatus error
+		if existing, _ := feature.DataCopy(descriptionFunction).(*model.HvacOverrunDescriptionListDataType); existing != nil && len(existing.HvacOverrunDescriptionData) != 0 {
+			clearDescription = writeData(feature, descriptionFunction, &model.HvacOverrunDescriptionListDataType{})
+		}
+		if existing, _ := feature.DataCopy(statusFunction).(*model.HvacOverrunListDataType); existing != nil && len(existing.HvacOverrunData) != 0 {
+			clearStatus = writeData(feature, statusFunction, &model.HvacOverrunListDataType{})
+		}
+		return errors.Join(clearDescription, clearStatus)
 	}
 
 	id := dhwOverrunID

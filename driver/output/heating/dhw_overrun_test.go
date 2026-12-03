@@ -104,7 +104,24 @@ func testDHWOverrunCompletion(t *testing.T, changeable bool) {
 			t.Fatal("read-only DHW overrun accepted a peer write")
 		}
 	}
+	peer.notifications = nil
 	apply("", false)
+	var cleared int
+	for _, cmd := range peer.notifications {
+		if cmd.HvacOverrunDescriptionListData != nil || cmd.HvacOverrunListData != nil {
+			cleared++
+		}
+	}
+	if cleared != 2 {
+		t.Fatalf("want two overrun withdrawal notifications, got %d", cleared)
+	}
+	peer.notifications = nil
+	apply("", false)
+	for _, cmd := range peer.notifications {
+		if cmd.HvacOverrunDescriptionListData != nil || cmd.HvacOverrunListData != nil {
+			t.Fatal("DHW mode refresh notified an already withdrawn overrun")
+		}
+	}
 	scenarios, available := node.UseCaseScenarios("e", model.UseCaseActorTypeDHWCircuit, model.UseCaseNameTypeMonitoringOfDhwSystemFunction)
 	if !available || !slices.Equal(scenarios, []model.UseCaseScenarioSupportType{1}) {
 		t.Fatalf("overrun loss withdrew mandatory mode scenario: %v (%v)", scenarios, available)
