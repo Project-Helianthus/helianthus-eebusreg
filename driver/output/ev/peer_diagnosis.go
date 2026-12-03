@@ -27,7 +27,6 @@ type peerDiagnosisObservation = struct {
 	Values     []peerDiagnosisValue
 	Absent     []string
 	Partial    bool
-	Delete     bool
 	Ended      bool
 }
 
@@ -243,11 +242,11 @@ func vehicleDiagnosisObserver(peers []diagnosisPeerSelector, observe func(peerDi
 			return
 		}
 		for role, timeout := range admitted {
-			values, absent := vehiclePeerValues(event.Data, timeout, event.FilterPartial != nil, event.FilterDelete != nil)
+			values, absent := vehiclePeerValues(event.Data, timeout, event.FilterPartial != nil)
 			observe(peerDiagnosisObservation{
 				Role: role, Connection: event.Device, Payload: payload, Values: values, Absent: absent,
 				Route:   diagnosisRoute(event.Feature),
-				Partial: event.FilterPartial != nil, Delete: event.FilterDelete != nil,
+				Partial: event.FilterPartial != nil,
 			})
 		}
 	}

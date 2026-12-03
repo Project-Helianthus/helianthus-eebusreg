@@ -160,6 +160,15 @@ func TestVehiclePeerDiagnosisPublishesThroughManagedHost(t *testing.T) {
 	if publisher.Current(first, "cem", renewed.Connection, renewed.Route, "timestamp", "counter", "timeout") {
 		t.Fatal("unexpressible native values kept the previous qualified heartbeat")
 	}
+	empty := Observation{Role: "cem", Connection: renewed.Connection, Route: "fixture-peer/1/9", Partial: true, Payload: []byte(`{}`)}
+	if err := publisher.publish(ctx, first, empty); err != nil {
+		t.Fatal(err)
+	}
+	assertFixturePeerFacts(t, ctx, session, map[semreg.ResourceID]int{second: 1})
+	if err := publisher.publish(ctx, first, renewed); err != nil {
+		t.Fatal(err)
+	}
+	assertFixturePeerFacts(t, ctx, session, map[semreg.ResourceID]int{first: 1, second: 1})
 }
 
 type peerFixtureFactory struct {

@@ -238,6 +238,9 @@ func TestVehicleDiagnosisReplyRequiresCurrentAddressedPeer(t *testing.T) {
 	firstClient := first.FeatureOfTypeAndRole(model.FeatureTypeTypeDeviceDiagnosis, model.RoleTypeClient)
 	secondClient := second.FeatureOfTypeAndRole(model.FeatureTypeTypeDeviceDiagnosis, model.RoleTypeClient)
 	remote := diagnosisPeer(first.Device(), peerDiagnoses[2], peer)
+	if _, err := remote.UpdateData(true, model.FunctionTypeDeviceDiagnosisHeartbeatData, &model.DeviceDiagnosisHeartbeatDataType{}, nil, &model.FilterType{}); err == nil {
+		t.Fatal("the native transport accepted a delete filter on scalar diagnosis")
+	}
 	var roles []string
 	observer := vehicleDiagnosisObserver(peer, func(observation peerDiagnosisObservation) {
 		roles = append(roles, observation.Role)

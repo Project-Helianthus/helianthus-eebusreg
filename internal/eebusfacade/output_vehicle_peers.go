@@ -95,7 +95,7 @@ func vehiclePeerDiscoveryEvent(payload spineapi.EventPayload) bool {
 
 func vehiclePeerObservationEvent(payload spineapi.EventPayload) bool {
 	if payload.EventType != spineapi.EventTypeDataChange || payload.CmdClassifier == nil ||
-		payload.LocalFeature == nil || payload.Feature == nil {
+		payload.LocalFeature == nil || payload.Feature == nil || payload.FilterDelete != nil {
 		return false
 	}
 	switch *payload.CmdClassifier {

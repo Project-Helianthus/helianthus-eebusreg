@@ -27,7 +27,6 @@ type Observation = struct {
 	Values     []Value
 	Absent     []string
 	Partial    bool
-	Delete     bool
 	Ended      bool
 }
 
@@ -113,7 +112,7 @@ func (p *Publisher) publish(ctx context.Context, resource semreg.ResourceID, eve
 	}
 	next.last = event
 	replaced := previous.last.Connection != nil && previous.last.Connection != event.Connection
-	if replaced || event.Ended {
+	if replaced || routeChanged || event.Ended {
 		for field := range previous.known {
 			if !slices.ContainsFunc(values, func(value Value) bool { return value.Field == field }) {
 				absent = append(absent, field)
@@ -148,9 +147,8 @@ func (p *Publisher) publish(ctx context.Context, resource semreg.ResourceID, eve
 	evidence, err := peerDiagnosisEvidence(struct {
 		Route   string
 		Partial bool
-		Delete  bool
 		Data    json.RawMessage
-	}{event.Route, event.Partial, event.Delete, event.Payload})
+	}{event.Route, event.Partial, event.Payload})
 	if err != nil {
 		return err
 	}

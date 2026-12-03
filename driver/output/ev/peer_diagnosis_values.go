@@ -14,10 +14,7 @@ type peerDiagnosisValue = struct {
 	Value semreg.Value
 }
 
-func vehiclePeerValues(data any, limit time.Duration, partial, deleted bool) (present []peerDiagnosisValue, absent []string) {
-	if deleted {
-		return nil, nil
-	}
+func vehiclePeerValues(data any, limit time.Duration, partial bool) (present []peerDiagnosisValue, absent []string) {
 	switch native := data.(type) {
 	case *spine.DeviceDiagnosisHeartbeatDataType:
 		if native.Timestamp != nil {
