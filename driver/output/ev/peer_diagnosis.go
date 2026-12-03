@@ -30,6 +30,11 @@ type peerDiagnosisObservation = struct {
 	Ended      bool
 }
 
+type diagnosisClient struct {
+	*spine.FeatureLocal
+	initialized map[spineapi.FeatureRemoteInterface]map[model.FunctionType]bool
+}
+
 type diagnosisRow struct {
 	useCase   model.UseCaseNameType
 	actor     model.UseCaseActorType
@@ -52,7 +57,7 @@ func servePeerDiagnosis(entity spineapi.EntityLocalInterface, facts []fact, read
 	}
 	local := entity.FeatureOfTypeAndRole(model.FeatureTypeTypeDeviceDiagnosis, model.RoleTypeClient)
 	if local == nil {
-		local = spine.NewFeatureLocal(entity.NextFeatureId(), entity, model.FeatureTypeTypeDeviceDiagnosis, model.RoleTypeClient)
+		local = &diagnosisClient{FeatureLocal: spine.NewFeatureLocal(entity.NextFeatureId(), entity, model.FeatureTypeTypeDeviceDiagnosis, model.RoleTypeClient)}
 		entity.AddFeature(local)
 	}
 	for _, row := range peerDiagnoses {
@@ -84,30 +89,33 @@ func servePeerDiagnosis(entity spineapi.EntityLocalInterface, facts []fact, read
 }
 
 func refreshPeerDiagnosis(vehicle spineapi.EntityLocalInterface, peers []diagnosisPeerSelector) {
-	local := vehicle.FeatureOfTypeAndRole(model.FeatureTypeTypeDeviceDiagnosis, model.RoleTypeClient)
-	if local == nil {
-		return
-	}
-	for _, row := range peerDiagnoses {
-		remote := diagnosisPeer(vehicle.Device(), row, peers)
-		if remote != nil {
-			connectPeerDiagnosis(local, remote, peers)
-		}
-	}
-}
-
-func connectPeerDiagnosis(local spineapi.FeatureLocalInterface, remote spineapi.FeatureRemoteInterface, peers []diagnosisPeerSelector) {
-	client, ok := local.(spineapi.ConnectedSubscriptionClient)
+	client, ok := vehicle.FeatureOfTypeAndRole(model.FeatureTypeTypeDeviceDiagnosis, model.RoleTypeClient).(*diagnosisClient)
 	if !ok {
 		return
 	}
+	current := make(map[spineapi.FeatureRemoteInterface]map[model.FunctionType]bool)
+	for _, row := range peerDiagnoses {
+		remote := diagnosisPeer(vehicle.Device(), row, peers)
+		if remote != nil && current[remote] == nil {
+			current[remote] = client.initialize(remote, peers)
+		}
+	}
+	client.initialized = current
+}
+
+func (client *diagnosisClient) initialize(remote spineapi.FeatureRemoteInterface, peers []diagnosisPeerSelector) map[model.FunctionType]bool {
+	initialized := make(map[model.FunctionType]bool)
 	created, err := client.EnsureRemoteSubscription(remote)
-	if err != nil || !created {
-		return
+	if err != nil {
+		return initialized
+	}
+	previous := client.initialized[remote]
+	if created {
+		previous = nil
 	}
 	heartbeat, state := false, false
 	for _, row := range peerDiagnoses {
-		if diagnosisPeer(local.Device(), row, peers) != remote {
+		if diagnosisPeer(client.Device(), row, peers) != remote {
 			continue
 		}
 		support := diagnosisScenarios(remote.Device(), row, remote.Address().Entity)
@@ -121,10 +129,17 @@ func connectPeerDiagnosis(local spineapi.FeatureLocalInterface, remote spineapi.
 		{model.FunctionTypeDeviceDiagnosisHeartbeatData, heartbeat},
 		{model.FunctionTypeDeviceDiagnosisStateData, state},
 	} {
-		if ops := remote.Operations()[read.function]; read.admitted && ops != nil && ops.Read() {
-			_, _ = local.RequestRemoteData(read.function, nil, nil, remote)
+		if ops := remote.Operations()[read.function]; !read.admitted || ops == nil || !ops.Read() {
+			continue
 		}
+		if previous[read.function] {
+			initialized[read.function] = true
+			continue
+		}
+		_, readErr := client.RequestRemoteData(read.function, nil, nil, remote)
+		initialized[read.function] = readErr == nil
 	}
+	return initialized
 }
 
 func diagnosisFacts(facts []fact, role string) map[string]semreg.Value {
@@ -222,8 +237,8 @@ func vehicleDiagnosisObserver(peers []diagnosisPeerSelector, observe func(peerDi
 			}
 			return
 		}
-		client := vehicle.FeatureOfTypeAndRole(model.FeatureTypeTypeDeviceDiagnosis, model.RoleTypeClient)
-		if client == nil || event.LocalFeature != client || event.Feature.Device() != event.Device ||
+		client, ok := vehicle.FeatureOfTypeAndRole(model.FeatureTypeTypeDeviceDiagnosis, model.RoleTypeClient).(*diagnosisClient)
+		if !ok || (event.LocalFeature != client && event.LocalFeature != client.FeatureLocal) || event.Feature.Device() != event.Device ||
 			event.Feature.Address() == nil || event.Feature.Address().Feature == nil {
 			return
 		}

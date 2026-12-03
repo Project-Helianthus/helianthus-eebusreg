@@ -14,6 +14,7 @@ type diagnosisSender struct {
 	spineapi.SenderInterface
 	subscriptions []model.FeatureAddressType
 	reads         []model.FeatureAddressType
+	functions     []model.FunctionType
 }
 
 func (s *diagnosisSender) Subscribe(_ *model.FeatureAddressType, dest *model.FeatureAddressType, _ model.FeatureTypeType) (*model.MsgCounterType, error) {
@@ -21,8 +22,16 @@ func (s *diagnosisSender) Subscribe(_ *model.FeatureAddressType, dest *model.Fea
 	return ptr(model.MsgCounterType(1)), nil
 }
 
-func (s *diagnosisSender) Request(_ model.CmdClassifierType, _, dest *model.FeatureAddressType, _ bool, _ []model.CmdType) (*model.MsgCounterType, error) {
+func (s *diagnosisSender) Request(_ model.CmdClassifierType, _, dest *model.FeatureAddressType, _ bool, commands []model.CmdType) (*model.MsgCounterType, error) {
 	s.reads = append(s.reads, *dest)
+	for _, command := range commands {
+		switch {
+		case command.DeviceDiagnosisHeartbeatData != nil:
+			s.functions = append(s.functions, model.FunctionTypeDeviceDiagnosisHeartbeatData)
+		case command.DeviceDiagnosisStateData != nil:
+			s.functions = append(s.functions, model.FunctionTypeDeviceDiagnosisStateData)
+		}
+	}
 	return ptr(model.MsgCounterType(1)), nil
 }
 
@@ -209,6 +218,44 @@ func TestVehicleDiagnosisSharedCEMUsesOneSubscription(t *testing.T) {
 	}
 	if !ready[scenarioKey{cevc, 5}] || !ready[scenarioKey{cevc, 6}] || ready[scenarioKey{cevc, 7}] {
 		t.Fatalf("shared actor crossed scenario boundaries: %v", ready)
+	}
+}
+
+func TestVehicleDiagnosisReadsFunctionAnnouncedAfterSubscription(t *testing.T) {
+	_, vehicle := preparedVehicle(t)
+	const ski = "late-scenario-cem"
+	address, sender := syntheticDiagnosticPeer(t, vehicle.Device(), ski, model.UseCaseActorTypeCEM,
+		[]model.UseCaseSupportType{diagnosisSupport(oscev, 2)})
+	peers := []diagnosisPeerSelector{{Role: "cem", RemoteSKI: ski, RemoteEntity: []uint{1}}}
+	servePeerDiagnosis(vehicle, nil, map[scenarioKey]bool{}, peers)
+	refreshPeerDiagnosis(vehicle, peers)
+	if len(sender.subscriptions) != 1 || !reflect.DeepEqual(sender.functions, []model.FunctionType{model.FunctionTypeDeviceDiagnosisHeartbeatData}) {
+		t.Fatalf("initial heartbeat reads %v, subscriptions %v", sender.functions, sender.subscriptions)
+	}
+
+	remote := vehicle.Device().RemoteDeviceForSki(ski)
+	node := remote.Entity([]model.AddressEntityType{0}).FeatureOfTypeAndRole(model.FeatureTypeTypeNodeManagement, model.RoleTypeSpecial)
+	actor := model.UseCaseActorTypeCEM
+	if _, err := node.UpdateData(true, model.FunctionTypeNodeManagementUseCaseData, &model.NodeManagementUseCaseDataType{
+		UseCaseInformation: []model.UseCaseInformationDataType{{
+			Address: address, Actor: &actor, UseCaseSupport: []model.UseCaseSupportType{diagnosisSupport(oscev, 2, 3)},
+		}},
+	}, nil, nil); err != nil {
+		t.Fatal(err.String())
+	}
+	refreshPeerDiagnosis(vehicle, peers)
+	refreshPeerDiagnosis(vehicle, peers)
+	want := []model.FunctionType{model.FunctionTypeDeviceDiagnosisHeartbeatData, model.FunctionTypeDeviceDiagnosisStateData}
+	if len(sender.subscriptions) != 1 || !reflect.DeepEqual(sender.functions, want) {
+		t.Fatalf("discovery update reads %v, want %v on one subscription", sender.functions, want)
+	}
+
+	vehicle.Device().RemoveRemoteDevice(ski)
+	_, replacement := syntheticDiagnosticPeer(t, vehicle.Device(), ski, model.UseCaseActorTypeCEM,
+		[]model.UseCaseSupportType{diagnosisSupport(oscev, 2, 3)})
+	refreshPeerDiagnosis(vehicle, peers)
+	if len(replacement.subscriptions) != 1 || !reflect.DeepEqual(replacement.functions, want) {
+		t.Fatalf("replacement connection reads %v, want %v on one subscription", replacement.functions, want)
 	}
 }
 
