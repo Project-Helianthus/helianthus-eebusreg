@@ -8,6 +8,7 @@ type DHWOverrunObservation struct {
 	Candidate  string
 	Revision   string
 	ClockEpoch string
+	Symbol     string
 	ReceiptNS  uint64
 	Live       bool
 }

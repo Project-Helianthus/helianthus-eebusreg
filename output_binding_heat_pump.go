@@ -128,6 +128,7 @@ type dhwOverrunLineage struct {
 	Candidate  string
 	Revision   string
 	ClockEpoch string
+	Symbol     string
 	ReceiptNS  uint64
 	Live       bool
 }
@@ -152,7 +153,7 @@ func (entity *boundEntity) observeDHWOverrun(result LensResult, stamp *eebusfaca
 	}
 	fact := result.Facts[index]
 	if slices.ContainsFunc(result.Facts[index+1:], matches) || stamp == nil ||
-		fact.Quality.Assertion != "observed" || fact.Quality.Freshness != "fresh" || fact.Value.Kind != "symbol" || fact.Value.Symbol == "" {
+		fact.Quality.Assertion != "observed" || fact.Quality.Freshness != "fresh" || fact.Value.Kind != "symbol" || fact.Value.Symbol != stamp.Symbol {
 		entity.dhwOverrun = nil
 		return false
 	}

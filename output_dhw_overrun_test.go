@@ -15,10 +15,10 @@ func TestDHWOverrunOnlyNotifiesForNewContinuousSourceObservation(t *testing.T) {
 	}
 	previous := eebusfacade.DHWOverrunObservation{
 		Binding: "a", Epoch: "epoch-1", Generation: "1", Candidate: "observed:a",
-		Revision: "4", ClockEpoch: "clock-a", ReceiptNS: 100,
+		Revision: "4", ClockEpoch: "clock-a", ReceiptNS: 100, Symbol: dhwOverrunElement + ".running",
 	}
 	next := previous
-	next.Revision, next.ReceiptNS, next.Live = "5", 102, true
+	next.Revision, next.ReceiptNS, next.Live, next.Symbol = "5", 102, true, dhwOverrunElement+".finished"
 
 	var continuous boundEntity
 	if apply(&continuous, "running", &previous) || !apply(&continuous, "finished", &next) ||
@@ -28,6 +28,7 @@ func TestDHWOverrunOnlyNotifiesForNewContinuousSourceObservation(t *testing.T) {
 	cases := map[string]func(*eebusfacade.DHWOverrunObservation){
 		"resync":     func(x *eebusfacade.DHWOverrunObservation) { x.Live = false },
 		"receipt":    func(x *eebusfacade.DHWOverrunObservation) { x.ReceiptNS = previous.ReceiptNS },
+		"symbol":     func(x *eebusfacade.DHWOverrunObservation) { x.Symbol = previous.Symbol },
 		"clock":      func(x *eebusfacade.DHWOverrunObservation) { x.ClockEpoch = "clock-b" },
 		"binding":    func(x *eebusfacade.DHWOverrunObservation) { x.Binding = "b" },
 		"generation": func(x *eebusfacade.DHWOverrunObservation) { x.Generation = "2" },

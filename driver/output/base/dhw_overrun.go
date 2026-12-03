@@ -19,6 +19,10 @@ func overrunObservation(candidate *semreg.FactCandidate) *eebusfacade.DHWOverrun
 	if candidate.BindingID == nil || candidate.SourceEpochID == nil || candidate.DriverGeneration == nil {
 		return nil
 	}
+	symbol := candidate.Value.Symbol
+	if symbol == nil || !symbol.Known || symbol.Namespace != "thermal.dhw.one_time_overrun" {
+		return nil
+	}
 	receipt := candidate.Times.ReceiptMonotonic
 	tick, err := strconv.ParseUint(string(receipt.Nanoseconds), 10, 64)
 	if err != nil || receipt.ClockEpochID == "" {
@@ -27,6 +31,6 @@ func overrunObservation(candidate *semreg.FactCandidate) *eebusfacade.DHWOverrun
 	return &eebusfacade.DHWOverrunObservation{
 		Binding: string(*candidate.BindingID), Epoch: string(*candidate.SourceEpochID),
 		Generation: string(*candidate.DriverGeneration), Candidate: string(candidate.CandidateID),
-		Revision: string(candidate.Revision), ClockEpoch: string(receipt.ClockEpochID), ReceiptNS: tick,
+		Symbol: symbol.Token, Revision: string(candidate.Revision), ClockEpoch: string(receipt.ClockEpochID), ReceiptNS: tick,
 	}
 }
