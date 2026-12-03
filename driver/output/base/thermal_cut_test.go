@@ -31,7 +31,7 @@ func TestThermalOmissionRetainsPreviouslyPublishedHeatPump(t *testing.T) {
 		script.setLens(cut, lensHierarchy, resourcePage)
 		script.setLens(cut, lensComposition, resourcePage)
 		script.setLens(cut, lensThermal, thermal)
-		if err := output.applyCut(context.Background(), script, semdriver.SemanticCut{Ref: cut}, session); err != nil {
+		if err := output.applyCut(context.Background(), script, semdriver.SemanticCut{Ref: cut}, session, false); err != nil {
 			t.Fatal(err)
 		}
 	}

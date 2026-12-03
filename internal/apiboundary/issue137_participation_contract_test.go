@@ -23,14 +23,16 @@ func TestIssue137ParticipationManifestRejectsFieldAndEnumDrift(t *testing.T) {
 			loss = typ
 		}
 	}
+	const target = "TargetID semreg.TargetID `json:\"target_id\"`; TargetVersion semreg.VersionLabel `json:\"target_version\"`; "
+	const semregPath = "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	for _, test := range []struct {
 		name, body string
 		valid      bool
 	}{
-		{"exact", "NativePath string `json:\"native_path\"`; Code ParticipationLossCodeV1 `json:\"code\"`; ControlSafe bool `json:\"control_safe\"`", true},
-		{"missing control safety", "NativePath string `json:\"native_path\"`; Code ParticipationLossCodeV1 `json:\"code\"`", false},
-		{"changed wire tag", "NativePath string `json:\"native_path\"`; Code ParticipationLossCodeV1 `json:\"code\"`; ControlSafe bool `json:\"safe\"`", false},
-		{"secret carrier", "NativePath string `json:\"native_path\"`; Code ParticipationLossCodeV1 `json:\"code\"`; ControlSafe bool `json:\"control_safe\"`; PIN []byte", false},
+		{"exact", target + "NativePath string `json:\"native_path\"`; Code ParticipationLossCodeV1 `json:\"code\"`; ControlSafe bool `json:\"control_safe\"`", true},
+		{"missing control safety", target + "NativePath string `json:\"native_path\"`; Code ParticipationLossCodeV1 `json:\"code\"`", false},
+		{"changed wire tag", target + "NativePath string `json:\"native_path\"`; Code ParticipationLossCodeV1 `json:\"code\"`; ControlSafe bool `json:\"safe\"`", false},
+		{"secret carrier", target + "NativePath string `json:\"native_path\"`; Code ParticipationLossCodeV1 `json:\"code\"`; ControlSafe bool `json:\"control_safe\"`; PIN []byte", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			file, err := parser.ParseFile(token.NewFileSet(), "fixture.go", "package fixture\ntype ParticipationLossV1 struct {"+test.body+"}", 0)
@@ -38,7 +40,7 @@ func TestIssue137ParticipationManifestRejectsFieldAndEnumDrift(t *testing.T) {
 				t.Fatal(err)
 			}
 			declaration := file.Decls[0].(*ast.GenDecl).Specs[0].(*ast.TypeSpec)
-			got, err := inspectStableType(typeDeclaration{spec: declaration})
+			got, err := inspectStableType(typeDeclaration{spec: declaration, imports: map[string]string{"semreg": semregPath}})
 			if err != nil {
 				t.Fatal(err)
 			}

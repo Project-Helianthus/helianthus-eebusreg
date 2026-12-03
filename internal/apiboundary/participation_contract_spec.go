@@ -1,6 +1,7 @@
 package main
 
 func stableParticipationV1ContractSpec(modulePath, evidencePath string, field stableContractFieldFactory, stableType stableContractTypeFactory, enumValue stableContractEnumFactory) stableContractSpec {
+	const semregPath = "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	return stableContractSpec{importPath: modulePath, root: "ParticipationContributionV1", optional: true, types: []manifestStableType{
 		stableType("ParticipationContractVersionV1", "string"),
 		stableType("ParticipationCompatibilityV1", "string"),
@@ -29,9 +30,16 @@ func stableParticipationV1ContractSpec(modulePath, evidencePath string, field st
 			field("PeerParticipant", "string", `json:"peer_participant"`),
 			field("LocalCapability", "string", `json:"local_capability"`),
 			field("PeerCapability", "string", `json:"peer_capability"`),
-			field("Selection", "string", `json:"selection"`),
+			field("Selection", "ParticipationSelection", `json:"selection"`),
 			field("Direction", "ParticipationDirectionV1", `json:"direction"`),
 			field("Permissions", "[]ParticipationPermissionV1", `json:"permissions"`),
+		),
+		stableType("ParticipationSelection", "struct",
+			field("ResourceID", semregPath+".ResourceID", `json:"resource_id"`),
+			field("ElementID", semregPath+".DefinitionID", `json:"element_id"`),
+			field("ElementVersion", semregPath+".VersionLabel", `json:"element_version"`),
+			field("PackID", semregPath+".DefinitionID", `json:"pack_id,omitempty"`),
+			field("PackVersion", semregPath+".VersionLabel", `json:"pack_version,omitempty"`),
 		),
 		stableType("ParticipationDirectionV1", "string"),
 		stableType("ParticipationPermissionV1", "string"),
@@ -67,6 +75,8 @@ func stableParticipationV1ContractSpec(modulePath, evidencePath string, field st
 			field("DataModelVersion", "*string", `json:"data_model_version"`),
 		),
 		stableType("ParticipationLossV1", "struct",
+			field("TargetID", semregPath+".TargetID", `json:"target_id"`),
+			field("TargetVersion", semregPath+".VersionLabel", `json:"target_version"`),
 			field("NativePath", "string", `json:"native_path"`),
 			field("Code", "ParticipationLossCodeV1", `json:"code"`),
 			field("ControlSafe", "bool", `json:"control_safe"`),

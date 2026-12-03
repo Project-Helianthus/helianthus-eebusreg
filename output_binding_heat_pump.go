@@ -1,6 +1,7 @@
 package eebusruntime
 
 import (
+	"errors"
 	"slices"
 	"time"
 
@@ -66,4 +67,154 @@ func (b *OutputBinding) recordGaps(resourceID string, loss []string) {
 		b.gaps = map[string][]string{}
 	}
 	b.gaps[resourceID] = append([]string(nil), loss...)
+}
+
+type heatingTemperatureFact = struct {
+	Element   string
+	Value     semreg.Value
+	Assertion semreg.AssertionKind
+}
+
+func publishesHeatingTemperature(family string) bool {
+	return family == "room" || family == "dhw" || family == "outdoor temperature"
+}
+
+func (b *OutputBinding) serveHeatingTemperature(result LensResult) error {
+	update := slices.Clone(result.Facts)
+	for _, element := range result.MissingElements {
+		update = append(update, LensFact{Element: element})
+	}
+	entity := b.byResource[result.ResourceID]
+	entity.heatingFacts = retainScopedFacts(entity.heatingFacts, update)
+	var stamp *eebusfacade.DHWOverrunObservation
+	if feed, ok := b.retainedSession().operations.(interface {
+		DHWOverrunFor(string) any
+	}); ok && result.Family == "dhw" {
+		stamp, _ = feed.DHWOverrunFor(result.ResourceID).(*eebusfacade.DHWOverrunObservation)
+	}
+	completion := entity.observeDHWOverrun(result, stamp)
+	facts := make([]heatingTemperatureFact, 0, len(entity.heatingFacts))
+	for _, item := range entity.heatingFacts {
+		if item.Element == dhwOverrunElement && item.Quality.Freshness != "fresh" {
+			continue
+		}
+		facts = append(facts, heatingTemperatureFact{
+			Element: item.Element, Value: lensFactValue(item),
+			Assertion: semreg.AssertionKind(item.Quality.Assertion),
+		})
+	}
+	roomWrites := b.roomModeWrites(result)
+	render := func(notifyCompletion bool) error {
+		loss, err := heating.ServeTemperature(b.node, entity.address, facts)
+		var modeLoss []string
+		var modeErr error
+		switch result.Family {
+		case "room":
+			modeLoss, modeErr = heating.ServeRoomModes(b.node, entity.address, facts, roomWrites)
+		case "dhw":
+			modeLoss, modeErr = heating.ServeSystemFunctionModes(b.node, entity.address, facts, notifyCompletion)
+		}
+		loss = append(loss, modeLoss...)
+		err = errors.Join(err, modeErr)
+		delete(b.gaps, result.ResourceID)
+		b.recordGaps(result.ResourceID, loss)
+		return err
+	}
+	entity.render = func() error { return render(false) }
+	b.byResource[result.ResourceID] = entity
+	return render(completion)
+}
+
+const dhwOverrunElement = "thermal.dhw.one_time_overrun"
+
+type dhwOverrunLineage struct {
+	Binding    string
+	Epoch      string
+	Generation string
+	Candidate  string
+	Revision   string
+	ClockEpoch string
+	Symbol     string
+	ReceiptNS  uint64
+	Live       bool
+}
+
+type dhwOverrunState struct {
+	observation dhwOverrunLineage
+	finished    bool
+}
+
+func (entity *boundEntity) observeDHWOverrun(result LensResult, stamp *eebusfacade.DHWOverrunObservation) bool {
+	if result.Family != "dhw" {
+		return false
+	}
+	if slices.Contains(result.MissingElements, dhwOverrunElement) {
+		entity.dhwOverrun = nil
+		return false
+	}
+	matches := func(fact LensFact) bool { return fact.Element == dhwOverrunElement }
+	index := slices.IndexFunc(result.Facts, matches)
+	if index < 0 {
+		return false
+	}
+	fact := result.Facts[index]
+	if slices.ContainsFunc(result.Facts[index+1:], matches) || stamp == nil ||
+		fact.Quality.Assertion != "observed" || fact.Quality.Freshness != "fresh" || fact.Value.Kind != "symbol" || fact.Value.Symbol != stamp.Symbol {
+		entity.dhwOverrun = nil
+		return false
+	}
+	current := dhwOverrunLineage(*stamp)
+	finished := fact.Value.Symbol == "finished"
+	previous := entity.dhwOverrun
+	entity.dhwOverrun = &dhwOverrunState{observation: current, finished: finished}
+	return finished && current.Live && previous != nil && !previous.finished &&
+		newDHWOverrunObservation(previous.observation, current)
+}
+
+func newDHWOverrunObservation(previous, current dhwOverrunLineage) bool {
+	return current.Binding == previous.Binding && current.Epoch == previous.Epoch &&
+		current.Generation == previous.Generation && current.ClockEpoch == previous.ClockEpoch &&
+		current.ReceiptNS > previous.ReceiptNS &&
+		(current.Candidate != previous.Candidate || current.Revision != previous.Revision)
+}
+
+type roomModeWrite = func(semreg.DefinitionRef, []semreg.TypedField, operations.Budget, string, string) (operations.Outcome, error)
+
+func (b *OutputBinding) roomModeWrites(result LensResult) map[string]roomModeWrite {
+	if result.Family != "room" || result.Overlapping {
+		return nil
+	}
+	feed, ok := b.retainedSession().operations.(interface {
+		RoomModeFor(string, string) roomModeWrite
+	})
+	if !ok {
+		return nil
+	}
+	writes := make(map[string]roomModeWrite, 2)
+	for _, element := range []string{"thermal.room.mode_zone", "thermal.room.mode_zone_cooling"} {
+		if hasCurrentRoomModes(result.Facts, element) {
+			if writer := feed.RoomModeFor(result.ResourceID, element); writer != nil {
+				writes[element] = writer
+			}
+		}
+	}
+	return writes
+}
+
+func hasCurrentRoomModes(facts []LensFact, element string) bool {
+	var observed, supported int
+	for _, item := range facts {
+		if item.Quality.Freshness != "fresh" {
+			continue
+		}
+		switch item.Element {
+		case element:
+			if item.Quality.Assertion == "observed" {
+				observed++
+			}
+		case element + "_supported":
+			supported++
+		}
+	}
+	return observed == 1 && supported == 1
 }

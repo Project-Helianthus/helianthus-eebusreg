@@ -51,7 +51,7 @@ func Serve(surface any, address, resourceKind string, facts []fact) ([]string, e
 
 	support := eebusfacade.OutputUseCase{
 		Actor: model.UseCaseActorTypePVString, Name: model.UseCaseNameTypeMonitoringOfPvString,
-		Version: "1.0.0", Available: true, Features: []string{"measurement", "electrical connection"},
+		Version: "1.0.0", SubRevision: "RC4", Available: true, Features: []string{"measurement", "electrical connection"},
 	}
 	for _, scenario := range scenarios {
 		support.Scenarios = append(support.Scenarios, scenario.number)

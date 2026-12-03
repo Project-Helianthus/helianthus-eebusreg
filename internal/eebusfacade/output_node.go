@@ -366,19 +366,25 @@ func (n *OutputNode) EntityOnDevice(address string) bool {
 
 // HasUseCaseSupport reports whether the local device still announces the use case for address.
 func (n *OutputNode) HasUseCaseSupport(address string, actor spinemodel.UseCaseActorType, name spinemodel.UseCaseNameType) bool {
+	_, present := n.UseCaseScenarios(address, actor, name)
+	return present
+}
+
+// UseCaseScenarios returns the scenarios presently supported by an addressed use case.
+func (n *OutputNode) UseCaseScenarios(address string, actor spinemodel.UseCaseActorType, name spinemodel.UseCaseNameType) ([]spinemodel.UseCaseScenarioSupportType, bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	device := n.device()
 	if device == nil || device.NodeManagement() == nil || actor == "" || name == "" {
-		return false
+		return nil, false
 	}
 	number, ok := letterEntityNumber(address)
 	if !ok {
-		return false
+		return nil, false
 	}
 	data, err := spine.LocalFeatureDataCopyOfType[*spinemodel.NodeManagementUseCaseDataType](device.NodeManagement(), spinemodel.FunctionTypeNodeManagementUseCaseData)
 	if err != nil || data == nil {
-		return false
+		return nil, false
 	}
 	for _, info := range data.UseCaseInformation {
 		if info.Actor == nil || *info.Actor != actor || info.Address == nil || !entityNumberIs(info.Address.Entity, number) {
@@ -386,11 +392,11 @@ func (n *OutputNode) HasUseCaseSupport(address string, actor spinemodel.UseCaseA
 		}
 		for _, support := range info.UseCaseSupport {
 			if support.UseCaseName != nil && *support.UseCaseName == name {
-				return true
+				return append([]spinemodel.UseCaseScenarioSupportType(nil), support.ScenarioSupport...), true
 			}
 		}
 	}
-	return false
+	return nil, false
 }
 
 func entityNumberIs(address []spinemodel.AddressEntityType, number spinemodel.AddressEntityType) bool {
@@ -594,6 +600,8 @@ func attachServerFeature(entity spineapi.EntityLocalInterface, featureType spine
 		_, err = server.NewElectricalConnection(entity)
 	case spinemodel.FeatureTypeTypeLoadControl:
 		_, err = server.NewLoadControl(entity)
+	case spinemodel.FeatureTypeTypeHvac:
+		return attachHeatingMonitoringFeature(entity)
 	case spinemodel.FeatureTypeTypeDeviceDiagnosis:
 		if entity.FeatureOfTypeAndRole(featureType, spinemodel.RoleTypeServer) == nil {
 			return errOutputNode
@@ -706,6 +714,8 @@ func serverFeatureType(name string) (spinemodel.FeatureTypeType, bool) {
 		return spinemodel.FeatureTypeTypeDeviceClassification, true
 	case "device configuration":
 		return spinemodel.FeatureTypeTypeDeviceConfiguration, true
+	case "hvac":
+		return spinemodel.FeatureTypeTypeHvac, true
 	case "setpoint":
 		return spinemodel.FeatureTypeTypeSetpoint, true
 	default:

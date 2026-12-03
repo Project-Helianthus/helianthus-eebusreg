@@ -7,6 +7,7 @@ import (
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
@@ -16,6 +17,8 @@ import (
 type settingCut struct {
 	byResource     map[string]operations.Capture
 	heatPumpLimits map[string]int
+	overruns       map[string]*eebusfacade.DHWOverrunObservation
+	roomModes      map[roomModeKey][]string
 	vehicles       map[*eebusruntime.LensResult]vehicleCut
 	partial        bool
 }
@@ -76,19 +79,22 @@ func newOutputSession(port semdriver.ScopedOperations) *outputSession {
 	return &outputSession{port: port, relay: operations.NewRelay()}
 }
 
-func (s *outputSession) retain(cut semdriver.SemanticCut, assets map[string]string, prepared ...preparedCut) {
-	current := &settingCut{byResource: captureSettings(cut, assets)}
-	if len(prepared) > 0 {
-		current.vehicles = make(map[*eebusruntime.LensResult]vehicleCut, len(prepared[0].vehicles))
-		current.partial = prepared[0].partial
-		for index := range prepared[0].results {
-			result := &prepared[0].results[index]
-			if vehicle, ok := prepared[0].vehicles[result.ResourceID]; ok {
-				current.vehicles[result] = vehicle
-			}
+func (s *outputSession) retain(cut semdriver.SemanticCut, prepared preparedCut) {
+	current := &settingCut{
+		byResource: captureSettings(cut, prepared.assets), overruns: prepared.overruns,
+		vehicles: make(map[*eebusruntime.LensResult]vehicleCut, len(prepared.vehicles)),
+		partial:  prepared.partial,
+	}
+	for index := range prepared.results {
+		result := &prepared.results[index]
+		if vehicle, ok := prepared.vehicles[result.ResourceID]; ok {
+			current.vehicles[result] = vehicle
 		}
 	}
-	current.heatPumpLimits = heatPumpLimitRoutes(cut.SettingRoutes, current.byResource)
+	if s.port != nil {
+		current.heatPumpLimits = heatPumpLimitRoutes(cut.SettingRoutes, current.byResource)
+		current.roomModes = admittedRoomModes(cut.SettingRoutes, current.byResource, prepared.results)
+	}
 	s.current.Store(current)
 }
 
@@ -125,6 +131,17 @@ func captureSettings(cut semdriver.SemanticCut, assets map[string]string) map[st
 		}
 	}
 	return captures
+}
+
+func (s *outputSession) DHWOverrunFor(resource string) any {
+	if current := s.current.Load(); current != nil {
+		return current.overruns[resource]
+	}
+	return nil
+}
+
+func (s *outputSession) SettingFor(resource string) (semdriver.ScopedOperations, operations.Capture, settingWrite) {
+	return s.settingFor(resource)
 }
 
 func (s *outputSession) settingFor(resource string) (semdriver.ScopedOperations, operations.Capture, settingWrite) {

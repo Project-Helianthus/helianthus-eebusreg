@@ -20,52 +20,7 @@ func TestVehiclePeerDiagnosisPublishesThroughManagedHost(t *testing.T) {
 
 	const first semreg.ResourceID = "resource:vehicle:first"
 	const second semreg.ResourceID = "resource:vehicle:second"
-	owner := peerFixtureFactory{kind: "fixture.vehicle", start: func(ctx context.Context, session semdriver.Session) error {
-		return publishFixtureVehicles(ctx, session, first, second)
-	}}
-	sessions := make(chan semdriver.Session, 1)
-	observer := peerFixtureFactory{kind: "fixture.observer", start: func(_ context.Context, session semdriver.Session) error {
-		sessions <- session
-		return nil
-	}}
-
-	policy := semreg.FreshnessPolicy{PolicyID: "fresh.fixture", Version: "1.0.0", FreshForNS: "60000000000", RetainForNS: "120000000000", MaxWallUncertaintyNS: "1000000000"}
-	grant := runtime.ObservationGrant{
-		Owner: life.Ref{Driver: owner.kind, Instance: "vehicles"}, Observer: life.Ref{Driver: observer.kind, Instance: "peers"},
-		Resource: first, Priority: 10, Freshness: policy,
-	}
-	for _, name := range []string{"counter", "operating_state", "last_error_code", "timestamp", "timeout"} {
-		grant.Keys = append(grant.Keys, peerDiagnosisFact(semreg.PublicationBatch{}, first, "cem", "", Value{Field: name}, semreg.EvidenceRef{}, policy, 1).Key)
-	}
-	secondGrant := grant
-	secondGrant.Resource = second
-	secondGrant.Keys = []semreg.FactKey{peerDiagnosisFact(semreg.PublicationBatch{}, second, "cem", "", Value{Field: "counter"}, semreg.EvidenceRef{}, policy, 1).Key}
-	site, err := host.Open(ctx, host.Config{
-		InstallationKey: "vehicle-peer-fixture", BridgeID: "bridge.vehicle", StateDir: t.TempDir(),
-		Instances:         []host.InstanceConfig{{Kind: owner.kind, Instance: "vehicles", Enabled: true}, {Kind: observer.kind, Instance: "peers", Enabled: true}},
-		ObservationGrants: []runtime.ObservationGrant{grant, secondGrant},
-	}, owner, observer)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := site.Close(context.Background()); err != nil {
-			t.Error(err)
-		}
-	})
-	if err := site.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := site.WaitInitial(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	var session semdriver.Session
-	select {
-	case session = <-sessions:
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
+	session := openFixtureObserver(t, ctx, first, second)
 	publisher := NewPublisher(session.(semdriver.ObservationSession))
 	counterValue := func(value string) Value {
 		return Value{Field: "counter", Value: semreg.Value{Kind: semreg.ValueQuantity, Quantity: &semreg.Quantity{Number: semreg.Decimal{Coefficient: value}, Unit: "unit.one"}}}
@@ -169,6 +124,57 @@ func TestVehiclePeerDiagnosisPublishesThroughManagedHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertFixturePeerFacts(t, ctx, session, map[semreg.ResourceID]int{first: 1, second: 1})
+}
+
+func openFixtureObserver(t *testing.T, ctx context.Context, first, second semreg.ResourceID) semdriver.Session {
+	t.Helper()
+	owner := peerFixtureFactory{kind: "fixture.vehicle", start: func(ctx context.Context, session semdriver.Session) error {
+		return publishFixtureVehicles(ctx, session, first, second)
+	}}
+	sessions := make(chan semdriver.Session, 1)
+	observer := peerFixtureFactory{kind: "fixture.observer", start: func(_ context.Context, session semdriver.Session) error {
+		sessions <- session
+		return nil
+	}}
+
+	policy := semreg.FreshnessPolicy{PolicyID: "fresh.fixture", Version: "1.0.0", FreshForNS: "60000000000", RetainForNS: "120000000000", MaxWallUncertaintyNS: "1000000000"}
+	grant := runtime.ObservationGrant{
+		Owner: life.Ref{Driver: owner.kind, Instance: "vehicles"}, Observer: life.Ref{Driver: observer.kind, Instance: "peers"},
+		Resource: first, Priority: 10, Freshness: policy,
+	}
+	for _, name := range []string{"counter", "operating_state", "last_error_code", "timestamp", "timeout"} {
+		grant.Keys = append(grant.Keys, peerDiagnosisFact(semreg.PublicationBatch{}, first, "cem", "", Value{Field: name}, semreg.EvidenceRef{}, policy, 1).Key)
+	}
+	secondGrant := grant
+	secondGrant.Resource = second
+	secondGrant.Keys = []semreg.FactKey{peerDiagnosisFact(semreg.PublicationBatch{}, second, "cem", "", Value{Field: "counter"}, semreg.EvidenceRef{}, policy, 1).Key}
+	site, err := host.Open(ctx, host.Config{
+		InstallationKey: "vehicle-peer-fixture", BridgeID: "bridge.vehicle", StateDir: t.TempDir(),
+		Instances:         []host.InstanceConfig{{Kind: owner.kind, Instance: "vehicles", Enabled: true}, {Kind: observer.kind, Instance: "peers", Enabled: true}},
+		ObservationGrants: []runtime.ObservationGrant{grant, secondGrant},
+	}, owner, observer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := site.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := site.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := site.WaitInitial(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var session semdriver.Session
+	select {
+	case session = <-sessions:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	return session
 }
 
 type peerFixtureFactory struct {

@@ -91,6 +91,7 @@ var issue137ParticipationInventory = map[string]bool{
 	"type ParticipationLossCodeV1":                    true,
 	"type ParticipationLossV1":                        true,
 	"type ParticipationPermissionV1":                  true,
+	"type ParticipationSelection":                     true,
 	"type ParticipationProvenanceV1":                  true,
 	"type ParticipationStateV1":                       true,
 }

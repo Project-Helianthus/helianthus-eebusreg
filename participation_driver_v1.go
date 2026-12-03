@@ -6,6 +6,9 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
 )
 
 // ParticipationDriverV1 is the hook through which a gateway reads and changes eeBUS
@@ -40,8 +43,9 @@ var participationVersionV1 = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63
 var participationPathV1 = regexp.MustCompile(`^(/[A-Za-z0-9_-]+)+$`)
 
 // Validate checks the shape rules documented on ParticipationConfigurationV1,
-// ParticipationListenerV1 and ParticipationBindingV1. It is pure: it checks neither that the
-// interface exists nor that the references resolve.
+// ParticipationListenerV1 and ParticipationBindingV1, including element membership in the
+// pinned common catalog. Resource and peer references are checked for shape. Their live
+// resolution and interface availability belong to the implementation.
 func (configuration ParticipationConfigurationV1) Validate() error {
 	if configuration.Contract != ParticipationContractV1 || configuration.Revision == 0 {
 		return errors.New("participation contract or revision is invalid")
@@ -63,10 +67,13 @@ func (configuration ParticipationConfigurationV1) Validate() error {
 	}
 	seen := make(map[string]bool, len(configuration.Bindings))
 	for _, binding := range configuration.Bindings {
-		for _, id := range []string{binding.ID, binding.PeerParticipant, binding.LocalCapability, binding.PeerCapability, binding.Selection} {
+		for _, id := range []string{binding.ID, binding.PeerParticipant, binding.LocalCapability, binding.PeerCapability} {
 			if !participationIDV1.MatchString(id) {
 				return errors.New("participation binding reference is invalid")
 			}
+		}
+		if err := validateParticipationSelection(binding.Selection); err != nil {
+			return err
 		}
 		if seen[binding.ID] || binding.PeerParticipant == configuration.LocalParticipant {
 			return errors.New("participation binding identity is invalid")
@@ -78,6 +85,28 @@ func (configuration ParticipationConfigurationV1) Validate() error {
 		if len(binding.Permissions) == 0 || !participationPermissionsValidV1(binding.Permissions) {
 			return errors.New("participation binding permissions are invalid")
 		}
+	}
+	return nil
+}
+
+func validateParticipationSelection(selection ParticipationSelection) error {
+	if selection.ResourceID.Validate() != nil {
+		return errors.New("participation selection resource reference is invalid")
+	}
+	catalog, err := graph.Embedded()
+	if err != nil {
+		return errors.New("participation element catalog is unavailable")
+	}
+	element := graph.CoreElement(selection.ElementID, semreg.SemanticVersion(selection.ElementVersion))
+	if selection.PackID != "" || selection.PackVersion != "" {
+		element = graph.PackElement(semreg.DefinitionRef{
+			ID: selection.ElementID, Version: semreg.SemanticVersion(selection.ElementVersion),
+			Pack: semreg.PackRef{ID: selection.PackID, Version: semreg.SemanticVersion(selection.PackVersion)},
+		})
+	}
+	disposition, found := catalog.DispositionOf(element)
+	if !found || disposition != graph.DispositionMember {
+		return errors.New("participation selection has no common element")
 	}
 	return nil
 }
@@ -236,18 +265,8 @@ func (contribution ParticipationContributionV1) Validate() error {
 				return errors.New("participation native version is invalid")
 			}
 		}
-		if len(observation.Losses) > 256 {
-			return errors.New("participation loss limit exceeded")
-		}
-		for _, loss := range observation.Losses {
-			if len(loss.NativePath) > 256 || !participationPathV1.MatchString(loss.NativePath) {
-				return errors.New("participation native loss path is invalid")
-			}
-			switch loss.Code {
-			case ParticipationLossCodeV1Omitted, ParticipationLossCodeV1Transformed, ParticipationLossCodeV1Unknown:
-			default:
-				return errors.New("participation loss code is invalid")
-			}
+		if err := validateParticipationLosses(observation.Losses); err != nil {
+			return err
 		}
 		if observation.State == ParticipationStateV1Active {
 			if len(observation.Granted) == 0 || !isApplied || !applied.Enabled || contribution.ListenerState != ParticipationStateV1Active || !observation.PeerOnline || !observation.Trusted || observation.Compatibility != ParticipationCompatibilityV1Compatible || (observation.Admission != ParticipationAdmissionV1Promoted && observation.Admission != ParticipationAdmissionV1Qualified) || !observation.Negotiated {
@@ -326,6 +345,26 @@ func (result ParticipationApplyResultV1) Validate() error {
 	}
 	if result.State == ParticipationStateV1Active && result.AppliedRevision == 0 {
 		return errors.New("participation active apply result requires an applied revision")
+	}
+	return nil
+}
+
+func validateParticipationLosses(losses []ParticipationLossV1) error {
+	if len(losses) > 256 {
+		return errors.New("participation loss limit exceeded")
+	}
+	for _, loss := range losses {
+		if loss.TargetID.Validate() != nil || loss.TargetVersion.Validate() != nil {
+			return errors.New("participation loss target reference is invalid")
+		}
+		if len(loss.NativePath) > 256 || !participationPathV1.MatchString(loss.NativePath) {
+			return errors.New("participation native loss path is invalid")
+		}
+		switch loss.Code {
+		case ParticipationLossCodeV1Omitted, ParticipationLossCodeV1Transformed, ParticipationLossCodeV1Unknown:
+		default:
+			return errors.New("participation loss code is invalid")
+		}
 	}
 	return nil
 }

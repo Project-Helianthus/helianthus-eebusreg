@@ -34,25 +34,26 @@ type settingRow struct {
 }
 
 type systemRow struct {
-	entity           model.EntityTypeType
-	dimension        string
-	id               model.HvacSystemFunctionIdType
-	systemFunction   model.HvacSystemFunctionTypeType
-	setpoint         settingRow
-	mode             settingRow
-	minimum, maximum string
+	entity            model.EntityTypeType
+	dimension         string
+	id                model.HvacSystemFunctionIdType
+	systemFunction    model.HvacSystemFunctionTypeType
+	monitoringUseCase model.UseCaseNameType
+	setpoint          settingRow
+	mode              settingRow
+	minimum, maximum  string
 }
 
 var systems = []systemRow{
-	{room, "thermal.dimension.room", 1, model.HvacSystemFunctionTypeTypeHeating,
+	{room, "thermal.dimension.room", 1, model.HvacSystemFunctionTypeTypeHeating, model.UseCaseNameTypeMonitoringOfRoomHeatingSystemFunction,
 		settingRow{"thermal.room.setpoint_temperature_setpoint", "thermal.room.operation_set_temperature", "thermal.room.capability_set_temperature", "CRHT-sc1"},
 		settingRow{"thermal.room.mode_zone", "thermal.room.operation_set_zone_mode", "thermal.room.capability_set_zone_mode", "CRHSF-sc1"},
 		"thermal.room.limit_minimum_heating_setpoint", "thermal.room.limit_maximum_heating_setpoint"},
-	{room, "thermal.dimension.room", 2, model.HvacSystemFunctionTypeTypeCooling,
+	{room, "thermal.dimension.room", 2, model.HvacSystemFunctionTypeTypeCooling, model.UseCaseNameTypeMonitoringOfRoomCoolingSystemFunction,
 		settingRow{"thermal.room.setpoint_occupied_cooling", "thermal.room.operation_set_occupied_cooling", "thermal.room.capability_set_occupied_cooling", "CRCT-sc1"},
 		settingRow{"thermal.room.mode_zone_cooling", "thermal.room.operation_set_zone_cooling_mode", "thermal.room.capability_set_zone_cooling_mode", "CRCSF-sc1"},
 		"thermal.room.limit_minimum_cooling_setpoint", "thermal.room.limit_maximum_cooling_setpoint"},
-	{dhw, "thermal.dimension.dhw", 1, model.HvacSystemFunctionTypeTypeDhw,
+	{dhw, "thermal.dimension.dhw", 1, model.HvacSystemFunctionTypeTypeDhw, model.UseCaseNameTypeMonitoringOfDhwSystemFunction,
 		settingRow{"thermal.setpoint.dhw_temperature_setpoint", "thermal.operation.set_dhw_temperature", "thermal.capability.set_dhw_temperature", "CDT-sc1"},
 		settingRow{"thermal.mode.dhw", "thermal.operation.set_dhw_mode", "thermal.capability.set_dhw_mode", "CDSF-sc1"}, "", ""},
 }

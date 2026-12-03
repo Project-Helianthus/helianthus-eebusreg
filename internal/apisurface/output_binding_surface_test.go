@@ -51,8 +51,8 @@ func TestOutputBindingSurfaceIsClosed(t *testing.T) {
 		"type LensNotIncluded":                   "type LensNotIncluded struct{ Asset string; Reason string }",
 		"type LensOperation":                     "type LensOperation struct{ Name string; Unit string; OwnCapability bool; Converted bool }",
 		"type LensQuality":                       "type LensQuality struct{ Assertion string; Qualification string; Promotion string; Validity string; Availability string; Freshness string }",
-		"type LensResult":                        "type LensResult struct{ Family string; ResourceID string; ParentResourceID string; LensAdmitted bool; RuntimeEnabled bool; InputDimension bool; ContainsCited bool; Basis string; Elements []string; Operations []LensOperation; UseCase string; Actor string; UseCaseText string; DeviceActor string; MissingElements []string; Overlapping bool; Facts []LensFact; MemberSum *LensMemberSum }",
-		"type LensValue":                         "type LensValue struct{ Kind string; Coefficient string; Exponent int32; Boolean bool; Text string; Symbol string }",
+		"type LensResult":                        "type LensResult struct{ Family string; ResourceID string; ParentResourceID string; RetainParent bool; LensAdmitted bool; RuntimeEnabled bool; InputDimension bool; ContainsCited bool; Basis string; Elements []string; Operations []LensOperation; UseCase string; Actor string; UseCaseText string; DeviceActor string; MissingElements []string; Overlapping bool; Facts []LensFact; MemberSum *LensMemberSum }",
+		"type LensValue":                         "type LensValue struct{ Kind string; Coefficient string; Exponent int32; Boolean bool; Text string; Symbol string; Symbols []string }",
 		"type OutputBinding":                     "type OutputBinding struct{ directory string; addresses map[string]string; byResource map[string]boundEntity; order []string; node shipNode; gaps map[string][]string; runtime Runtime; operations interface{}; fallbacks []OutputPowerLimitFallback }",
 	}
 	got := map[string]string{}

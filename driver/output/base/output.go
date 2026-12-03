@@ -9,6 +9,7 @@ import (
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 )
 
@@ -138,7 +139,7 @@ func (o *Output) StartOutput(ctx context.Context, input semdriver.SemanticInput,
 		}
 		return err
 	}
-	if err := o.applyCut(ctx, input, cut, session); err != nil {
+	if err := o.applyCut(ctx, input, cut, session, false); err != nil {
 		return err
 	}
 	var cursor semdriver.Cursor
@@ -162,21 +163,21 @@ func (o *Output) StartOutput(ctx context.Context, input semdriver.SemanticInput,
 				}
 				return err
 			}
-			if err := o.applyCut(ctx, input, cut, session); err != nil {
+			if err := o.applyCut(ctx, input, cut, session, false); err != nil {
 				return err
 			}
 			cursor = semdriver.Cursor{}
 			continue
 		}
 		for _, commit := range changes.Commits {
-			if err := o.applyCut(ctx, input, commit, session); err != nil {
+			if err := o.applyCut(ctx, input, commit, session, true); err != nil {
 				return err
 			}
 		}
 	}
 }
 
-func (o *Output) applyCut(ctx context.Context, input semdriver.SemanticInput, cut semdriver.SemanticCut, session *outputSession) error {
+func (o *Output) applyCut(ctx context.Context, input semdriver.SemanticInput, cut semdriver.SemanticCut, session *outputSession, live bool) error {
 	session.current.Store(nil)
 	prepared, err := prepareCut(ctx, input, cut.Ref, o.enabled)
 	if err != nil {
@@ -193,7 +194,10 @@ func (o *Output) applyCut(ctx context.Context, input semdriver.SemanticInput, cu
 	o.record(prepared, nil, false)
 	losses := [][]string(nil)
 	if o.binding != nil {
-		session.retain(cut, prepared.assets, prepared)
+		for _, overrun := range prepared.overruns {
+			overrun.Live = live
+		}
+		session.retain(cut, prepared)
 		losses = o.binding.ApplyCut(prepared.results)
 	}
 	if blockBeforeRecord != nil {
@@ -320,6 +324,7 @@ func copyReason(reason Reason) Reason {
 type preparedCut struct {
 	results   []eebusruntime.LensResult
 	vehicles  map[string]vehicleCut
+	overruns  map[string]*eebusfacade.DHWOverrunObservation
 	grouping  map[string]string
 	assets    map[string]string
 	seen      map[string]struct{}

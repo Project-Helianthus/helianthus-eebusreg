@@ -47,8 +47,14 @@ func preparedNode(t *testing.T) *eebusfacade.OutputNode {
 
 type peerSender struct {
 	spineapi.SenderInterface
-	reply  model.CmdType
-	result chan model.ErrorType
+	reply         model.CmdType
+	result        chan model.ErrorType
+	notifications []model.CmdType
+}
+
+func (p *peerSender) Notify(_ *model.FeatureAddressType, _ *model.FeatureAddressType, data model.CmdType) (*model.MsgCounterType, error) {
+	p.notifications = append(p.notifications, data)
+	return nil, nil
 }
 
 func (p *peerSender) Reply(_ *model.HeaderType, _ *model.FeatureAddressType, data model.CmdType) error {

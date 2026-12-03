@@ -22,7 +22,7 @@ func TestOutputCutReconcilesInverterParent(t *testing.T) {
 		t.Helper()
 		script.setLens(page.Cut, lensHierarchy, page)
 		script.setLens(page.Cut, lensComposition, page)
-		if err := output.applyCut(context.Background(), script, semdriver.SemanticCut{Ref: page.Cut}, session); err != nil {
+		if err := output.applyCut(context.Background(), script, semdriver.SemanticCut{Ref: page.Cut}, session, false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -257,7 +257,7 @@ func TestVehicleCoordinationCutKeepsTypedSelectors(t *testing.T) {
 	}
 
 	session := newOutputSession(nil)
-	session.retain(semdriver.SemanticCut{Ref: ref}, prepared.assets, prepared)
+	session.retain(semdriver.SemanticCut{Ref: ref}, prepared)
 	facts, _, connector, partial, writer := session.vehicleFor(result)
 	if len(facts) != 1 || connector != "connector" || !partial || writer == nil {
 		t.Fatalf("read-only handoff: facts=%+v connector=%s partial=%t", facts, connector, partial)
@@ -277,7 +277,7 @@ func TestVehicleCoordinationCutKeepsTypedSelectors(t *testing.T) {
 	next := prepared
 	next.results = slices.Clone(prepared.results)
 	nextRef := cutRef("vehicle-coordination-next", graph.CutPartial)
-	session.retain(semdriver.SemanticCut{Ref: nextRef}, next.assets, next)
+	session.retain(semdriver.SemanticCut{Ref: nextRef}, next)
 	if facts, _, _, _, _ := session.vehicleFor(result); len(facts) != 0 {
 		t.Fatal("earlier lens result accessed the replacement cut")
 	}

@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/eebusevidence"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 )
 
 // ParticipationContractVersionV1 names a participation contract version; the validators accept
@@ -63,9 +64,20 @@ type ParticipationBindingV1 struct {
 	PeerParticipant string                      `json:"peer_participant"`
 	LocalCapability string                      `json:"local_capability"`
 	PeerCapability  string                      `json:"peer_capability"`
-	Selection       string                      `json:"selection"`
+	Selection       ParticipationSelection      `json:"selection"`
 	Direction       ParticipationDirectionV1    `json:"direction"`
 	Permissions     []ParticipationPermissionV1 `json:"permissions"`
+}
+
+// ParticipationSelection names an exact common catalog element on a canonical
+// resource. PackID and PackVersion are both present for pack-owned definitions
+// and both omitted for core-owned definitions.
+type ParticipationSelection struct {
+	ResourceID     semreg.ResourceID   `json:"resource_id"`
+	ElementID      semreg.DefinitionID `json:"element_id"`
+	ElementVersion semreg.VersionLabel `json:"element_version"`
+	PackID         semreg.DefinitionID `json:"pack_id,omitempty"`
+	PackVersion    semreg.VersionLabel `json:"pack_version,omitempty"`
 }
 
 // ParticipationDirectionV1 orients a binding relative to the local participant.
@@ -208,13 +220,16 @@ type ParticipationProvenanceV1 struct {
 }
 
 // ParticipationLossV1 is one projection loss the semantic producer reports for the native
-// observation at NativePath, a path of slash-led segments of letters, digits, _ or - of at most
+// observation at NativePath for TargetID and TargetVersion. The native path has slash-led
+// segments of letters, digits, _ or - of at most
 // 256 bytes. ControlSafe comes from the owning qualification and is reported with the loss; it does not
 // condition control eligibility.
 type ParticipationLossV1 struct {
-	NativePath  string                  `json:"native_path"`
-	Code        ParticipationLossCodeV1 `json:"code"`
-	ControlSafe bool                    `json:"control_safe"`
+	TargetID      semreg.TargetID         `json:"target_id"`
+	TargetVersion semreg.VersionLabel     `json:"target_version"`
+	NativePath    string                  `json:"native_path"`
+	Code          ParticipationLossCodeV1 `json:"code"`
+	ControlSafe   bool                    `json:"control_safe"`
 }
 
 // ParticipationLossCodeV1 classifies a projection loss.

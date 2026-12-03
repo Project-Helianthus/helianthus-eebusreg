@@ -13,6 +13,18 @@ import (
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 )
 
+// LensFact is one promoted SemReg element carried on a lens result.
+// Phase and Connector are the dimension values of that element.
+// The quantity stays in its SemReg unit.
+type LensFact struct {
+	Element   string
+	Phase     string
+	Connector string
+	Value     LensValue
+	Unit      string
+	Quality   LensQuality
+}
+
 // The selected results are applied on the facade node of the running runtime
 // service.
 var _ shipNode = (*eebusfacade.OutputNode)(nil)
@@ -378,18 +390,56 @@ type vehicleLeafFact = struct {
 	PhaseResource string
 }
 
+func retainScopedFacts(previous, update []LensFact) []LensFact {
+	// Match the element and phase key. Keep duplicates from the same
+	// update so the leaf still treats that scope as ambiguous on replay.
+	type scope struct{ element, phase string }
+	replaced := make(map[scope]struct{}, len(update))
+	for _, fact := range update {
+		replaced[scope{fact.Element, fact.Phase}] = struct{}{}
+	}
+	facts := slices.Clone(update)
+	for index := range facts {
+		facts[index].Value.Symbols = slices.Clone(facts[index].Value.Symbols)
+	}
+	for _, fact := range previous {
+		if _, present := replaced[scope{fact.Element, fact.Phase}]; !present {
+			facts = append(facts, fact)
+		}
+	}
+	return facts
+}
+
+type publicationLeafFact = struct {
+	Element   string
+	Phase     string
+	Value     semreg.Value
+	Assertion semreg.AssertionKind
+}
+
 func vehicleLeafFacts(input []LensFact) []vehicleLeafFact {
 	facts := make([]vehicleLeafFact, 0, len(input))
 	for _, fact := range input {
 		facts = append(facts, vehicleLeafFact{
-			Element: fact.Element, Phase: fact.Phase, Value: vehicleLeafValue(fact),
+			Element: fact.Element, Phase: fact.Phase, Value: lensFactValue(fact),
 			Assertion: semreg.AssertionKind(fact.Quality.Assertion),
 		})
 	}
 	return facts
 }
 
-func vehicleLeafValue(fact LensFact) semreg.Value {
+func publicationLeafFacts(input []LensFact) []publicationLeafFact {
+	facts := make([]publicationLeafFact, 0, len(input))
+	for _, fact := range input {
+		facts = append(facts, publicationLeafFact{
+			Element: fact.Element, Phase: fact.Phase, Value: lensFactValue(fact),
+			Assertion: semreg.AssertionKind(fact.Quality.Assertion),
+		})
+	}
+	return facts
+}
+
+func lensFactValue(fact LensFact) semreg.Value {
 	value := semreg.Value{Kind: semreg.ValueKind(fact.Value.Kind)}
 	switch value.Kind {
 	case semreg.ValueQuantity:
@@ -400,6 +450,13 @@ func vehicleLeafValue(fact LensFact) semreg.Value {
 		value.Boolean = &fact.Value.Boolean
 	case semreg.ValueText:
 		value.Text = &fact.Value.Text
+	case semreg.ValueSymbols:
+		for _, raw := range fact.Value.Symbols {
+			token := strings.TrimPrefix(raw, fact.Element+".")
+			if token != "" {
+				value.Symbols = append(value.Symbols, semreg.Symbol{Namespace: semreg.DefinitionID(fact.Element), Token: token, Known: true})
+			}
+		}
 	case semreg.ValueSymbol:
 		token := strings.TrimPrefix(fact.Value.Symbol, fact.Element+".")
 		value.Symbol = &semreg.Symbol{

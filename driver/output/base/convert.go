@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
@@ -69,6 +70,7 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 	current := currentResources(body.resources, omitted)
 	parentKinds := resourceKinds(current)
 	partial := ref.Completeness == graph.CutPartial
+	observationsComplete := ref.Completeness == graph.CutComplete && len(omissions) == 0
 	prepared := preparedCut{
 		grouping:  map[string]string{},
 		vehicles:  map[string]vehicleCut{},
@@ -88,6 +90,10 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 		}
 		family := familyFor(kind, id, classification)
 		if family == "" {
+			if kind == "resource.thermal_system" && !observationsComplete {
+				// The outdoor reading may belong to a source omitted from the cut.
+				prepared.seen[id] = struct{}{}
+			}
 			continue
 		}
 		drafts = append(drafts, draft{
@@ -154,10 +160,21 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 				prepared.assets[id] = string(resource.AssetID)
 			}
 		}
-		result, typed := convertDraft(item, parent, cited, enabled, vehicle.phases)
+		result, typed, overrun := convertDraft(item, parent, cited, enabled, vehicle.phases)
 		if item.kind == "resource.vehicle" && cited {
 			vehicle.facts = typed
 			prepared.vehicles[item.id] = vehicle
+		}
+		prepared.retainOverrun(item.id, overrun)
+		if !observationsComplete && !cited && retainsObservationHierarchy(result, grouping) {
+			prepared.seen[item.id] = struct{}{}
+			if !hasRetainedHierarchyObservation(result) {
+				continue
+			}
+			result.RetainParent = true
+		}
+		if observationsComplete {
+			noteAbsentObservations(&result)
 		}
 		prepared.grouping[result.ResourceID] = grouping
 		prepared.assets[result.ResourceID] = item.asset
@@ -274,7 +291,8 @@ func unionBodies(pages ...graph.LensResult) lensBody {
 	return body
 }
 
-func convertDraft(item draft, parent string, cited, enabled bool, phases map[string]string) (eebusruntime.LensResult, []vehicleFact) {
+func convertDraft(item draft, parent string, cited, enabled bool, phases map[string]string) (eebusruntime.LensResult, []vehicleFact, *eebusfacade.DHWOverrunObservation) {
+	var overrun *eebusfacade.DHWOverrunObservation
 	result := eebusruntime.LensResult{
 		Family:           item.family,
 		ResourceID:       item.id,
@@ -297,6 +315,10 @@ func convertDraft(item draft, parent string, cited, enabled bool, phases map[str
 			dimensionText(fact.Key, "thermal.dimension.system") != item.id) {
 			continue
 		}
+		modeFamily, modeDimension := heatingModeScope(element)
+		if modeFamily != "" && (item.family != modeFamily || dimensionText(fact.Key, modeDimension) != item.id) {
+			continue
+		}
 		coordination := item.kind == "resource.vehicle" && strings.HasPrefix(element, "evse.coordination.")
 		phaseLimit := item.kind == "resource.vehicle" && vehiclePhaseLimit(element)
 		if (coordination || phaseLimit) && !vehicleFactDefinition(fact, element) {
@@ -305,8 +327,8 @@ func convertDraft(item draft, parent string, cited, enabled bool, phases map[str
 		if coordination && !resourceDimension(fact.Key, "evse.dimension.vehicle", item.id) {
 			continue
 		}
-		value, quality, ok := promotedValue(fact)
-		if !ok {
+		candidate := promotedCandidate(fact)
+		if candidate == nil {
 			if element != "" {
 				missing = append(missing, element)
 			}
@@ -314,14 +336,31 @@ func convertDraft(item draft, parent string, cited, enabled bool, phases map[str
 				continue
 			}
 		}
-		if ok && element != "" {
-			promoted[element] = struct{}{}
+		var value semreg.Value
+		var quality semreg.Quality
+		if candidate != nil {
+			value, quality = *candidate.Value, candidate.Quality
+			switch element {
+			case "thermal.room.mode_zone", "thermal.room.mode_zone_supported",
+				"thermal.room.mode_zone_cooling", "thermal.room.mode_zone_cooling_supported", "thermal.dhw.one_time_overrun":
+				quality.Freshness = effectiveFreshness(fact, candidate)
+			}
+			if element == "thermal.dhw.one_time_overrun" {
+				if quality.Assertion != semreg.AssertionObserved || quality.Freshness != semreg.FreshnessFresh {
+					missing = append(missing, element)
+					continue
+				}
+				overrun = overrunObservation(candidate)
+			}
+			if element != "" {
+				promoted[element] = struct{}{}
+			}
 		}
 		if coordination || phaseLimit {
 			typed = append(typed, vehicleScopedFact(fact, element, value, quality.Assertion, phaseLimit, phases))
 			continue
 		}
-		if item.kind == "resource.vehicle" && value.Kind == semreg.ValueSymbol &&
+		if (item.kind == "resource.vehicle" || modeFamily != "") && value.Kind == semreg.ValueSymbol &&
 			(value.Symbol == nil || !value.Symbol.Known || value.Symbol.Namespace != semreg.DefinitionID(element)) {
 			// Keep the update at its scope with an empty token so it can clear the prior value.
 			value.Symbol = nil
@@ -330,7 +369,7 @@ func convertDraft(item draft, parent string, cited, enabled bool, phases map[str
 			Element:   element,
 			Phase:     dimensionText(fact.Key, dimensionPhase),
 			Connector: dimensionText(fact.Key, dimensionConnector),
-			Value:     lensValue(value),
+			Value:     lensValue(element, value),
 			Unit:      quantityUnit(value),
 			Quality:   lensQuality(quality),
 		})
@@ -352,7 +391,7 @@ func convertDraft(item draft, parent string, cited, enabled bool, phases map[str
 	if item.kind == "resource.evse" {
 		result.MemberSum = lensSum(item)
 	}
-	return result, typed
+	return result, typed, overrun
 }
 
 func appendFacts(base, extra []graph.LensFact) []graph.LensFact {
@@ -624,8 +663,16 @@ func activePowerDefinition(facts []graph.LensFact) semreg.DefinitionRef {
 }
 
 func promotedValue(fact graph.LensFact) (semreg.Value, semreg.Quality, bool) {
-	if len(fact.Conflicts) > 0 {
+	candidate := promotedCandidate(fact)
+	if candidate == nil {
 		return semreg.Value{}, semreg.Quality{}, false
+	}
+	return *candidate.Value, candidate.Quality, true
+}
+
+func promotedCandidate(fact graph.LensFact) *semreg.FactCandidate {
+	if len(fact.Conflicts) > 0 {
+		return nil
 	}
 	var chosen *semreg.FactCandidate
 	for index := range fact.Candidates {
@@ -643,14 +690,11 @@ func promotedValue(fact graph.LensFact) (semreg.Value, semreg.Quality, bool) {
 			}
 		}
 		if chosen != nil {
-			return semreg.Value{}, semreg.Quality{}, false
+			return nil
 		}
 		chosen = candidate
 	}
-	if chosen == nil {
-		return semreg.Value{}, semreg.Quality{}, false
-	}
-	return *chosen.Value, chosen.Quality, true
+	return chosen
 }
 
 func evaluationFor(rows []semreg.EvaluatedFact, id semreg.CandidateID) (semreg.EvaluatedFact, bool) {
@@ -660,42 +704,6 @@ func evaluationFor(rows []semreg.EvaluatedFact, id semreg.CandidateID) (semreg.E
 		}
 	}
 	return semreg.EvaluatedFact{}, false
-}
-
-func lensValue(value semreg.Value) eebusruntime.LensValue {
-	out := eebusruntime.LensValue{Kind: string(value.Kind)}
-	if value.Quantity != nil {
-		out.Coefficient = value.Quantity.Number.Coefficient
-		out.Exponent = value.Quantity.Number.Exponent10
-	}
-	if value.Boolean != nil {
-		out.Boolean = *value.Boolean
-	}
-	if value.Text != nil {
-		out.Text = *value.Text
-	}
-	if value.Symbol != nil {
-		out.Symbol = value.Symbol.Token
-	}
-	return out
-}
-
-func lensQuality(quality semreg.Quality) eebusruntime.LensQuality {
-	return eebusruntime.LensQuality{
-		Assertion:     string(quality.Assertion),
-		Qualification: string(quality.Qualification),
-		Promotion:     string(quality.Promotion),
-		Validity:      string(quality.Validity),
-		Availability:  string(quality.Availability),
-		Freshness:     string(quality.Freshness),
-	}
-}
-
-func quantityUnit(value semreg.Value) string {
-	if value.Quantity == nil {
-		return ""
-	}
-	return string(value.Quantity.Unit)
 }
 
 // rewritePhaseDimensions replaces an opaque phase resource id with the phase
