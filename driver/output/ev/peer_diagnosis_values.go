@@ -96,14 +96,15 @@ func peerDiagnosisTimeout(raw spine.DurationType, limit time.Duration) (semreg.V
 		return semreg.Value{}, false
 	}
 	coefficient, exponent := strconv.FormatInt(int64(elapsed), 10), -9
-	for exponent < 0 && strings.HasSuffix(coefficient, "0") {
-		coefficient = strings.TrimSuffix(coefficient, "0")
-		exponent++
-	}
 	return peerDiagnosisQuantity(coefficient, exponent, "unit.second"), true
 }
 
 func peerDiagnosisQuantity(coefficient string, exponent int, unit semreg.DefinitionID) semreg.Value {
+	if coefficient != "0" {
+		trimmed := strings.TrimRight(coefficient, "0")
+		exponent += len(coefficient) - len(trimmed)
+		coefficient = trimmed
+	}
 	return semreg.Value{Kind: semreg.ValueQuantity, Quantity: &semreg.Quantity{
 		Number: semreg.Decimal{Coefficient: coefficient, Exponent10: int32(exponent)},
 		Unit:   unit,

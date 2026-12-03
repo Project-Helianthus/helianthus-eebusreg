@@ -20,13 +20,13 @@ type settingCut struct {
 	overruns       map[string]*eebusfacade.DHWOverrunObservation
 	roomModes      map[roomModeKey][]string
 	vehicles       map[*eebusruntime.LensResult]vehicleCut
-	partial        bool
 }
 
 type vehicleCut struct {
-	facts     []vehicleFact
-	phases    map[string]string
-	connector string
+	facts           []vehicleFact
+	phases          map[string]string
+	connector       string
+	preserveOmitted bool
 }
 
 type vehicleFact = struct {
@@ -83,7 +83,6 @@ func (s *outputSession) retain(cut semdriver.SemanticCut, prepared preparedCut) 
 	current := &settingCut{
 		byResource: captureSettings(cut, prepared.assets), overruns: prepared.overruns,
 		vehicles: make(map[*eebusruntime.LensResult]vehicleCut, len(prepared.vehicles)),
-		partial:  prepared.partial,
 	}
 	for index := range prepared.results {
 		result := &prepared.results[index]
@@ -157,7 +156,7 @@ func (s *outputSession) vehicleFor(result *eebusruntime.LensResult) ([]vehicleFa
 	if !ok {
 		return nil, nil, "", false, nil
 	}
-	return vehicle.facts, vehicle.phases, vehicle.connector, current.partial, func(resource string) (semdriver.ScopedOperations, operations.Capture, settingWrite) {
+	return vehicle.facts, vehicle.phases, vehicle.connector, vehicle.preserveOmitted, func(resource string) (semdriver.ScopedOperations, operations.Capture, settingWrite) {
 		return s.settingFrom(current, resource)
 	}
 }

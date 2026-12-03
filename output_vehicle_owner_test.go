@@ -154,7 +154,7 @@ func TestOutputVehicleOrdinarySessionOwners(t *testing.T) {
 		facts []vehicleTestFact
 	}{
 		{"admitted", fixture.Facts}, {"tariff-delete-readback", deleteFacts}, {"owner-readback", fixture.UpdatedFacts},
-		{"read-only", nil}, {"partial-owner-gap", nil},
+		{"read-only", nil}, {"partial-owner-gap", nil}, {"complete-owner-gap", nil},
 	} {
 		page, energy := input.pages["admitted"], input.energyPages["admitted"]
 		if cut.name != "admitted" {
@@ -162,13 +162,12 @@ func TestOutputVehicleOrdinarySessionOwners(t *testing.T) {
 			energy.Cut = page.Cut
 			page.Facts, energy.Facts = nil, nil
 		}
-		if cut.name == "partial-owner-gap" {
-			energy.Resources = nil
-			for _, resource := range input.energyPages["admitted"].Resources {
-				if resource.Resource.ResourceID != "phase-1" {
-					energy.Resources = append(energy.Resources, resource)
-				}
+		if strings.HasSuffix(string(cut.name), "-owner-gap") {
+			if cut.name == "complete-owner-gap" {
+				page.Cut.Completeness = graph.CutComplete
 			}
+			page.Cut.NotIncluded = []graph.NotIncludedAsset{{AssetID: "asset-phase-1"}}
+			energy.Cut = page.Cut
 		}
 		for _, row := range cut.facts {
 			fact := vehicleFact(row.Element, "", &row.Value)
@@ -279,7 +278,7 @@ func TestOutputVehicleOrdinarySessionOwners(t *testing.T) {
 	}
 	input.advance(t, "owner-readback")
 	checkVehicleReads(t, peer, servers, fixture.UpdatedReads)
-	for _, cut := range []semreg.Digest{"partial-owner-gap", "read-only"} {
+	for _, cut := range []semreg.Digest{"partial-owner-gap", "complete-owner-gap", "read-only"} {
 		input.advance(t, cut)
 		checkVehicleReads(t, peer, servers, fixture.UpdatedReads)
 		for _, write := range fixture.Writes {

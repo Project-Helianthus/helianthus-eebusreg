@@ -27,6 +27,14 @@ func TestVehiclePeerDiagnosisUsesOnlyExpressibleNativeValues(t *testing.T) {
 	}) {
 		t.Fatalf("qualified absolute heartbeat lost fields: %+v", values)
 	}
+	counter = 100
+	values, _ = vehiclePeerValues(heartbeat, 60*time.Second, false)
+	if !slices.ContainsFunc(values, func(field peerDiagnosisValue) bool {
+		return field.Field == "counter" && field.Value.Quantity.Number.Coefficient == "1" &&
+			field.Value.Quantity.Number.Exponent10 == 2
+	}) {
+		t.Fatalf("heartbeat counter was not canonical: %+v", values)
+	}
 	incomplete := &model.DeviceDiagnosisHeartbeatDataType{HeartbeatCounter: &counter}
 	_, absent = vehiclePeerValues(incomplete, 60*time.Second, false)
 	if !slices.Equal(absent, []string{"timestamp", "timeout"}) {
