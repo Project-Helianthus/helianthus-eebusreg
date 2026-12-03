@@ -64,3 +64,18 @@ func RoomSetpointClient(t *testing.T, local spineapi.DeviceLocalInterface, entit
 		return awaitHVACResult(t, ctx, wire.replies, counter)
 	}
 }
+
+// SetpointWrite opens a wire client for the exact prepared native Setpoint address.
+func (e Entity) SetpointWrite(t *testing.T, observeDeadline func(time.Time)) func(context.Context, uint, int64, bool) int {
+	t.Helper()
+	server := e.native.FeatureOfTypeAndRole(model.FeatureTypeTypeSetpoint, model.RoleTypeServer)
+	if server == nil || server.Address() == nil || server.Address().Feature == nil {
+		t.Fatal("addressed Setpoint server not found")
+	}
+	address := server.Address()
+	entity := make([]uint, len(address.Entity))
+	for i, part := range address.Entity {
+		entity[i] = uint(part)
+	}
+	return RoomSetpointClient(t, e.native.Device(), entity, uint(*address.Feature), observeDeadline)
+}
