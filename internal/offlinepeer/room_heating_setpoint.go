@@ -11,8 +11,13 @@ import (
 	"github.com/Project-Helianthus/helianthus-spine-go/util"
 )
 
+// SetpointListData decodes Setpoint values returned to an offline peer.
 type SetpointListData = model.SetpointListDataType
+
+// HVACSetpointRelationListData decodes HVAC mode-to-setpoint relationships.
 type HVACSetpointRelationListData = model.HvacSystemFunctionSetpointRelationListDataType
+
+// SetpointID is the wire identifier within one Setpoint feature.
 type SetpointID = model.SetpointIdType
 
 // RoomHeatingSetpointClient sends CRHT partial writes to one addressed Setpoint server.
