@@ -7,6 +7,7 @@ import (
 	"time"
 
 	spinemodel "github.com/Project-Helianthus/helianthus-spine-go/model"
+	"github.com/Project-Helianthus/helianthus-spine-go/spine"
 )
 
 func TestRemoteTransportContextIsPerCall(t *testing.T) {
@@ -182,5 +183,46 @@ func pairingHandlerError(handler *runtimeServiceHandler) error {
 		return err
 	default:
 		return nil
+	}
+}
+
+func TestRuntimeSourceKeepsEqualFeatureNumbersOnTheirOwnEntities(t *testing.T) {
+	ski := strings.Repeat("a", 40)
+	fixture := newRemoteSubscriptionFixture(t, ski, remoteSubscriptionMeasurementSpec())
+	handler := newRemoteSubscriptionHandler(t, fixture, remoteSubscriptionTrustAll)
+	first := fixture.feature(11)
+	secondEntity := spine.NewEntityRemote(fixture.base, spinemodel.EntityTypeTypeHvacRoom, []spinemodel.AddressEntityType{2})
+	second := spine.NewFeatureRemote(11, secondEntity, first.Type(), first.Role())
+	function := spinemodel.FunctionTypeMeasurementListData
+	second.SetOperations([]spinemodel.FunctionPropertyType{{
+		Function: &function, PossibleOperations: &spinemodel.PossibleOperationsType{Read: &spinemodel.PossibleOperationsReadType{}},
+	}})
+	secondEntity.AddFeature(second)
+	fixture.base.AddEntity(secondEntity)
+	fixture.admit(t, 4)
+	if err := fixture.bridge.refreshRemote(ski, fixture.shipID, 4, fixture.remote); err != nil {
+		t.Fatal(err)
+	}
+	firstAt := fixture.clock.Now()
+	var notices []RemoteSourceNotice
+	bindRemoteTransport(handler, WithRemoteSource(context.Background(), func(notice RemoteSourceNotice) {
+		notices = append(notices, notice)
+	}))
+	handler.HandleEvent(remoteSubscriptionNotify(t, fixture, first, function, remoteSubscriptionMeasurementData(215)))
+	fixture.clock.set(firstAt.Add(time.Second))
+	handler.HandleEvent(remoteSubscriptionNotify(t, fixture, second, function, remoteSubscriptionMeasurementData(238)))
+	got, ok := handler.remoteNotify(ski, first, function)
+	if !ok || !got.at.Equal(firstAt) || !strings.Contains(got.value, "215") {
+		t.Fatalf("first entity observation = %+v, %v; want its own 215 value at %v", got, ok, firstAt)
+	}
+	if len(notices) != 2 {
+		t.Fatalf("want one notice for each entity, got %+v", notices)
+	}
+	for index, notice := range notices {
+		target := notice.Target
+		if target.RemoteSKI != ski || target.DeviceAddress != fixture.address || target.FeatureAddress != 11 ||
+			target.Function != string(function) || len(target.EntityAddress) != 1 || target.EntityAddress[0] != uint64(index+1) {
+			t.Fatalf("notice %d target = %+v", index, target)
+		}
 	}
 }
