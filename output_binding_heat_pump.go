@@ -158,7 +158,7 @@ func (entity *boundEntity) observeDHWOverrun(result LensResult, stamp *eebusfaca
 		return false
 	}
 	current := dhwOverrunLineage(*stamp)
-	finished := fact.Value.Symbol == dhwOverrunElement+".finished"
+	finished := fact.Value.Symbol == "finished"
 	previous := entity.dhwOverrun
 	entity.dhwOverrun = &dhwOverrunState{observation: current, finished: finished}
 	return finished && current.Live && previous != nil && !previous.finished &&

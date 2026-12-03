@@ -9,16 +9,16 @@ import (
 func TestDHWOverrunOnlyNotifiesForNewContinuousSourceObservation(t *testing.T) {
 	apply := func(entity *boundEntity, token string, observation *eebusfacade.DHWOverrunObservation) bool {
 		return entity.observeDHWOverrun(LensResult{Family: "dhw", Facts: []LensFact{{
-			Element: dhwOverrunElement, Value: LensValue{Kind: "symbol", Symbol: dhwOverrunElement + "." + token},
+			Element: dhwOverrunElement, Value: LensValue{Kind: "symbol", Symbol: token},
 			Quality: LensQuality{Assertion: "observed", Freshness: "fresh"},
 		}}}, observation)
 	}
 	previous := eebusfacade.DHWOverrunObservation{
 		Binding: "a", Epoch: "epoch-1", Generation: "1", Candidate: "observed:a",
-		Revision: "4", ClockEpoch: "clock-a", ReceiptNS: 100, Symbol: dhwOverrunElement + ".running",
+		Revision: "4", ClockEpoch: "clock-a", ReceiptNS: 100, Symbol: "running",
 	}
 	next := previous
-	next.Revision, next.ReceiptNS, next.Live, next.Symbol = "5", 102, true, dhwOverrunElement+".finished"
+	next.Revision, next.ReceiptNS, next.Live, next.Symbol = "5", 102, true, "finished"
 
 	var continuous boundEntity
 	if apply(&continuous, "running", &previous) || !apply(&continuous, "finished", &next) ||
@@ -52,7 +52,7 @@ func TestDHWOverrunOnlyNotifiesForNewContinuousSourceObservation(t *testing.T) {
 	}
 	var ambiguous boundEntity
 	apply(&ambiguous, "running", &previous)
-	fact := LensFact{Element: dhwOverrunElement, Value: LensValue{Kind: "symbol", Symbol: dhwOverrunElement + ".running"},
+	fact := LensFact{Element: dhwOverrunElement, Value: LensValue{Kind: "symbol", Symbol: "running"},
 		Quality: LensQuality{Assertion: "observed", Freshness: "fresh"}}
 	ambiguous.observeDHWOverrun(LensResult{Family: "dhw", Facts: []LensFact{fact, fact}}, &previous)
 	if apply(&ambiguous, "finished", &next) {

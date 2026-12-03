@@ -4,6 +4,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/offlinepeer"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
@@ -48,7 +49,11 @@ func TestOutputBindingServesIndependentDHWOverrunObservations(t *testing.T) {
 	assertDHWOverrunStatus(t, peer, atA, "running")
 	assertDHWOverrunStatus(t, peer, atB, "active")
 
+	notifications := offlinepeer.SubscribeDHWOverrun(t, service.LocalDevice(), atA.Entity, atA.Feature)
 	input.advance(t, "complete")
+	if got := notifications(); !slices.Equal(got, []string{"finished"}) {
+		t.Fatalf("native live completion notifications = %v, want [finished]", got)
+	}
 	assertDHWOverrunStatus(t, peer, atA, "inactive")
 	assertDHWOverrunStatus(t, peer, atB, "active")
 	input.advance(t, "lost")
