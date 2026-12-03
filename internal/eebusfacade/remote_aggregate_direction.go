@@ -3,6 +3,7 @@ package eebusfacade
 import (
 	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	spinemodel "github.com/Project-Helianthus/helianthus-spine-go/model"
+	"github.com/Project-Helianthus/helianthus-spine-go/spine"
 )
 
 // AggregateDirection identifies the native AC connection of an aggregate measurement.
@@ -21,7 +22,7 @@ type AggregateDirection struct {
 
 type aggregateList[T any] struct {
 	session uint64
-	data    *T
+	data    *spine.FunctionData[T]
 }
 
 type aggregateMeasurementFeature struct {
@@ -52,26 +53,42 @@ func (entity *remoteRetainedEntity) recordAggregateEvidence(payload spineapi.Eve
 	id := *feature.Address().Feature
 	switch feature.Type() {
 	case spinemodel.FeatureTypeTypeMeasurement:
-		entity.aggregate.recordMeasurementFeature(id, feature, payload.Function, session)
+		entity.aggregate.recordMeasurementFeature(id, payload, session)
 		return &id
 	case spinemodel.FeatureTypeTypeElectricalConnection:
-		entity.aggregate.recordConnectionFeature(id, feature, payload.Function, session)
+		entity.aggregate.recordConnectionFeature(id, payload, session)
 	}
 	return nil
 }
 
-func aggregateData[T any](feature spineapi.FeatureRemoteInterface, fn spinemodel.FunctionType, session uint64) aggregateList[T] {
-	data, _ := remoteNotifiedSnapshot(feature, fn).(*T)
-	return aggregateList[T]{session: session, data: data}
+func (list *aggregateList[T]) retain(payload spineapi.EventPayload, session uint64) {
+	data, ok := payload.Data.(*T)
+	if !ok || data == nil {
+		return
+	}
+	if list.session != session || list.data == nil {
+		list.session = session
+		list.data = spine.NewFunctionData[T](payload.Function)
+	}
+	if _, err := list.data.UpdateData(false, true, data, payload.FilterPartial, payload.FilterDelete); err != nil {
+		list.data = nil
+	}
 }
 
-func (evidence *aggregateEvidence) recordMeasurementFeature(id spinemodel.AddressFeatureType, feature spineapi.FeatureRemoteInterface, fn spinemodel.FunctionType, session uint64) {
+func (list aggregateList[T]) current(session uint64) *T {
+	if list.session != session || list.data == nil {
+		return nil
+	}
+	return list.data.DataCopy()
+}
+
+func (evidence *aggregateEvidence) recordMeasurementFeature(id spinemodel.AddressFeatureType, payload spineapi.EventPayload, session uint64) {
 	current := evidence.measurements[id]
-	switch fn {
+	switch payload.Function {
 	case spinemodel.FunctionTypeMeasurementDescriptionListData:
-		current.descriptions = aggregateData[spinemodel.MeasurementDescriptionListDataType](feature, fn, session)
+		current.descriptions.retain(payload, session)
 	case spinemodel.FunctionTypeMeasurementListData:
-		current.values = aggregateData[spinemodel.MeasurementListDataType](feature, fn, session)
+		current.values.retain(payload, session)
 	default:
 		return
 	}
@@ -81,13 +98,13 @@ func (evidence *aggregateEvidence) recordMeasurementFeature(id spinemodel.Addres
 	evidence.measurements[id] = current
 }
 
-func (evidence *aggregateEvidence) recordConnectionFeature(id spinemodel.AddressFeatureType, feature spineapi.FeatureRemoteInterface, fn spinemodel.FunctionType, session uint64) {
+func (evidence *aggregateEvidence) recordConnectionFeature(id spinemodel.AddressFeatureType, payload spineapi.EventPayload, session uint64) {
 	current := evidence.connections[id]
-	switch fn {
+	switch payload.Function {
 	case spinemodel.FunctionTypeElectricalConnectionDescriptionListData:
-		current.descriptions = aggregateData[spinemodel.ElectricalConnectionDescriptionListDataType](feature, fn, session)
+		current.descriptions.retain(payload, session)
 	case spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData:
-		current.parameters = aggregateData[spinemodel.ElectricalConnectionParameterDescriptionListDataType](feature, fn, session)
+		current.parameters.retain(payload, session)
 	default:
 		return
 	}
@@ -131,12 +148,12 @@ func (evidence *aggregateEvidence) direction(rule remoteUseCaseRule, match remot
 }
 
 func (measurement aggregateMeasurementFeature) number(rule remoteUseCaseRule, id spinemodel.MeasurementIdType, number float64, session uint64) *spinemodel.ScaledNumberType {
-	references, values := measurement.descriptions, measurement.values
-	if references.session != session || values.session != session || references.data == nil || values.data == nil {
+	references, values := measurement.descriptions.current(session), measurement.values.current(session)
+	if references == nil || values == nil {
 		return nil
 	}
 	described := false
-	for _, row := range references.data.MeasurementDescriptionData {
+	for _, row := range references.MeasurementDescriptionData {
 		if row.MeasurementId != nil && *row.MeasurementId == id {
 			if described || remoteDeref(row.MeasurementType) != rule.measurement || remoteDeref(row.ScopeType) != rule.scope ||
 				remoteDeref(row.CommodityType) != spinemodel.CommodityTypeTypeElectricity || string(remoteDeref(row.Unit)) != rule.unit {
@@ -146,7 +163,7 @@ func (measurement aggregateMeasurementFeature) number(rule remoteUseCaseRule, id
 		}
 	}
 	var matched *spinemodel.ScaledNumberType
-	for _, row := range values.data.MeasurementData {
+	for _, row := range values.MeasurementData {
 		if row.MeasurementId == nil || *row.MeasurementId != id ||
 			(row.ValueType != nil && *row.ValueType != spinemodel.MeasurementValueTypeTypeValue) {
 			continue
@@ -165,11 +182,11 @@ func (measurement aggregateMeasurementFeature) number(rule remoteUseCaseRule, id
 func (evidence *aggregateEvidence) attachConnection(witness *AggregateDirection, id spinemodel.MeasurementIdType, session uint64) bool {
 	matched := false
 	for feature, connection := range evidence.connections {
-		parameters := connection.parameters
-		if parameters.session != session || parameters.data == nil {
+		parameters := connection.parameters.current(session)
+		if parameters == nil {
 			continue
 		}
-		for _, parameter := range parameters.data.ElectricalConnectionParameterDescriptionData {
+		for _, parameter := range parameters.ElectricalConnectionParameterDescriptionData {
 			if parameter.MeasurementId == nil || *parameter.MeasurementId != id {
 				continue
 			}
@@ -187,12 +204,12 @@ func (evidence *aggregateEvidence) attachConnection(witness *AggregateDirection,
 }
 
 func (connection aggregateConnectionFeature) direction(id spinemodel.ElectricalConnectionIdType, session uint64) (direction string, defaulted bool) {
-	descriptions := connection.descriptions
-	if descriptions.session != session || descriptions.data == nil {
+	descriptions := connection.descriptions.current(session)
+	if descriptions == nil {
 		return "", false
 	}
 	matched := false
-	for _, row := range descriptions.data.ElectricalConnectionDescriptionData {
+	for _, row := range descriptions.ElectricalConnectionDescriptionData {
 		if row.ElectricalConnectionId == nil || *row.ElectricalConnectionId != id {
 			continue
 		}

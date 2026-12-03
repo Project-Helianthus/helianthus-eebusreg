@@ -118,9 +118,19 @@ func TestRemoteAggregateDirectionUsesCurrentAddressedConnection(t *testing.T) {
 			assertObservation(expected)
 			event := addressedUseCaseEvent(rig.ski, rig.peer, entity, connections, changed, notify)
 			event.Feature, event.FilterPartial = electrical, partial
+			// SPINE applies state before its application handlers consume queued events.
+			if _, err := electrical.UpdateData(true, connections, connection(&consume), partial, nil); err != nil {
+				t.Fatalf("advance native state before delivery: %v", err)
+			}
 			rig.publishDirect(t, event)
 			expected.PositiveDirection = "produce"
 			assertObservation(expected)
+			event.Data = connection(&consume)
+			rig.publishDirect(t, event)
+			expected.PositiveDirection = "consume"
+			assertObservation(expected)
+			send(electrical, connections, connection(&produce), notify)
+			expected.PositiveDirection = "produce"
 			deleteDirection := &spinemodel.FilterType{
 				CmdControl: &spinemodel.CmdControlType{Delete: &spinemodel.ElementTagType{}},
 				ElectricalConnectionDescriptionListDataSelectors: partial.ElectricalConnectionDescriptionListDataSelectors,
