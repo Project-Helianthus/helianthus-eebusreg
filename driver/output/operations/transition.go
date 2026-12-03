@@ -80,7 +80,7 @@ func (s *Service) WriteLimit(at time.Time, write LimitWrite) (Decision, error) {
 }
 
 // WriteFailsafePower accepts a nonnegative failsafe power limit inside the evaluation window.
-func (s *Service) WriteFailsafePower(at time.Time, watts int64) (Decision, error) {
+func (s *Service) WriteFailsafePower(at time.Time, watts int64, approvalOpen ...func() bool) (Decision, error) {
 	if s == nil {
 		return Decision{}, errAbsent
 	}
@@ -102,7 +102,7 @@ func (s *Service) WriteFailsafePower(at time.Time, watts int64) (Decision, error
 		decision.KeptPrevious = true
 		return decision, nil
 	}
-	decision, err := s.storeFailsafePower(watts)
+	decision, err := s.storeFailsafePower(watts, approvalOpen)
 	if err != nil {
 		s.undoUnreportedWrite(saved)
 		return Decision{}, err
@@ -111,7 +111,7 @@ func (s *Service) WriteFailsafePower(at time.Time, watts int64) (Decision, error
 }
 
 // WriteFailsafeDuration accepts a failsafe duration minimum inside the two-hour to twenty-four-hour range.
-func (s *Service) WriteFailsafeDuration(at time.Time, duration time.Duration) (Decision, error) {
+func (s *Service) WriteFailsafeDuration(at time.Time, duration time.Duration, approvalOpen ...func() bool) (Decision, error) {
 	if s == nil {
 		return Decision{}, errAbsent
 	}
@@ -133,7 +133,7 @@ func (s *Service) WriteFailsafeDuration(at time.Time, duration time.Duration) (D
 		decision.KeptPrevious = true
 		return decision, nil
 	}
-	decision, err := s.storeFailsafeDuration(at, duration)
+	decision, err := s.storeFailsafeDuration(at, duration, approvalOpen)
 	if err != nil {
 		s.undoUnreportedWrite(saved)
 		return Decision{}, err
@@ -209,10 +209,10 @@ func (s *Service) wellFormed(write LimitWrite) bool {
 	return write.WireWatts >= 0
 }
 
-func (s *Service) storeFailsafePower(watts int64) (Decision, error) {
+func (s *Service) storeFailsafePower(watts int64, approval []func() bool) (Decision, error) {
 	s.failsafeWatts = watts
 	s.powerOrigin = OriginEnergyGuard
-	if err := s.persistPower(); err != nil {
+	if err := s.persistPower(approval); err != nil {
 		return Decision{}, err
 	}
 	decision := s.take(ReplyACK, ReportAccepted, false, true)
@@ -220,13 +220,13 @@ func (s *Service) storeFailsafePower(watts int64) (Decision, error) {
 	return decision, nil
 }
 
-func (s *Service) storeFailsafeDuration(at time.Time, duration time.Duration) (Decision, error) {
+func (s *Service) storeFailsafeDuration(at time.Time, duration time.Duration, approval []func() bool) (Decision, error) {
 	s.failsafeDuration = duration
 	s.durationOrigin = OriginEnergyGuard
 	if s.failsafeDeadline(at) {
 		s.enterAutonomous("922")
 	}
-	if err := s.persistDuration(); err != nil {
+	if err := s.persistDuration(approval); err != nil {
 		return Decision{}, err
 	}
 	decision := s.take(ReplyACK, ReportAccepted, false, true)

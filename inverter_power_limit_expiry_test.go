@@ -109,7 +109,6 @@ func (*expiryHostInput) SumMembers(context.Context, graph.CutRef, graph.LensRequ
 }
 
 type expiryHostPort struct {
-	semdriver.ScopedOperations
 	calls chan expiryHostCall
 }
 
@@ -121,6 +120,10 @@ type expiryHostCall struct {
 func (p *expiryHostPort) Invoke(ctx context.Context, request semdriver.OperationRequest) (semdriver.OperationResult, error) {
 	deadline, _ := ctx.Deadline()
 	p.calls <- expiryHostCall{deadline: deadline, request: request}
+	return semdriver.OperationResult{Status: "protocol_ack"}, nil
+}
+
+func (*expiryHostPort) InvokeCallBound(context.Context, semdriver.OperationRequest) (semdriver.OperationResult, error) {
 	return semdriver.OperationResult{Status: "protocol_ack"}, nil
 }
 

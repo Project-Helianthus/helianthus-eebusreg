@@ -218,7 +218,7 @@ func (s *Service) Failsafe() Failsafe {
 }
 
 // WriteFailsafePair accepts both failsafe values in one configuration write.
-func (s *Service) WriteFailsafePair(at time.Time, watts int64, duration time.Duration) (Decision, error) {
+func (s *Service) WriteFailsafePair(at time.Time, watts int64, duration time.Duration, approvalOpen ...func() bool) (Decision, error) {
 	if s == nil {
 		return Decision{}, errAbsent
 	}
@@ -243,7 +243,7 @@ func (s *Service) WriteFailsafePair(at time.Time, watts int64, duration time.Dur
 		decision.KeptPrevious = true
 		return decision, nil
 	}
-	if err := s.persistRecord(func(record *storedRecord) {
+	if err := s.persistRecord(approvalOpen, func(record *storedRecord) {
 		*record = storedRecord{hasPower: true, power: watts, hasDuration: true, duration: duration}
 	}); err != nil {
 		s.undoUnreportedWrite(saved)
