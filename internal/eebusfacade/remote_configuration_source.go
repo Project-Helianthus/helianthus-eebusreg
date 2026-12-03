@@ -5,9 +5,21 @@ import (
 	spinemodel "github.com/Project-Helianthus/helianthus-spine-go/model"
 )
 
+type remoteConfigurationDescription struct {
+	name       spinemodel.DeviceConfigurationKeyNameType
+	generation uint64
+	valueType  spinemodel.DeviceConfigurationKeyValueTypeType
+}
+
+type remoteConfigurationValue struct {
+	retained    remoteRetainedValue
+	coefficient int64
+	exponent10  int8
+}
+
 type remoteConfiguration struct {
-	keyNames map[spinemodel.DeviceConfigurationKeyIdType]spinemodel.DeviceConfigurationKeyNameType
-	values   map[spinemodel.DeviceConfigurationKeyIdType]remoteRetainedValue
+	keyNames map[spinemodel.DeviceConfigurationKeyIdType]remoteConfigurationDescription
+	values   map[spinemodel.DeviceConfigurationKeyIdType]remoteConfigurationValue
 }
 
 func (entity *remoteRetainedEntity) recordConfiguration(
@@ -24,8 +36,8 @@ func (entity *remoteRetainedEntity) recordConfiguration(
 	configuration := entity.configuration[*address.Feature]
 	if configuration == nil {
 		configuration = &remoteConfiguration{
-			keyNames: make(map[spinemodel.DeviceConfigurationKeyIdType]spinemodel.DeviceConfigurationKeyNameType),
-			values:   make(map[spinemodel.DeviceConfigurationKeyIdType]remoteRetainedValue),
+			keyNames: make(map[spinemodel.DeviceConfigurationKeyIdType]remoteConfigurationDescription),
+			values:   make(map[spinemodel.DeviceConfigurationKeyIdType]remoteConfigurationValue),
 		}
 		entity.configuration[*address.Feature] = configuration
 	}
@@ -33,7 +45,9 @@ func (entity *remoteRetainedEntity) recordConfiguration(
 	case *spinemodel.DeviceConfigurationKeyValueDescriptionListDataType:
 		for _, item := range data.DeviceConfigurationKeyValueDescriptionData {
 			if item.KeyId != nil && item.KeyName != nil {
-				configuration.keyNames[*item.KeyId] = *item.KeyName
+				configuration.keyNames[*item.KeyId] = remoteConfigurationDescription{
+					name: *item.KeyName, generation: value.session, valueType: remoteDeref(item.ValueType),
+				}
 			}
 		}
 	case *spinemodel.DeviceConfigurationKeyValueListDataType:
@@ -50,13 +64,16 @@ func (configuration *remoteConfiguration) recordValues(
 		}
 		switch {
 		case item.Value.ScaledNumber != nil && item.Value.ScaledNumber.Number != nil:
-			configuration.values[*item.KeyId] = value.asNumber(item.Value.ScaledNumber.GetValue())
+			native := item.Value.ScaledNumber
+			configuration.values[*item.KeyId] = remoteConfigurationValue{
+				retained: value.asNumber(native.GetValue()), coefficient: int64(*native.Number), exponent10: int8(remoteDeref(native.Scale)),
+			}
 		case item.Value.String != nil:
-			configuration.values[*item.KeyId] = value.asText(string(*item.Value.String))
+			configuration.values[*item.KeyId] = remoteConfigurationValue{retained: value.asText(string(*item.Value.String))}
 		case item.Value.Boolean != nil:
 			stored := value
 			stored.kind, stored.flag = RemoteMonitoringKindBoolean, *item.Value.Boolean
-			configuration.values[*item.KeyId] = stored
+			configuration.values[*item.KeyId] = remoteConfigurationValue{retained: stored}
 		}
 	}
 }
@@ -65,14 +82,14 @@ func (entity *remoteRetainedEntity) configMatches(rule remoteUseCaseRule) []remo
 	for _, feature := range remoteSortedKeys(entity.configuration) {
 		configuration := entity.configuration[feature]
 		for _, id := range remoteSortedKeys(configuration.keyNames) {
-			retained, ok := configuration.values[id]
-			if !ok || configuration.keyNames[id] != rule.configKey {
+			stored, ok := configuration.values[id]
+			if !ok || configuration.keyNames[id].name != rule.configKey {
 				continue
 			}
-			if rule.kind != "" && retained.kind != rule.kind {
+			if rule.kind != "" && stored.retained.kind != rule.kind {
 				return nil
 			}
-			return []remoteRuleMatch{{value: retained}}
+			return []remoteRuleMatch{{value: stored.retained}}
 		}
 	}
 	return nil

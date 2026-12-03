@@ -1,0 +1,147 @@
+package driver
+
+import (
+	"context"
+	"fmt"
+	"sync"
+
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/inbound"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
+)
+
+type peerMonitoring struct {
+	mu        sync.Mutex
+	publisher *inbound.Publisher
+	session   semdriver.Session
+	active    map[string]peerMonitoringGeneration
+	pending   []eebusfacade.RemoteSourceNotice
+	closed    bool
+}
+
+type peerMonitoringGeneration struct {
+	generation uint64
+	published  bool
+	retired    bool
+}
+
+func (monitoring *peerMonitoring) start(session semdriver.Session) error {
+	identified, ok := session.(semdriver.ResourceIdentitySession)
+	if !ok || identified.ResourceIdentity() == nil {
+		monitoring.close()
+		return nil
+	}
+	scope := identified.ResourceIdentity().Scope()
+	publisher, err := inbound.New(inbound.Scope{
+		Installation: scope.Installation, Instance: string(scope.Instance), Bridge: string(scope.Bridge),
+	})
+	if err != nil {
+		return err
+	}
+	monitoring.mu.Lock()
+	defer monitoring.mu.Unlock()
+	if monitoring.closed {
+		return nil
+	}
+	monitoring.publisher = publisher
+	monitoring.session = session
+	monitoring.active = make(map[string]peerMonitoringGeneration)
+	pending := monitoring.pending
+	monitoring.pending = nil
+	for _, notice := range pending {
+		if err := monitoring.apply(notice); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (monitoring *peerMonitoring) close() {
+	monitoring.mu.Lock()
+	defer monitoring.mu.Unlock()
+	monitoring.session = nil
+	monitoring.publisher = nil
+	monitoring.active = nil
+	monitoring.pending = nil
+	monitoring.closed = true
+}
+
+func (monitoring *peerMonitoring) source(notice eebusfacade.RemoteSourceNotice) error {
+	if notice.Kind != eebusfacade.RemoteSourceQualifiedConfiguration && notice.Kind != eebusfacade.RemoteSourceGenerationStopped {
+		return nil
+	}
+	monitoring.mu.Lock()
+	defer monitoring.mu.Unlock()
+	if monitoring.closed {
+		return nil
+	}
+	if monitoring.session == nil {
+		monitoring.pending = append(monitoring.pending, notice)
+		return nil
+	}
+	return monitoring.apply(notice)
+}
+
+func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice) error {
+	current := monitoring.active[notice.SKI]
+	if notice.Generation == 0 || notice.Generation < current.generation ||
+		(notice.Generation == current.generation && current.retired) {
+		return nil
+	}
+	if notice.Kind == eebusfacade.RemoteSourceGenerationStopped {
+		if current.generation == notice.Generation && current.published {
+			if _, err := monitoring.publisher.StopGeneration(context.Background(), monitoring.session, notice.SKI, notice.Generation); err != nil {
+				return err
+			}
+		}
+		monitoring.active[notice.SKI] = peerMonitoringGeneration{generation: notice.Generation, retired: true}
+		return nil
+	}
+	remote := configurationRemote(notice.SKI, notice.Generation, notice.Configuration)
+	if len(remote.Entities) == 0 {
+		return nil
+	}
+	if _, err := monitoring.publisher.Apply(context.Background(), monitoring.session, []inbound.Remote{remote}); err != nil {
+		return err
+	}
+	monitoring.active[notice.SKI] = peerMonitoringGeneration{generation: notice.Generation, published: true}
+	return nil
+}
+
+func (monitoring *peerMonitoring) revoke(ctx context.Context, ski string) error {
+	monitoring.mu.Lock()
+	defer monitoring.mu.Unlock()
+	if monitoring.session == nil {
+		return nil
+	}
+	_, err := monitoring.publisher.Revoke(ctx, monitoring.session, ski)
+	if err == nil {
+		delete(monitoring.active, ski)
+	}
+	return err
+}
+
+func configurationRemote(ski string, generation uint64, values []eebusfacade.QualifiedConfigurationValue) inbound.Remote {
+	remote := inbound.Remote{SKI: ski, Generation: generation, Ready: true}
+	entities := make(map[string]int)
+	for _, value := range values {
+		if value.Generation != generation || value.ObservedAt.IsZero() || len(value.Entity) == 0 {
+			continue
+		}
+		remote.Device = value.Device
+		address := fmt.Sprint(value.Entity)
+		index, exists := entities[address]
+		if !exists {
+			index = len(remote.Entities)
+			entities[address] = index
+			remote.Entities = append(remote.Entities, inbound.Entity{Type: value.EntityType, Address: value.Entity})
+		}
+		entity := &remote.Entities[index]
+		entity.Readings = append(entity.Readings, inbound.Reading{
+			Field: value.Field, Text: fmt.Sprintf("%de%d", value.Coefficient, value.Exponent10), Unit: value.Unit,
+			Carrier: value.Carrier, Generation: generation, ObservedUnix: value.ObservedAt.UnixNano(),
+			Feature: fmt.Sprintf("device_configuration/%d/key/%d", value.Feature, value.Key),
+		})
+	}
+	return remote
+}

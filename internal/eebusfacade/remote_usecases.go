@@ -255,6 +255,7 @@ type remoteUseCases struct {
 	now     func() time.Time
 	revoked func(string) bool
 	session func(string) (uint64, bool)
+	publish func(*remoteUseCases, string)
 	clients []remoteUseCaseClient
 	remotes map[string]*remoteRetainedRemote
 }
@@ -264,6 +265,7 @@ func registerRemoteUseCases(
 	now func() time.Time,
 	revoked func(string) bool,
 	session func(string) (uint64, bool),
+	publish func(*remoteUseCases, string),
 ) (*remoteUseCases, error) {
 	adder, ok := service.(runtimeUseCaseService)
 	if !ok || service == nil || isNilRawRuntimeValue(service.LocalDevice()) {
@@ -285,7 +287,7 @@ func registerRemoteUseCases(
 	batteryData := vabd.NewVABD(cem, callback)
 	photovoltaicData := vapd.NewVAPD(cem, callback)
 	useCases := &remoteUseCases{
-		local: local, cem: cem, now: now, revoked: revoked, session: session,
+		local: local, cem: cem, now: now, revoked: revoked, session: session, publish: publish,
 		remotes: make(map[string]*remoteRetainedRemote),
 		clients: []remoteUseCaseClient{
 			{client: grid, base: grid.UseCaseBase, stop: grid.Stop},
@@ -387,6 +389,7 @@ func (useCases *remoteUseCases) HandleEvent(payload spineapi.EventPayload) {
 	for _, entity := range useCases.record(ski, payload, value) {
 		useCases.requestCharacteristics(entity)
 	}
+	useCases.publishConfiguration(ski, payload)
 }
 
 func (useCases *remoteUseCases) entityRemoved(payload spineapi.EventPayload) {
@@ -943,7 +946,7 @@ func (acquisition *runtimeAcquisition) registerUseCases() error {
 		return predicate != nil && predicate(ski)
 	}
 	useCases, err := registerRemoteUseCases(
-		acquisition.service, acquisition.dependencies.now, revoked, acquisition.handler.remoteMonitoringSession,
+		acquisition.service, acquisition.dependencies.now, revoked, acquisition.handler.remoteMonitoringSession, acquisition.handler.publishQualifiedConfiguration,
 	)
 	if err != nil {
 		return acquisition.closeRuntimeWithSPINE(fmt.Errorf("register eebus use cases: %w", err))

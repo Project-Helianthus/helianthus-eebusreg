@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"reflect"
 	"strconv"
 	"strings"
@@ -87,6 +88,9 @@ func (instance *peerInstance) transportContext(ctx context.Context) context.Cont
 }
 
 func (instance *peerInstance) onSource(notice eebusfacade.RemoteSourceNotice) {
+	if err := instance.monitoring.source(notice); err != nil {
+		slog.Error("eeBUS monitoring publication failed")
+	}
 	switch notice.Kind {
 	case eebusfacade.RemoteSourceValue:
 		if notice.Generation == 0 || notice.Value == "" || notice.Value == "null" {
@@ -350,6 +354,9 @@ func (instance *peerInstance) untrustRemote(ctx context.Context, raw []byte) ([]
 	})
 	if failure == nil {
 		instance.withdrawRemote(args.SKI)
+		if err := instance.monitoring.revoke(ctx, args.SKI); err != nil {
+			slog.Error("eeBUS monitoring withdrawal failed")
+		}
 	}
 	return encodeAdminResult(result.StateRevision, string(result.Outcome), result.Replayed, "", failure)
 }

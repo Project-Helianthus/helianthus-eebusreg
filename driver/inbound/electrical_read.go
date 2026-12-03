@@ -280,8 +280,12 @@ func noteSign(w *world, device, fact string) {
 }
 
 func (w *world) storeObservation(remote Remote, reading Reading, node placedNode, factID, pathEntity, phase string, generation uint64, priority int32, value observationValue, updated map[string]struct{}) {
+	path := sourcePath(reading.Rank, remote.Device, pathEntity, factID, phase)
+	if reading.Feature != "" {
+		path += "/feature/" + reading.Feature
+	}
 	fact := placedFact{
-		path: sourcePath(reading.Rank, remote.Device, pathEntity, factID, phase), ski: remote.SKI, device: remote.Device,
+		path: path, ski: remote.SKI, device: remote.Device,
 		slot: node.slot, kind: node.kind, fact: factID, rank: rankName(reading.Rank), priority: priority, generation: generation,
 		carrier: reading.Carrier, native: reading.Text, unit: reading.Unit, availability: semreg.AvailabilityAvailable,
 		freshness: semreg.FreshnessFresh, observed: reading.ObservedUnix, revision: 1, policy: "policy.electrical",

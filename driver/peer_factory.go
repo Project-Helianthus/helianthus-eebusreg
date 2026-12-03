@@ -132,6 +132,7 @@ type peerInstance struct {
 	started      bool
 	fenced       bool
 	pairing      pairingState
+	monitoring   peerMonitoring
 	binding      *eebusruntime.OutputBinding
 	output       *base.Output
 	outputCancel context.CancelFunc
@@ -176,6 +177,11 @@ func (instance *peerInstance) Start(ctx context.Context, session semdriver.Sessi
 	}
 	if err := instance.registerPairingNamespace(ctx, session); err != nil {
 		return instance.abortStart(err)
+	}
+	if instance.config.Enabled {
+		if err := instance.monitoring.start(session); err != nil {
+			return instance.abortStart(err)
+		}
 	}
 	return instance.startOutput()
 }
@@ -238,6 +244,7 @@ func (instance *peerInstance) startOutput() error {
 }
 
 func (instance *peerInstance) abortStart(err error) error {
+	instance.monitoring.close()
 	instance.mu.Lock()
 	instance.session = nil
 	cancel := instance.outputCancel
@@ -264,6 +271,7 @@ func (instance *peerInstance) abortStart(err error) error {
 }
 
 func (instance *peerInstance) FenceWithdrawal() {
+	instance.monitoring.close()
 	instance.mu.Lock()
 	instance.fenced = true
 	cancel := instance.outputCancel
@@ -278,6 +286,7 @@ func (instance *peerInstance) FenceWithdrawal() {
 }
 
 func (instance *peerInstance) Stop(context.Context) semdriver.CloseReport {
+	instance.monitoring.close()
 	instance.mu.Lock()
 	instance.started = false
 	instance.session = nil
