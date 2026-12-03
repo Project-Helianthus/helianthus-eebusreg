@@ -34,7 +34,7 @@ func TestManagedConfigurationKeepsNativeScaledNumberAndSession(t *testing.T) {
 		}, spinemodel.CmdClassifierTypeReply)
 	rig.publishDirect(t, description)
 	rig.publishDirect(t, sample)
-	got := rig.useCases.qualifiedConfiguration(rig.observation(true))
+	got := rig.useCases.qualifiedReadings(rig.observation(true)).Configuration
 	if len(got) != 1 {
 		t.Fatalf("qualified observations = %d, want 1", len(got))
 	}
@@ -49,14 +49,14 @@ func TestManagedConfigurationKeepsNativeScaledNumberAndSession(t *testing.T) {
 	for _, entity := range rig.useCases.remotes[rig.ski].entities {
 		entity.entityType = "CEM"
 	}
-	relayed := rig.useCases.qualifiedConfiguration(rig.observation(true))
+	relayed := rig.useCases.qualifiedReadings(rig.observation(true)).Configuration
 	if len(relayed) != 1 || relayed[0].EntityType != "CEM" || relayed[0].Actor != "GridConnectionPoint" {
 		t.Fatalf("qualified CEM surrogate = %+v", relayed)
 	}
 	for _, entity := range rig.useCases.remotes[rig.ski].entities {
 		entity.entityType = "Inverter"
 	}
-	if got := rig.useCases.qualifiedConfiguration(rig.observation(true)); len(got) != 0 {
+	if got := rig.useCases.qualifiedReadings(rig.observation(true)).Configuration; len(got) != 0 {
 		t.Fatalf("incompatible role carrier supplied %d authoritative observations", len(got))
 	}
 	for _, entity := range rig.useCases.remotes[rig.ski].entities {
@@ -64,19 +64,19 @@ func TestManagedConfigurationKeepsNativeScaledNumberAndSession(t *testing.T) {
 	}
 	unpaired := rig.observation(true)
 	unpaired.Paired = false
-	if got := rig.useCases.qualifiedConfiguration(unpaired); len(got) != 0 {
+	if got := rig.useCases.qualifiedReadings(unpaired).Configuration; len(got) != 0 {
 		t.Fatalf("unpaired peer supplied %d authoritative observations", len(got))
 	}
 	rig.sessions.set(2, true)
 	rig.publishDirect(t, sample)
-	if got := rig.useCases.qualifiedConfiguration(rig.observation(true)); len(got) != 0 {
+	if got := rig.useCases.qualifiedReadings(rig.observation(true)).Configuration; len(got) != 0 {
 		t.Fatalf("new connection reused a stale configuration description or scenario: %d observations", len(got))
 	}
 	announcement := new(spinemodel.NodeManagementUseCaseDataType)
 	announceBoth(scenarioRange(1), nil)(announcement, *feature.Address())
 	rig.publishDirect(t, rig.useCaseEvent(announcement, spinemodel.CmdClassifierTypeReply))
 	rig.publishDirect(t, description)
-	if got := rig.useCases.qualifiedConfiguration(rig.observation(true)); len(got) != 1 {
+	if got := rig.useCases.qualifiedReadings(rig.observation(true)).Configuration; len(got) != 1 {
 		t.Fatalf("new connection did not requalify: %+v", got)
 	}
 	before := publications
@@ -84,7 +84,7 @@ func TestManagedConfigurationKeepsNativeScaledNumberAndSession(t *testing.T) {
 		EventType: spineapi.EventTypeEntityChange, ChangeType: spineapi.ElementChangeRemove,
 		Ski: rig.ski, Device: rig.peer, Entity: rig.entity,
 	})
-	if publications != before+1 || len(rig.useCases.qualifiedConfiguration(rig.observation(true))) != 0 {
+	if publications != before+1 || len(rig.useCases.qualifiedReadings(rig.observation(true)).Configuration) != 0 {
 		t.Fatal("removing the native entity did not publish its observed absence")
 	}
 }
@@ -98,7 +98,7 @@ func TestManagedConfigurationHasNoNativeTrustFallback(t *testing.T) {
 		remoteSource: func(notice RemoteSourceNotice) { t.Fatalf("unqualified source notice: %+v", notice) },
 	}
 	useCases := &remoteUseCases{}
-	handler.publishQualifiedConfiguration(useCases, ski)
+	handler.publishQualifiedReadings(useCases, ski)
 	if observations := handler.remoteMonitoringObservations(); len(observations) != 1 || observations[0].Paired {
 		t.Fatal("monitoring inherited unprojected trust without the trust owner")
 	}
@@ -110,7 +110,7 @@ func TestManagedConfigurationHasNoNativeTrustFallback(t *testing.T) {
 			remotes: []trustAdminRemoteProjection{{configuredIndex: 0, state: "paired", paired: true}},
 		}
 	}
-	handler.publishQualifiedConfiguration(useCases, ski)
+	handler.publishQualifiedReadings(useCases, ski)
 	if observations := handler.remoteMonitoringObservations(); len(observations) != 1 || observations[0].Paired {
 		t.Fatal("monitoring inherited native trust from a different peer")
 	}

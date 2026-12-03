@@ -65,7 +65,7 @@ func (handler *runtimeServiceHandler) bindTrustAdminProjection(coordinator *firs
 		if publishErr := handler.publishTrustAdminProjection(projection); publishErr != nil {
 			handler.report(publishErr)
 		}
-		handler.reconcileQualifiedConfigurationTrust()
+		handler.reconcileQualifiedReadingsTrust()
 	})
 	if err != nil {
 		handler.mu.Lock()

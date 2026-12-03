@@ -394,7 +394,7 @@ func (useCases *remoteUseCases) HandleEvent(payload spineapi.EventPayload) {
 	for _, entity := range useCases.record(ski, payload, value) {
 		useCases.requestCharacteristics(entity)
 	}
-	useCases.publishConfiguration(ski, payload)
+	useCases.publishReadings(ski, payload)
 }
 
 func (useCases *remoteUseCases) entityRemoved(payload spineapi.EventPayload) {
@@ -966,7 +966,7 @@ func (acquisition *runtimeAcquisition) registerUseCases() error {
 		return predicate != nil && predicate(ski)
 	}
 	useCases, err := registerRemoteUseCases(
-		acquisition.service, acquisition.dependencies.now, revoked, acquisition.handler.remoteMonitoringSession, acquisition.handler.publishQualifiedConfiguration,
+		acquisition.service, acquisition.dependencies.now, revoked, acquisition.handler.remoteMonitoringSession, acquisition.handler.publishQualifiedReadings,
 	)
 	if err != nil {
 		return acquisition.closeRuntimeWithSPINE(fmt.Errorf("register eebus use cases: %w", err))

@@ -70,7 +70,7 @@ func (monitoring *peerMonitoring) close() {
 }
 
 func (monitoring *peerMonitoring) source(notice eebusfacade.RemoteSourceNotice) error {
-	if monitoring == nil || (notice.Kind != eebusfacade.RemoteSourceQualifiedConfiguration && notice.Kind != eebusfacade.RemoteSourceGenerationStopped) {
+	if monitoring == nil || (notice.Kind != eebusfacade.RemoteSourceQualifiedReadings && notice.Kind != eebusfacade.RemoteSourceGenerationStopped) {
 		return nil
 	}
 	monitoring.mu.Lock()
@@ -101,6 +101,7 @@ func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice) e
 		return nil
 	}
 	remote := configurationRemote(notice.SKI, notice.Generation, notice.Configuration)
+	appendAggregateEnergy(&remote, notice.AggregateEnergy)
 	if len(remote.Entities) == 0 {
 		if current.generation != notice.Generation || !current.published {
 			return nil
