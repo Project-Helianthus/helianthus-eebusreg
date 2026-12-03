@@ -3,7 +3,9 @@ package outputpeer
 import (
 	"context"
 	"maps"
+	"slices"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -128,30 +130,65 @@ func TestVehiclePeerDiagnosisPublishesThroughManagedHost(t *testing.T) {
 
 func openFixtureObserver(t *testing.T, ctx context.Context, first, second semreg.ResourceID) semdriver.Session {
 	t.Helper()
+	return openGrantedFixtureObserver(t, ctx, map[semreg.ResourceID][]semreg.FactKey{
+		first:  fixtureDiagnosisKeys(first, "cem", "counter", "operating_state", "last_error_code", "timestamp", "timeout"),
+		second: fixtureDiagnosisKeys(second, "cem", "counter"),
+	})
+}
+
+func fixtureDiagnosisKeys(resource semreg.ResourceID, role string, fields ...string) []semreg.FactKey {
+	keys := make([]semreg.FactKey, 0, len(fields))
+	subject := string(resource)
+	const roleDimension = "evse.dimension.coordination_peer_role"
+	for _, field := range fields {
+		keys = append(keys, semreg.FactKey{
+			PackID: "helianthus.pack.evse", PackVersion: "1.0.0", FactID: semreg.DefinitionID("evse.coordination.peer." + field),
+			Dimensions: []semreg.Dimension{
+				{ID: roleDimension, Value: semreg.Value{Kind: semreg.ValueSymbol, Symbol: &semreg.Symbol{Namespace: roleDimension, Token: role, Known: true}}},
+				{ID: "evse.dimension.vehicle", Value: semreg.Value{Kind: semreg.ValueText, Text: &subject}},
+			},
+		})
+	}
+	return keys
+}
+
+func openGrantedFixtureObserver(t *testing.T, ctx context.Context, keys map[semreg.ResourceID][]semreg.FactKey) semdriver.Session {
+	t.Helper()
+	resources := make([]semreg.ResourceID, 0, len(keys))
+	var grants []runtime.ObservationGrant
+	// Either fixture instance may start first. Keep each initial publication
+	// intact while the host accepts ownership of the two sources.
+	var initial sync.Mutex
+	publishInitial := func(ctx context.Context, session semdriver.Session, ids ...semreg.ResourceID) error {
+		initial.Lock()
+		defer initial.Unlock()
+		return publishFixtureVehicles(ctx, session, ids...)
+	}
 	owner := peerFixtureFactory{kind: "fixture.vehicle", start: func(ctx context.Context, session semdriver.Session) error {
-		return publishFixtureVehicles(ctx, session, first, second)
+		return publishInitial(ctx, session, resources...)
 	}}
 	sessions := make(chan semdriver.Session, 1)
-	observer := peerFixtureFactory{kind: "fixture.observer", start: func(_ context.Context, session semdriver.Session) error {
+	observer := peerFixtureFactory{kind: "fixture.observer", start: func(ctx context.Context, session semdriver.Session) error {
+		if err := publishInitial(ctx, session); err != nil {
+			return err
+		}
 		sessions <- session
 		return nil
 	}}
 
 	policy := semreg.FreshnessPolicy{PolicyID: "fresh.fixture", Version: "1.0.0", FreshForNS: "60000000000", RetainForNS: "120000000000", MaxWallUncertaintyNS: "1000000000"}
-	grant := runtime.ObservationGrant{
-		Owner: life.Ref{Driver: owner.kind, Instance: "vehicles"}, Observer: life.Ref{Driver: observer.kind, Instance: "peers"},
-		Resource: first, Priority: 10, Freshness: policy,
+	for resource, resourceKeys := range keys {
+		resources = append(resources, resource)
+		grants = append(grants, runtime.ObservationGrant{
+			Owner: life.Ref{Driver: owner.kind, Instance: "vehicles"}, Observer: life.Ref{Driver: observer.kind, Instance: "peers"},
+			Resource: resource, Keys: resourceKeys, Priority: 10, Freshness: policy,
+		})
 	}
-	for _, name := range []string{"counter", "operating_state", "last_error_code", "timestamp", "timeout"} {
-		grant.Keys = append(grant.Keys, peerDiagnosisFact(semreg.PublicationBatch{}, first, "cem", "", Value{Field: name}, semreg.EvidenceRef{}, policy, 1).Key)
-	}
-	secondGrant := grant
-	secondGrant.Resource = second
-	secondGrant.Keys = []semreg.FactKey{peerDiagnosisFact(semreg.PublicationBatch{}, second, "cem", "", Value{Field: "counter"}, semreg.EvidenceRef{}, policy, 1).Key}
+	slices.Sort(resources)
 	site, err := host.Open(ctx, host.Config{
 		InstallationKey: "vehicle-peer-fixture", BridgeID: "bridge.vehicle", StateDir: t.TempDir(),
 		Instances:         []host.InstanceConfig{{Kind: owner.kind, Instance: "vehicles", Enabled: true}, {Kind: observer.kind, Instance: "peers", Enabled: true}},
-		ObservationGrants: []runtime.ObservationGrant{grant, secondGrant},
+		ObservationGrants: grants,
 	}, owner, observer)
 	if err != nil {
 		t.Fatal(err)
@@ -166,6 +203,12 @@ func openFixtureObserver(t *testing.T, ctx context.Context, first, second semreg
 	}
 	if err := site.WaitInitial(ctx); err != nil {
 		t.Fatal(err)
+	}
+	for _, ref := range []life.Ref{{Driver: owner.kind, Instance: "vehicles"}, {Driver: observer.kind, Instance: "peers"}} {
+		status, err := site.Snapshot(ref)
+		if err != nil || status.ObservedState != life.ObservedRunning {
+			t.Fatalf("diagnosis fixture instance %v did not start: %+v (%v)", ref, status, err)
+		}
 	}
 
 	var session semdriver.Session
