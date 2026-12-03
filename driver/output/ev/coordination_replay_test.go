@@ -244,6 +244,59 @@ func TestAddressedCurveGroupAndScopedDelete(t *testing.T) {
 	if present, id := call["evse.coordination.curve.slots_present"].Boolean, call["evse.coordination.key.series_slot"].Quantity; present == nil || *present || id == nil || id.Number.Coefficient != "1" {
 		t.Fatalf("scoped delete reached owner with %+v", call)
 	}
+
+	verifyCompoundCurveReplay(t, series, command.Filter[0], calls, func(counter model.MsgCounterType, command model.CmdType) model.ErrorNumberType {
+		return replayCoordinationWrite(t, remote, wire, client, feature, counter, command)
+	})
+}
+
+func verifyCompoundCurveReplay(t *testing.T, series model.TimeSeriesDataType, removal model.FilterType,
+	calls <-chan map[semreg.DefinitionID]semreg.Value, replay func(model.MsgCounterType, model.CmdType) model.ErrorNumberType,
+) {
+	t.Helper()
+	relative := model.NewAbsoluteOrRelativeTimeTypeFromDuration
+	compound := model.CmdType{
+		TimeSeriesListData: &model.TimeSeriesListDataType{TimeSeriesData: []model.TimeSeriesDataType{series}},
+		Filter:             []model.FilterType{removal, *model.NewFilterTypePartial()},
+	}
+	if code := replay(7, compound); code != model.ErrorNumberTypeNoError {
+		t.Fatalf("delete and recreate wire result = %d", code)
+	}
+	call := receiveCoordinationCall(t, calls)
+	removed := call["evse.coordination.curve.removed_slots"].Records
+	if removed == nil || len(*removed) != 1 || len((*removed)[0]) != 1 ||
+		(*removed)[0][0].ID != "evse.coordination.key.series_slot" || (*removed)[0][0].Value.Quantity.Number.Coefficient != "1" {
+		t.Fatalf("compound removal selection %+v", call)
+	}
+	compound.TimeSeriesListData.TimeSeriesData[0].TimeSeriesSlot = []model.TimeSeriesSlotType{{
+		TimeSeriesSlotId: ptr(model.TimeSeriesSlotIdType(0)), TimePeriod: &model.TimePeriodType{StartTime: relative(0), EndTime: relative(2 * time.Minute)}, MaxValue: scaledNumber(31, 2),
+	}}
+	if code := replay(8, compound); code != model.ErrorNumberTypeNoError {
+		t.Fatalf("remove old slot and add another wire result = %d", code)
+	}
+	call = receiveCoordinationCall(t, calls)
+	if group := call["evse.coordination.curve.records"].Records; group == nil || len(*group) != 2 {
+		t.Fatalf("compound patch selection %+v", call)
+	}
+	selector := compound.Filter[0].TimeSeriesListDataSelectors
+	for index, denied := range []struct {
+		series, slot uint
+		reversed     bool
+	}{
+		{3, 1, false},
+		{2, 9, false},
+		{2, 1, true},
+	} {
+		selector.TimeSeriesId, selector.TimeSeriesSlotId = ptr(model.TimeSeriesIdType(denied.series)), ptr(model.TimeSeriesSlotIdType(denied.slot))
+		filters := append([]model.FilterType(nil), compound.Filter...)
+		if denied.reversed {
+			compound.Filter[0], compound.Filter[1] = compound.Filter[1], compound.Filter[0]
+		}
+		if code := replay(model.MsgCounterType(9+index), compound); code != model.ErrorNumberTypeCommandRejected || len(calls) != 0 {
+			t.Fatalf("invalid compound write reached owner or returned %d for %+v", code, denied)
+		}
+		compound.Filter = filters
+	}
 }
 
 func receiveCoordinationCall(t *testing.T, calls <-chan map[semreg.DefinitionID]semreg.Value) map[semreg.DefinitionID]semreg.Value {

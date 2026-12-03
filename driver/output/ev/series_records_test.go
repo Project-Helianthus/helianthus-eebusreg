@@ -44,3 +44,25 @@ func TestCurvePeriodRecordsUseAdjacentNativeStart(t *testing.T) {
 		t.Fatal("accepted a missing explicit final endpoint")
 	}
 }
+
+func TestPublishedCurveRecordsKeepSiblingsOfObservedAbsence(t *testing.T) {
+	period := &model.TimePeriodType{
+		StartTime: ptr(model.AbsoluteOrRelativeTimeType("PT0S")),
+		EndTime:   ptr(model.AbsoluteOrRelativeTimeType("PT15M")),
+	}
+	records := []semreg.FieldRecord{
+		{
+			coordinationField("curve.slot_present", semreg.Value{Kind: semreg.ValueBoolean, Boolean: ptr(false)}),
+			coordinationField("key.series_slot", unsignedValue(1)),
+		},
+		{
+			coordinationField("curve.duration", secondsValue(15*time.Minute)),
+			coordinationField("curve.maximum_power", wireQuantity(scaledNumber(33, 2), "unit.watt")),
+			coordinationField("key.series_slot", unsignedValue(2)),
+		},
+	}
+	slots, actualPeriod := publishedCurveRecords(records, period, nil, 7)
+	if len(slots) != 1 || curveSlotID(slots[0]) != 2 || actualPeriod != period {
+		t.Fatalf("observed absence hid active sibling or parent period: %+v, %+v", slots, actualPeriod)
+	}
+}
