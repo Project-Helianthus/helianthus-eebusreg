@@ -1,3 +1,4 @@
+// Package outputpeer publishes admitted vehicle peer observations through scoped SemReg grants.
 package outputpeer
 
 import (
@@ -19,6 +20,7 @@ const (
 	vehiclePeerElement   = "evse.coordination.peer."
 )
 
+// Observation carries the addressed peer's native diagnosis payload and field changes.
 type Observation = struct {
 	Role       string
 	Connection any
@@ -30,11 +32,13 @@ type Observation = struct {
 	Ended      bool
 }
 
+// Value is one canonical field decoded from a native observation.
 type Value = struct {
 	Field string
 	Value semreg.Value
 }
 
+// Publisher preserves the live peer source and published fields for each vehicle and role.
 type Publisher struct {
 	mu      sync.Mutex
 	session semdriver.ObservationSession
@@ -60,18 +64,21 @@ type vehiclePeerSource struct {
 	last  Observation
 }
 
+// NewPublisher creates the publisher for one managed observer session.
 func NewPublisher(session semdriver.ObservationSession) *Publisher {
 	return &Publisher{
 		session: session, sources: map[peerPublicationSource]bool{}, peers: map[vehiclePeerRole]vehiclePeerSource{},
 	}
 }
 
+// Observe applies a diagnosis received on the selected native connection.
 func (p *Publisher) Observe(resource semreg.ResourceID, event Observation) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	_ = p.publish(context.Background(), resource, event)
 }
 
+// Current reports whether all requested fields belong to the selected live route.
 func (p *Publisher) Current(resource semreg.ResourceID, role string, connection any, route string, fields ...string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
