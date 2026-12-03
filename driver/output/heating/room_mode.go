@@ -100,27 +100,27 @@ func (feature *roomModeFeature) dispatchModeWrite(msg *spineapi.Message) model.E
 	if routes == nil || !configurationPeer(msg) || msg.FeatureRemote.Type() != model.FeatureTypeTypeHvac ||
 		feature.Device().Entity(feature.Entity().Address().Entity) != feature.Entity() ||
 		feature.Entity().FeatureOfTypeAndRole(model.FeatureTypeTypeHvac, model.RoleTypeServer) != feature {
-		return reject("room mode route is unavailable")
+		return reject("mode route is unavailable")
 	}
 	list := msg.Cmd.HvacSystemFunctionListData
 	if list == nil || len(list.HvacSystemFunctionData) != 1 || msg.FilterDelete != nil ||
 		!reflect.DeepEqual(msg.FilterPartial, model.NewFilterTypePartial()) {
-		return reject("room heating mode write")
+		return reject("operation mode write")
 	}
 	item := list.HvacSystemFunctionData[0]
 	if item.SystemFunctionId == nil || item.CurrentOperationModeId == nil ||
 		item != (model.HvacSystemFunctionDataType{SystemFunctionId: item.SystemFunctionId, CurrentOperationModeId: item.CurrentOperationModeId}) {
-		return reject("room heating function or mode identifier")
+		return reject("system function or operation mode identifier")
 	}
 	route, exists := (*routes)[*item.SystemFunctionId]
 	if !exists {
-		return reject("addressed room function is unavailable")
+		return reject("addressed system function is unavailable")
 	}
 	mode, allowed := route.modes[*item.CurrentOperationModeId]
 	deadline := msg.WriteApprovalDeadline
 	remaining := time.Until(deadline)
 	if deadline.IsZero() || remaining <= 0 || !allowed || feature.routes.Load() != routes {
-		return reject("room mode is unavailable")
+		return reject("operation mode is unavailable")
 	}
 	ref := thermalRef(route.row.mode.operation)
 	args := []semreg.TypedField{{ID: semreg.DefinitionID(route.row.mode.element), Value: semreg.Value{
@@ -129,13 +129,12 @@ func (feature *roomModeFeature) dispatchModeWrite(msg *spineapi.Message) model.E
 	outcome, err := route.write(ref, args, operations.Budget{Absolute: deadline, Timeout: remaining},
 		string(model.UseCaseActorTypeConfigurationAppliance), route.row.mode.scenario)
 	if err != nil || outcome.Reply != operations.ReplyACK {
-		return reject("room mode was not accepted")
+		return reject("operation mode was not accepted")
 	}
 	return model.ErrorType{ErrorNumber: model.ErrorNumberTypeNoError}
 }
 
-func publishRoomModeUseCase(node *eebusfacade.OutputNode, address string, useCase model.UseCaseNameType, available bool) error {
-	const actor = model.UseCaseActorTypeHVACRoom
+func publishRoomModeUseCase(node *eebusfacade.OutputNode, address string, actor model.UseCaseActorType, useCase model.UseCaseNameType, available bool) error {
 	announced := node.HasUseCaseSupport(address, actor, useCase)
 	if available == announced {
 		return nil

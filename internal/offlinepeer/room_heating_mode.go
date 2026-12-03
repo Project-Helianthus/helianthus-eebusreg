@@ -3,7 +3,9 @@ package offlinepeer
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"testing"
+	"time"
 
 	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	model "github.com/Project-Helianthus/helianthus-spine-go/model"
@@ -13,8 +15,34 @@ import (
 // RoomHeatingModeClient sends writes without binding, as the scenario specifies.
 func RoomHeatingModeClient(t *testing.T, local spineapi.DeviceLocalInterface, entity []uint, feature uint) func(context.Context, uint, uint) int {
 	t.Helper()
+	return hvacModeClient(t, local, addressedHVAC(t, local, entity, feature))
+}
+
+// HasDHWSystemFunctionConfiguration reports the scenario on the addressed circuit.
+func (r *Runtime) HasDHWSystemFunctionConfiguration(address string, scenario uint) bool {
+	scenarios, available := r.node.UseCaseScenarios(address, model.UseCaseActorTypeDHWCircuit, model.UseCaseNameTypeConfigurationOfDhwSystemFunction)
+	return available && slices.Contains(scenarios, model.UseCaseScenarioSupportType(scenario))
+}
+
+// ModeWrite opens a wire client on the entity's exact HVAC server.
+func (e Entity) ModeWrite(t *testing.T, observeDeadline func(time.Time)) func(context.Context, uint, uint) int {
+	t.Helper()
+	server := e.native.FeatureOfTypeAndRole(model.FeatureTypeTypeHvac, model.RoleTypeServer)
+	if server == nil {
+		t.Fatal("addressed HVAC server not found")
+	}
+	if err := server.AddWriteApprovalCallback(func(msg *spineapi.Message) {
+		observeDeadline(msg.WriteApprovalDeadline)
+		server.ApproveOrDenyWrite(msg, model.ErrorType{})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return hvacModeClient(t, e.native.Device(), server)
+}
+
+func hvacModeClient(t *testing.T, local spineapi.DeviceLocalInterface, server spineapi.FeatureLocalInterface) func(context.Context, uint, uint) int {
+	t.Helper()
 	wire := newHVACPeer(t, local)
-	server := addressedHVAC(t, local, entity, feature)
 	var counter model.MsgCounterType
 	return func(ctx context.Context, function, mode uint) int {
 		t.Helper()

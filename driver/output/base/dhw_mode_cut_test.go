@@ -18,6 +18,11 @@ func TestDHWModeCutKeepsOnlyPromotedModesOfTheCircuit(t *testing.T) {
 		{Namespace: supported, Token: supported + ".off", Known: true},
 		{Namespace: "thermal.room.mode_zone", Token: "auto", Known: true},
 	}})
+	stale := supportedFact
+	stale.Evaluation = []semreg.EvaluatedFact{{
+		CandidateID: stale.Candidates[0].CandidateID,
+		Freshness:   semreg.FreshnessStale, EffectiveAvailability: semreg.AvailabilityAvailable,
+	}}
 	wrongScope := dhwModeFact("dhw", "other", supported, *supportedFact.Candidates[0].Value)
 	for _, test := range []struct {
 		name     string
@@ -28,6 +33,7 @@ func TestDHWModeCutKeepsOnlyPromotedModesOfTheCircuit(t *testing.T) {
 		{"current and supported", graph.CutComplete, []graph.LensFact{currentFact, wrongScope, supportedFact}, false},
 		{"wrong circuit", graph.CutComplete, []graph.LensFact{currentFact, wrongScope}, true},
 		{"partial omission", graph.CutPartial, []graph.LensFact{currentFact}, false},
+		{"cut-time stale choices", graph.CutComplete, []graph.LensFact{currentFact, stale}, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ref := cutRef(test.name, test.coverage)
@@ -42,7 +48,14 @@ func TestDHWModeCutKeepsOnlyPromotedModesOfTheCircuit(t *testing.T) {
 			if !ok || !slices.Contains(result.Elements, current) || slices.Contains(result.MissingElements, supported) != test.missing {
 				t.Fatalf("DHW mode cut: %+v", result)
 			}
+			admitted := currentRoomModes(result.Facts, current)
+			if test.name == "cut-time stale choices" && len(admitted) != 0 {
+				t.Fatalf("stale evaluated modes admitted: %v", admitted)
+			}
 			if test.name == "current and supported" {
+				if !slices.Equal(admitted, []string{"on", "off"}) {
+					t.Fatalf("qualified native mode tokens were lost: %v", admitted)
+				}
 				if len(result.Facts) != 2 || result.Facts[0].Value.Symbol != current+".on" ||
 					!slices.Equal(result.Facts[1].Value.Symbols, []string{supported + ".on", supported + ".off"}) {
 					t.Fatalf("DHW fact conversion: %+v", result.Facts)
