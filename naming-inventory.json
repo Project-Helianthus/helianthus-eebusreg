@@ -19,6 +19,7 @@
     "driver/peer_factory_config_test.go",
     "driver/peer_factory_flags.go",
     "driver/peer_factory_flags_test.go",
+    "driver/peer_factory_lifecycle_test.go",
     "eebusevidence/doc.go",
     "eebusevidence/envelope.go",
     "eebusevidence/envelope_test.go",

@@ -175,7 +175,7 @@ func (instance *peerInstance) Start(ctx context.Context, session semdriver.Sessi
 		return nil
 	}
 	if err := instance.registerPairingNamespace(ctx, session); err != nil {
-		return err
+		return instance.abortStart(err)
 	}
 	return instance.startOutput()
 }
@@ -239,7 +239,6 @@ func (instance *peerInstance) startOutput() error {
 
 func (instance *peerInstance) abortStart(err error) error {
 	instance.mu.Lock()
-	instance.started = false
 	instance.session = nil
 	cancel := instance.outputCancel
 	done := instance.outputDone
@@ -258,6 +257,9 @@ func (instance *peerInstance) abortStart(err error) error {
 	if runtime != nil {
 		_ = runtime.Shutdown()
 	}
+	instance.mu.Lock()
+	instance.started = false
+	instance.mu.Unlock()
 	return err
 }
 
