@@ -2,6 +2,7 @@ package base
 
 import (
 	"reflect"
+	"slices"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
@@ -18,25 +19,26 @@ const (
 )
 
 type roomSetpointFields struct {
-	function, mode                                                                   string
+	family, kind, function, mode                                                     string
 	dimension, value, minimum, maximum, step, modes, complete, operation, capability semreg.DefinitionID
 }
 
-func setpointFields(function, mode, dimension string) roomSetpointFields {
-	prefix := "thermal.room.setpoint_" + function + "_"
+func setpointFields(family, kind, function, mode, dimension, namespace string) roomSetpointFields {
+	prefix := namespace + ".setpoint_" + function + "_"
 	return roomSetpointFields{
-		function: function, mode: mode, dimension: semreg.DefinitionID(dimension),
+		family: family, kind: kind, function: function, mode: mode, dimension: semreg.DefinitionID(dimension),
 		value: semreg.DefinitionID(prefix + "value"), minimum: semreg.DefinitionID(prefix + "minimum"),
 		maximum: semreg.DefinitionID(prefix + "maximum"), step: semreg.DefinitionID(prefix + "step"),
 		modes: semreg.DefinitionID(prefix + "modes"), complete: semreg.DefinitionID(prefix + "relation_complete"),
-		operation:  semreg.DefinitionID("thermal.room.operation_set_" + function + "_setpoint"),
-		capability: semreg.DefinitionID("thermal.room.capability_set_" + function + "_setpoint"),
+		operation:  semreg.DefinitionID(namespace + ".operation_set_" + function + "_setpoint"),
+		capability: semreg.DefinitionID(namespace + ".capability_set_" + function + "_setpoint"),
 	}
 }
 
 var roomSetpointFunctions = [...]roomSetpointFields{
-	setpointFields("heating", "thermal.room.mode_zone", roomHeatingDimension),
-	setpointFields("cooling", "thermal.room.mode_zone_cooling", roomCoolingDimension),
+	setpointFields("room", "resource.room", "heating", "thermal.room.mode_zone", roomHeatingDimension, "thermal.room"),
+	setpointFields("room", "resource.room", "cooling", "thermal.room.mode_zone_cooling", roomCoolingDimension, "thermal.room"),
+	setpointFields("dhw", "resource.domestic_hot_water", "temperature", "thermal.mode.dhw", "thermal.dimension.dhw_setpoint", "thermal.dhw"),
 }
 
 type roomSetpointRecord struct {
@@ -46,6 +48,7 @@ type roomSetpointRecord struct {
 }
 
 type roomSetpointObservations struct {
+	fields      *roomSetpointFields
 	complete    *semreg.FactCandidate
 	completeKey *semreg.FactKey
 	records     map[semreg.Decimal]*roomSetpointRecord
@@ -53,14 +56,17 @@ type roomSetpointObservations struct {
 }
 
 func (cut *preparedCut) retainRoomSetpoints(item draft) {
-	if item.kind != "resource.room" {
-		return
-	}
-	if cut.roomSetpoints == nil {
-		cut.roomSetpoints = make(map[string][]roomSetpointObservations)
-	}
-	for _, fields := range roomSetpointFunctions {
-		cut.roomSetpoints[item.id] = append(cut.roomSetpoints[item.id], fields.observations(item.facts))
+	for i := range roomSetpointFunctions {
+		fields := &roomSetpointFunctions[i]
+		if fields.kind != item.kind {
+			continue
+		}
+		if cut.roomSetpoints == nil {
+			cut.roomSetpoints = make(map[string][]roomSetpointObservations)
+		}
+		observed := fields.observations(item.facts)
+		observed.fields = fields
+		cut.roomSetpoints[item.id] = append(cut.roomSetpoints[item.id], observed)
 	}
 }
 
@@ -82,10 +88,11 @@ func (fields roomSetpointFields) observations(facts []graph.LensFact) roomSetpoi
 		default:
 			continue
 		}
-		if len(key.Dimensions) != 2 || key.Dimensions[0].ID != fields.dimension {
+		selector := slices.IndexFunc(key.Dimensions, func(d semreg.Dimension) bool { return d.ID == fields.dimension })
+		if len(key.Dimensions) != 2 || selector < 0 {
 			continue
 		}
-		id := key.Dimensions[0].Value
+		id := key.Dimensions[selector].Value
 		if id.Kind != semreg.ValueQuantity || id.Quantity == nil {
 			continue
 		}
@@ -185,12 +192,15 @@ func admittedRoomSetpoints(routes []semdriver.SettingRoute, captures map[string]
 ) map[string][]eebusfacade.RoomSetpointCohort {
 	admitted := map[string][]eebusfacade.RoomSetpointCohort{}
 	for _, result := range results {
-		if result.Family != "room" || !result.RuntimeEnabled || !result.LensAdmitted || result.Overlapping {
+		if (result.Family != "room" && result.Family != "dhw") || !result.RuntimeEnabled || !result.LensAdmitted || result.Overlapping {
 			continue
 		}
 		capture, retained := captures[result.ResourceID]
-		for index, observed := range observations[result.ResourceID] {
-			fields := roomSetpointFunctions[index]
+		for _, observed := range observations[result.ResourceID] {
+			fields := observed.fields
+			if fields == nil || fields.family != result.Family {
+				continue
+			}
 			cohort := fields.admit(result, observed, routes, capture, retained)
 			if cohort.Attempted {
 				admitted[result.ResourceID] = append(admitted[result.ResourceID], cohort)
@@ -213,7 +223,7 @@ func (fields roomSetpointFields) admit(result eebusruntime.LensResult, observed 
 	var records []eebusfacade.RoomSetpoint
 	for _, record := range observed.records {
 		route, exists := fields.route(capture, result.ResourceID, record.key, routes)
-		if !exists || !reflect.DeepEqual(observed.completeKey.Dimensions, record.key.Dimensions[1:]) ||
+		if !exists || !fields.matchesCompleteDimensions(observed.completeKey, record.key) ||
 			!roomSetpointOwnedBy(observed.complete, route.Route) {
 			return cohort
 		}
@@ -225,6 +235,18 @@ func (fields roomSetpointFields) admit(result eebusruntime.LensResult, observed 
 	}
 	cohort.Records = records
 	return cohort
+}
+
+func (fields roomSetpointFields) matchesCompleteDimensions(complete *semreg.FactKey, record semreg.FactKey) bool {
+	if len(complete.Dimensions) != 1 || len(record.Dimensions) != 2 {
+		return false
+	}
+	for _, dimension := range record.Dimensions {
+		if dimension.ID != fields.dimension {
+			return reflect.DeepEqual(complete.Dimensions[0], dimension)
+		}
+	}
+	return false
 }
 
 func (s retainedOutputSession) RoomSetpointsFor(resource string) any {

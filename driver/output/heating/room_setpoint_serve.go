@@ -29,7 +29,7 @@ type roomSetpointFeature struct {
 	route atomic.Pointer[roomSetpointRoute]
 }
 
-// ServeRoomSetpoints publishes qualified heating and cooling configuration on one room.
+// ServeRoomSetpoints publishes qualified configuration on one room or DHW circuit.
 func ServeRoomSetpoints(surface any, address string, observation any) ([]string, error) {
 	cut, _ := observation.(eebusfacade.RoomSetpointCut)
 	node, ok := surface.(*eebusfacade.OutputNode)
@@ -37,8 +37,9 @@ func ServeRoomSetpoints(surface any, address string, observation any) ([]string,
 		return nil, errors.New("existing output node is unavailable")
 	}
 	entity := outputEntity(node, address)
-	if entity == nil || entity.EntityType() != room || !roomParent(entity) {
-		return nil, errors.New("existing room hierarchy is unavailable")
+	if entity == nil || (entity.EntityType() != room && entity.EntityType() != dhw) ||
+		(entity.EntityType() == room && !roomParent(entity)) {
+		return nil, errors.New("existing heating hierarchy is unavailable")
 	}
 	hvac, _ := serverFeature(entity, model.FeatureTypeTypeHvac).(*roomModeFeature)
 	feature, _ := serverFeature(entity, model.FeatureTypeTypeSetpoint).(*roomSetpointFeature)
@@ -64,7 +65,7 @@ func ServeRoomSetpoints(surface any, address string, observation any) ([]string,
 	} else if err := clearRoomSetpointRelation(hvac); err != nil {
 		return nil, errors.Join(err, discardRoomSetpointData(node, address, hvac, feature))
 	}
-	losses, err := updateRoomSetpointUseCases(node, address, cut, names)
+	losses, err := updateRoomSetpointUseCases(node, address, model.UseCaseActorType(entity.EntityType()), cut, names)
 	if err != nil {
 		err = errors.Join(err, discardRoomSetpointData(node, address, hvac, feature))
 	}
@@ -86,23 +87,23 @@ func discardRoomSetpointData(node *eebusfacade.OutputNode, address string, hvac 
 	}
 	failures = append(failures, clearRoomSetpointRelation(hvac))
 	for _, row := range roomSetpointRows {
-		if node.HasUseCaseSupport(address, model.UseCaseActorTypeHVACRoom, row.name) {
-			failures = append(failures, node.WithdrawUseCase(address, model.UseCaseActorTypeHVACRoom, row.name))
+		if node.HasUseCaseSupport(address, row.actor, row.name) {
+			failures = append(failures, node.WithdrawUseCase(address, row.actor, row.name))
 		}
 	}
 	return errors.Join(failures...)
 }
 
-func updateRoomSetpointUseCases(node *eebusfacade.OutputNode, address string, cut eebusfacade.RoomSetpointCut,
+func updateRoomSetpointUseCases(node *eebusfacade.OutputNode, address string, actor model.UseCaseActorType, cut eebusfacade.RoomSetpointCut,
 	names map[model.UseCaseNameType]bool,
 ) ([]string, error) {
 	for _, row := range roomSetpointRows {
 		name := row.name
-		if !names[name] || node.HasUseCaseSupport(address, model.UseCaseActorTypeHVACRoom, name) {
+		if row.actor != actor || !names[name] || node.HasUseCaseSupport(address, row.actor, name) {
 			continue
 		}
 		if _, err := node.RegisterUseCase(address, eebusfacade.OutputUseCase{
-			Actor: model.UseCaseActorTypeHVACRoom, Name: name,
+			Actor: row.actor, Name: name,
 			Version: "1.0.0", SubRevision: model.UseCaseDocumentSubRevisionRelease,
 			Available: true, Scenarios: []model.UseCaseScenarioSupportType{1}, Features: []string{"hvac", "setpoint"},
 		}); err != nil {
@@ -111,15 +112,19 @@ func updateRoomSetpointUseCases(node *eebusfacade.OutputNode, address string, cu
 	}
 	var losses []string
 	for _, row := range roomSetpointRows {
-		if names[row.name] {
+		if row.actor != actor || names[row.name] {
 			continue
 		}
-		published := node.HasUseCaseSupport(address, model.UseCaseActorTypeHVACRoom, row.name)
+		published := node.HasUseCaseSupport(address, row.actor, row.name)
 		if published || setpointCohort(cut, row.function).Attempted {
-			losses = append(losses, "room "+row.function+" setpoint relation or route")
+			loss := "room " + row.function + " setpoint relation or route"
+			if row.actor == model.UseCaseActorTypeDHWCircuit {
+				loss = "DHW temperature setpoint relation or route"
+			}
+			losses = append(losses, loss)
 		}
 		if published {
-			if err := node.WithdrawUseCase(address, model.UseCaseActorTypeHVACRoom, row.name); err != nil {
+			if err := node.WithdrawUseCase(address, row.actor, row.name); err != nil {
 				return losses, err
 			}
 		}
@@ -180,35 +185,36 @@ func (feature *roomSetpointFeature) dispatchSetpointWrite(msg *spineapi.Message)
 	if route == nil || !configurationPeer(msg) || msg.FeatureRemote.Type() != model.FeatureTypeTypeSetpoint ||
 		feature.Device().Entity(feature.Entity().Address().Entity) != feature.Entity() ||
 		feature.Entity().FeatureOfTypeAndRole(model.FeatureTypeTypeSetpoint, model.RoleTypeServer) != feature {
-		return reject("room setpoint route is unavailable")
+		return reject("temperature setpoint route is unavailable")
 	}
 	list := msg.Cmd.SetpointListData
 	if list == nil || len(list.SetpointData) != 1 || msg.FilterDelete != nil || msg.FilterPartial == nil {
-		return reject("room setpoint write")
+		return reject("temperature setpoint write")
 	}
 	item := list.SetpointData[0]
 	if item.SetpointId == nil || !reflect.DeepEqual(item, model.SetpointDataType{SetpointId: item.SetpointId, Value: item.Value}) ||
 		item.Value == nil || item.Value.Scale == nil || !setpointFilter(msg, *item.SetpointId) {
-		return reject("room setpoint identifier or value")
+		return reject("temperature setpoint identifier or value")
 	}
 	target, found := route.targets[*item.SetpointId]
 	deadline := msg.WriteApprovalDeadline
 	remaining := time.Until(deadline)
 	if !found || deadline.IsZero() || remaining <= 0 || feature.route.Load() != route {
-		return reject("addressed room setpoint is unavailable")
+		return reject("addressed temperature setpoint is unavailable")
 	}
 	value := inKelvin(item.Value)
 	if value.Quantity == nil {
-		return reject("room setpoint value cannot be represented")
+		return reject("temperature setpoint value cannot be represented")
 	}
+	row := roomSetpointRowFor(target.function)
 	args := []semreg.TypedField{
-		{ID: semreg.DefinitionID("thermal.room.key_" + target.function + "_setpoint"), Value: target.record.Selector},
-		{ID: semreg.DefinitionID("thermal.room.setpoint_" + target.function + "_value"), Value: value},
+		{ID: semreg.DefinitionID(row.namespace + ".key_" + target.function + "_setpoint"), Value: target.record.Selector},
+		{ID: semreg.DefinitionID(row.namespace + ".setpoint_" + target.function + "_value"), Value: value},
 	}
-	outcome, err := route.write(thermalRef("thermal.room.operation_set_"+target.function+"_setpoint"), args,
-		operations.Budget{Absolute: deadline, Timeout: remaining}, string(model.UseCaseActorTypeConfigurationAppliance), roomSetpointRowFor(target.function).scenario)
+	outcome, err := route.write(thermalRef(row.namespace+".operation_set_"+target.function+"_setpoint"), args,
+		operations.Budget{Absolute: deadline, Timeout: remaining}, string(model.UseCaseActorTypeConfigurationAppliance), row.scenario)
 	if err != nil || outcome.Reply != operations.ReplyACK {
-		return reject("room setpoint was not accepted")
+		return reject("temperature setpoint was not accepted")
 	}
 	return model.ErrorType{ErrorNumber: model.ErrorNumberTypeNoError}
 }

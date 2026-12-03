@@ -111,11 +111,13 @@ func (b *OutputBinding) serveHeatingTemperature(result LensResult) error {
 		switch result.Family {
 		case "room":
 			modeLoss, modeErr = heating.ServeRoomModes(b.node, entity.address, facts, roomWrites)
+		case "dhw":
+			modeLoss, modeErr = heating.ServeSystemFunctionModes(b.node, entity.address, facts, notifyCompletion)
+		}
+		if result.Family == "room" || result.Family == "dhw" {
 			setpointLoss, setpointErr := b.serveRoomSetpoints(result.ResourceID, entity.address)
 			modeLoss = append(modeLoss, setpointLoss...)
 			modeErr = errors.Join(modeErr, setpointErr)
-		case "dhw":
-			modeLoss, modeErr = heating.ServeSystemFunctionModes(b.node, entity.address, facts, notifyCompletion)
 		}
 		loss = append(loss, modeLoss...)
 		err = errors.Join(err, modeErr)

@@ -18,12 +18,15 @@ type roomSetpointTarget struct {
 
 type roomSetpointRow struct {
 	function, scenario string
+	actor              model.UseCaseActorType
+	namespace          string
 	name, monitoring   model.UseCaseNameType
 }
 
 var roomSetpointRows = [...]roomSetpointRow{
-	{"heating", "CRHT-sc1", model.UseCaseNameTypeConfigurationOfRoomHeatingTemperature, model.UseCaseNameTypeMonitoringOfRoomHeatingSystemFunction},
-	{"cooling", "CRCT-sc1", model.UseCaseNameTypeConfigurationOfRoomCoolingTemperature, model.UseCaseNameTypeMonitoringOfRoomCoolingSystemFunction},
+	{"heating", "CRHT-sc1", model.UseCaseActorTypeHVACRoom, "thermal.room", model.UseCaseNameTypeConfigurationOfRoomHeatingTemperature, model.UseCaseNameTypeMonitoringOfRoomHeatingSystemFunction},
+	{"cooling", "CRCT-sc1", model.UseCaseActorTypeHVACRoom, "thermal.room", model.UseCaseNameTypeConfigurationOfRoomCoolingTemperature, model.UseCaseNameTypeMonitoringOfRoomCoolingSystemFunction},
+	{"temperature", "CDT-sc1", model.UseCaseActorTypeDHWCircuit, "thermal.dhw", model.UseCaseNameTypeConfigurationOfDhwTemperature, model.UseCaseNameTypeMonitoringOfDhwSystemFunction},
 }
 
 func roomSetpointRowFor(function string) roomSetpointRow {
@@ -72,7 +75,7 @@ func qualifiedRoomSetpointData(node *eebusfacade.OutputNode, address string, hva
 	}
 	for _, row := range roomSetpointRows {
 		cohort := setpointCohort(cut, row.function)
-		if !node.HasUseCaseSupport(address, model.UseCaseActorTypeHVACRoom, row.monitoring) {
+		if !node.HasUseCaseSupport(address, row.actor, row.monitoring) {
 			continue
 		}
 		for _, system := range systems {

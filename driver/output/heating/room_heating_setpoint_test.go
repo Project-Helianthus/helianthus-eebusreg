@@ -82,7 +82,7 @@ func TestRoomSetpointPublicationRollbackKeepsMonitoringAndClearsWrites(t *testin
 	for _, row := range roomSetpointRows {
 		names[row.name] = true
 	}
-	if _, err := updateRoomSetpointUseCases(node, "c", eebusfacade.RoomSetpointCut{}, names); err != nil {
+	if _, err := updateRoomSetpointUseCases(node, "c", model.UseCaseActorTypeHVACRoom, eebusfacade.RoomSetpointCut{}, names); err != nil {
 		t.Fatal(err)
 	}
 	if err := publishRoomSetpointData(hvac, setpoint, roomSetpoints{}); err != nil {

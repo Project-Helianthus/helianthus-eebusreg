@@ -86,7 +86,7 @@ func serveSystemFunctionModes(surface any, address string, facts []fact, writes 
 		}
 	}
 	feature := serverFeature(entity, model.FeatureTypeTypeHvac)
-	if feature == nil && entity.EntityType() == room && len(data.current.HvacSystemFunctionData) != 0 {
+	if feature == nil && len(data.current.HvacSystemFunctionData) != 0 {
 		newFeature, err := newRoomModeFeature(entity)
 		if err != nil {
 			return losses, err

@@ -197,13 +197,15 @@ func writeData(feature spineapi.FeatureLocalInterface, function model.FunctionTy
 	return nil
 }
 
+const temperatureMeasurementID model.MeasurementIdType = 1
+
 func publishMeasurement(entity spineapi.EntityLocalInterface, row measurementRow, item fact) (bool, error) {
 	feature := serverFeature(entity, model.FeatureTypeTypeMeasurement)
 	if feature == nil {
 		return false, errors.New("measurement server is unavailable")
 	}
 	feature.AddFunctionType(model.FunctionTypeMeasurementConstraintsListData, true, false)
-	id := model.MeasurementIdType(1)
+	id := temperatureMeasurementID
 	description := model.MeasurementDescriptionDataType{
 		MeasurementId: &id, MeasurementType: ptr(model.MeasurementTypeTypeTemperature),
 		Unit: ptr(celsius), ScopeType: &row.scope,

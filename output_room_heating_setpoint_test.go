@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -195,12 +196,18 @@ func roomHeatingSetpointInput() *vehicleCutInput {
 
 func roomSetpointFixture(room string, index int, function string) ([]graph.LensFact, []semdriver.SettingRoute, semreg.CapabilityInstance) {
 	snapshot, reference := roomModeFixture(room)
+	namespace, qualifier := "thermal.room", "thermal.dimension."+function+"_setpoint"
+	if function == "temperature" {
+		namespace, qualifier = "thermal.dhw", "thermal.dimension.dhw_setpoint"
+		reference.For.Key.Dimensions[0].ID = "thermal.dimension.dhw"
+		snapshot.Resources[0].Kind = "resource.domestic_hot_water"
+	}
 	capability := snapshot.Capabilities[0]
 	capability.InstanceID += semreg.CapabilityInstanceID(":setpoint:" + function)
-	capability.Definition.ID = semreg.DefinitionID("thermal.room.capability_set_" + function + "_setpoint")
+	capability.Definition.ID = semreg.DefinitionID(namespace + ".capability_set_" + function + "_setpoint")
 	reference.Route.CapabilityInstance = capability.InstanceID
 	reference.Route.SourceID = semreg.SourceID("source:" + room)
-	reference.Operation.ID = semreg.DefinitionID("thermal.room.operation_set_" + function + "_setpoint")
+	reference.Operation.ID = semreg.DefinitionID(namespace + ".operation_set_" + function + "_setpoint")
 	minimum := roomSetpointQuantity("28315", -2, "unit.kelvin")
 	maximum := roomSetpointQuantity("30315", -2, "unit.kelvin")
 	step := roomSetpointQuantity("5", -1, "unit.kelvin")
@@ -225,24 +232,25 @@ func roomSetpointFixture(room string, index int, function string) ([]graph.LensF
 		return fact
 	}
 	complete := true
-	facts := []graph.LensFact{observed("thermal.room.setpoint_"+function+"_relation_complete", reference.For.Key, semreg.Value{Kind: semreg.ValueBoolean, Boolean: &complete})}
+	facts := []graph.LensFact{observed(namespace+".setpoint_"+function+"_relation_complete", reference.For.Key, semreg.Value{Kind: semreg.ValueBoolean, Boolean: &complete})}
 	var settings []semdriver.SettingRoute
 	for i, id := range []semreg.Value{roomSetpointQuantity("2", 0, "unit.one"), roomSetpointQuantity("1", int32(index), "unit.one")} {
 		setting := reference
-		setting.For.Key.FactID = semreg.DefinitionID("thermal.room.setpoint_" + function + "_value")
-		setting.For.Key.Dimensions = append([]semreg.Dimension{{ID: semreg.DefinitionID("thermal.dimension." + function + "_setpoint"), Value: id}}, reference.For.Key.Dimensions...)
+		setting.For.Key.FactID = semreg.DefinitionID(namespace + ".setpoint_" + function + "_value")
+		setting.For.Key.Dimensions = append([]semreg.Dimension{{ID: semreg.DefinitionID(qualifier), Value: id}}, reference.For.Key.Dimensions...)
+		slices.SortFunc(setting.For.Key.Dimensions, func(left, right semreg.Dimension) int { return strings.Compare(string(left.ID), string(right.ID)) })
 		setting.Owner = semdriver.SourceRef{For: setting.For, Producer: setting.For.Subject, PathKey: function}
 		settings = append(settings, setting)
-		modes := "thermal.room.setpoint_" + function + "_modes"
+		modes := namespace + ".setpoint_" + function + "_modes"
 		values := []semreg.Symbol{{Namespace: semreg.DefinitionID(modes), Token: "auto", Known: true}}
 		if i == 0 {
 			values = append(values, semreg.Symbol{Namespace: semreg.DefinitionID(modes), Token: "on", Known: true})
 		}
 		facts = append(facts,
 			observed(string(setting.For.Key.FactID), setting.For.Key, roomSetpointQuantity([]string{"29415", "29315"}[i], -2, "unit.kelvin")),
-			observed("thermal.room.setpoint_"+function+"_minimum", setting.For.Key, minimum),
-			observed("thermal.room.setpoint_"+function+"_maximum", setting.For.Key, maximum),
-			observed("thermal.room.setpoint_"+function+"_step", setting.For.Key, step),
+			observed(namespace+".setpoint_"+function+"_minimum", setting.For.Key, minimum),
+			observed(namespace+".setpoint_"+function+"_maximum", setting.For.Key, maximum),
+			observed(namespace+".setpoint_"+function+"_step", setting.For.Key, step),
 			observed(modes, setting.For.Key, semreg.Value{Kind: semreg.ValueSymbols, Symbols: values}),
 		)
 	}
