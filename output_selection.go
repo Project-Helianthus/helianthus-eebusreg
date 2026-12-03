@@ -9,6 +9,18 @@ import (
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 )
 
+// LensFact is one promoted SemReg element carried on a lens result.
+// Phase and Connector are the dimension values of that element.
+// The quantity stays in its SemReg unit.
+type LensFact struct {
+	Element   string
+	Phase     string
+	Connector string
+	Value     LensValue
+	Unit      string
+	Quality   LensQuality
+}
+
 // The selected results are applied on the facade node of the running runtime
 // service.
 var _ shipNode = (*eebusfacade.OutputNode)(nil)

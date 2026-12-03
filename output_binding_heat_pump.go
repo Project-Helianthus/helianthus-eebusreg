@@ -86,17 +86,27 @@ func (b *OutputBinding) serveHeatingTemperature(result LensResult) error {
 	}
 	entity := b.byResource[result.ResourceID]
 	entity.heatingFacts = retainScopedFacts(entity.heatingFacts, update)
+	var stamp *eebusfacade.DHWOverrunObservation
+	if feed, ok := b.operations.(interface {
+		DHWOverrunFor(string) any
+	}); ok && result.Family == "dhw" {
+		stamp, _ = feed.DHWOverrunFor(result.ResourceID).(*eebusfacade.DHWOverrunObservation)
+	}
+	completion := entity.observeDHWOverrun(result, stamp)
 	facts := make([]heatingTemperatureFact, 0, len(entity.heatingFacts))
 	for _, item := range entity.heatingFacts {
+		if item.Element == dhwOverrunElement && item.Quality.Freshness != "fresh" {
+			continue
+		}
 		facts = append(facts, heatingTemperatureFact{
 			Element: item.Element, Value: lensFactValue(item),
 			Assertion: semreg.AssertionKind(item.Quality.Assertion),
 		})
 	}
-	entity.render = func() error {
+	render := func(notifyCompletion bool) error {
 		loss, err := heating.ServeTemperature(b.node, entity.address, facts)
 		if result.Family == "room" || result.Family == "dhw" {
-			modeLoss, modeErr := heating.ServeSystemFunctionModes(b.node, entity.address, facts)
+			modeLoss, modeErr := heating.ServeSystemFunctionModes(b.node, entity.address, facts, notifyCompletion)
 			loss = append(loss, modeLoss...)
 			err = errors.Join(err, modeErr)
 		}
@@ -104,6 +114,60 @@ func (b *OutputBinding) serveHeatingTemperature(result LensResult) error {
 		b.recordGaps(result.ResourceID, loss)
 		return err
 	}
+	entity.render = func() error { return render(false) }
 	b.byResource[result.ResourceID] = entity
-	return entity.render()
+	return render(completion)
+}
+
+const dhwOverrunElement = "thermal.dhw.one_time_overrun"
+
+type dhwOverrunLineage struct {
+	Binding    string
+	Epoch      string
+	Generation string
+	Candidate  string
+	Revision   string
+	ClockEpoch string
+	Symbol     string
+	ReceiptNS  uint64
+	Live       bool
+}
+
+type dhwOverrunState struct {
+	observation dhwOverrunLineage
+	finished    bool
+}
+
+func (entity *boundEntity) observeDHWOverrun(result LensResult, stamp *eebusfacade.DHWOverrunObservation) bool {
+	if result.Family != "dhw" {
+		return false
+	}
+	if slices.Contains(result.MissingElements, dhwOverrunElement) {
+		entity.dhwOverrun = nil
+		return false
+	}
+	matches := func(fact LensFact) bool { return fact.Element == dhwOverrunElement }
+	index := slices.IndexFunc(result.Facts, matches)
+	if index < 0 {
+		return false
+	}
+	fact := result.Facts[index]
+	if slices.ContainsFunc(result.Facts[index+1:], matches) || stamp == nil ||
+		fact.Quality.Assertion != "observed" || fact.Quality.Freshness != "fresh" || fact.Value.Kind != "symbol" || fact.Value.Symbol != stamp.Symbol {
+		entity.dhwOverrun = nil
+		return false
+	}
+	current := dhwOverrunLineage(*stamp)
+	finished := fact.Value.Symbol == "finished"
+	previous := entity.dhwOverrun
+	entity.dhwOverrun = &dhwOverrunState{observation: current, finished: finished}
+	return finished && current.Live && previous != nil && !previous.finished &&
+		newDHWOverrunObservation(previous.observation, current)
+}
+
+func newDHWOverrunObservation(previous, current dhwOverrunLineage) bool {
+	return current.Binding == previous.Binding && current.Epoch == previous.Epoch &&
+		current.Generation == previous.Generation && current.ClockEpoch == previous.ClockEpoch &&
+		current.ReceiptNS > previous.ReceiptNS &&
+		(current.Candidate != previous.Candidate || current.Revision != previous.Revision)
 }

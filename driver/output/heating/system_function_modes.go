@@ -18,7 +18,7 @@ type monitoredSystemFunctions struct {
 }
 
 // ServeSystemFunctionModes exposes qualified read-only HVAC mode monitoring on a room or DHW circuit.
-func ServeSystemFunctionModes(surface any, address string, facts []fact) ([]string, error) {
+func ServeSystemFunctionModes(surface any, address string, facts []fact, notifyCompletion bool) ([]string, error) {
 	node, ok := surface.(*eebusfacade.OutputNode)
 	if !ok || node == nil {
 		return nil, errors.New("existing output node is unavailable")
@@ -33,14 +33,15 @@ func ServeSystemFunctionModes(surface any, address string, facts []fact) ([]stri
 	selected := selectFacts(facts)
 	var losses []string
 	var data monitoredSystemFunctions
-	var announcements []model.UseCaseNameType
+	var announcements []eebusfacade.OutputUseCase
+	overrun := monitoredDHWOverrun(selected[dhwOverrunElement])
 	for _, row := range systems {
 		if row.entity != entity.EntityType() {
 			continue
 		}
 		supported := row.mode.element + "_supported"
 		currentValue, supportedValue := selected[row.mode.element].Value, selected[supported].Value
-		available := node.HasUseCaseSupport(address, actor, row.monitoringUseCase)
+		scenarios, available := node.UseCaseScenarios(address, actor, row.monitoringUseCase)
 		if !available && currentValue.Kind == "" && supportedValue.Kind == "" {
 			continue
 		}
@@ -55,8 +56,17 @@ func ServeSystemFunctionModes(surface any, address string, facts []fact) ([]stri
 			continue
 		}
 		data.add(row, modes, current)
-		if !available {
-			announcements = append(announcements, row.monitoringUseCase)
+		wanted := []model.UseCaseScenarioSupportType{1}
+		if row.entity == dhw && overrun != "" {
+			wanted = append(wanted, 2)
+			data.current.HvacSystemFunctionData[0].IsOverrunActive = ptr(overrunIsActive(overrun))
+		}
+		if !slices.Equal(scenarios, wanted) {
+			announcements = append(announcements, eebusfacade.OutputUseCase{
+				Actor: actor, Name: row.monitoringUseCase, Version: "1.0.0",
+				SubRevision: model.UseCaseDocumentSubRevisionRelease, Available: true,
+				Scenarios: wanted, Features: []string{"hvac"},
+			})
 		}
 	}
 	if len(data.current.HvacSystemFunctionData) == 0 {
@@ -67,15 +77,18 @@ func ServeSystemFunctionModes(surface any, address string, facts []fact) ([]stri
 			return losses, err
 		}
 	}
-	if err := data.publish(serverFeature(entity, model.FeatureTypeTypeHvac)); err != nil {
+	feature := serverFeature(entity, model.FeatureTypeTypeHvac)
+	if err := data.publish(feature); err != nil {
 		return losses, err
 	}
-	for _, name := range announcements {
-		if _, err := node.RegisterUseCase(address, eebusfacade.OutputUseCase{
-			Actor: actor, Name: name, Version: "1.0.0",
-			SubRevision: model.UseCaseDocumentSubRevisionRelease, Available: true,
-			Scenarios: []model.UseCaseScenarioSupportType{1}, Features: []string{"hvac"},
-		}); err != nil {
+	if entity.EntityType() == dhw {
+		id := *data.current.HvacSystemFunctionData[0].SystemFunctionId
+		if err := publishDHWOverrun(feature, id, overrun, notifyCompletion); err != nil {
+			return losses, err
+		}
+	}
+	for _, support := range announcements {
+		if _, err := node.RegisterUseCase(address, support); err != nil {
 			return losses, err
 		}
 	}

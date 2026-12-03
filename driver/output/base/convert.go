@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
@@ -148,7 +149,13 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 			sessionOmissions := omissionSet(omissionsOf(append(cuts, energy.Cut)...))
 			item.facts = append(item.facts, vehicleConnectorFacts(item.id, parent, relations, energy, sessionOmissions)...)
 		}
-		result := convertDraft(item, parent, cited, enabled)
+		result, overrun := convertDraft(item, parent, cited, enabled)
+		if overrun != nil {
+			if prepared.overruns == nil {
+				prepared.overruns = make(map[string]*eebusfacade.DHWOverrunObservation)
+			}
+			prepared.overruns[item.id] = overrun
+		}
 		if !observationsComplete && !cited && retainsObservationHierarchy(result, grouping) {
 			prepared.seen[item.id] = struct{}{}
 			if !hasRetainedHierarchyObservation(result) {
@@ -274,7 +281,8 @@ func unionBodies(pages ...graph.LensResult) lensBody {
 	return body
 }
 
-func convertDraft(item draft, parent string, cited, enabled bool) eebusruntime.LensResult {
+func convertDraft(item draft, parent string, cited, enabled bool) (eebusruntime.LensResult, *eebusfacade.DHWOverrunObservation) {
+	var overrun *eebusfacade.DHWOverrunObservation
 	result := eebusruntime.LensResult{
 		Family:           item.family,
 		ResourceID:       item.id,
@@ -300,12 +308,22 @@ func convertDraft(item draft, parent string, cited, enabled bool) eebusruntime.L
 		if modeFamily != "" && (item.family != modeFamily || dimensionText(fact.Key, modeDimension) != item.id) {
 			continue
 		}
-		value, quality, ok := promotedValue(fact)
-		if !ok {
+		candidate := promotedCandidate(fact)
+		if candidate == nil {
 			if element != "" {
 				missing = append(missing, element)
 			}
 			continue
+		}
+		value := *candidate.Value
+		quality := candidate.Quality
+		if element == "thermal.dhw.one_time_overrun" {
+			quality.Freshness = effectiveFreshness(fact, candidate)
+			if quality.Assertion != semreg.AssertionObserved || quality.Freshness != semreg.FreshnessFresh {
+				missing = append(missing, element)
+				continue
+			}
+			overrun = overrunObservation(candidate)
 		}
 		if element != "" {
 			promoted[element] = struct{}{}
@@ -341,7 +359,7 @@ func convertDraft(item draft, parent string, cited, enabled bool) eebusruntime.L
 	if item.kind == "resource.evse" {
 		result.MemberSum = lensSum(item)
 	}
-	return result
+	return result, overrun
 }
 
 func appendFacts(base, extra []graph.LensFact) []graph.LensFact {
@@ -649,8 +667,16 @@ func activePowerDefinition(facts []graph.LensFact) semreg.DefinitionRef {
 }
 
 func promotedValue(fact graph.LensFact) (semreg.Value, semreg.Quality, bool) {
-	if len(fact.Conflicts) > 0 {
+	candidate := promotedCandidate(fact)
+	if candidate == nil {
 		return semreg.Value{}, semreg.Quality{}, false
+	}
+	return *candidate.Value, candidate.Quality, true
+}
+
+func promotedCandidate(fact graph.LensFact) *semreg.FactCandidate {
+	if len(fact.Conflicts) > 0 {
+		return nil
 	}
 	var chosen *semreg.FactCandidate
 	for index := range fact.Candidates {
@@ -668,14 +694,11 @@ func promotedValue(fact graph.LensFact) (semreg.Value, semreg.Quality, bool) {
 			}
 		}
 		if chosen != nil {
-			return semreg.Value{}, semreg.Quality{}, false
+			return nil
 		}
 		chosen = candidate
 	}
-	if chosen == nil {
-		return semreg.Value{}, semreg.Quality{}, false
-	}
-	return *chosen.Value, chosen.Quality, true
+	return chosen
 }
 
 func evaluationFor(rows []semreg.EvaluatedFact, id semreg.CandidateID) (semreg.EvaluatedFact, bool) {

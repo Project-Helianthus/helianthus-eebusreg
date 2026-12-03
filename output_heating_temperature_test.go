@@ -139,6 +139,12 @@ func assertHeatingTemperature(t *testing.T, peer *vehicleReader, wire vehicleWir
 
 func heatingUseCaseAvailable(t *testing.T, peer *vehicleReader, address []uint, actor, name string) bool {
 	t.Helper()
+	_, available := heatingUseCaseScenarios(t, peer, address, actor, name)
+	return available
+}
+
+func heatingUseCaseScenarios(t *testing.T, peer *vehicleReader, address []uint, actor, name string) ([]uint, bool) {
+	t.Helper()
 	var response struct {
 		UseCases []struct {
 			Address vehicleWireAddress `json:"address"`
@@ -146,6 +152,7 @@ func heatingUseCaseAvailable(t *testing.T, peer *vehicleReader, address []uint, 
 			Support []struct {
 				Name      string `json:"useCaseName"`
 				Available bool   `json:"useCaseAvailable"`
+				Scenarios []uint `json:"scenarioSupport"`
 			} `json:"useCaseSupport"`
 		} `json:"useCaseInformation"`
 	}
@@ -156,9 +163,9 @@ func heatingUseCaseAvailable(t *testing.T, peer *vehicleReader, address []uint, 
 		}
 		for _, supported := range entry.Support {
 			if supported.Name == name && supported.Available {
-				return true
+				return supported.Scenarios, true
 			}
 		}
 	}
-	return false
+	return nil, false
 }
