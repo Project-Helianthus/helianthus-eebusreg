@@ -168,16 +168,8 @@ type runtimeImplementation struct {
 	adminBackend *operatorAdminV1BackendSlot
 }
 
-type facadeRuntimeBackend struct {
-	backend     eebusfacade.Backend
-	mu          sync.Mutex
-	closing     bool
-	terminal    SnapshotV1
-	hasTerminal bool
-}
-
 // New validates and normalizes config and returns a stopped Runtime without performing I/O;
-// Start acquires the backend. Its errors name the violated rule and the list index, never a
+// Start acquires the backend and waits for its first native snapshot. Validation errors name the rule and list index, never a
 // configured value.
 func New(config Config) (Runtime, error) {
 	return newRuntime(config, newFacadeRuntimeBackend)
@@ -236,10 +228,6 @@ func (runtime *runtimeImplementation) Start(ctx context.Context) error {
 		runtime.mu.Unlock()
 		return err
 	}
-	if runtime.started {
-		runtime.mu.Unlock()
-		return nil
-	}
 	if attempt := runtime.starting; attempt != nil {
 		done := attempt.done
 		runtime.mu.Unlock()
@@ -249,6 +237,10 @@ func (runtime *runtimeImplementation) Start(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		}
+	}
+	if runtime.started {
+		runtime.mu.Unlock()
+		return nil
 	}
 	if err := ctx.Err(); err != nil {
 		runtime.mu.Unlock()
@@ -302,21 +294,7 @@ func (runtime *runtimeImplementation) Start(ctx context.Context) error {
 		return result
 	}
 
-	runCtx, runCancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	runtime.backend = backend
-	runtime.cancel = runCancel
-	runtime.done = done
-	if runtime.adminBackend != nil {
-		if adminBackend, ok := backend.(operatorAdminV1Backend); ok {
-			runtime.adminBackend.attach(adminBackend)
-		}
-	}
-	runtime.started = true
-	go runtime.runBackend(runCtx, backend, done)
-	runtime.finishStartAttemptLocked(attempt, nil)
-	runtime.mu.Unlock()
-	return nil
+	return runtime.startWorkerLocked(ctx, attempt, backend)
 }
 
 func (runtime *runtimeImplementation) Shutdown() error {
@@ -436,8 +414,8 @@ func (runtime *runtimeImplementation) finishStartAttemptLocked(attempt *runtimeS
 	close(attempt.done)
 }
 
-func (runtime *runtimeImplementation) runBackend(ctx context.Context, backend runtimeBackend, done chan struct{}) {
-	runErr := backend.Run(ctx, runtime.publishSnapshot)
+func (runtime *runtimeImplementation) runBackend(ctx context.Context, backend runtimeBackend, done chan struct{}, publish func(SnapshotV1)) {
+	runErr := backend.Run(ctx, publish)
 	runtime.mu.Lock()
 	runtime.started = false
 	if runtime.adminBackend != nil {
