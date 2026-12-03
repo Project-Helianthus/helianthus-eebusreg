@@ -132,7 +132,7 @@ func newUseCaseRig(t *testing.T, name, ski string, entityID spinemodel.AddressEn
 	if len(publisher) != 0 {
 		publish = publisher[0]
 	}
-	useCases, err := registerRemoteUseCases(rig.service, rig.clock.Now, nil, rig.sessions.get, publish)
+	useCases, err := registerRemoteUseCases(rig.service, rig.clock.Now, nil, rig.sessions.get, nil, publish)
 	if err != nil || useCases == nil {
 		t.Fatalf("registerRemoteUseCases() = %v, %v", useCases, err)
 	}
@@ -472,7 +472,7 @@ func TestRemoteUseCasesNotifiedAccessorStaysUnavailableForReplyOnlyValue(t *test
 	handler := newRemoteSubscriptionHandler(t, fixture, remoteSubscriptionTrustAll)
 	sessions := &useCaseSessions{index: 4, up: true}
 	service := &useCaseService{fakeRuntimeService: &fakeRuntimeService{started: make(chan struct{}), localDevice: fixture.local}}
-	useCases, err := registerRemoteUseCases(service, fixture.clock.Now, nil, sessions.get, nil)
+	useCases, err := registerRemoteUseCases(service, fixture.clock.Now, nil, sessions.get, nil, nil)
 	if err != nil || useCases == nil {
 		t.Fatalf("registerRemoteUseCases() = %v, %v", useCases, err)
 	}

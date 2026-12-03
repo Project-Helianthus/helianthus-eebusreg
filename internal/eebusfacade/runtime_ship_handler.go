@@ -27,31 +27,34 @@ type runtimeServiceHandler struct {
 	spineWG             sync.WaitGroup
 	spineWork           sync.WaitGroup
 
-	runtimeID                 string
-	localSKI                  string
-	reducer                   *runtimeObservationReducer
-	observations              map[string]runtimeGraphObservation
-	projectionCapture         func() trustAdminProjection
-	projectionLivenessAllowed func(string) bool
-	projectionRemotes         []string
-	policyRemotes             []string
-	runtimeRevision           uint64
-	publishedRuntimeRevision  uint64
-	publishedTrustRevision    uint64
-	now                       func() time.Time
-	snapshotSerializer        runtimeSnapshotSerializer
-	publish                   func([]byte)
-	errors                    chan error
-	spineService              runtimeService
-	spineEventsActive         bool
-	spineGeneration           uint64
-	spineCancel               context.CancelFunc
-	spineWake                 chan struct{}
-	spinePending              map[string]runtimeSPINERefresh
-	rawFeatures               *rawFeatureRuntimeBridge
-	remoteTransport           RemoteTransportFunc
-	remoteSource              RemoteSourceFunc
-	remoteUseCases            *remoteUseCases
+	runtimeID                    string
+	localSKI                     string
+	reducer                      *runtimeObservationReducer
+	observations                 map[string]runtimeGraphObservation
+	projectionCapture            func() trustAdminProjection
+	projectionLivenessAllowed    func(string) bool
+	durablePairing               func()
+	deferredMonitoringSKI        string
+	deferredMonitoringGeneration uint64
+	projectionRemotes            []string
+	policyRemotes                []string
+	runtimeRevision              uint64
+	publishedRuntimeRevision     uint64
+	publishedTrustRevision       uint64
+	now                          func() time.Time
+	snapshotSerializer           runtimeSnapshotSerializer
+	publish                      func([]byte)
+	errors                       chan error
+	spineService                 runtimeService
+	spineEventsActive            bool
+	spineGeneration              uint64
+	spineCancel                  context.CancelFunc
+	spineWake                    chan struct{}
+	spinePending                 map[string]runtimeSPINERefresh
+	rawFeatures                  *rawFeatureRuntimeBridge
+	remoteTransport              RemoteTransportFunc
+	remoteSource                 RemoteSourceFunc
+	remoteUseCases               *remoteUseCases
 }
 
 func newRuntimeServiceHandler(config RuntimeConfig, localSKI string, now func() time.Time) (*runtimeServiceHandler, error) {
@@ -100,7 +103,10 @@ func (handler *runtimeServiceHandler) bindRawFeatureRuntime(bridge *rawFeatureRu
 }
 
 func (handler *runtimeServiceHandler) RemoteSKIConnected(service eebusapi.ServiceInterface, ski string) {
-	ski = strings.ToLower(strings.TrimSpace(ski))
+	handler.admitRemoteConnection(service, strings.ToLower(strings.TrimSpace(ski)), 0)
+}
+
+func (handler *runtimeServiceHandler) admitRemoteConnection(service eebusapi.ServiceInterface, ski string, generation uint64) {
 	if !handler.remoteLivenessAllowed(ski) {
 		return
 	}
@@ -114,10 +120,13 @@ func (handler *runtimeServiceHandler) RemoteSKIConnected(service eebusapi.Servic
 		handler.report(err)
 		return
 	}
-	generation, allocationErr := handler.allocateRawFeatureConnectionGeneration(ski)
-	if allocationErr != nil {
-		handler.report(allocationErr)
-		return
+	if generation == 0 {
+		var allocationErr error
+		generation, allocationErr = handler.allocateRawFeatureConnectionGeneration(ski)
+		if allocationErr != nil {
+			handler.report(allocationErr)
+			return
+		}
 	}
 	if generation == 0 {
 		handler.report(errors.New("runtime connection generation is exhausted"))
