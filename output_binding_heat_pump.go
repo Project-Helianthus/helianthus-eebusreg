@@ -111,7 +111,7 @@ func (b *OutputBinding) serveHeatingTemperature(result LensResult) error {
 		switch result.Family {
 		case "room":
 			modeLoss, modeErr = heating.ServeRoomModes(b.node, entity.address, facts, roomWrites)
-			setpointLoss, setpointErr := b.serveRoomHeatingSetpoints(result.ResourceID, entity.address)
+			setpointLoss, setpointErr := b.serveRoomSetpoints(result.ResourceID, entity.address)
 			modeLoss = append(modeLoss, setpointLoss...)
 			modeErr = errors.Join(modeErr, setpointErr)
 		case "dhw":
@@ -128,17 +128,12 @@ func (b *OutputBinding) serveHeatingTemperature(result LensResult) error {
 	return render(completion)
 }
 
-func (b *OutputBinding) serveRoomHeatingSetpoints(resource, address string) ([]string, error) {
-	var records any
-	var supported []string
-	var write roomModeWrite
-	var attempted bool
-	if feed, ok := b.retainedSession().operations.(interface {
-		RoomHeatingSetpointsFor(string) (any, []string, roomModeWrite, bool)
-	}); ok {
-		records, supported, write, attempted = feed.RoomHeatingSetpointsFor(resource)
+func (b *OutputBinding) serveRoomSetpoints(resource, address string) ([]string, error) {
+	var cut any
+	if feed, ok := b.retainedSession().operations.(interface{ RoomSetpointsFor(string) any }); ok {
+		cut = feed.RoomSetpointsFor(resource)
 	}
-	return heating.ServeRoomHeatingSetpoints(b.node, address, records, supported, write, attempted)
+	return heating.ServeRoomSetpoints(b.node, address, cut)
 }
 
 const dhwOverrunElement = "thermal.dhw.one_time_overrun"

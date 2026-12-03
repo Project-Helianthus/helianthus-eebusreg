@@ -11,15 +11,15 @@ import (
 	model "github.com/Project-Helianthus/helianthus-spine-go/model"
 )
 
-type roomHeatingSetpoints struct {
+type roomSetpoints struct {
 	descriptions model.SetpointDescriptionListDataType
 	constraints  model.SetpointConstraintsListDataType
 	values       model.SetpointListDataType
 	relations    model.HvacSystemFunctionSetpointRelationListDataType
-	selectors    map[model.SetpointIdType]semreg.Value
+	targets      map[model.SetpointIdType]roomSetpointTarget
 }
 
-func roomHeatingSetpointID(selector semreg.Value) (model.SetpointIdType, bool) {
+func roomSetpointID(selector semreg.Value) (model.SetpointIdType, bool) {
 	if selector.Kind != semreg.ValueQuantity || selector.Quantity == nil || selector.Quantity.Unit != "unit.one" {
 		return 0, false
 	}
@@ -31,7 +31,7 @@ func roomHeatingSetpointID(selector semreg.Value) (model.SetpointIdType, bool) {
 	return model.SetpointIdType(id), err == nil
 }
 
-func roomHeatingStep(value semreg.Value) (*model.ScaledNumberType, bool) {
+func roomSetpointStep(value semreg.Value) (*model.ScaledNumberType, bool) {
 	if value.Kind == "" {
 		return nil, true
 	}
@@ -46,7 +46,7 @@ func roomHeatingStep(value semreg.Value) (*model.ScaledNumberType, bool) {
 	return scaled(coefficient, number.Exponent10), true
 }
 
-func roomHeatingModeRelations(row systemRow, supported []string, members map[string][]model.SetpointIdType) (model.HvacSystemFunctionSetpointRelationListDataType, bool) {
+func roomSetpointModeRelations(row systemRow, supported []string, members map[string][]model.SetpointIdType) (model.HvacSystemFunctionSetpointRelationListDataType, bool) {
 	var result model.HvacSystemFunctionSetpointRelationListDataType
 	if len(supported) < 2 {
 		return result, false
@@ -87,29 +87,33 @@ func roomHeatingModeRelations(row systemRow, supported []string, members map[str
 	return result, matched == len(supported)
 }
 
-func prepareRoomHeatingSetpoints(row systemRow, records []eebusfacade.RoomHeatingSetpoint, supported []string) (roomHeatingSetpoints, bool) {
-	var result roomHeatingSetpoints
+func prepareRoomSetpoints(row systemRow, records []eebusfacade.RoomSetpoint, supported []string, wireIDs map[model.SetpointIdType]model.SetpointIdType, function string) (roomSetpoints, bool) {
+	var result roomSetpoints
 	if len(records) < 1 || len(records) > 4 {
 		return result, false
 	}
-	result.selectors = make(map[model.SetpointIdType]semreg.Value, len(records))
+	result.targets = make(map[model.SetpointIdType]roomSetpointTarget, len(records))
 	members := make(map[string][]model.SetpointIdType)
 	for _, record := range records {
-		id, valid := roomHeatingSetpointID(record.Selector)
+		selector, valid := roomSetpointID(record.Selector)
+		id := selector
+		if wireIDs != nil {
+			id = wireIDs[selector]
+		}
 		value, minimum, maximum := inCelsius(record.Value), inCelsius(record.Minimum), inCelsius(record.Maximum)
-		step, stepValid := roomHeatingStep(record.Step)
+		step, stepValid := roomSetpointStep(record.Step)
 		if !valid || !stepValid || value == nil || minimum == nil || maximum == nil ||
 			decimalRat(record.Minimum.Quantity.Number).Cmp(decimalRat(record.Maximum.Quantity.Number)) > 0 ||
 			len(record.Modes) == 0 {
-			return roomHeatingSetpoints{}, false
+			return roomSetpoints{}, false
 		}
-		if _, duplicate := result.selectors[id]; duplicate {
-			return roomHeatingSetpoints{}, false
+		if _, duplicate := result.targets[id]; duplicate {
+			return roomSetpoints{}, false
 		}
-		result.selectors[id] = record.Selector
+		result.targets[id] = roomSetpointTarget{function: function, record: record}
 		for _, mode := range record.Modes {
 			if !slices.Contains(supported, mode) || slices.Contains(members[mode], id) {
-				return roomHeatingSetpoints{}, false
+				return roomSetpoints{}, false
 			}
 			members[mode] = append(members[mode], id)
 		}
@@ -131,7 +135,7 @@ func prepareRoomHeatingSetpoints(row systemRow, records []eebusfacade.RoomHeatin
 	slices.SortFunc(result.values.SetpointData, func(a, b model.SetpointDataType) int {
 		return cmp.Compare(*a.SetpointId, *b.SetpointId)
 	})
-	relations, valid := roomHeatingModeRelations(row, supported, members)
+	relations, valid := roomSetpointModeRelations(row, supported, members)
 	result.relations = relations
 	return result, valid
 }

@@ -38,7 +38,7 @@ func TestManagedRoomHeatingSetpointsUseTheAddressedOwnerAndRetainObservation(t *
 		}
 		address := peer.discovery(t).server(t, rooms[i], "Setpoint")
 		deadlines := make(chan time.Time, 3)
-		write := offlinepeer.RoomHeatingSetpointClient(t, service.LocalDevice(), address.Entity, address.Feature, func(deadline time.Time) {
+		write := offlinepeer.RoomSetpointClient(t, service.LocalDevice(), address.Entity, address.Feature, func(deadline time.Time) {
 			deadlines <- deadline
 		})
 		if result := write(ctx, 2, 22, true); result != offlinepeer.Accepted {
@@ -181,7 +181,7 @@ func roomHeatingSetpointInput() *vehicleCutInput {
 					value.Symbols = append([]semreg.Symbol{{Namespace: fixtureRoomMode + "_supported", Token: "auto", Known: true}}, value.Symbols...)
 				}
 			}
-			facts, settings, capability := roomHeatingSetpointFixture(room, i)
+			facts, settings, capability := roomSetpointFixture(room, i, "heating")
 			page.Facts = append(page.Facts, facts...)
 			cut.Snapshots[i].Capabilities = append(cut.Snapshots[i].Capabilities, capability)
 			if name != "withdraw" || room != "room-a" {
@@ -193,14 +193,14 @@ func roomHeatingSetpointInput() *vehicleCutInput {
 	return input
 }
 
-func roomHeatingSetpointFixture(room string, index int) ([]graph.LensFact, []semdriver.SettingRoute, semreg.CapabilityInstance) {
+func roomSetpointFixture(room string, index int, function string) ([]graph.LensFact, []semdriver.SettingRoute, semreg.CapabilityInstance) {
 	snapshot, reference := roomModeFixture(room)
 	capability := snapshot.Capabilities[0]
-	capability.InstanceID += ":setpoint"
-	capability.Definition.ID = "thermal.room.capability_set_heating_setpoint"
+	capability.InstanceID += semreg.CapabilityInstanceID(":setpoint:" + function)
+	capability.Definition.ID = semreg.DefinitionID("thermal.room.capability_set_" + function + "_setpoint")
 	reference.Route.CapabilityInstance = capability.InstanceID
 	reference.Route.SourceID = semreg.SourceID("source:" + room)
-	reference.Operation.ID = "thermal.room.operation_set_heating_setpoint"
+	reference.Operation.ID = semreg.DefinitionID("thermal.room.operation_set_" + function + "_setpoint")
 	minimum := roomSetpointQuantity("28315", -2, "unit.kelvin")
 	maximum := roomSetpointQuantity("30315", -2, "unit.kelvin")
 	step := roomSetpointQuantity("5", -1, "unit.kelvin")
@@ -225,24 +225,24 @@ func roomHeatingSetpointFixture(room string, index int) ([]graph.LensFact, []sem
 		return fact
 	}
 	complete := true
-	facts := []graph.LensFact{observed("thermal.room.setpoint_heating_relation_complete", reference.For.Key, semreg.Value{Kind: semreg.ValueBoolean, Boolean: &complete})}
+	facts := []graph.LensFact{observed("thermal.room.setpoint_"+function+"_relation_complete", reference.For.Key, semreg.Value{Kind: semreg.ValueBoolean, Boolean: &complete})}
 	var settings []semdriver.SettingRoute
 	for i, id := range []semreg.Value{roomSetpointQuantity("2", 0, "unit.one"), roomSetpointQuantity("1", int32(index), "unit.one")} {
 		setting := reference
-		setting.For.Key.FactID = fixtureHeatingSetpoint
-		setting.For.Key.Dimensions = append([]semreg.Dimension{{ID: "thermal.dimension.heating_setpoint", Value: id}}, reference.For.Key.Dimensions...)
-		setting.Owner = semdriver.SourceRef{For: setting.For, Producer: setting.For.Subject, PathKey: "heating"}
+		setting.For.Key.FactID = semreg.DefinitionID("thermal.room.setpoint_" + function + "_value")
+		setting.For.Key.Dimensions = append([]semreg.Dimension{{ID: semreg.DefinitionID("thermal.dimension." + function + "_setpoint"), Value: id}}, reference.For.Key.Dimensions...)
+		setting.Owner = semdriver.SourceRef{For: setting.For, Producer: setting.For.Subject, PathKey: function}
 		settings = append(settings, setting)
-		const modes = "thermal.room.setpoint_heating_modes"
-		values := []semreg.Symbol{{Namespace: modes, Token: "auto", Known: true}}
+		modes := "thermal.room.setpoint_" + function + "_modes"
+		values := []semreg.Symbol{{Namespace: semreg.DefinitionID(modes), Token: "auto", Known: true}}
 		if i == 0 {
-			values = append(values, semreg.Symbol{Namespace: modes, Token: "on", Known: true})
+			values = append(values, semreg.Symbol{Namespace: semreg.DefinitionID(modes), Token: "on", Known: true})
 		}
 		facts = append(facts,
-			observed(fixtureHeatingSetpoint, setting.For.Key, roomSetpointQuantity([]string{"29415", "29315"}[i], -2, "unit.kelvin")),
-			observed("thermal.room.setpoint_heating_minimum", setting.For.Key, minimum),
-			observed("thermal.room.setpoint_heating_maximum", setting.For.Key, maximum),
-			observed("thermal.room.setpoint_heating_step", setting.For.Key, step),
+			observed(string(setting.For.Key.FactID), setting.For.Key, roomSetpointQuantity([]string{"29415", "29315"}[i], -2, "unit.kelvin")),
+			observed("thermal.room.setpoint_"+function+"_minimum", setting.For.Key, minimum),
+			observed("thermal.room.setpoint_"+function+"_maximum", setting.For.Key, maximum),
+			observed("thermal.room.setpoint_"+function+"_step", setting.For.Key, step),
 			observed(modes, setting.For.Key, semreg.Value{Kind: semreg.ValueSymbols, Symbols: values}),
 		)
 	}
