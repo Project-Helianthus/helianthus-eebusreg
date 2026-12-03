@@ -100,6 +100,10 @@ func TestControlSetpointPeerWritesPreserveFieldIDsAndValidity(t *testing.T) {
 				t.Fatalf("setpoint descriptions %+v, want only %s in W", rows, tc.scope)
 			}
 			peer.bind(t)
+			// This fixture passes model values directly to ProcessCmd, without JSON decoding.
+			relativeEnd := func(duration time.Duration) *model.TimePeriodType {
+				return &model.TimePeriodType{EndTime: model.NewAbsoluteOrRelativeTimeTypeFromDuration(duration)}
+			}
 			variants := []struct {
 				name     string
 				active   bool
@@ -107,8 +111,8 @@ func TestControlSetpointPeerWritesPreserveFieldIDsAndValidity(t *testing.T) {
 				duration *semreg.Value
 			}{
 				{name: "omitted", active: true},
-				{"inactive_with_duration", false, model.NewTimePeriodTypeWithRelativeEndTime(47 * time.Second), ptr(quantity("47", 0, "unit.second"))},
-				{"zero_deactivation", true, model.NewTimePeriodTypeWithRelativeEndTime(0), ptr(quantity("0", 0, "unit.second"))},
+				{"inactive_with_duration", false, relativeEnd(47 * time.Second), ptr(quantity("47", 0, "unit.second"))},
+				{"zero_deactivation", true, relativeEnd(0), ptr(quantity("0", 0, "unit.second"))},
 			}
 			for _, variation := range variants {
 				t.Run(variation.name, func(t *testing.T) {
