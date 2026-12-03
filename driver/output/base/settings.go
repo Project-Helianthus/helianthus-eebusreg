@@ -18,6 +18,7 @@ type settingCut struct {
 	byResource     map[string]operations.Capture
 	heatPumpLimits map[string]int
 	overruns       map[string]*eebusfacade.DHWOverrunObservation
+	overrunRoutes  map[dhwOverrunRoute]int
 	roomModes      map[roomModeKey][]string
 	roomSetpoints  map[string][]eebusfacade.RoomSetpointCohort
 	vehicles       map[*eebusruntime.LensResult]vehicleCut
@@ -94,6 +95,7 @@ func (s *outputSession) retain(cut semdriver.SemanticCut, prepared preparedCut) 
 	if s.port != nil {
 		current.heatPumpLimits = heatPumpLimitRoutes(cut.SettingRoutes, current.byResource)
 		current.roomModes = admittedRoomModes(cut.SettingRoutes, current.byResource, prepared.results)
+		current.overrunRoutes = dhwOverrunRoutes(cut.SettingRoutes, current.byResource, prepared.overruns)
 		current.roomSetpoints = admittedRoomSetpoints(cut.SettingRoutes, current.byResource, prepared.results, prepared.roomSetpoints)
 	}
 	s.current.Store(current)

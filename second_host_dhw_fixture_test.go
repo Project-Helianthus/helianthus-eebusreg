@@ -135,3 +135,44 @@ func nativeDHWModeSet(id semreg.DefinitionID) *semreg.Value {
 		{Namespace: id, Token: "on", Known: true},
 	}}
 }
+
+func NewSecondHostDHWLoadingOwners(t *testing.T) *SecondHostPowerOwnerFactory {
+	t.Helper()
+	owners := make(map[semdriver.InstanceKey]*secondHostPowerOwner)
+	const fact = "thermal.dhw.one_time_overrun"
+	for _, name := range []string{"circuit-a", "circuit-b"} {
+		plant := routerPlant{
+			asset: "asset:" + name, binding: "binding:" + name, source: "source:" + name,
+			epoch: "source-epoch:" + name, generation: "1", service: "service:" + name, capability: "cap:" + name,
+			resource: "resource:" + name, pack: "helianthus.pack.thermal",
+			operation: "thermal.dhw.operation_start_one_time_overrun", argument: fact, dimension: "thermal.dimension.dhw",
+		}
+		start := routerRoute(plant)
+		batch := secondHostDHWBatch(plant, start, "thermal.dhw.capability_start_one_time_overrun")
+		value := func(token string) *semreg.Value {
+			return &semreg.Value{Kind: semreg.ValueSymbol, Symbol: &semreg.Symbol{Namespace: fact, Token: token, Known: true}}
+		}
+		batch.FactUpserts = []semreg.FactCandidate{secondHostDHWFact(plant, start, fact, value("inactive"), false)}
+		batch.CapabilityUpserts[0].Constraints = []semreg.TypedField{{ID: fact, Value: *value("active")}}
+		owner := &secondHostPowerOwner{t: t, setting: &start}
+		if name == "circuit-b" {
+			stop := start
+			stop.Operation.ID = "thermal.dhw.operation_stop_one_time_overrun"
+			stop.Route.CapabilityInstance += ":stop"
+			capability := batch.CapabilityUpserts[0]
+			capability.InstanceID = stop.Route.CapabilityInstance
+			capability.Definition.ID = "thermal.dhw.capability_stop_one_time_overrun"
+			capability.Constraints = []semreg.TypedField{{ID: fact, Value: *value("inactive")}}
+			batch.CapabilityUpserts = append(batch.CapabilityUpserts, capability)
+			owner.additionalSettings = []semdriver.SettingRoute{stop}
+		}
+		kernel, err := semreg.NewGraphPublicationKernel(semreg.AssetID(plant.asset), routerCatalog(t), thermal.New())
+		if err != nil {
+			t.Fatal(err)
+		}
+		plant.snapshot = routerApply(t, kernel, batch)
+		owner.plant = plant
+		owners[semdriver.InstanceKey(name)] = owner
+	}
+	return &SecondHostPowerOwnerFactory{owners: owners}
+}
