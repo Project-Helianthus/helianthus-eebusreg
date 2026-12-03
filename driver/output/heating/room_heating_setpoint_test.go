@@ -59,3 +59,49 @@ func TestRoomHeatingSetpointRecordsKeepSharedModeMembership(t *testing.T) {
 		t.Fatal("on mode associated with two setpoints was advertised")
 	}
 }
+
+func TestRoomSetpointPublicationRollbackKeepsMonitoringAndClearsWrites(t *testing.T) {
+	node := preparedNode(t)
+	entity := outputEntity(node, "c")
+	hvac, err := newRoomModeFeature(entity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setpoint, err := newRoomSetpointFeature(entity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	monitoring := model.UseCaseNameTypeMonitoringOfRoomHeatingSystemFunction
+	if _, err := node.RegisterUseCase("c", eebusfacade.OutputUseCase{
+		Actor: model.UseCaseActorTypeHVACRoom, Name: monitoring,
+		Version: "1.0.0", Available: true, Scenarios: []model.UseCaseScenarioSupportType{1}, Features: []string{"hvac"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	names := map[model.UseCaseNameType]bool{}
+	for _, row := range roomSetpointRows {
+		names[row.name] = true
+	}
+	if _, err := updateRoomSetpointUseCases(node, "c", eebusfacade.RoomSetpointCut{}, names); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishRoomSetpointData(hvac, setpoint, roomSetpoints{}); err != nil {
+		t.Fatal(err)
+	}
+	setpoint.route.Store(&roomSetpointRoute{})
+	if err := discardRoomSetpointData(node, "c", hvac, setpoint); err != nil {
+		t.Fatal(err)
+	}
+	if setpoint.route.Load() != nil || hvac.setpointRelation.Load() ||
+		serverFeature(entity, model.FeatureTypeTypeSetpoint) != nil {
+		t.Fatal("rolled-back configuration retains a route, relationship, or Setpoint server")
+	}
+	for name := range names {
+		if node.HasUseCaseSupport("c", model.UseCaseActorTypeHVACRoom, name) {
+			t.Fatalf("rolled-back configuration remains announced: %s", name)
+		}
+	}
+	if !node.HasUseCaseSupport("c", model.UseCaseActorTypeHVACRoom, monitoring) {
+		t.Fatal("roll-back withdrew independent room monitoring")
+	}
+}
