@@ -45,7 +45,7 @@ var roomObservationElements = []string{
 
 func heatingModeScope(element string) (family, dimension string) {
 	switch element {
-	case "thermal.mode.dhw", "thermal.mode.dhw_supported":
+	case "thermal.mode.dhw", "thermal.mode.dhw_supported", "thermal.dhw.one_time_overrun":
 		return "dhw", "thermal.dimension.dhw"
 	case "thermal.room.mode_zone", "thermal.room.mode_zone_supported",
 		"thermal.room.mode_zone_cooling", "thermal.room.mode_zone_cooling_supported":
@@ -76,7 +76,7 @@ func noteAbsentObservations(result *eebusruntime.LensResult) {
 	case "room":
 		elements = roomObservationElements
 	case "dhw":
-		elements = []string{"thermal.measurement.dhw_temperature", "thermal.mode.dhw", "thermal.mode.dhw_supported"}
+		elements = []string{"thermal.measurement.dhw_temperature", "thermal.mode.dhw", "thermal.mode.dhw_supported", "thermal.dhw.one_time_overrun"}
 	case "pv string":
 		if result.InputDimension {
 			return

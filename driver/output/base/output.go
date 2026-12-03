@@ -137,7 +137,7 @@ func (o *Output) StartOutput(ctx context.Context, input semdriver.SemanticInput,
 		}
 		return err
 	}
-	if err := o.applyCut(ctx, input, cut, session); err != nil {
+	if err := o.applyCut(ctx, input, cut, session, false); err != nil {
 		return err
 	}
 	var cursor semdriver.Cursor
@@ -161,21 +161,21 @@ func (o *Output) StartOutput(ctx context.Context, input semdriver.SemanticInput,
 				}
 				return err
 			}
-			if err := o.applyCut(ctx, input, cut, session); err != nil {
+			if err := o.applyCut(ctx, input, cut, session, false); err != nil {
 				return err
 			}
 			cursor = semdriver.Cursor{}
 			continue
 		}
 		for _, commit := range changes.Commits {
-			if err := o.applyCut(ctx, input, commit, session); err != nil {
+			if err := o.applyCut(ctx, input, commit, session, true); err != nil {
 				return err
 			}
 		}
 	}
 }
 
-func (o *Output) applyCut(ctx context.Context, input semdriver.SemanticInput, cut semdriver.SemanticCut, session *outputSession) error {
+func (o *Output) applyCut(ctx context.Context, input semdriver.SemanticInput, cut semdriver.SemanticCut, session *outputSession, live bool) error {
 	session.current.Store(nil)
 	prepared, err := prepareCut(ctx, input, cut.Ref, o.enabled)
 	if err != nil {
@@ -193,6 +193,7 @@ func (o *Output) applyCut(ctx context.Context, input semdriver.SemanticInput, cu
 	losses := [][]string(nil)
 	if o.binding != nil {
 		session.retain(cut, prepared.assets)
+		markDHWOverruns(prepared.results, live)
 		losses = o.binding.ApplyCut(prepared.results)
 	}
 	if blockBeforeRecord != nil {
@@ -200,6 +201,16 @@ func (o *Output) applyCut(ctx context.Context, input semdriver.SemanticInput, cu
 	}
 	o.record(prepared, losses, true)
 	return nil
+}
+
+func markDHWOverruns(results []eebusruntime.LensResult, live bool) {
+	for _, result := range results {
+		for _, fact := range result.Facts {
+			if fact.DHWOverrun != nil {
+				fact.DHWOverrun.Live = live
+			}
+		}
+	}
 }
 
 // blockBeforeRecord lets a test read the manager reason after addresses

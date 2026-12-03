@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
@@ -300,13 +301,14 @@ func convertDraft(item draft, parent string, cited, enabled bool) eebusruntime.L
 		if modeFamily != "" && (item.family != modeFamily || dimensionText(fact.Key, modeDimension) != item.id) {
 			continue
 		}
-		value, quality, ok := promotedValue(fact)
-		if !ok {
+		candidate := promotedCandidate(fact)
+		if candidate == nil {
 			if element != "" {
 				missing = append(missing, element)
 			}
 			continue
 		}
+		value := *candidate.Value
 		if element != "" {
 			promoted[element] = struct{}{}
 		}
@@ -316,12 +318,13 @@ func convertDraft(item draft, parent string, cited, enabled bool) eebusruntime.L
 			value.Symbol = nil
 		}
 		result.Facts = append(result.Facts, eebusruntime.LensFact{
-			Element:   element,
-			Phase:     dimensionText(fact.Key, dimensionPhase),
-			Connector: dimensionText(fact.Key, dimensionConnector),
-			Value:     lensValue(element, value),
-			Unit:      quantityUnit(value),
-			Quality:   lensQuality(quality),
+			Element:    element,
+			Phase:      dimensionText(fact.Key, dimensionPhase),
+			Connector:  dimensionText(fact.Key, dimensionConnector),
+			Value:      lensValue(element, value),
+			Unit:       quantityUnit(value),
+			Quality:    lensQuality(candidate.Quality),
+			DHWOverrun: overrunObservation(element, fact, candidate),
 		})
 	}
 	for _, element := range missing {
@@ -649,8 +652,40 @@ func activePowerDefinition(facts []graph.LensFact) semreg.DefinitionRef {
 }
 
 func promotedValue(fact graph.LensFact) (semreg.Value, semreg.Quality, bool) {
-	if len(fact.Conflicts) > 0 {
+	candidate := promotedCandidate(fact)
+	if candidate == nil {
 		return semreg.Value{}, semreg.Quality{}, false
+	}
+	return *candidate.Value, candidate.Quality, true
+}
+
+func overrunObservation(element string, fact graph.LensFact, candidate *semreg.FactCandidate) *eebusruntime.DHWOverrunObservation {
+	if element != "thermal.dhw.one_time_overrun" || candidate.Quality.Assertion != semreg.AssertionObserved ||
+		candidate.BindingID == nil || candidate.SourceEpochID == nil || candidate.DriverGeneration == nil {
+		return nil
+	}
+	freshness := candidate.Quality.Freshness
+	if evaluation, ok := evaluationFor(fact.Evaluation, candidate.CandidateID); ok {
+		freshness = evaluation.Freshness
+	}
+	if freshness != semreg.FreshnessFresh {
+		return nil
+	}
+	receipt := candidate.Times.ReceiptMonotonic
+	tick, err := strconv.ParseUint(string(receipt.Nanoseconds), 10, 64)
+	if err != nil || receipt.ClockEpochID == "" {
+		return nil
+	}
+	return &eebusruntime.DHWOverrunObservation{
+		Binding: string(*candidate.BindingID), Epoch: string(*candidate.SourceEpochID),
+		Generation: string(*candidate.DriverGeneration), Candidate: string(candidate.CandidateID),
+		Revision: string(candidate.Revision), ClockEpoch: string(receipt.ClockEpochID), ReceiptNS: tick,
+	}
+}
+
+func promotedCandidate(fact graph.LensFact) *semreg.FactCandidate {
+	if len(fact.Conflicts) > 0 {
+		return nil
 	}
 	var chosen *semreg.FactCandidate
 	for index := range fact.Candidates {
@@ -668,14 +703,11 @@ func promotedValue(fact graph.LensFact) (semreg.Value, semreg.Quality, bool) {
 			}
 		}
 		if chosen != nil {
-			return semreg.Value{}, semreg.Quality{}, false
+			return nil
 		}
 		chosen = candidate
 	}
-	if chosen == nil {
-		return semreg.Value{}, semreg.Quality{}, false
-	}
-	return *chosen.Value, chosen.Quality, true
+	return chosen
 }
 
 func evaluationFor(rows []semreg.EvaluatedFact, id semreg.CandidateID) (semreg.EvaluatedFact, bool) {

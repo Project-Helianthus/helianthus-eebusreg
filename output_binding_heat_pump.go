@@ -86,6 +86,7 @@ func (b *OutputBinding) serveHeatingTemperature(result LensResult) error {
 	}
 	entity := b.byResource[result.ResourceID]
 	entity.heatingFacts = retainScopedFacts(entity.heatingFacts, update)
+	completion := entity.observeDHWOverrun(result)
 	facts := make([]heatingTemperatureFact, 0, len(entity.heatingFacts))
 	for _, item := range entity.heatingFacts {
 		facts = append(facts, heatingTemperatureFact{
@@ -93,10 +94,10 @@ func (b *OutputBinding) serveHeatingTemperature(result LensResult) error {
 			Assertion: semreg.AssertionKind(item.Quality.Assertion),
 		})
 	}
-	entity.render = func() error {
+	render := func(notifyCompletion bool) error {
 		loss, err := heating.ServeTemperature(b.node, entity.address, facts)
 		if result.Family == "room" || result.Family == "dhw" {
-			modeLoss, modeErr := heating.ServeSystemFunctionModes(b.node, entity.address, facts)
+			modeLoss, modeErr := heating.ServeSystemFunctionModes(b.node, entity.address, facts, notifyCompletion)
 			loss = append(loss, modeLoss...)
 			err = errors.Join(err, modeErr)
 		}
@@ -104,6 +105,7 @@ func (b *OutputBinding) serveHeatingTemperature(result LensResult) error {
 		b.recordGaps(result.ResourceID, loss)
 		return err
 	}
+	entity.render = func() error { return render(false) }
 	b.byResource[result.ResourceID] = entity
-	return entity.render()
+	return render(completion)
 }

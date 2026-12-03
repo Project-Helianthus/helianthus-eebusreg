@@ -20,7 +20,7 @@ func TestOutputCutReconcilesInverterParent(t *testing.T) {
 		t.Helper()
 		script.setLens(page.Cut, lensHierarchy, page)
 		script.setLens(page.Cut, lensComposition, page)
-		if err := output.applyCut(context.Background(), script, semdriver.SemanticCut{Ref: page.Cut}, session); err != nil {
+		if err := output.applyCut(context.Background(), script, semdriver.SemanticCut{Ref: page.Cut}, session, false); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -126,6 +126,7 @@ type boundEntity struct {
 	render        func() error
 	vehicleFacts  []LensFact
 	heatingFacts  []LensFact
+	dhwOverrun    *dhwOverrunState
 	pvStringFacts []LensFact
 }
 
@@ -161,18 +162,6 @@ type LensOperation struct {
 	Unit          string
 	OwnCapability bool
 	Converted     bool
-}
-
-// LensFact is one promoted SemReg element carried on a lens result.
-// Phase and Connector are the dimension values of that element.
-// The quantity stays in its SemReg unit.
-type LensFact struct {
-	Element   string
-	Phase     string
-	Connector string
-	Value     LensValue
-	Unit      string
-	Quality   LensQuality
 }
 
 // LensValue is the typed value of one SemReg element.
@@ -435,6 +424,7 @@ func (b *OutputBinding) withdraw(resourceID, kind string) error {
 	entity.render, entity.setting, entity.powerLimit = nil, nil, nil
 	entity.vehicleFacts = nil
 	entity.heatingFacts = nil
+	entity.dhwOverrun = nil
 	entity.pvStringFacts = nil
 	b.byResource[resourceID] = entity
 	delete(b.gaps, resourceID)
