@@ -413,6 +413,12 @@ func TestRemoteUseCasesStaleAfterDisconnectKeepsValueAndTime(t *testing.T) {
 
 	before := useCaseObservationsByKey(t, rig.snapshot())
 	rig.sessions.set(1, false)
+	rig.publishDirect(t, rig.dataEvent(spinemodel.FunctionTypeMeasurementListData,
+		&spinemodel.MeasurementListDataType{MeasurementData: []spinemodel.MeasurementDataType{useCaseValue(1, 1800, 0)}},
+		spinemodel.CmdClassifierTypeReply))
+	rig.publishDirect(t, rig.dataEvent(spinemodel.FunctionTypeMeasurementListData,
+		&spinemodel.MeasurementListDataType{MeasurementData: []spinemodel.MeasurementDataType{useCaseValue(1, 1900, 0)}},
+		spinemodel.CmdClassifierTypeNotify))
 	after := useCaseObservationsByKey(t, rig.useCases.snapshot([]runtimeGraphObservation{rig.observation(false)}).Remotes[0])
 	for _, key := range []useCaseKey{{grid, 2, "power", ""}, {grid, 1, "powerLimitationFactor", ""}} {
 		current, retained := before[key], after[key]
