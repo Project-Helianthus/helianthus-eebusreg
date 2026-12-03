@@ -81,6 +81,27 @@ func dhwConfigurationScenarios(mode bool, overrun model.HvacOverrunStatusType, c
 	return scenarios
 }
 
+func (feature *roomModeFeature) installDHWConfiguration(node *eebusfacade.OutputNode, address string,
+	actor model.UseCaseActorType, scenarios []model.UseCaseScenarioSupportType, routes roomModeRoutes,
+	control *dhwOverrunControl, overrunPublished bool,
+) error {
+	if feature != nil {
+		feature.overrunPublished.Store(overrunPublished)
+		feature.overrunControl.Store(control)
+		if len(routes) != 0 {
+			feature.routes.Store(&routes)
+		}
+	}
+	if err := publishDHWConfiguration(node, address, actor, scenarios); err != nil {
+		if feature != nil {
+			feature.overrunControl.Store(nil)
+			feature.routes.Store(nil)
+		}
+		return err
+	}
+	return nil
+}
+
 func publishDHWConfiguration(node *eebusfacade.OutputNode, address string, actor model.UseCaseActorType, scenarios []model.UseCaseScenarioSupportType) error {
 	const useCase = model.UseCaseNameTypeConfigurationOfDhwSystemFunction
 	previous, _ := node.UseCaseScenarios(address, actor, useCase)

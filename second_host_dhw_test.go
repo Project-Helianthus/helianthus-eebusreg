@@ -209,7 +209,7 @@ func TestSecondHostDHWLoadingActionsRequireTheirExactCircuitRoutes(t *testing.T)
 	wire := factory.runtime.GridGuard(t)
 	for _, name := range []string{"circuit-a", "circuit-b"} {
 		resource := "resource:" + name
-		waitSecondHostEntity(t, ctx, startup.binding, resource)
+		waitSecondHostDHWSystemFunction(t, ctx, factory.runtime, startup.binding, resource, 2)
 		native := secondHostNativeEntity(t, wire, startup.binding, resource)
 		expiry := make(chan time.Time, 6)
 		write := native.OverrunWrite(t, func(deadline time.Time) { expiry <- deadline })

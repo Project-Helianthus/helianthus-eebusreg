@@ -158,21 +158,17 @@ func serveSystemFunctionModes(surface any, address string, facts []fact, writes 
 		}
 	}
 	if entity.EntityType() == dhw {
-		if err := publishDHWConfiguration(node, address, actor, dhwScenarios); err != nil {
+		if err := roomFeature.installDHWConfiguration(node, address, actor, dhwScenarios, routes, control, overrun != ""); err != nil {
 			return losses, err
 		}
 	}
 	if err := withdrawModeUseCases(node, address, actor, withdrawals, routes); err != nil {
 		return losses, err
 	}
-	if entity.EntityType() == dhw && roomFeature != nil {
-		roomFeature.overrunPublished.Store(overrun != "")
-		roomFeature.overrunControl.Store(control)
-	}
-	if len(routes) != 0 {
+	if entity.EntityType() == room && len(routes) != 0 {
 		roomFeature.routes.Store(&routes)
 		for _, row := range systems {
-			if _, available := routes[row.id]; row.entity == room && entity.EntityType() == room && available {
+			if _, available := routes[row.id]; row.entity == room && available {
 				if err := publishRoomModeUseCase(node, address, actor, roomModeUseCase(row), true); err != nil {
 					roomFeature.routes.Store(nil)
 					return losses, err
