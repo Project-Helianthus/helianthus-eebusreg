@@ -88,9 +88,9 @@ func (b *OutputBinding) serveHeatingTemperature(result LensResult) error {
 	entity.heatingFacts = retainScopedFacts(entity.heatingFacts, update)
 	var stamp *eebusfacade.DHWOverrunObservation
 	if feed, ok := b.operations.(interface {
-		DHWOverrunFor(string) *eebusfacade.DHWOverrunObservation
+		DHWOverrunFor(string) any
 	}); ok && result.Family == "dhw" {
-		stamp = feed.DHWOverrunFor(result.ResourceID)
+		stamp, _ = feed.DHWOverrunFor(result.ResourceID).(*eebusfacade.DHWOverrunObservation)
 	}
 	completion := entity.observeDHWOverrun(result, stamp)
 	facts := make([]heatingTemperatureFact, 0, len(entity.heatingFacts))
@@ -121,8 +121,19 @@ func (b *OutputBinding) serveHeatingTemperature(result LensResult) error {
 
 const dhwOverrunElement = "thermal.dhw.one_time_overrun"
 
+type dhwOverrunLineage struct {
+	Binding    string
+	Epoch      string
+	Generation string
+	Candidate  string
+	Revision   string
+	ClockEpoch string
+	ReceiptNS  uint64
+	Live       bool
+}
+
 type dhwOverrunState struct {
-	observation eebusfacade.DHWOverrunObservation
+	observation dhwOverrunLineage
 	finished    bool
 }
 
@@ -145,7 +156,7 @@ func (entity *boundEntity) observeDHWOverrun(result LensResult, stamp *eebusfaca
 		entity.dhwOverrun = nil
 		return false
 	}
-	current := *stamp
+	current := dhwOverrunLineage(*stamp)
 	finished := fact.Value.Symbol == dhwOverrunElement+".finished"
 	previous := entity.dhwOverrun
 	entity.dhwOverrun = &dhwOverrunState{observation: current, finished: finished}
@@ -153,7 +164,7 @@ func (entity *boundEntity) observeDHWOverrun(result LensResult, stamp *eebusfaca
 		newDHWOverrunObservation(previous.observation, current)
 }
 
-func newDHWOverrunObservation(previous, current eebusfacade.DHWOverrunObservation) bool {
+func newDHWOverrunObservation(previous, current dhwOverrunLineage) bool {
 	return current.Binding == previous.Binding && current.Epoch == previous.Epoch &&
 		current.Generation == previous.Generation && current.ClockEpoch == previous.ClockEpoch &&
 		current.ReceiptNS > previous.ReceiptNS &&

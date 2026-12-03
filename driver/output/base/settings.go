@@ -97,7 +97,7 @@ func (s *outputSession) retain(cut semdriver.SemanticCut, assets map[string]stri
 	s.current.Store(current)
 }
 
-func (s *outputSession) DHWOverrunFor(resource string) *eebusfacade.DHWOverrunObservation {
+func (s *outputSession) DHWOverrunFor(resource string) any {
 	if current := s.current.Load(); current != nil {
 		return current.overruns[resource]
 	}
