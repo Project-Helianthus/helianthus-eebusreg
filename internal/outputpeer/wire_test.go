@@ -181,6 +181,22 @@ func (s *wireDiagnosisSender) Request(class model.CmdClassifierType, source, des
 
 func attachWireDiagnosisPeer(t *testing.T, local spineapi.DeviceLocalInterface, ski string) (spineapi.FeatureRemoteInterface, *wireDiagnosisSender) {
 	t.Helper()
+	return attachWireDiagnosisActor(t, local, ski, model.UseCaseActorTypeCEM, []model.UseCaseSupportType{
+		wireDiagnosisSupport(model.UseCaseNameTypeOptimizationOfSelfConsumptionDuringEVCharging, 2),
+	}, model.FunctionTypeDeviceDiagnosisHeartbeatData)
+}
+
+func wireDiagnosisSupport(useCase model.UseCaseNameType, scenarios ...model.UseCaseScenarioSupportType) model.UseCaseSupportType {
+	return model.UseCaseSupportType{
+		UseCaseName: &useCase, UseCaseVersion: wirePeerPtr(model.SpecificationVersionType("1.0.1")),
+		UseCaseAvailable: wirePeerPtr(true), ScenarioSupport: scenarios,
+	}
+}
+
+func attachWireDiagnosisActor(t *testing.T, local spineapi.DeviceLocalInterface, ski string, actor model.UseCaseActorType,
+	support []model.UseCaseSupportType, functions ...model.FunctionType,
+) (spineapi.FeatureRemoteInterface, *wireDiagnosisSender) {
+	t.Helper()
 	sender := &wireDiagnosisSender{reads: make(chan wireDiagnosisRead, 2), subscriptions: make(chan model.FeatureAddressType, 2)}
 	remote := spine.NewDeviceRemote(local, ski, sender)
 	remote.UpdateDevice(&model.NetworkManagementDeviceDescriptionDataType{DeviceAddress: &model.DeviceAddressType{Device: wirePeerPtr(model.AddressDeviceType(ski))}})
@@ -189,17 +205,17 @@ func attachWireDiagnosisPeer(t *testing.T, local spineapi.DeviceLocalInterface, 
 	entity := spine.NewEntityRemote(remote, model.EntityTypeTypeCEM, []model.AddressEntityType{1})
 	remote.AddEntity(entity)
 	feature := spine.NewFeatureRemote(1, entity, model.FeatureTypeTypeDeviceDiagnosis, model.RoleTypeServer)
-	feature.SetOperations([]model.FunctionPropertyType{{
-		Function: wirePeerPtr(model.FunctionTypeDeviceDiagnosisHeartbeatData), PossibleOperations: &model.PossibleOperationsType{Read: &model.PossibleOperationsReadType{}},
-	}})
+	var operations []model.FunctionPropertyType
+	for _, function := range functions {
+		operations = append(operations, model.FunctionPropertyType{
+			Function: &function, PossibleOperations: &model.PossibleOperationsType{Read: &model.PossibleOperationsReadType{}},
+		})
+	}
+	feature.SetOperations(operations)
 	entity.AddFeature(feature)
 	manager := remote.Entity([]model.AddressEntityType{0}).FeatureOfTypeAndRole(model.FeatureTypeTypeNodeManagement, model.RoleTypeSpecial)
 	announcement := &model.NodeManagementUseCaseDataType{UseCaseInformation: []model.UseCaseInformationDataType{{
-		Address: feature.Address(), Actor: wirePeerPtr(model.UseCaseActorTypeCEM),
-		UseCaseSupport: []model.UseCaseSupportType{{
-			UseCaseName: wirePeerPtr(model.UseCaseNameTypeOptimizationOfSelfConsumptionDuringEVCharging), UseCaseVersion: wirePeerPtr(model.SpecificationVersionType("1.0.1")),
-			UseCaseAvailable: wirePeerPtr(true), ScenarioSupport: []model.UseCaseScenarioSupportType{2},
-		}},
+		Address: feature.Address(), Actor: &actor, UseCaseSupport: support,
 	}}}
 	if _, err := manager.UpdateData(true, model.FunctionTypeNodeManagementUseCaseData, announcement, nil, nil); err != nil {
 		t.Fatal(err)

@@ -126,7 +126,7 @@ func TestVehiclePeerDiagnosisPublishesThroughManagedHost(t *testing.T) {
 	assertFixturePeerFacts(t, ctx, session, map[semreg.ResourceID]int{first: 1, second: 1})
 }
 
-func openFixtureObserver(t *testing.T, ctx context.Context, first, second semreg.ResourceID) semdriver.Session {
+func openFixtureObserver(t *testing.T, ctx context.Context, first, second semreg.ResourceID, roles ...string) semdriver.Session {
 	t.Helper()
 	owner := peerFixtureFactory{kind: "fixture.vehicle", start: func(ctx context.Context, session semdriver.Session) error {
 		return publishFixtureVehicles(ctx, session, first, second)
@@ -142,8 +142,13 @@ func openFixtureObserver(t *testing.T, ctx context.Context, first, second semreg
 		Owner: life.Ref{Driver: owner.kind, Instance: "vehicles"}, Observer: life.Ref{Driver: observer.kind, Instance: "peers"},
 		Resource: first, Priority: 10, Freshness: policy,
 	}
-	for _, name := range []string{"counter", "operating_state", "last_error_code", "timestamp", "timeout"} {
-		grant.Keys = append(grant.Keys, peerDiagnosisFact(semreg.PublicationBatch{}, first, "cem", "", Value{Field: name}, semreg.EvidenceRef{}, policy, 1).Key)
+	if len(roles) == 0 {
+		roles = []string{"cem"}
+	}
+	for _, role := range roles {
+		for _, name := range []string{"counter", "operating_state", "last_error_code", "timestamp", "timeout"} {
+			grant.Keys = append(grant.Keys, peerDiagnosisFact(semreg.PublicationBatch{}, first, role, "", Value{Field: name}, semreg.EvidenceRef{}, policy, 1).Key)
+		}
 	}
 	secondGrant := grant
 	secondGrant.Resource = second
