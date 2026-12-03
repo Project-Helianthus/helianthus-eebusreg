@@ -103,14 +103,14 @@ func (b *OutputBinding) serveHeatingTemperature(result LensResult) error {
 			Assertion: semreg.AssertionKind(item.Quality.Assertion),
 		})
 	}
-	roomWrite := b.roomHeatingModeWrite(result)
+	roomWrites := b.roomModeWrites(result)
 	render := func(notifyCompletion bool) error {
 		loss, err := heating.ServeTemperature(b.node, entity.address, facts)
 		var modeLoss []string
 		var modeErr error
 		switch result.Family {
 		case "room":
-			modeLoss, modeErr = heating.ServeRoomHeatingModes(b.node, entity.address, facts, roomWrite)
+			modeLoss, modeErr = heating.ServeRoomModes(b.node, entity.address, facts, roomWrites)
 		case "dhw":
 			modeLoss, modeErr = heating.ServeSystemFunctionModes(b.node, entity.address, facts, notifyCompletion)
 		}
@@ -178,33 +178,41 @@ func newDHWOverrunObservation(previous, current dhwOverrunLineage) bool {
 		(current.Candidate != previous.Candidate || current.Revision != previous.Revision)
 }
 
-type roomHeatingModeWrite = func(semreg.DefinitionRef, []semreg.TypedField, operations.Budget, string, string) (operations.Outcome, error)
+type roomModeWrite = func(semreg.DefinitionRef, []semreg.TypedField, operations.Budget, string, string) (operations.Outcome, error)
 
-func (b *OutputBinding) roomHeatingModeWrite(result LensResult) roomHeatingModeWrite {
-	if result.Family != "room" || result.Overlapping || !hasCurrentRoomHeatingModes(result.Facts) {
+func (b *OutputBinding) roomModeWrites(result LensResult) map[string]roomModeWrite {
+	if result.Family != "room" || result.Overlapping {
 		return nil
 	}
 	feed, ok := b.operations.(interface {
-		RoomHeatingModeFor(string) roomHeatingModeWrite
+		RoomModeFor(string, string) roomModeWrite
 	})
 	if !ok {
 		return nil
 	}
-	return feed.RoomHeatingModeFor(result.ResourceID)
+	writes := make(map[string]roomModeWrite, 2)
+	for _, element := range []string{"thermal.room.mode_zone", "thermal.room.mode_zone_cooling"} {
+		if hasCurrentRoomModes(result.Facts, element) {
+			if writer := feed.RoomModeFor(result.ResourceID, element); writer != nil {
+				writes[element] = writer
+			}
+		}
+	}
+	return writes
 }
 
-func hasCurrentRoomHeatingModes(facts []LensFact) bool {
+func hasCurrentRoomModes(facts []LensFact, element string) bool {
 	var observed, supported int
 	for _, item := range facts {
 		if item.Quality.Freshness != "fresh" {
 			continue
 		}
 		switch item.Element {
-		case "thermal.room.mode_zone":
+		case element:
 			if item.Quality.Assertion == "observed" {
 				observed++
 			}
-		case "thermal.room.mode_zone_supported":
+		case element + "_supported":
 			supported++
 		}
 	}

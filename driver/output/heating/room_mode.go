@@ -14,24 +14,26 @@ import (
 	"github.com/Project-Helianthus/helianthus-spine-go/spine"
 )
 
-type roomHeatingModeWrite = func(semreg.DefinitionRef, []semreg.TypedField, operations.Budget, string, string) (operations.Outcome, error)
+type roomModeWrite = func(semreg.DefinitionRef, []semreg.TypedField, operations.Budget, string, string) (operations.Outcome, error)
 
-type roomHeatingModeRoute struct {
+type roomModeRoute struct {
 	row   systemRow
 	modes map[model.HvacOperationModeIdType]model.HvacOperationModeTypeType
-	write roomHeatingModeWrite
+	write roomModeWrite
 }
 
-type roomHeatingModeFeature struct {
+type roomModeRoutes map[model.HvacSystemFunctionIdType]roomModeRoute
+
+type roomModeFeature struct {
 	*spine.FeatureLocal
-	route atomic.Pointer[roomHeatingModeRoute]
+	routes atomic.Pointer[roomModeRoutes]
 }
 
 const roomModeFunction = model.FunctionTypeHvacSystemFunctionListData
 
-func newRoomHeatingModeFeature(entity spineapi.EntityLocalInterface) (*roomHeatingModeFeature, error) {
+func newRoomModeFeature(entity spineapi.EntityLocalInterface) (*roomModeFeature, error) {
 	raw := spine.NewFeatureLocal(entity.NextFeatureId(), entity, model.FeatureTypeTypeHvac, model.RoleTypeServer)
-	feature := &roomHeatingModeFeature{FeatureLocal: raw}
+	feature := &roomModeFeature{FeatureLocal: raw}
 	for _, function := range []model.FunctionType{
 		model.FunctionTypeHvacSystemFunctionDescriptionListData,
 		model.FunctionTypeHvacOperationModeDescriptionListData,
@@ -47,18 +49,18 @@ func newRoomHeatingModeFeature(entity spineapi.EntityLocalInterface) (*roomHeati
 	return feature, nil
 }
 
-func (feature *roomHeatingModeFeature) Operations() map[model.FunctionType]spineapi.OperationsInterface {
+func (feature *roomModeFeature) Operations() map[model.FunctionType]spineapi.OperationsInterface {
 	operations := feature.FeatureLocal.Operations()
-	if feature.route.Load() == nil {
+	if feature.routes.Load() == nil {
 		operations = maps.Clone(operations)
 		operations[roomModeFunction] = spine.NewOperations(true, false, false, false)
 	}
 	return operations
 }
 
-func (feature *roomHeatingModeFeature) Information() *model.NodeManagementDetailedDiscoveryFeatureInformationType {
+func (feature *roomModeFeature) Information() *model.NodeManagementDetailedDiscoveryFeatureInformationType {
 	information := feature.FeatureLocal.Information()
-	if feature.route.Load() != nil {
+	if feature.routes.Load() != nil {
 		return information
 	}
 	for i, entry := range information.Description.SupportedFunction {
@@ -70,21 +72,21 @@ func (feature *roomHeatingModeFeature) Information() *model.NodeManagementDetail
 	return information
 }
 
-func (feature *roomHeatingModeFeature) AllowsUnboundWrite(function model.FunctionType, peer spineapi.FeatureRemoteInterface) bool {
-	// CRHSF V1.0.0 §3.4.1.1 discourages binding for scenario 1.
-	return function == roomModeFunction && peer.Type() == model.FeatureTypeTypeHvac && feature.route.Load() != nil
+func (feature *roomModeFeature) AllowsUnboundWrite(function model.FunctionType, peer spineapi.FeatureRemoteInterface) bool {
+	// CRHSF and CRCSF V1.0.0 §3.4.1.1 discourage binding for scenario 1.
+	return function == roomModeFunction && peer.Type() == model.FeatureTypeTypeHvac && feature.routes.Load() != nil
 }
 
-func (feature *roomHeatingModeFeature) completeModeWrite(msg *spineapi.Message) {
+func (feature *roomModeFeature) completeModeWrite(msg *spineapi.Message) {
 	feature.CompleteExternalWrite(msg, feature.dispatchModeWrite(msg))
 }
 
-func (feature *roomHeatingModeFeature) dispatchModeWrite(msg *spineapi.Message) model.ErrorType {
-	route := feature.route.Load()
-	if route == nil || !configurationPeer(msg) || msg.FeatureRemote.Type() != model.FeatureTypeTypeHvac ||
+func (feature *roomModeFeature) dispatchModeWrite(msg *spineapi.Message) model.ErrorType {
+	routes := feature.routes.Load()
+	if routes == nil || !configurationPeer(msg) || msg.FeatureRemote.Type() != model.FeatureTypeTypeHvac ||
 		feature.Device().Entity(feature.Entity().Address().Entity) != feature.Entity() ||
 		feature.Entity().FeatureOfTypeAndRole(model.FeatureTypeTypeHvac, model.RoleTypeServer) != feature {
-		return reject("room heating mode route is unavailable")
+		return reject("room mode route is unavailable")
 	}
 	list := msg.Cmd.HvacSystemFunctionListData
 	if list == nil || len(list.HvacSystemFunctionData) != 1 || msg.FilterDelete != nil ||
@@ -93,15 +95,18 @@ func (feature *roomHeatingModeFeature) dispatchModeWrite(msg *spineapi.Message) 
 	}
 	item := list.HvacSystemFunctionData[0]
 	if item.SystemFunctionId == nil || item.CurrentOperationModeId == nil ||
-		*item.SystemFunctionId != route.row.id ||
 		item != (model.HvacSystemFunctionDataType{SystemFunctionId: item.SystemFunctionId, CurrentOperationModeId: item.CurrentOperationModeId}) {
 		return reject("room heating function or mode identifier")
+	}
+	route, exists := (*routes)[*item.SystemFunctionId]
+	if !exists {
+		return reject("addressed room function is unavailable")
 	}
 	mode, allowed := route.modes[*item.CurrentOperationModeId]
 	deadline := msg.WriteApprovalDeadline
 	remaining := time.Until(deadline)
-	if deadline.IsZero() || remaining <= 0 || !allowed || feature.route.Load() != route {
-		return reject("room heating mode is unavailable")
+	if deadline.IsZero() || remaining <= 0 || !allowed || feature.routes.Load() != routes {
+		return reject("room mode is unavailable")
 	}
 	ref := thermalRef(route.row.mode.operation)
 	args := []semreg.TypedField{{ID: semreg.DefinitionID(route.row.mode.element), Value: semreg.Value{
@@ -110,14 +115,13 @@ func (feature *roomHeatingModeFeature) dispatchModeWrite(msg *spineapi.Message) 
 	outcome, err := route.write(ref, args, operations.Budget{Absolute: deadline, Timeout: remaining},
 		string(model.UseCaseActorTypeConfigurationAppliance), route.row.mode.scenario)
 	if err != nil || outcome.Reply != operations.ReplyACK {
-		return reject("room heating mode was not accepted")
+		return reject("room mode was not accepted")
 	}
 	return model.ErrorType{ErrorNumber: model.ErrorNumberTypeNoError}
 }
 
-func publishRoomHeatingModeUseCase(node *eebusfacade.OutputNode, address string, available bool) error {
+func publishRoomModeUseCase(node *eebusfacade.OutputNode, address string, useCase model.UseCaseNameType, available bool) error {
 	const actor = model.UseCaseActorTypeHVACRoom
-	const useCase = model.UseCaseNameTypeConfigurationOfRoomHeatingSystemFunction
 	announced := node.HasUseCaseSupport(address, actor, useCase)
 	if available == announced {
 		return nil

@@ -54,7 +54,7 @@ func TestRoomHeatingModeRequiresOneCurrentAddressedRoute(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			cut.SettingRoutes = test.routes
 			session.retain(cut, preparedCut{assets: assets, results: []eebusruntime.LensResult{result}})
-			if found := session.RoomHeatingModeFor(room) != nil; found != test.want {
+			if found := session.RoomModeFor(room, "thermal.room.mode_zone") != nil; found != test.want {
 				t.Fatalf("room heating writer present %t, want %t", found, test.want)
 			}
 		})
