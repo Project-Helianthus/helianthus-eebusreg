@@ -19,6 +19,8 @@ func TestSecondHostDHWRoutesExactTemperatureSetting(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	factory := newSecondHostPeerFactory(t)
+	ownersReady := make(chan struct{})
+	factory.wrapSession = offlinepeer.WaitForInitialPublication(ownersReady)
 	owners := eebusruntime.NewSecondHostDHWOwnerFactory(t)
 	raw, err := json.Marshal(eebusruntime.Config{
 		Enabled: true, StateRoot: t.TempDir(), Interface: "offline-peer",
@@ -60,6 +62,7 @@ func TestSecondHostDHWRoutesExactTemperatureSetting(t *testing.T) {
 	if err := site.WaitInitial(ctx); err != nil {
 		t.Fatal(err)
 	}
+	close(ownersReady)
 	wire := factory.runtime.GridGuard(t)
 	circuits := []string{"circuit-a", "circuit-b"}
 	for _, name := range circuits {
