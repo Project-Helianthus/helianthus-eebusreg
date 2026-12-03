@@ -103,13 +103,19 @@ func (b *OutputBinding) serveHeatingTemperature(result LensResult) error {
 			Assertion: semreg.AssertionKind(item.Quality.Assertion),
 		})
 	}
+	roomWrite := b.roomHeatingModeWrite(result)
 	render := func(notifyCompletion bool) error {
 		loss, err := heating.ServeTemperature(b.node, entity.address, facts)
-		if result.Family == "room" || result.Family == "dhw" {
-			modeLoss, modeErr := heating.ServeSystemFunctionModes(b.node, entity.address, facts, notifyCompletion)
-			loss = append(loss, modeLoss...)
-			err = errors.Join(err, modeErr)
+		var modeLoss []string
+		var modeErr error
+		switch result.Family {
+		case "room":
+			modeLoss, modeErr = heating.ServeRoomHeatingModes(b.node, entity.address, facts, roomWrite)
+		case "dhw":
+			modeLoss, modeErr = heating.ServeSystemFunctionModes(b.node, entity.address, facts, notifyCompletion)
 		}
+		loss = append(loss, modeLoss...)
+		err = errors.Join(err, modeErr)
 		delete(b.gaps, result.ResourceID)
 		b.recordGaps(result.ResourceID, loss)
 		return err

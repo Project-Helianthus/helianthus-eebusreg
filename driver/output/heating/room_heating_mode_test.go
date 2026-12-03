@@ -1,0 +1,89 @@
+package heating
+
+import (
+	"testing"
+	"time"
+
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	model "github.com/Project-Helianthus/helianthus-spine-go/model"
+)
+
+func TestManagedRoomHeatingModeUsesExternalOwnerWithoutChangingObservations(t *testing.T) {
+	node := preparedNode(t)
+	const mode = "thermal.room.mode_zone"
+	const modes = mode + "_supported"
+	facts := []fact{
+		{Element: mode, Value: symbol(mode, "off"), Assertion: semreg.AssertionObserved},
+		{Element: modes, Value: semreg.Value{Kind: semreg.ValueSymbols, Symbols: []semreg.Symbol{
+			{Namespace: modes, Token: "off", Known: true}, {Namespace: modes, Token: "on", Known: true},
+		}}, Assertion: semreg.AssertionObserved},
+	}
+	type call struct {
+		room            string
+		ref             semreg.DefinitionRef
+		args            []semreg.TypedField
+		budget          operations.Budget
+		actor, scenario string
+	}
+	calls := make(chan call, 3)
+	serve := func(address string, write roomHeatingModeWrite) {
+		t.Helper()
+		if _, err := ServeRoomHeatingModes(node, address, facts, write); err != nil {
+			t.Fatal(err)
+		}
+	}
+	makeWrite := func(address string) roomHeatingModeWrite {
+		return func(ref semreg.DefinitionRef, args []semreg.TypedField, budget operations.Budget, actor, scenario string) (operations.Outcome, error) {
+			calls <- call{address, ref, args, budget, actor, scenario}
+			return operations.Outcome{Reply: operations.ReplyACK}, nil
+		}
+	}
+
+	serve("c", makeWrite("c"))
+	serve("d", makeWrite("d"))
+	a := featurePeer(t, node, "c", model.FeatureTypeTypeHvac)
+	b := featurePeer(t, node, "d", model.FeatureTypeTypeHvac)
+	a.bind(t)
+	b.bind(t)
+	writeMode := func(system model.HvacSystemFunctionIdType, value model.HvacOperationModeIdType) model.CmdType {
+		return model.CmdType{
+			Filter: []model.FilterType{*model.NewFilterTypePartial()},
+			HvacSystemFunctionListData: &model.HvacSystemFunctionListDataType{HvacSystemFunctionData: []model.HvacSystemFunctionDataType{
+				{SystemFunctionId: &system, CurrentOperationModeId: &value},
+			}},
+		}
+	}
+	for i, peer := range []*offlinePeer{a, b} {
+		started := time.Now()
+		if result := peer.write(t, writeMode(1, 2)); result.ErrorNumber != model.ErrorNumberTypeNoError {
+			t.Fatalf("bound peer write: %v", result)
+		}
+		observed := <-calls
+		if observed.room != []string{"c", "d"}[i] || observed.ref.ID != "thermal.room.operation_set_zone_mode" ||
+			len(observed.args) != 1 || observed.args[0].ID != mode || observed.args[0].Value.Symbol == nil ||
+			observed.args[0].Value.Symbol.Token != "on" || !observed.budget.Absolute.After(started) ||
+			observed.budget.Timeout <= 0 || observed.actor != "ConfigurationAppliance" || observed.scenario != "CRHSF-sc1" {
+			t.Fatalf("wrong addressed owner input: %+v", observed)
+		}
+		peer.read(t, model.CmdType{HvacSystemFunctionListData: &model.HvacSystemFunctionListDataType{}})
+		list := peer.reply.HvacSystemFunctionListData.HvacSystemFunctionData
+		if len(list) != 1 || *list[0].CurrentOperationModeId != 3 || !*list[0].IsOperationModeIdChangeable {
+			t.Fatalf("external write altered observed mode: %+v", list)
+		}
+	}
+	for _, request := range []model.CmdType{writeMode(1, 4), writeMode(2, 2)} {
+		if result := a.write(t, request); result.ErrorNumber == model.ErrorNumberTypeNoError {
+			t.Fatal("unsupported mode or cooling function reached the heating route")
+		}
+	}
+	serve("c", nil)
+	if node.HasUseCaseSupport("c", model.UseCaseActorTypeHVACRoom, model.UseCaseNameTypeConfigurationOfRoomHeatingSystemFunction) ||
+		!node.HasUseCaseSupport("c", model.UseCaseActorTypeHVACRoom, model.UseCaseNameTypeMonitoringOfRoomHeatingSystemFunction) ||
+		!node.HasUseCaseSupport("d", model.UseCaseActorTypeHVACRoom, model.UseCaseNameTypeConfigurationOfRoomHeatingSystemFunction) {
+		t.Fatal("withdrawing one route changed unrelated announcements")
+	}
+	if err := a.command(model.CmdClassifierTypeWrite, writeMode(1, 2)); err == nil || len(calls) != 0 {
+		t.Fatal("withdrawn route remained writable")
+	}
+}

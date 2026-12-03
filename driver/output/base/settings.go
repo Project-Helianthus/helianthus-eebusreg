@@ -12,9 +12,10 @@ import (
 )
 
 type settingCut struct {
-	byResource     map[string]operations.Capture
-	heatPumpLimits map[string]int
-	overruns       map[string]*eebusfacade.DHWOverrunObservation
+	byResource       map[string]operations.Capture
+	heatPumpLimits   map[string]int
+	overruns         map[string]*eebusfacade.DHWOverrunObservation
+	roomHeatingModes map[string]int
 }
 
 type settingWrite = func(context.Context, semreg.DefinitionRef, []semreg.TypedField, operations.Budget, string, string) (operations.Outcome, error)
@@ -94,6 +95,7 @@ func (s *outputSession) retain(cut semdriver.SemanticCut, assets map[string]stri
 		}
 	}
 	current.heatPumpLimits = heatPumpLimitRoutes(cut.SettingRoutes, current.byResource)
+	current.roomHeatingModes = roomHeatingModeRoutes(cut.SettingRoutes, current.byResource)
 	s.current.Store(current)
 }
 
