@@ -3,7 +3,7 @@ package base
 import (
 	"strconv"
 
-	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
 )
@@ -15,9 +15,8 @@ func effectiveFreshness(fact graph.LensFact, candidate *semreg.FactCandidate) se
 	return candidate.Quality.Freshness
 }
 
-func overrunObservation(element string, candidate *semreg.FactCandidate) *eebusruntime.DHWOverrunObservation {
-	if element != "thermal.dhw.one_time_overrun" || candidate.Quality.Assertion != semreg.AssertionObserved ||
-		candidate.BindingID == nil || candidate.SourceEpochID == nil || candidate.DriverGeneration == nil {
+func overrunObservation(candidate *semreg.FactCandidate) *eebusfacade.DHWOverrunObservation {
+	if candidate.BindingID == nil || candidate.SourceEpochID == nil || candidate.DriverGeneration == nil {
 		return nil
 	}
 	receipt := candidate.Times.ReceiptMonotonic
@@ -25,7 +24,7 @@ func overrunObservation(element string, candidate *semreg.FactCandidate) *eebusr
 	if err != nil || receipt.ClockEpochID == "" {
 		return nil
 	}
-	return &eebusruntime.DHWOverrunObservation{
+	return &eebusfacade.DHWOverrunObservation{
 		Binding: string(*candidate.BindingID), Epoch: string(*candidate.SourceEpochID),
 		Generation: string(*candidate.DriverGeneration), Candidate: string(candidate.CandidateID),
 		Revision: string(candidate.Revision), ClockEpoch: string(receipt.ClockEpochID), ReceiptNS: tick,

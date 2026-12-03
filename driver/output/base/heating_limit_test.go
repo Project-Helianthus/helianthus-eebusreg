@@ -65,7 +65,7 @@ func TestHeatPumpLimitRequiresOneCurrentRouteForTheSameResource(t *testing.T) {
 			}
 			cut.Snapshots[0] = current
 			cut.SettingRoutes = tc.routes
-			session.retain(cut, assets)
+			session.retain(cut, assets, nil)
 			capture, write := session.HeatPumpLimitFor(resource)
 			if (write != nil) != tc.want || tc.want && capture.Snapshot.AssetID != snapshot.AssetID {
 				t.Fatalf("capture asset %q, writer present %t, want writer %t", capture.Snapshot.AssetID, write != nil, tc.want)

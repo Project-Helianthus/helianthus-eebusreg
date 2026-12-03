@@ -51,7 +51,6 @@ func ParticipationConfigurationV1.Validate
 func ParticipationContributionV1.Validate
 func ValidateParticipationChangeV1
 func ValidateParticipationControlV1
-type DHWOverrunObservation
 type LensFact
 type LensMemberSum
 type LensNotIncluded

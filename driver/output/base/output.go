@@ -9,6 +9,7 @@ import (
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 )
 
@@ -119,7 +120,7 @@ func (o *Output) StartOutput(ctx context.Context, input semdriver.SemanticInput,
 	defer cancel()
 	session := newOutputSession(operations)
 	if o.binding != nil {
-		var feed any = session.settingFor
+		var feed any = session
 		if operations != nil {
 			feed = retainedOutputSession{session, ctx}
 		}
@@ -192,8 +193,10 @@ func (o *Output) applyCut(ctx context.Context, input semdriver.SemanticInput, cu
 	o.record(prepared, nil, false)
 	losses := [][]string(nil)
 	if o.binding != nil {
-		session.retain(cut, prepared.assets)
-		markDHWOverruns(prepared.results, live)
+		for _, overrun := range prepared.overruns {
+			overrun.Live = live
+		}
+		session.retain(cut, prepared.assets, prepared.overruns)
 		losses = o.binding.ApplyCut(prepared.results)
 	}
 	if blockBeforeRecord != nil {
@@ -201,16 +204,6 @@ func (o *Output) applyCut(ctx context.Context, input semdriver.SemanticInput, cu
 	}
 	o.record(prepared, losses, true)
 	return nil
-}
-
-func markDHWOverruns(results []eebusruntime.LensResult, live bool) {
-	for _, result := range results {
-		for _, fact := range result.Facts {
-			if fact.DHWOverrun != nil {
-				fact.DHWOverrun.Live = live
-			}
-		}
-	}
 }
 
 // blockBeforeRecord lets a test read the manager reason after addresses
@@ -329,6 +322,7 @@ func copyReason(reason Reason) Reason {
 // resources they omit.
 type preparedCut struct {
 	results   []eebusruntime.LensResult
+	overruns  map[string]*eebusfacade.DHWOverrunObservation
 	grouping  map[string]string
 	assets    map[string]string
 	seen      map[string]struct{}

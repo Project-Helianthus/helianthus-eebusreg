@@ -5,6 +5,7 @@ import (
 	"sync/atomic"
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/operation"
@@ -13,6 +14,7 @@ import (
 type settingCut struct {
 	byResource     map[string]operations.Capture
 	heatPumpLimits map[string]int
+	overruns       map[string]*eebusfacade.DHWOverrunObservation
 }
 
 type settingWrite = func(context.Context, semreg.DefinitionRef, []semreg.TypedField, operations.Budget, string, string) (operations.Outcome, error)
@@ -54,8 +56,10 @@ func newOutputSession(port semdriver.ScopedOperations) *outputSession {
 	return &outputSession{port: port, relay: operations.NewRelay()}
 }
 
-func (s *outputSession) retain(cut semdriver.SemanticCut, assets map[string]string) {
+func (s *outputSession) retain(cut semdriver.SemanticCut, assets map[string]string, overruns map[string]*eebusfacade.DHWOverrunObservation) {
+	current := &settingCut{overruns: overruns}
 	if s.port == nil {
+		s.current.Store(current)
 		return
 	}
 	snapshots := make(map[string]*semreg.Snapshot, len(cut.Snapshots))
@@ -71,7 +75,7 @@ func (s *outputSession) retain(cut semdriver.SemanticCut, assets map[string]stri
 	for _, omission := range cut.Ref.NotIncluded {
 		delete(snapshots, string(omission.AssetID))
 	}
-	current := &settingCut{byResource: map[string]operations.Capture{}}
+	current.byResource = map[string]operations.Capture{}
 	for asset, snapshot := range snapshots {
 		if asset == "" || snapshot == nil {
 			continue
@@ -91,6 +95,17 @@ func (s *outputSession) retain(cut semdriver.SemanticCut, assets map[string]stri
 	}
 	current.heatPumpLimits = heatPumpLimitRoutes(cut.SettingRoutes, current.byResource)
 	s.current.Store(current)
+}
+
+func (s *outputSession) DHWOverrunFor(resource string) *eebusfacade.DHWOverrunObservation {
+	if current := s.current.Load(); current != nil {
+		return current.overruns[resource]
+	}
+	return nil
+}
+
+func (s *outputSession) SettingFor(resource string) (semdriver.ScopedOperations, operations.Capture, settingWrite) {
+	return s.settingFor(resource)
 }
 
 func (s *outputSession) settingFor(resource string) (semdriver.ScopedOperations, operations.Capture, settingWrite) {

@@ -86,16 +86,12 @@ func TestDHWOverrunCutAdmitsOnlyFreshCompletionLineageOnTheCircuit(t *testing.T)
 
 	prepared := prepare(observed)
 	row, ok := resultByID(prepared.results, "dhw")
-	if !ok || len(row.Facts) != 1 || row.Facts[0].DHWOverrun == nil {
+	stamp := prepared.overruns["dhw"]
+	if !ok || len(row.Facts) != 1 || stamp == nil {
 		t.Fatalf("qualified circuit observation lost: %+v", row)
 	}
-	stamp := row.Facts[0].DHWOverrun
 	if stamp.ReceiptNS != 120 || stamp.Binding != string(binding) || stamp.Epoch != string(epoch) || stamp.Live {
 		t.Fatalf("initial cut completion stamp: %+v", stamp)
-	}
-	markDHWOverruns(prepared.results, true)
-	if !stamp.Live {
-		t.Fatal("continuous commit did not permit a fresh completion")
 	}
 
 	candidate.Quality.Freshness = semreg.FreshnessStale

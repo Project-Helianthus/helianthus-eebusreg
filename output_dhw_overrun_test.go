@@ -1,15 +1,19 @@
 package eebusruntime
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+)
 
 func TestDHWOverrunOnlyNotifiesForNewContinuousSourceObservation(t *testing.T) {
-	apply := func(entity *boundEntity, token string, observation *DHWOverrunObservation) bool {
+	apply := func(entity *boundEntity, token string, observation *eebusfacade.DHWOverrunObservation) bool {
 		return entity.observeDHWOverrun(LensResult{Family: "dhw", Facts: []LensFact{{
 			Element: dhwOverrunElement, Value: LensValue{Kind: "symbol", Symbol: dhwOverrunElement + "." + token},
-			DHWOverrun: observation, Quality: LensQuality{Assertion: "observed", Freshness: "fresh"},
-		}}})
+			Quality: LensQuality{Assertion: "observed", Freshness: "fresh"},
+		}}}, observation)
 	}
-	previous := DHWOverrunObservation{
+	previous := eebusfacade.DHWOverrunObservation{
 		Binding: "a", Epoch: "epoch-1", Generation: "1", Candidate: "observed:a",
 		Revision: "4", ClockEpoch: "clock-a", ReceiptNS: 100,
 	}
@@ -21,14 +25,14 @@ func TestDHWOverrunOnlyNotifiesForNewContinuousSourceObservation(t *testing.T) {
 		apply(&continuous, "finished", &next) {
 		t.Fatal("expected a single live completion event")
 	}
-	cases := map[string]func(*DHWOverrunObservation){
-		"resync":     func(x *DHWOverrunObservation) { x.Live = false },
-		"receipt":    func(x *DHWOverrunObservation) { x.ReceiptNS = previous.ReceiptNS },
-		"clock":      func(x *DHWOverrunObservation) { x.ClockEpoch = "clock-b" },
-		"binding":    func(x *DHWOverrunObservation) { x.Binding = "b" },
-		"generation": func(x *DHWOverrunObservation) { x.Generation = "2" },
-		"epoch":      func(x *DHWOverrunObservation) { x.Epoch = "epoch-2" },
-		"revision":   func(x *DHWOverrunObservation) { x.Revision = previous.Revision },
+	cases := map[string]func(*eebusfacade.DHWOverrunObservation){
+		"resync":     func(x *eebusfacade.DHWOverrunObservation) { x.Live = false },
+		"receipt":    func(x *eebusfacade.DHWOverrunObservation) { x.ReceiptNS = previous.ReceiptNS },
+		"clock":      func(x *eebusfacade.DHWOverrunObservation) { x.ClockEpoch = "clock-b" },
+		"binding":    func(x *eebusfacade.DHWOverrunObservation) { x.Binding = "b" },
+		"generation": func(x *eebusfacade.DHWOverrunObservation) { x.Generation = "2" },
+		"epoch":      func(x *eebusfacade.DHWOverrunObservation) { x.Epoch = "epoch-2" },
+		"revision":   func(x *eebusfacade.DHWOverrunObservation) { x.Revision = previous.Revision },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -48,14 +52,14 @@ func TestDHWOverrunOnlyNotifiesForNewContinuousSourceObservation(t *testing.T) {
 	var ambiguous boundEntity
 	apply(&ambiguous, "running", &previous)
 	fact := LensFact{Element: dhwOverrunElement, Value: LensValue{Kind: "symbol", Symbol: dhwOverrunElement + ".running"},
-		Quality: LensQuality{Assertion: "observed", Freshness: "fresh"}, DHWOverrun: &previous}
-	ambiguous.observeDHWOverrun(LensResult{Family: "dhw", Facts: []LensFact{fact, fact}})
+		Quality: LensQuality{Assertion: "observed", Freshness: "fresh"}}
+	ambiguous.observeDHWOverrun(LensResult{Family: "dhw", Facts: []LensFact{fact, fact}}, &previous)
 	if apply(&ambiguous, "finished", &next) {
 		t.Fatal("ambiguous evidence preserved the predecessor's completion authority")
 	}
 	var withdrawn boundEntity
 	apply(&withdrawn, "running", &previous)
-	withdrawn.observeDHWOverrun(LensResult{Family: "dhw", MissingElements: []string{dhwOverrunElement}})
+	withdrawn.observeDHWOverrun(LensResult{Family: "dhw", MissingElements: []string{dhwOverrunElement}}, nil)
 	if apply(&withdrawn, "finished", &next) {
 		t.Fatal("loss preserved the predecessor's completion authority")
 	}

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
@@ -148,7 +149,13 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 			sessionOmissions := omissionSet(omissionsOf(append(cuts, energy.Cut)...))
 			item.facts = append(item.facts, vehicleConnectorFacts(item.id, parent, relations, energy, sessionOmissions)...)
 		}
-		result := convertDraft(item, parent, cited, enabled)
+		result, overrun := convertDraft(item, parent, cited, enabled)
+		if overrun != nil {
+			if prepared.overruns == nil {
+				prepared.overruns = make(map[string]*eebusfacade.DHWOverrunObservation)
+			}
+			prepared.overruns[item.id] = overrun
+		}
 		if !observationsComplete && !cited && retainsObservationHierarchy(result, grouping) {
 			prepared.seen[item.id] = struct{}{}
 			if !hasRetainedHierarchyObservation(result) {
@@ -274,7 +281,8 @@ func unionBodies(pages ...graph.LensResult) lensBody {
 	return body
 }
 
-func convertDraft(item draft, parent string, cited, enabled bool) eebusruntime.LensResult {
+func convertDraft(item draft, parent string, cited, enabled bool) (eebusruntime.LensResult, *eebusfacade.DHWOverrunObservation) {
+	var overrun *eebusfacade.DHWOverrunObservation
 	result := eebusruntime.LensResult{
 		Family:           item.family,
 		ResourceID:       item.id,
@@ -315,6 +323,7 @@ func convertDraft(item draft, parent string, cited, enabled bool) eebusruntime.L
 				missing = append(missing, element)
 				continue
 			}
+			overrun = overrunObservation(candidate)
 		}
 		if element != "" {
 			promoted[element] = struct{}{}
@@ -325,13 +334,12 @@ func convertDraft(item draft, parent string, cited, enabled bool) eebusruntime.L
 			value.Symbol = nil
 		}
 		result.Facts = append(result.Facts, eebusruntime.LensFact{
-			Element:    element,
-			Phase:      dimensionText(fact.Key, dimensionPhase),
-			Connector:  dimensionText(fact.Key, dimensionConnector),
-			Value:      lensValue(element, value),
-			Unit:       quantityUnit(value),
-			Quality:    lensQuality(quality),
-			DHWOverrun: overrunObservation(element, candidate),
+			Element:   element,
+			Phase:     dimensionText(fact.Key, dimensionPhase),
+			Connector: dimensionText(fact.Key, dimensionConnector),
+			Value:     lensValue(element, value),
+			Unit:      quantityUnit(value),
+			Quality:   lensQuality(quality),
 		})
 	}
 	for _, element := range missing {
@@ -351,7 +359,7 @@ func convertDraft(item draft, parent string, cited, enabled bool) eebusruntime.L
 	if item.kind == "resource.evse" {
 		result.MemberSum = lensSum(item)
 	}
-	return result
+	return result, overrun
 }
 
 func appendFacts(base, extra []graph.LensFact) []graph.LensFact {

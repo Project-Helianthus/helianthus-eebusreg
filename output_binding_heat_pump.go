@@ -86,7 +86,13 @@ func (b *OutputBinding) serveHeatingTemperature(result LensResult) error {
 	}
 	entity := b.byResource[result.ResourceID]
 	entity.heatingFacts = retainScopedFacts(entity.heatingFacts, update)
-	completion := entity.observeDHWOverrun(result)
+	var stamp *eebusfacade.DHWOverrunObservation
+	if feed, ok := b.operations.(interface {
+		DHWOverrunFor(string) *eebusfacade.DHWOverrunObservation
+	}); ok && result.Family == "dhw" {
+		stamp = feed.DHWOverrunFor(result.ResourceID)
+	}
+	completion := entity.observeDHWOverrun(result, stamp)
 	facts := make([]heatingTemperatureFact, 0, len(entity.heatingFacts))
 	for _, item := range entity.heatingFacts {
 		if item.Element == dhwOverrunElement && item.Quality.Freshness != "fresh" {
@@ -116,11 +122,11 @@ func (b *OutputBinding) serveHeatingTemperature(result LensResult) error {
 const dhwOverrunElement = "thermal.dhw.one_time_overrun"
 
 type dhwOverrunState struct {
-	observation DHWOverrunObservation
+	observation eebusfacade.DHWOverrunObservation
 	finished    bool
 }
 
-func (entity *boundEntity) observeDHWOverrun(result LensResult) bool {
+func (entity *boundEntity) observeDHWOverrun(result LensResult, stamp *eebusfacade.DHWOverrunObservation) bool {
 	if result.Family != "dhw" {
 		return false
 	}
@@ -134,12 +140,12 @@ func (entity *boundEntity) observeDHWOverrun(result LensResult) bool {
 		return false
 	}
 	fact := result.Facts[index]
-	if slices.ContainsFunc(result.Facts[index+1:], matches) || fact.DHWOverrun == nil ||
+	if slices.ContainsFunc(result.Facts[index+1:], matches) || stamp == nil ||
 		fact.Quality.Assertion != "observed" || fact.Quality.Freshness != "fresh" || fact.Value.Kind != "symbol" || fact.Value.Symbol == "" {
 		entity.dhwOverrun = nil
 		return false
 	}
-	current := *fact.DHWOverrun
+	current := *stamp
 	finished := fact.Value.Symbol == dhwOverrunElement+".finished"
 	previous := entity.dhwOverrun
 	entity.dhwOverrun = &dhwOverrunState{observation: current, finished: finished}
@@ -147,7 +153,7 @@ func (entity *boundEntity) observeDHWOverrun(result LensResult) bool {
 		newDHWOverrunObservation(previous.observation, current)
 }
 
-func newDHWOverrunObservation(previous, current DHWOverrunObservation) bool {
+func newDHWOverrunObservation(previous, current eebusfacade.DHWOverrunObservation) bool {
 	return current.Binding == previous.Binding && current.Epoch == previous.Epoch &&
 		current.Generation == previous.Generation && current.ClockEpoch == previous.ClockEpoch &&
 		current.ReceiptNS > previous.ReceiptNS &&

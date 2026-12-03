@@ -13,25 +13,12 @@ import (
 // Phase and Connector are the dimension values of that element.
 // The quantity stays in its SemReg unit.
 type LensFact struct {
-	Element    string
-	Phase      string
-	Connector  string
-	Value      LensValue
-	Unit       string
-	Quality    LensQuality
-	DHWOverrun *DHWOverrunObservation
-}
-
-// DHWOverrunObservation identifies a source observation independently of a cut.
-type DHWOverrunObservation struct {
-	Binding    string
-	Epoch      string
-	Generation string
-	Candidate  string
-	Revision   string
-	ClockEpoch string
-	ReceiptNS  uint64
-	Live       bool
+	Element   string
+	Phase     string
+	Connector string
+	Value     LensValue
+	Unit      string
+	Quality   LensQuality
 }
 
 // The selected results are applied on the facade node of the running runtime
