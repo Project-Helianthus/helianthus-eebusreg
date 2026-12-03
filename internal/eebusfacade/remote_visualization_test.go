@@ -34,6 +34,7 @@ func TestRemoteUseCasesVisualization(t *testing.T) {
 		rig.battery.AddFeature(batteryFeature)
 		pvFeature := spine.NewFeatureRemote(8, rig.pv, spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeServer)
 		rig.pv.AddFeature(pvFeature)
+		rig.pv.AddFeature(spine.NewFeatureRemote(9, rig.pv, spinemodel.FeatureTypeTypeDeviceConfiguration, spinemodel.RoleTypeServer))
 		data := &spinemodel.NodeManagementUseCaseDataType{}
 		if batteryScenarios != nil {
 			data.AddUseCaseSupport(*batteryFeature.Address(), spinemodel.UseCaseActorTypeBatterySystem,
@@ -45,9 +46,7 @@ func TestRemoteUseCasesVisualization(t *testing.T) {
 		}
 		base.publishDirect(t, base.useCaseEvent(data, spinemodel.CmdClassifierTypeReply))
 		rig.feed = func(entity spineapi.EntityRemoteInterface, function spinemodel.FunctionType, data any, classifier spinemodel.CmdClassifierType) {
-			payload := base.dataEvent(function, data, classifier)
-			payload.Entity = entity
-			base.publishDirect(t, payload)
+			base.publishDirect(t, addressedUseCaseEvent(base.ski, base.peer, entity, function, data, classifier))
 		}
 		rig.entities = func() map[string]RemoteMonitoringEntity {
 			out := map[string]RemoteMonitoringEntity{}

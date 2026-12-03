@@ -233,9 +233,8 @@ type remoteRetainedEntity struct {
 	announcements map[spinemodel.UseCaseNameType]remoteRetainedAnnouncement
 	descriptions  map[uint]remoteRetainedDescription
 	phases        map[uint]string
-	keyNames      map[uint]spinemodel.DeviceConfigurationKeyNameType
 	measurements  map[uint]remoteRetainedValue
-	config        map[uint]remoteRetainedValue
+	configuration map[spinemodel.AddressFeatureType]*remoteConfiguration
 	named         map[string]remoteRetainedValue
 	scopes        map[uint]spinemodel.ScopeTypeType
 	limits        map[uint]map[string]remoteRetainedValue
@@ -425,7 +424,7 @@ func (useCases *remoteUseCases) record(
 		return nil
 	}
 	entity := remote.entityLocked(payload.Entity.Address().Entity, string(payload.Entity.EntityType()))
-	entity.record(payload.Data, value)
+	entity.record(payload, value)
 	return nil
 }
 
@@ -439,8 +438,8 @@ func (value remoteRetainedValue) asText(text string) remoteRetainedValue {
 	return value
 }
 
-func (entity *remoteRetainedEntity) record(data any, value remoteRetainedValue) {
-	switch data := data.(type) {
+func (entity *remoteRetainedEntity) record(payload spineapi.EventPayload, value remoteRetainedValue) {
+	switch data := payload.Data.(type) {
 	case *spinemodel.MeasurementDescriptionListDataType:
 		entity.recordMeasurementDescriptions(data)
 	case *spinemodel.MeasurementListDataType:
@@ -453,14 +452,8 @@ func (entity *remoteRetainedEntity) record(data any, value remoteRetainedValue) 
 			}
 			entity.measurements[uint(*item.MeasurementId)] = value.asNumber(item.Value.GetValue())
 		}
-	case *spinemodel.DeviceConfigurationKeyValueDescriptionListDataType:
-		for _, item := range data.DeviceConfigurationKeyValueDescriptionData {
-			if item.KeyId != nil && item.KeyName != nil {
-				entity.keyNames[uint(*item.KeyId)] = *item.KeyName
-			}
-		}
-	case *spinemodel.DeviceConfigurationKeyValueListDataType:
-		entity.recordConfiguration(data, value)
+	case *spinemodel.DeviceConfigurationKeyValueDescriptionListDataType, *spinemodel.DeviceConfigurationKeyValueListDataType:
+		entity.recordConfiguration(payload.Feature, data, value)
 	default:
 		entity.recordElectricalAndText(data, value)
 	}
@@ -489,27 +482,6 @@ func (entity *remoteRetainedEntity) recordMeasurementDescriptions(data *spinemod
 				measurement: remoteDeref(item.MeasurementType), commodity: remoteDeref(item.CommodityType),
 				scope: remoteDeref(item.ScopeType), unit: string(remoteDeref(item.Unit)),
 			}
-		}
-	}
-}
-
-func (entity *remoteRetainedEntity) recordConfiguration(
-	data *spinemodel.DeviceConfigurationKeyValueListDataType, value remoteRetainedValue,
-) {
-	for _, item := range data.DeviceConfigurationKeyValueData {
-		if item.KeyId == nil || item.Value == nil {
-			continue
-		}
-		id := uint(*item.KeyId)
-		switch {
-		case item.Value.ScaledNumber != nil && item.Value.ScaledNumber.Number != nil:
-			entity.config[id] = value.asNumber(item.Value.ScaledNumber.GetValue())
-		case item.Value.String != nil:
-			entity.config[id] = value.asText(string(*item.Value.String))
-		case item.Value.Boolean != nil:
-			stored := value
-			stored.kind, stored.flag = RemoteMonitoringKindBoolean, *item.Value.Boolean
-			entity.config[id] = stored
 		}
 	}
 }
@@ -649,9 +621,8 @@ func (remote *remoteRetainedRemote) entityLocked(address []spinemodel.AddressEnt
 			announcements: make(map[spinemodel.UseCaseNameType]remoteRetainedAnnouncement),
 			descriptions:  make(map[uint]remoteRetainedDescription),
 			phases:        make(map[uint]string),
-			keyNames:      make(map[uint]spinemodel.DeviceConfigurationKeyNameType),
 			measurements:  make(map[uint]remoteRetainedValue),
-			config:        make(map[uint]remoteRetainedValue),
+			configuration: make(map[spinemodel.AddressFeatureType]*remoteConfiguration),
 			named:         make(map[string]remoteRetainedValue),
 			scopes:        make(map[uint]spinemodel.ScopeTypeType),
 			limits:        make(map[uint]map[string]remoteRetainedValue),
@@ -868,18 +839,6 @@ func (entity *remoteRetainedEntity) identifications() []remoteRuleMatch {
 		}
 	}
 	return out
-}
-
-func (entity *remoteRetainedEntity) configMatches(rule remoteUseCaseRule) []remoteRuleMatch {
-	for _, id := range remoteSortedKeys(entity.keyNames) {
-		if retained, ok := entity.config[id]; ok && entity.keyNames[id] == rule.configKey {
-			if rule.kind != "" && retained.kind != rule.kind {
-				return nil
-			}
-			return []remoteRuleMatch{{value: retained}}
-		}
-	}
-	return nil
 }
 
 func (entity *remoteRetainedEntity) measurementMatches(rule remoteUseCaseRule) []remoteRuleMatch {
