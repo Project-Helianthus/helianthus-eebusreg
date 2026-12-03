@@ -19,6 +19,10 @@ func TestSecondHostDHWRoutesExactTemperatureSetting(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	factory := newSecondHostPeerFactory(t)
+	ownersReady := make(chan struct{})
+	factory.wrapSession = func(session semdriver.Session) semdriver.Session {
+		return dhwInitialCutSession{fixtureHostSession: session.(fixtureHostSession), ready: ownersReady}
+	}
 	owners := eebusruntime.NewSecondHostDHWOwnerFactory(t)
 	raw, err := json.Marshal(eebusruntime.Config{
 		Enabled: true, StateRoot: t.TempDir(), Interface: "offline-peer",
@@ -60,6 +64,7 @@ func TestSecondHostDHWRoutesExactTemperatureSetting(t *testing.T) {
 	if err := site.WaitInitial(ctx); err != nil {
 		t.Fatal(err)
 	}
+	close(ownersReady)
 	wire := factory.runtime.GridGuard(t)
 	circuits := []string{"circuit-a", "circuit-b"}
 	for _, name := range circuits {
@@ -119,5 +124,36 @@ func waitSecondHostDHWTemperature(t *testing.T, ctx context.Context, runtime *of
 		case <-ctx.Done():
 			t.Fatalf("ordinary host did not announce the addressed DHW temperature configuration for %s: %v", resource, ctx.Err())
 		}
+	}
+}
+
+// fixtureHostSession preserves the host's additional publication ports.
+type fixtureHostSession interface {
+	semdriver.ResourceIdentitySession
+	semdriver.ObservationSession
+}
+
+type dhwInitialCutSession struct {
+	fixtureHostSession
+	ready <-chan struct{}
+}
+
+func (s dhwInitialCutSession) SemanticInput() semdriver.SemanticInput {
+	return settledDHWInput{SemanticInput: s.fixtureHostSession.SemanticInput(), ready: s.ready}
+}
+
+type settledDHWInput struct {
+	semdriver.SemanticInput
+	ready <-chan struct{}
+}
+
+func (in settledDHWInput) Capture(ctx context.Context, filter semdriver.Filter) (semdriver.SemanticCut, error) {
+	// This fixture tests dispatch after both owners have published. Let the
+	// real capture establish its resume cursor at the settled startup cut.
+	select {
+	case <-in.ready:
+		return in.SemanticInput.Capture(ctx, filter)
+	case <-ctx.Done():
+		return semdriver.SemanticCut{}, ctx.Err()
 	}
 }

@@ -351,8 +351,9 @@ func waitSecondHostEntity(t *testing.T, ctx context.Context, binding *eebusrunti
 
 type secondHostPeerFactory struct {
 	*eebusdriver.Factory
-	runtime *offlinepeer.Runtime
-	started chan secondHostPeerStartup
+	runtime     *offlinepeer.Runtime
+	started     chan secondHostPeerStartup
+	wrapSession func(semdriver.Session) semdriver.Session
 }
 
 type secondHostPeerStartup struct {
@@ -363,7 +364,8 @@ type secondHostPeerStartup struct {
 
 type secondHostPeerInstance struct {
 	semdriver.Instance
-	started chan secondHostPeerStartup
+	started     chan secondHostPeerStartup
+	wrapSession func(semdriver.Session) semdriver.Session
 }
 
 func newSecondHostPeerFactory(t *testing.T) *secondHostPeerFactory {
@@ -388,10 +390,13 @@ func (factory *secondHostPeerFactory) Construct(ctx context.Context, plan semdri
 	// is replaced to keep the addressed SPINE fixture offline.
 	runtime := secondHostInstanceField(instance, "runtime")
 	runtime.Set(reflect.ValueOf(factory.runtime))
-	return &secondHostPeerInstance{Instance: instance, started: factory.started}, nil
+	return &secondHostPeerInstance{Instance: instance, started: factory.started, wrapSession: factory.wrapSession}, nil
 }
 
 func (instance *secondHostPeerInstance) Start(ctx context.Context, session semdriver.Session) error {
+	if instance.wrapSession != nil {
+		session = instance.wrapSession(session)
+	}
 	err := instance.Instance.Start(ctx, session)
 	binding, _ := secondHostInstanceField(instance.Instance, "binding").Interface().(*eebusruntime.OutputBinding)
 	instance.started <- secondHostPeerStartup{binding: binding, session: session, err: err}
