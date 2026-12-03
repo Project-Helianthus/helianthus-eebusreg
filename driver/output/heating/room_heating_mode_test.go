@@ -28,13 +28,13 @@ func TestManagedRoomHeatingModeUsesExternalOwnerWithoutChangingObservations(t *t
 		actor, scenario string
 	}
 	calls := make(chan call, 3)
-	serve := func(address string, write roomHeatingModeWrite) {
+	serve := func(address string, write roomModeWrite) {
 		t.Helper()
-		if _, err := ServeRoomHeatingModes(node, address, facts, write); err != nil {
+		if _, err := ServeRoomModes(node, address, facts, map[string]roomModeWrite{mode: write}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	makeWrite := func(address string) roomHeatingModeWrite {
+	makeWrite := func(address string) roomModeWrite {
 		return func(ref semreg.DefinitionRef, args []semreg.TypedField, budget operations.Budget, actor, scenario string) (operations.Outcome, error) {
 			calls <- call{address, ref, args, budget, actor, scenario}
 			return operations.Outcome{Reply: operations.ReplyACK}, nil
@@ -114,9 +114,10 @@ func TestRoomModeWithdrawalRetainsObservationAndReplacementFeature(t *testing.T)
 				}}, Assertion: semreg.AssertionObserved},
 			}
 		}
-		_, err := ServeRoomHeatingModes(node, "c", facts, func(semreg.DefinitionRef, []semreg.TypedField, operations.Budget, string, string) (operations.Outcome, error) {
+		write := func(semreg.DefinitionRef, []semreg.TypedField, operations.Budget, string, string) (operations.Outcome, error) {
 			return operations.Outcome{Reply: operations.ReplyACK}, nil
-		})
+		}
+		_, err := ServeRoomModes(node, "c", facts, map[string]roomModeWrite{"thermal.room.mode_zone": write})
 		if err != nil {
 			t.Fatal(err)
 		}
