@@ -61,7 +61,8 @@ func TestSecondHostDHWRoutesExactTemperatureSetting(t *testing.T) {
 		t.Fatal(err)
 	}
 	wire := factory.runtime.GridGuard(t)
-	for _, name := range []string{"circuit-a", "circuit-b"} {
+	circuits := []string{"circuit-a", "circuit-b"}
+	for _, name := range circuits {
 		resource := "resource:" + name
 		waitSecondHostEntity(t, ctx, startup.binding, resource)
 		native := secondHostNativeEntity(t, wire, startup.binding, resource)
@@ -96,5 +97,10 @@ func TestSecondHostDHWRoutesExactTemperatureSetting(t *testing.T) {
 		}
 		assertSecondHostQuantity(t, request.Arguments[0], "thermal.dhw.key_temperature_setpoint", "unit.one", semreg.Decimal{Coefficient: "2"})
 		assertSecondHostQuantity(t, request.Arguments[1], "thermal.dhw.setpoint_temperature_value", "unit.kelvin", semreg.Decimal{Coefficient: "32515", Exponent10: -2})
+	}
+	for _, name := range circuits {
+		if dispatches := owners.PeerDispatches(semdriver.InstanceKey(name)); len(dispatches) != 1 {
+			t.Fatalf("peer writes did not remain isolated to the selected circuit %s: %v", name, dispatches)
+		}
 	}
 }
