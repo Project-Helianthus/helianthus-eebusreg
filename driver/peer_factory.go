@@ -132,6 +132,7 @@ type peerInstance struct {
 	started      bool
 	fenced       bool
 	pairing      pairingState
+	monitoring   *peerMonitoring
 	binding      *eebusruntime.OutputBinding
 	output       *base.Output
 	outputCancel context.CancelFunc
@@ -155,19 +156,27 @@ func (instance *peerInstance) Start(ctx context.Context, session semdriver.Sessi
 		return errors.New("instance already started")
 	}
 	instance.mu.Unlock()
-	if err := instance.runtime.Start(instance.transportContext(ctx)); err != nil {
+	var monitoring *peerMonitoring
+	if session != nil && instance.config.Enabled {
+		monitoring = new(peerMonitoring)
+	}
+	if err := instance.runtime.Start(instance.transportContext(ctx, monitoring)); err != nil {
+		monitoring.close()
 		return err
 	}
 	instance.mu.Lock()
 	if instance.fenced {
-		_ = instance.runtime.Shutdown()
 		instance.mu.Unlock()
+		monitoring.close()
+		_ = instance.runtime.Shutdown()
 		return errors.New("instance withdrawn")
 	}
 	if instance.started {
 		instance.mu.Unlock()
+		monitoring.close()
 		return errors.New("instance already started")
 	}
+	instance.monitoring = monitoring
 	instance.session = session
 	instance.started = true
 	instance.mu.Unlock()
@@ -176,6 +185,11 @@ func (instance *peerInstance) Start(ctx context.Context, session semdriver.Sessi
 	}
 	if err := instance.registerPairingNamespace(ctx, session); err != nil {
 		return instance.abortStart(err)
+	}
+	if monitoring != nil {
+		if err := monitoring.start(session); err != nil {
+			return instance.abortStart(err)
+		}
 	}
 	return instance.startOutput()
 }
@@ -239,6 +253,7 @@ func (instance *peerInstance) startOutput() error {
 
 func (instance *peerInstance) abortStart(err error) error {
 	instance.mu.Lock()
+	monitoring := instance.monitoring
 	instance.session = nil
 	cancel := instance.outputCancel
 	done := instance.outputDone
@@ -248,6 +263,7 @@ func (instance *peerInstance) abortStart(err error) error {
 	instance.outputDone = nil
 	runtime := instance.runtime
 	instance.mu.Unlock()
+	monitoring.close()
 	if cancel != nil {
 		cancel()
 	}
@@ -265,10 +281,12 @@ func (instance *peerInstance) abortStart(err error) error {
 
 func (instance *peerInstance) FenceWithdrawal() {
 	instance.mu.Lock()
+	monitoring := instance.monitoring
 	instance.fenced = true
 	cancel := instance.outputCancel
 	done := instance.outputDone
 	instance.mu.Unlock()
+	monitoring.close()
 	if cancel != nil {
 		cancel()
 	}
@@ -279,6 +297,7 @@ func (instance *peerInstance) FenceWithdrawal() {
 
 func (instance *peerInstance) Stop(context.Context) semdriver.CloseReport {
 	instance.mu.Lock()
+	monitoring := instance.monitoring
 	instance.started = false
 	instance.session = nil
 	cancel := instance.outputCancel
@@ -289,6 +308,7 @@ func (instance *peerInstance) Stop(context.Context) semdriver.CloseReport {
 	instance.outputDone = nil
 	runtime := instance.runtime
 	instance.mu.Unlock()
+	monitoring.close()
 	if cancel != nil {
 		cancel()
 	}

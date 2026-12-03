@@ -50,7 +50,7 @@ func TestMSP05PToolchainScriptDeclaresReviewedRuntimeClosure(t *testing.T) {
 		{
 			name:    "spine",
 			path:    "github.com/Project-Helianthus/helianthus-spine-go",
-			version: "v0.7.1-helianthus.9.0.20261203021543-4d0b84098e0f",
+			version: "v0.7.1-helianthus.9.0.20261203065347-22f133310a38",
 		},
 	} {
 		for _, assignment := range []string{
