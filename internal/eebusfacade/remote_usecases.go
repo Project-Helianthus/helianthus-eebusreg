@@ -399,15 +399,19 @@ func (useCases *remoteUseCases) entityRemoved(payload spineapi.EventPayload) {
 	}
 	_, key := remoteEntityKey(payload.Entity.Address().Entity)
 	useCases.mu.Lock()
-	defer useCases.mu.Unlock()
 	remote := useCases.remotes[ski]
 	if useCases.stopped || remote == nil {
+		useCases.mu.Unlock()
 		return
 	}
 	for existing := range remote.entities {
 		if existing == key || strings.HasPrefix(existing, key+".") {
 			delete(remote.entities, existing)
 		}
+	}
+	useCases.mu.Unlock()
+	if useCases.publish != nil {
+		useCases.publish(useCases, ski)
 	}
 }
 

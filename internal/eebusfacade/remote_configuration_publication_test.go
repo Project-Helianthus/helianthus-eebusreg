@@ -4,11 +4,14 @@ import (
 	"strings"
 	"testing"
 
+	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	spinemodel "github.com/Project-Helianthus/helianthus-spine-go/model"
 )
 
 func TestManagedConfigurationKeepsNativeScaledNumberAndSession(t *testing.T) {
-	rig := newUseCaseRig(t, "configuration-publication", strings.Repeat("a", 40), 3, announceBoth(scenarioRange(1), nil))
+	var publications int
+	rig := newUseCaseRig(t, "configuration-publication", strings.Repeat("a", 40), 3, announceBoth(scenarioRange(1), nil),
+		func(*remoteUseCases, string) { publications++ })
 	feature := rig.entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeDeviceConfiguration, spinemodel.RoleTypeServer)
 	key := spinemodel.DeviceConfigurationKeyIdType(3)
 	name := spinemodel.DeviceConfigurationKeyNameTypePvCurtailmentLimitFactor
@@ -68,5 +71,20 @@ func TestManagedConfigurationKeepsNativeScaledNumberAndSession(t *testing.T) {
 	rig.publishDirect(t, sample)
 	if got := rig.useCases.qualifiedConfiguration(rig.observation(true)); len(got) != 0 {
 		t.Fatalf("new connection reused a stale configuration description or scenario: %d observations", len(got))
+	}
+	announcement := new(spinemodel.NodeManagementUseCaseDataType)
+	announceBoth(scenarioRange(1), nil)(announcement, *feature.Address())
+	rig.publishDirect(t, rig.useCaseEvent(announcement, spinemodel.CmdClassifierTypeReply))
+	rig.publishDirect(t, description)
+	if got := rig.useCases.qualifiedConfiguration(rig.observation(true)); len(got) != 1 {
+		t.Fatalf("new connection did not requalify: %+v", got)
+	}
+	before := publications
+	rig.publishDirect(t, spineapi.EventPayload{
+		EventType: spineapi.EventTypeEntityChange, ChangeType: spineapi.ElementChangeRemove,
+		Ski: rig.ski, Device: rig.peer, Entity: rig.entity,
+	})
+	if publications != before+1 || len(rig.useCases.qualifiedConfiguration(rig.observation(true))) != 0 {
+		t.Fatal("removing the native entity did not publish its observed absence")
 	}
 }
