@@ -88,3 +88,30 @@ func TestManagedConfigurationKeepsNativeScaledNumberAndSession(t *testing.T) {
 		t.Fatal("removing the native entity did not publish its observed absence")
 	}
 }
+
+func TestManagedConfigurationHasNoNativeTrustFallback(t *testing.T) {
+	ski := strings.Repeat("a", 40)
+	handler := &runtimeServiceHandler{
+		observations: map[string]runtimeGraphObservation{
+			ski: {RemoteSKI: ski, SessionState: "connected", SessionIndex: 1, Paired: true},
+		},
+		remoteSource: func(notice RemoteSourceNotice) { t.Fatalf("unqualified source notice: %+v", notice) },
+	}
+	useCases := &remoteUseCases{}
+	handler.publishQualifiedConfiguration(useCases, ski)
+	if observations := handler.remoteMonitoringObservations(); len(observations) != 1 || observations[0].Paired {
+		t.Fatal("monitoring inherited unprojected trust without the trust owner")
+	}
+
+	handler.projectionRemotes = []string{strings.Repeat("b", 40)}
+	handler.projectionCapture = func() trustAdminProjection {
+		return trustAdminProjection{
+			contract: trustAdminProjectionContract, revision: 1,
+			remotes: []trustAdminRemoteProjection{{configuredIndex: 0, state: "paired", paired: true}},
+		}
+	}
+	handler.publishQualifiedConfiguration(useCases, ski)
+	if observations := handler.remoteMonitoringObservations(); len(observations) != 1 || observations[0].Paired {
+		t.Fatal("monitoring inherited native trust from a different peer")
+	}
+}

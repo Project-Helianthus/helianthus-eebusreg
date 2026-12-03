@@ -909,15 +909,16 @@ func (handler *runtimeServiceHandler) remoteMonitoringObservations() []runtimeGr
 	handler.mu.Lock()
 	capture := handler.projectionCapture
 	remotes := append([]string(nil), handler.projectionRemotes...)
-	out := make([]runtimeGraphObservation, 0, len(handler.observations))
+	observations := make([]runtimeGraphObservation, 0, len(handler.observations))
 	for _, observation := range handler.observations {
-		out = append(out, observation)
+		observation.Paired = false
+		observations = append(observations, observation)
 	}
 	handler.mu.Unlock()
 	if capture != nil {
-		applyTrustAdminProjection(out, remotes, capture())
+		applyTrustAdminProjection(observations, remotes, capture())
 	}
-	return out
+	return observations
 }
 
 func (handler *runtimeServiceHandler) remoteMonitoringSession(ski string) (uint64, bool) {
@@ -961,8 +962,14 @@ func (acquisition *runtimeAcquisition) registerUseCases() error {
 		return acquisition.closeRuntimeWithSPINE(fmt.Errorf("register eebus use cases: %w", err))
 	}
 	acquisition.useCases = useCases
+	acquisition.handler.mu.Lock()
+	acquisition.handler.remoteUseCases = useCases
+	acquisition.handler.mu.Unlock()
 	unsubscribe := acquisition.unsubscribeSPINE
 	acquisition.unsubscribeSPINE = func() error {
+		acquisition.handler.mu.Lock()
+		acquisition.handler.remoteUseCases = nil
+		acquisition.handler.mu.Unlock()
 		useCases.stop()
 		return unsubscribe()
 	}

@@ -99,14 +99,40 @@ func (useCases *remoteUseCases) publishConfiguration(ski string, payload spineap
 }
 
 func (handler *runtimeServiceHandler) publishQualifiedConfiguration(useCases *remoteUseCases, ski string) {
+	handler.qualifiedConfigurationMu.Lock()
+	defer handler.qualifiedConfigurationMu.Unlock()
 	for _, observation := range handler.remoteMonitoringObservations() {
 		if observation.RemoteSKI != ski || !observation.Paired || observation.SessionState != "connected" || observation.SessionIndex == 0 {
 			continue
 		}
-		handler.notifySource(RemoteSourceNotice{
-			Kind: RemoteSourceQualifiedConfiguration, SKI: ski, Generation: observation.SessionIndex,
-			Configuration: useCases.qualifiedConfiguration(observation),
-		})
+		handler.sendQualifiedConfiguration(observation, useCases.qualifiedConfiguration(observation))
 		return
 	}
+}
+
+func (handler *runtimeServiceHandler) reconcileQualifiedConfigurationTrust() {
+	handler.qualifiedConfigurationMu.Lock()
+	defer handler.qualifiedConfigurationMu.Unlock()
+	handler.mu.Lock()
+	useCases := handler.remoteUseCases
+	handler.mu.Unlock()
+	if useCases == nil {
+		return
+	}
+	for _, observation := range handler.remoteMonitoringObservations() {
+		if observation.SessionState != "connected" || observation.SessionIndex == 0 {
+			continue
+		}
+		values := useCases.qualifiedConfiguration(observation)
+		if !observation.Paired || len(values) != 0 {
+			handler.sendQualifiedConfiguration(observation, values)
+		}
+	}
+}
+
+func (handler *runtimeServiceHandler) sendQualifiedConfiguration(observation runtimeGraphObservation, values []QualifiedConfigurationValue) {
+	handler.notifySource(RemoteSourceNotice{
+		Kind: RemoteSourceQualifiedConfiguration, SKI: observation.RemoteSKI, Generation: observation.SessionIndex,
+		Configuration: values,
+	})
 }

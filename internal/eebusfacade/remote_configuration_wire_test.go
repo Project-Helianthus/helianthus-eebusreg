@@ -3,6 +3,7 @@ package eebusfacade
 import (
 	"encoding/json"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,20 +13,27 @@ import (
 func TestManagedGridConfigurationArrivesThroughAddressedSpine(t *testing.T) {
 	ski := strings.Repeat("a", 39) + "b"
 	notices := make(chan RemoteSourceNotice, 4)
+	var paired atomic.Bool
+	paired.Store(true)
 	handler := &runtimeServiceHandler{
 		observations: map[string]runtimeGraphObservation{
 			ski: {RemoteSKI: ski, SessionState: "connected", SessionIndex: 1},
 		},
 		projectionRemotes: []string{ski},
 		projectionCapture: func() trustAdminProjection {
+			result := trustAdminRemoteProjection{configuredIndex: 0, state: "unpaired"}
+			if paired.Load() {
+				result.state, result.paired = "paired", true
+			}
 			return trustAdminProjection{
 				contract: trustAdminProjectionContract, revision: 1,
-				remotes: []trustAdminRemoteProjection{{configuredIndex: 0, state: "paired", paired: true}},
+				remotes: []trustAdminRemoteProjection{result},
 			}
 		},
 		remoteSource: func(notice RemoteSourceNotice) { notices <- notice },
 	}
 	rig := newUseCaseRig(t, "wire", ski, 3, announceBoth(scenarioRange(1), nil), handler.publishQualifiedConfiguration)
+	handler.remoteUseCases = rig.useCases
 	server := rig.entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeDeviceConfiguration, spinemodel.RoleTypeServer)
 	local := rig.local.EntityForType(spinemodel.EntityTypeTypeCEM).GetOrAddFeature(
 		spinemodel.FeatureTypeTypeDeviceConfiguration, spinemodel.RoleTypeClient,
@@ -102,6 +110,26 @@ func TestManagedGridConfigurationArrivesThroughAddressedSpine(t *testing.T) {
 	}
 	expect(spinemodel.CmdClassifierTypeReply, 6125)
 	expect(spinemodel.CmdClassifierTypeNotify, 6238)
+	paired.Store(false)
+	handler.reconcileQualifiedConfigurationTrust()
+	select {
+	case notice := <-notices:
+		if notice.SKI != ski || notice.Generation != 1 || len(notice.Configuration) != 0 {
+			t.Fatalf("trust withdrawal left an available configuration: %+v", notice)
+		}
+	default:
+		t.Fatal("trust withdrawal did not reach the driver")
+	}
+	paired.Store(true)
+	handler.reconcileQualifiedConfigurationTrust()
+	select {
+	case notice := <-notices:
+		if len(notice.Configuration) != 1 || notice.Configuration[0].Coefficient != 6238 {
+			t.Fatalf("restored trust did not recover the same native observation: %+v", notice)
+		}
+	default:
+		t.Fatal("restored trust did not reach the driver")
+	}
 	send(spinemodel.CmdType{
 		Filter: []spinemodel.FilterType{{
 			CmdControl: &spinemodel.CmdControlType{Delete: &spinemodel.ElementTagType{}},
