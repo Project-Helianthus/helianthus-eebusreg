@@ -17,12 +17,6 @@ const (
 	firstTrustAttemptLaunchAuthorized = "ATTEMPT_LAUNCH_AUTHORIZED"
 )
 
-type firstTrustCandidateGenerationRebind struct {
-	remote          []byte
-	connection      uint64
-	storeGeneration uint64
-}
-
 func (coordinator *firstTrustCoordinator) prepareOutgoingAttempt(
 	ctx context.Context,
 	request firstTrustOutgoingAttemptRequest,
@@ -112,7 +106,7 @@ func (coordinator *firstTrustCoordinator) admitOutgoingAttemptLocked(
 	}
 	if candidate := coordinator.currentCandidate; candidate != nil && bytes.Equal(candidate.remote, request.remoteSKI) {
 		preparation.candidateConnection = candidate.connection
-		preparation.candidateRebind = coordinator.outgoingAttemptCandidateGenerationRebindLocked(request.remoteSKI, candidate.connection)
+		preparation.candidateRebind = coordinator.outgoingAttemptCandidateGenerationRebindLocked(request.remoteSKI, candidate.connection, false)
 	}
 	scope := firstTrustRuntimeRetryScope(firstTrustNormalizedSKI(request.remoteSKI))
 	preparation.scope, preparation.failedIndex, preparation.operationClass = scope, -1, "attempt_prepare"
@@ -243,7 +237,7 @@ func (coordinator *firstTrustCoordinator) authorizeOutgoingAttempt(
 	target.controlEpoch++
 	target.attempts[index].state = firstTrustAttemptLaunchAuthorized
 	expectedEpoch := coordinator.controlView.control.controlEpoch
-	candidateRebind := coordinator.outgoingAttemptCandidateGenerationRebindLocked(record.remoteSKI, runtime.candidateConnection)
+	candidateRebind := coordinator.outgoingAttemptCandidateGenerationRebindLocked(record.remoteSKI, runtime.candidateConnection, false)
 	coordinator.mu.Unlock()
 
 	_, outcome := coordinator.publishSelectedOutgoingAttemptControl(
@@ -443,6 +437,7 @@ func (coordinator *firstTrustCoordinator) completeSuccessfulOutgoingAttemptLocke
 		candidateRebind := coordinator.outgoingAttemptCandidateGenerationRebindLocked(
 			record.remoteSKI,
 			runtime.candidateConnection,
+			true,
 		)
 		coordinator.mu.Unlock()
 
@@ -681,45 +676,6 @@ func (coordinator *firstTrustCoordinator) publishSelectedOutgoingAttemptControl(
 		coordinator.trustedRemotes = make(map[string]string)
 	}
 	return publication, outcome
-}
-
-func (coordinator *firstTrustCoordinator) outgoingAttemptCandidateGenerationRebindLocked(
-	remote []byte,
-	connection uint64,
-) *firstTrustCandidateGenerationRebind {
-	candidate := coordinator.currentCandidate
-	if coordinator.phase != firstTrustCandidatePending || candidate == nil || candidate.transientAuthorized ||
-		connection == 0 || connection != candidate.connection || !bytes.Equal(remote, candidate.remote) ||
-		candidate.storeGeneration == 0 ||
-		candidate.storeGeneration != coordinator.controlView.manifest.current.sequence ||
-		candidate.storeGeneration != coordinator.selectedFirstTrustGenerationLocked() {
-		return nil
-	}
-	return &firstTrustCandidateGenerationRebind{
-		remote:          bytes.Clone(remote),
-		connection:      connection,
-		storeGeneration: candidate.storeGeneration,
-	}
-}
-
-func (coordinator *firstTrustCoordinator) rebindOutgoingAttemptCandidateGenerationLocked(
-	rebind *firstTrustCandidateGenerationRebind,
-	publication firstTrustPreparedPublication,
-) bool {
-	candidate := coordinator.currentCandidate
-	previous := publication.previous.manifest.current.sequence
-	target := publication.target.manifest.current.sequence
-	if rebind == nil || coordinator.phase != firstTrustCandidatePending || candidate == nil || candidate.transientAuthorized ||
-		rebind.connection == 0 || rebind.connection != candidate.connection ||
-		!bytes.Equal(rebind.remote, candidate.remote) ||
-		rebind.storeGeneration == 0 || rebind.storeGeneration != previous ||
-		candidate.storeGeneration != previous || target == 0 || target == previous ||
-		coordinator.controlView.manifest.current.sequence != target ||
-		coordinator.selectedFirstTrustGenerationLocked() != target {
-		return false
-	}
-	candidate.storeGeneration = target
-	return true
 }
 
 func (coordinator *firstTrustCoordinator) firstTrustOutgoingAttemptEligibleLocked(remote []byte) bool {
