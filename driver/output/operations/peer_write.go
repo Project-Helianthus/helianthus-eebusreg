@@ -80,7 +80,7 @@ func peerCapability(operation semreg.DefinitionRef, arguments []semreg.TypedFiel
 	actor := actorAndScenario[0]
 	addressedSetpoint := operation.ID == "thermal.room.operation_set_heating_setpoint" ||
 		operation.ID == "thermal.room.operation_set_cooling_setpoint" ||
-		operation.ID == "thermal.dhw.operation_set_temperature_setpoint"
+		operation.ID == "thermal.dhw.operation_set_temperature_setpoint" || operation.ID == "thermal.operation.set_dhw_mode"
 	if actor == "" || (writer.pack == packStorage && actor != "CEM") ||
 		(writer.pack == packEnergy && actor != "EnergyGuard") ||
 		(addressedSetpoint && actor != "ConfigurationAppliance") {

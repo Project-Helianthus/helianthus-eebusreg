@@ -18,51 +18,8 @@ import (
 func TestSecondHostDHWRoutesExactTemperatureSetting(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	factory := newSecondHostPeerFactory(t)
-	ownersReady := make(chan struct{})
-	factory.wrapSession = offlinepeer.WaitForInitialPublication(ownersReady)
-	owners := eebusruntime.NewSecondHostDHWOwnerFactory(t)
-	raw, err := json.Marshal(eebusruntime.Config{
-		Enabled: true, StateRoot: t.TempDir(), Interface: "offline-peer",
-		ListenAddress: netip.MustParseAddrPort("192.0.2.10:4814"), PairingPolicy: eebusruntime.PairingPolicyClosed,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	instances := []host.InstanceConfig{
-		{Kind: owners.Kind(), Instance: "circuit-a", Enabled: true},
-		{Kind: owners.Kind(), Instance: "circuit-b", Enabled: true},
-		{Kind: eebusdriver.Kind, Instance: "dhw", Enabled: true, Options: raw},
-	}
-	site, err := host.Open(ctx, host.Config{
-		InstallationKey: "offline-setpoint-fixture", BridgeID: "bridge.limit", StateDir: t.TempDir(), Instances: instances,
-	}, factory, owners)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		closeCtx, done := context.WithTimeout(context.Background(), 5*time.Second)
-		defer done()
-		if err := site.Close(closeCtx); err != nil {
-			t.Errorf("close second host: %v", err)
-		}
-	})
-	if err := site.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	var startup secondHostPeerStartup
-	select {
-	case startup = <-factory.started:
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-	if startup.err != nil || startup.binding == nil {
-		t.Fatalf("ordinary peer startup: %+v", startup)
-	}
-	if err := site.WaitInitial(ctx); err != nil {
-		t.Fatal(err)
-	}
-	close(ownersReady)
+	owners := eebusruntime.NewSecondHostDHWOwnerFactory(t, false)
+	factory, startup := startSecondHostDHW(t, ctx, owners)
 	wire := factory.runtime.GridGuard(t)
 	circuits := []string{"circuit-a", "circuit-b"}
 	for _, name := range circuits {
@@ -123,4 +80,101 @@ func waitSecondHostDHWTemperature(t *testing.T, ctx context.Context, runtime *of
 			t.Fatalf("ordinary host did not announce the addressed DHW temperature configuration for %s: %v", resource, ctx.Err())
 		}
 	}
+}
+
+func TestSecondHostDHWRoutesExactMode(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	owners := eebusruntime.NewSecondHostDHWOwnerFactory(t, true)
+	factory, startup := startSecondHostDHW(t, ctx, owners)
+	wire := factory.runtime.GridGuard(t)
+	for _, name := range []string{"circuit-a", "circuit-b"} {
+		resource := "resource:" + name
+		waitSecondHostEntity(t, ctx, startup.binding, resource)
+		native := secondHostNativeEntity(t, wire, startup.binding, resource)
+		expiry := make(chan time.Time, 3)
+		write := native.ModeWrite(t, func(deadline time.Time) { expiry <- deadline })
+		if result := write(ctx, 1, 1); result != offlinepeer.Accepted {
+			t.Fatalf("native mode write for %s returned %d", name, result)
+		}
+		dispatches := owners.PeerDispatches(semdriver.InstanceKey(name))
+		if len(dispatches) != 1 {
+			t.Fatalf("%s owner dispatches: %v", name, dispatches)
+		}
+		dispatch := dispatches[0]
+		select {
+		case original := <-expiry:
+			if original.IsZero() || !dispatch.Deadline.Equal(original) || dispatch.Dispatch.Request.Timeout <= 0 {
+				t.Fatalf("owner deadline %v differs from native %v", dispatch.Deadline, original)
+			}
+		case <-ctx.Done():
+			t.Fatal("native invocation did not expose its original deadline")
+		}
+		request := dispatch.Dispatch.Request
+		dimensions := dispatch.Dispatch.ExpectedEffect.Fact.Dimensions
+		if request.Operation.ID != "thermal.operation.set_dhw_mode" || len(request.Arguments) != 1 ||
+			request.Arguments[0].ID != "thermal.mode.dhw" || request.Arguments[0].Value.Symbol == nil ||
+			request.Arguments[0].Value.Symbol.Token != "auto" || len(dimensions) != 1 ||
+			dimensions[0].ID != "thermal.dimension.dhw" || dimensions[0].Value.Text == nil ||
+			*dimensions[0].Value.Text != resource {
+			t.Fatalf("wrong mode request or expected effect: %+v", dispatch)
+		}
+		if result := write(ctx, 1, 3); result == offlinepeer.Accepted {
+			t.Fatal("unobserved mode accepted")
+		}
+	}
+	for _, name := range []string{"circuit-a", "circuit-b"} {
+		if dispatches := owners.PeerDispatches(semdriver.InstanceKey(name)); len(dispatches) != 1 {
+			t.Fatalf("independent owner dispatches for %s: %v", name, dispatches)
+		}
+	}
+}
+
+func startSecondHostDHW(t *testing.T, ctx context.Context, owners *eebusruntime.SecondHostPowerOwnerFactory) (*secondHostPeerFactory, secondHostPeerStartup) {
+	t.Helper()
+	factory := newSecondHostPeerFactory(t)
+	ownersReady := make(chan struct{})
+	factory.wrapSession = offlinepeer.WaitForInitialPublication(ownersReady)
+	raw, err := json.Marshal(eebusruntime.Config{
+		Enabled: true, StateRoot: t.TempDir(), Interface: "offline-peer",
+		ListenAddress: netip.MustParseAddrPort("192.0.2.10:4814"), PairingPolicy: eebusruntime.PairingPolicyClosed,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	instances := []host.InstanceConfig{
+		{Kind: owners.Kind(), Instance: "circuit-a", Enabled: true},
+		{Kind: owners.Kind(), Instance: "circuit-b", Enabled: true},
+		{Kind: eebusdriver.Kind, Instance: "dhw", Enabled: true, Options: raw},
+	}
+	site, err := host.Open(ctx, host.Config{
+		InstallationKey: "offline-setpoint-fixture", BridgeID: "bridge.limit", StateDir: t.TempDir(), Instances: instances,
+	}, factory, owners)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		closeCtx, done := context.WithTimeout(context.Background(), 5*time.Second)
+		defer done()
+		if err := site.Close(closeCtx); err != nil {
+			t.Errorf("close second host: %v", err)
+		}
+	})
+	if err := site.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var startup secondHostPeerStartup
+	select {
+	case startup = <-factory.started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if startup.err != nil || startup.binding == nil {
+		t.Fatalf("ordinary peer startup: %+v", startup)
+	}
+	if err := site.WaitInitial(ctx); err != nil {
+		t.Fatal(err)
+	}
+	close(ownersReady)
+	return factory, startup
 }

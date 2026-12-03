@@ -22,6 +22,11 @@ func ServeSystemFunctionModes(surface any, address string, facts []fact, notifyC
 	return serveSystemFunctionModes(surface, address, facts, nil, notifyCompletion)
 }
 
+// ServeDHWSystemFunction publishes observed DHW modes and the current mode write.
+func ServeDHWSystemFunction(surface any, address string, facts []fact, write roomModeWrite, notifyCompletion bool) ([]string, error) {
+	return serveSystemFunctionModes(surface, address, facts, map[string]roomModeWrite{"thermal.mode.dhw": write}, notifyCompletion)
+}
+
 // ServeRoomModes publishes observed room modes and each current setting route.
 func ServeRoomModes(surface any, address string, facts []fact, writes map[string]roomModeWrite) ([]string, error) {
 	return serveSystemFunctionModes(surface, address, facts, writes, false)
@@ -138,8 +143,8 @@ func serveSystemFunctionModes(surface any, address string, facts []fact, writes 
 	if len(routes) != 0 {
 		roomFeature.routes.Store(&routes)
 		for _, row := range systems {
-			if _, available := routes[row.id]; row.entity == room && available {
-				if err := publishRoomModeUseCase(node, address, roomModeUseCase(row), true); err != nil {
+			if _, available := routes[row.id]; row.entity == entity.EntityType() && available {
+				if err := publishRoomModeUseCase(node, address, actor, roomModeUseCase(row), true); err != nil {
 					roomFeature.routes.Store(nil)
 					return losses, err
 				}
@@ -155,12 +160,10 @@ func withdrawModeUseCases(node *eebusfacade.OutputNode, address string, actor mo
 			return err
 		}
 	}
-	if actor == model.UseCaseActorTypeHVACRoom {
-		for _, row := range systems {
-			if _, available := routes[row.id]; row.entity == room && !available {
-				if err := publishRoomModeUseCase(node, address, roomModeUseCase(row), false); err != nil {
-					return err
-				}
+	for _, row := range systems {
+		if _, available := routes[row.id]; model.UseCaseActorType(row.entity) == actor && !available {
+			if err := publishRoomModeUseCase(node, address, actor, roomModeUseCase(row), false); err != nil {
+				return err
 			}
 		}
 	}
@@ -188,6 +191,9 @@ func retainReadOnlySystemFunctionModes(feature spineapi.FeatureLocalInterface) e
 }
 
 func roomModeUseCase(row systemRow) model.UseCaseNameType {
+	if row.entity == dhw {
+		return model.UseCaseNameTypeConfigurationOfDhwSystemFunction
+	}
 	if row.systemFunction == model.HvacSystemFunctionTypeTypeCooling {
 		return model.UseCaseNameTypeConfigurationOfRoomCoolingSystemFunction
 	}
