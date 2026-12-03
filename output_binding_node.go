@@ -28,3 +28,13 @@ func (backend *facadeRuntimeBackend) outputNode() (*eebusfacade.OutputNode, erro
 	}
 	return node, nil
 }
+
+func (b *OutputBinding) reconcileOutputSubscriptions() {
+	node := readOutputNode(b, func(node shipNode) *eebusfacade.OutputNode {
+		output, _ := node.(*eebusfacade.OutputNode)
+		return output
+	})
+	if node != nil {
+		node.ReconcileOutputSubscriptions()
+	}
+}

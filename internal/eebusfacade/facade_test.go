@@ -50,7 +50,7 @@ func TestStaticEvidenceReturnsIndependentSlices(t *testing.T) {
 }
 
 func TestGoListPinsEEBusGoWithoutReplace(t *testing.T) {
-	const operatorAdminEEBusGoVersion = "v0.7.1-helianthus.21.0.20261126075621-2afa66c19440"
+	const operatorAdminEEBusGoVersion = "v0.7.1-helianthus.21.0.20261203081530-53f7a0275cd4"
 	root := repoRoot(t)
 	cmd := exec.Command("go", "list", "-m", "-json", EEBusGoModulePath)
 	cmd.Dir = root
