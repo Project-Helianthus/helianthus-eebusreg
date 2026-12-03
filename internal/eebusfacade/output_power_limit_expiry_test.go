@@ -294,7 +294,11 @@ func TestOutputPowerLimitConfiguredFailsafeExpiresDuringStorage(t *testing.T) {
 			}
 			// A writer can open the FIFO only once the owner attempts to read it.
 			writer := openPowerLimitStorageWriter(t, path, event.WriteApprovalDeadline)
-			defer writer.Close()
+			defer func() {
+				if err := writer.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+					t.Errorf("close storage FIFO: %v", err)
+				}
+			}()
 			if err := os.Rename(prior, path); err != nil {
 				t.Fatal(err)
 			}
