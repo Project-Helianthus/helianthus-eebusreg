@@ -135,14 +135,18 @@ func (coordinator *firstTrustCoordinator) revokeSerialized(ctx context.Context, 
 	switch publicationOutcome {
 	case "durable":
 		coordinator.controlView = cloneFirstTrustControlView(publication.target)
-		coordinator.cancelRevokedOutgoingAttemptsLocked(removedAttempts)
+		coordinator.cancelRevokedOutgoingAttemptsLocked(removedAttempts, true)
 		coordinator.phase = firstTrustPairingClosed
 		coordinator.recovery = "REVOKED"
 		coordinator.recoveryReasonCode = "REVOKED_ASSOCIATION"
 		coordinator.mu.Unlock()
 		releaseAttemptLane()
 		coordinator.notifyTrustAdminProjection()
-		return coordinator.finishRevocationWithdrawal(ctx, request, binding, subject)
+		outcome := coordinator.finishRevocationWithdrawal(ctx, request, binding, subject)
+		coordinator.mu.Lock()
+		coordinator.cancelRevokedOutgoingAttemptsLocked(removedAttempts, false)
+		coordinator.mu.Unlock()
+		return outcome
 	case "unknown":
 		coordinator.recoveryOperation = nil
 		coordinator.phase = firstTrustDisabled

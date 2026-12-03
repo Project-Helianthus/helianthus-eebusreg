@@ -994,10 +994,10 @@ func (coordinator *firstTrustCoordinator) removeRevokedOutgoingAttemptsLocked(
 	return removed
 }
 
-func (coordinator *firstTrustCoordinator) cancelRevokedOutgoingAttemptsLocked(attemptIDs [][32]byte) {
+func (coordinator *firstTrustCoordinator) cancelRevokedOutgoingAttemptsLocked(attemptIDs [][32]byte, awaitingClose bool) {
 	for _, attemptID := range attemptIDs {
 		runtime, ok := coordinator.outgoingAttemptContexts[attemptID]
-		if !ok || runtime.settlement == "success" {
+		if !ok || (awaitingClose && runtime.settlement == "success") {
 			continue
 		}
 		delete(coordinator.outgoingAttemptContexts, attemptID)
