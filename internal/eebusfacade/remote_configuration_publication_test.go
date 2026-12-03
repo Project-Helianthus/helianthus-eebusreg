@@ -39,7 +39,7 @@ func TestManagedConfigurationKeepsNativeScaledNumberAndSession(t *testing.T) {
 		t.Fatalf("qualified observations = %d, want 1", len(got))
 	}
 	value := got[0]
-	if value.Coefficient != int64(coefficient) || value.Exponent10 != int8(exponent) ||
+	if value.Coefficient != int64(coefficient) || value.Scale != int8(exponent) ||
 		value.Feature != uint64(*feature.Address().Feature) || value.Key != uint64(key) ||
 		value.Generation != 1 || value.Carrier != RemoteMonitoringSourceReply ||
 		!value.ObservedAt.Equal(rig.clock.Now()) {

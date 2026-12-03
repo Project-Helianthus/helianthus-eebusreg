@@ -83,7 +83,7 @@ func TestManagedGridConfigurationArrivesThroughAddressedSpine(t *testing.T) {
 					t.Fatalf("qualified native notification = %+v", notice)
 				}
 				value := notice.Configuration[0]
-				if value.Coefficient != int64(coefficient) || value.Exponent10 != int8(exponent) ||
+				if value.Coefficient != int64(coefficient) || value.Scale != int8(exponent) ||
 					value.Feature != uint64(*server.Address().Feature) || value.Carrier != string(classifier) {
 					t.Fatalf("qualified native value = %+v", value)
 				}

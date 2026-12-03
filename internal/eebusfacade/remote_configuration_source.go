@@ -16,7 +16,7 @@ type remoteConfigurationDescription struct {
 type remoteConfigurationValue struct {
 	retained    remoteRetainedValue
 	coefficient int64
-	exponent10  int8
+	scale       int8
 }
 
 type remoteConfiguration struct {
@@ -113,7 +113,7 @@ func configurationValue(data *spinemodel.DeviceConfigurationKeyValueValueType, v
 	case data.ScaledNumber != nil && data.ScaledNumber.Number != nil:
 		return remoteConfigurationValue{
 			retained: value.asNumber(data.ScaledNumber.GetValue()), coefficient: int64(*data.ScaledNumber.Number),
-			exponent10: int8(remoteDeref(data.ScaledNumber.Scale)),
+			scale: int8(remoteDeref(data.ScaledNumber.Scale)),
 		}
 	case data.String != nil:
 		return remoteConfigurationValue{retained: value.asText(string(*data.String))}
@@ -127,7 +127,7 @@ func configurationValue(data *spinemodel.DeviceConfigurationKeyValueValueType, v
 
 func (value remoteConfigurationValue) sameValue(other remoteConfigurationValue) bool {
 	return value.retained.kind == other.retained.kind && value.coefficient == other.coefficient &&
-		value.exponent10 == other.exponent10 && value.retained.text == other.retained.text &&
+		value.scale == other.scale && value.retained.text == other.retained.text &&
 		value.retained.flag == other.retained.flag
 }
 

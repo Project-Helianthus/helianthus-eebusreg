@@ -23,7 +23,7 @@ type QualifiedConfigurationValue struct {
 	ObservedAt  time.Time
 	Carrier     string
 	Coefficient int64
-	Exponent10  int8
+	Scale       int8
 }
 
 func (useCases *remoteUseCases) qualifiedConfiguration(observation runtimeGraphObservation) []QualifiedConfigurationValue {
@@ -80,7 +80,7 @@ func (entity *remoteRetainedEntity) qualifiedConfigurationValues(rule remoteUseC
 			out = append(out, QualifiedConfigurationValue{
 				Entity: slices.Clone(entity.address), EntityType: entity.entityType, Actor: string(rule.actor), Feature: uint64(feature), Key: uint64(id),
 				Field: rule.name, Unit: rule.unit, Generation: session, ObservedAt: value.at, Carrier: value.source,
-				Coefficient: stored.coefficient, Exponent10: stored.exponent10,
+				Coefficient: stored.coefficient, Scale: stored.scale,
 			})
 		}
 	}

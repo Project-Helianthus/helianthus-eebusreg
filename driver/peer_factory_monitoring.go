@@ -151,7 +151,7 @@ func configurationRemote(ski string, generation uint64, values []eebusfacade.Qua
 			rank = "relayed"
 		}
 		entity.Readings = append(entity.Readings, inbound.Reading{
-			Field: value.Field, Text: fmt.Sprintf("%de%d", value.Coefficient, value.Exponent10), Unit: value.Unit,
+			Field: value.Field, Text: fmt.Sprintf("%de%d", value.Coefficient, value.Scale), Unit: value.Unit,
 			Carrier: value.Carrier, Rank: rank, Generation: generation, ObservedUnix: value.ObservedAt.UnixNano(),
 			Feature: fmt.Sprintf("device_configuration/%d/key/%d", value.Feature, value.Key),
 		})

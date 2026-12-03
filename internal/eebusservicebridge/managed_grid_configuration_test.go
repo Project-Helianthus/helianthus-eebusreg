@@ -1,3 +1,5 @@
+//go:build eebusreg_second_host
+
 package eebusservicebridge_test
 
 import (
@@ -93,7 +95,7 @@ func testManagedPeerPublishesQualifiedConfiguration(t *testing.T, entityType str
 		Configuration: []eebusfacade.QualifiedConfigurationValue{{
 			Device: "test-grid-device", Entity: []uint64{3}, EntityType: entityType, Actor: "GridConnectionPoint", Feature: 5, Key: 3,
 			Field: "powerLimitationFactor", Unit: "%", Generation: 1, ObservedAt: at, Carrier: "reply",
-			Coefficient: 123456789012345678, Exponent10: -16,
+			Coefficient: 123456789012345678, Scale: -16,
 		}},
 	}
 	config := eebusruntime.Config{
@@ -164,7 +166,7 @@ func testManagedPeerPublishesQualifiedConfiguration(t *testing.T, entityType str
 	source.Configuration[0].Generation = 2
 	source.Configuration[0].Carrier = "notify"
 	source.Configuration[0].ObservedAt = at.Add(1)
-	source.Configuration[0].Exponent10 = 0
+	source.Configuration[0].Scale = 0
 	runtime.sourceNotice(source)
 	runtime.sourceNotice(eebusfacade.RemoteSourceNotice{Kind: eebusfacade.RemoteSourceGenerationStopped, SKI: ski, Generation: 1})
 	successor := monitoringFactor(t, ctx, site)
