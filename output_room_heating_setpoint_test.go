@@ -1,0 +1,256 @@
+package eebusruntime_test
+
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/offlinepeer"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
+)
+
+const (
+	fixtureHeatingSetpoint = "thermal.room.setpoint_heating_value"
+	fixtureHeatingSelector = "thermal.room.key_heating_setpoint"
+	fixtureHeatingConfig   = "configurationOfRoomHeatingTemperature"
+)
+
+func TestManagedRoomHeatingSetpointsUseTheAddressedOwnerAndRetainObservation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	input := roomHeatingSetpointInput()
+	owner := roomModeOwner{requests: make(chan roomModeRequest, 4)}
+	service, _ := startOutputWithOperations(t, input, owner)
+	input.settled(t)
+	peer := newVehicleReader(t, service)
+	rooms := peer.discover(t)["HVACRoom"]
+	if len(rooms) != 2 {
+		t.Fatalf("managed output rooms: %v", rooms)
+	}
+	for i, room := range []string{"room-a", "room-b"} {
+		if scenarios, ok := heatingUseCaseScenarios(t, peer, rooms[i], "HVACRoom", fixtureHeatingConfig); !ok || !slices.Equal(scenarios, []uint{1}) {
+			t.Fatalf("room %s did not advertise CRHT: %v (%t)", room, scenarios, ok)
+		}
+		address := peer.discovery(t).server(t, rooms[i], "Setpoint")
+		deadlines := make(chan time.Time, 3)
+		write := offlinepeer.RoomHeatingSetpointClient(t, service.LocalDevice(), address.Entity, address.Feature, func(deadline time.Time) {
+			deadlines <- deadline
+		})
+		if result := write(ctx, 2, 22, true); result != offlinepeer.Accepted {
+			t.Fatalf("room %s native result: %d", room, result)
+		}
+		var ownerDeadline time.Time
+		select {
+		case call := <-owner.requests:
+			assertRoomHeatingSetpointRequest(t, call, room)
+			ownerDeadline = call.deadline
+		case <-ctx.Done():
+			t.Fatalf("room %s write did not reach its owner: %v", room, ctx.Err())
+		}
+		select {
+		case nativeDeadline := <-deadlines:
+			if !nativeDeadline.Equal(ownerDeadline) {
+				t.Fatalf("room %s deadline changed from %s to %s", room, nativeDeadline, ownerDeadline)
+			}
+		case <-ctx.Done():
+			t.Fatalf("room %s native deadline was not observed: %v", room, ctx.Err())
+		}
+		if result := write(ctx, 2, 22, false); result == offlinepeer.Accepted {
+			t.Fatalf("room %s accepted a full-list write", room)
+		}
+		if result := write(ctx, 99, 22, true); result == offlinepeer.Accepted {
+			t.Fatalf("room %s accepted unknown setpoint ID", room)
+		}
+		var observed offlinepeer.SetpointListData
+		peer.read(t, address, "setpointListData", &observed)
+		if len(observed.SetpointData) != 2 {
+			t.Fatalf("room %s did not serve its two setpoints: %+v", room, observed)
+		}
+		for _, record := range observed.SetpointData {
+			if *record.SetpointId == 2 && (*record.Value.Number != 21 || *record.Value.Scale != 0) {
+				t.Fatalf("acknowledgement changed the observed room %s setpoint: %+v", room, record.Value)
+			}
+		}
+		hvac := peer.discovery(t).server(t, rooms[i], "HVAC")
+		var relations offlinepeer.HVACSetpointRelationListData
+		peer.read(t, hvac, "hvacSystemFunctionSetpointRelationListData", &relations)
+		expectedIDs := [][]offlinepeer.SetpointID{{1, 2}, {2, 10}}[i]
+		if len(relations.HvacSystemFunctionSetpointRelationData) != 2 ||
+			!slices.Equal(relations.HvacSystemFunctionSetpointRelationData[0].SetpointId, expectedIDs) ||
+			!slices.Equal(relations.HvacSystemFunctionSetpointRelationData[1].SetpointId, []offlinepeer.SetpointID{2}) {
+			t.Fatalf("room %s did not retain shared mode membership: %+v", room, relations)
+		}
+	}
+	input.advance(t, "withdraw")
+	if _, ok := heatingUseCaseScenarios(t, peer, rooms[0], "HVACRoom", fixtureHeatingConfig); ok {
+		t.Fatal("withdrawn room still announces CRHT")
+	}
+	if _, ok := heatingUseCaseScenarios(t, peer, rooms[1], "HVACRoom", fixtureHeatingConfig); !ok {
+		t.Fatal("withdrawal removed the other room's CRHT")
+	}
+	if _, ok := heatingUseCaseScenarios(t, peer, rooms[0], "HVACRoom", "monitoringOfRoomHeatingSystemFunction"); !ok {
+		t.Fatal("setpoint withdrawal took away valid heating mode monitoring")
+	}
+	if len(owner.requests) != 0 {
+		t.Fatal("invalid or withdrawn write reached a setting owner")
+	}
+}
+
+func TestManagedRoomHeatingSetpointsRequireCompleteCurrentOwnerEvidence(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		id     semreg.DefinitionID
+		change func(*graph.LensFact)
+	}{
+		{"incomplete relation", "thermal.room.setpoint_heating_relation_complete", func(fact *graph.LensFact) {
+			incomplete := false
+			fact.Candidates[0].Value = &semreg.Value{Kind: semreg.ValueBoolean, Boolean: &incomplete}
+		}},
+		{"missing record field", fixtureHeatingSetpoint, func(fact *graph.LensFact) {
+			fact.Candidates = nil
+		}},
+		{"stale record field", fixtureHeatingSetpoint, func(fact *graph.LensFact) {
+			fact.Candidates[0].Quality.Freshness = semreg.FreshnessStale
+		}},
+		{"different record owner", fixtureHeatingSetpoint, func(fact *graph.LensFact) {
+			different := semreg.NativeBindingID("binding:unrelated")
+			fact.Candidates[0].BindingID = &different
+		}},
+		{"mismatched range", "thermal.room.setpoint_heating_minimum", func(fact *graph.LensFact) {
+			value := roomSetpointQuantity("28015", -2, "unit.kelvin")
+			fact.Candidates[0].Value = &value
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			input := roomHeatingSetpointInput()
+			page := input.pages["bare"]
+			for index := range page.Facts {
+				fact := &page.Facts[index]
+				if fact.Subject == "room-a" && fact.Key.FactID == test.id {
+					test.change(fact)
+					break
+				}
+			}
+			owner := roomModeOwner{requests: make(chan roomModeRequest, 1)}
+			service, _ := startOutputWithOperations(t, input, owner)
+			input.settled(t)
+			peer := newVehicleReader(t, service)
+			rooms := peer.discover(t)["HVACRoom"]
+			if len(rooms) != 2 {
+				t.Fatalf("managed output rooms: %v", rooms)
+			}
+			if _, ok := heatingUseCaseScenarios(t, peer, rooms[0], "HVACRoom", fixtureHeatingConfig); ok {
+				t.Fatal("incomplete or unowned setpoint evidence advertised CRHT")
+			}
+			if _, ok := heatingUseCaseScenarios(t, peer, rooms[0], "HVACRoom", "monitoringOfRoomHeatingSystemFunction"); !ok {
+				t.Fatal("CRHT refusal removed room heating monitoring")
+			}
+			if _, ok := heatingUseCaseScenarios(t, peer, rooms[1], "HVACRoom", fixtureHeatingConfig); !ok {
+				t.Fatal("CRHT refusal affected a separate addressed room")
+			}
+		})
+	}
+}
+
+func assertRoomHeatingSetpointRequest(t *testing.T, call roomModeRequest, room string) {
+	t.Helper()
+	r := call.request
+	if r.AssetID != semreg.AssetID("asset:"+room) || r.BindingID != semreg.NativeBindingID("binding:"+room) ||
+		r.Operation.ID != "thermal.room.operation_set_heating_setpoint" || r.Timeout <= 0 || call.deadline.IsZero() ||
+		len(r.Arguments) != 2 || r.Arguments[0].ID != fixtureHeatingSelector || r.Arguments[0].Value.Quantity == nil ||
+		r.Arguments[0].Value.Quantity.Number.Coefficient != "2" || r.Arguments[1].ID != fixtureHeatingSetpoint ||
+		r.Arguments[1].Value.Quantity == nil || r.Arguments[1].Value.Quantity.Number != (semreg.Decimal{Coefficient: "29515", Exponent10: -2}) {
+		t.Fatalf("wrong addressed owner call for %s: %+v", room, call)
+	}
+}
+
+func roomHeatingSetpointInput() *vehicleCutInput {
+	input := roomHeatingModeInput()
+	for _, name := range []semreg.Digest{"bare", "withdraw"} {
+		cut, page := input.commits[name], input.pages[name]
+		for i, room := range []string{"room-a", "room-b"} {
+			for j := range page.Facts {
+				fact := &page.Facts[j]
+				if string(fact.Subject) == room && fact.Key.FactID == fixtureRoomMode+"_supported" {
+					value := fact.Candidates[0].Value
+					value.Symbols = append([]semreg.Symbol{{Namespace: fixtureRoomMode + "_supported", Token: "auto", Known: true}}, value.Symbols...)
+				}
+			}
+			facts, settings, capability := roomHeatingSetpointFixture(room, i)
+			page.Facts = append(page.Facts, facts...)
+			cut.Snapshots[i].Capabilities = append(cut.Snapshots[i].Capabilities, capability)
+			if name != "withdraw" || room != "room-a" {
+				cut.SettingRoutes = append(cut.SettingRoutes, settings...)
+			}
+		}
+		input.commits[name], input.pages[name] = cut, page
+	}
+	return input
+}
+
+func roomHeatingSetpointFixture(room string, index int) ([]graph.LensFact, []semdriver.SettingRoute, semreg.CapabilityInstance) {
+	snapshot, reference := roomModeFixture(room)
+	capability := snapshot.Capabilities[0]
+	capability.InstanceID += ":setpoint"
+	capability.Definition.ID = "thermal.room.capability_set_heating_setpoint"
+	reference.Route.CapabilityInstance = capability.InstanceID
+	reference.Route.SourceID = semreg.SourceID("source:" + room)
+	reference.Operation.ID = "thermal.room.operation_set_heating_setpoint"
+	minimum := roomSetpointQuantity("28315", -2, "unit.kelvin")
+	maximum := roomSetpointQuantity("30315", -2, "unit.kelvin")
+	step := roomSetpointQuantity("5", -1, "unit.kelvin")
+	reference.Limits = &semdriver.ValueLimits{Min: minimum.Quantity, Max: maximum.Quantity, Step: step.Quantity,
+		Origin: semdriver.LimitDeviceQuery, Evidence: []semreg.EvidenceRef{{
+			Owner: "owner.test", Kind: "evidence.test", Contract: "test.evidence/v1",
+			Digest: semreg.Digest(fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("room observed setting limits:"+room)))),
+			Access: semreg.EvidenceAccessPublic, Redaction: semreg.RedactionNone,
+		}}}
+	observed := func(element string, key semreg.FactKey, value semreg.Value) graph.LensFact {
+		fact := vehicleFact(element, "", &value)
+		fact.Subject = semreg.ResourceID(room)
+		fact.AssetID = snapshot.AssetID
+		fact.Key = key
+		fact.Key.FactID = semreg.DefinitionID(element)
+		candidate := &fact.Candidates[0]
+		candidate.Key = fact.Key
+		candidate.BindingID = &reference.Route.BindingID
+		candidate.SourceEpochID = &reference.Route.SourceEpochID
+		candidate.DriverGeneration = &reference.Route.DriverGeneration
+		candidate.Origin.SourceID = &reference.Route.SourceID
+		return fact
+	}
+	complete := true
+	facts := []graph.LensFact{observed("thermal.room.setpoint_heating_relation_complete", reference.For.Key, semreg.Value{Kind: semreg.ValueBoolean, Boolean: &complete})}
+	var settings []semdriver.SettingRoute
+	for i, id := range []semreg.Value{roomSetpointQuantity("2", 0, "unit.one"), roomSetpointQuantity("1", int32(index), "unit.one")} {
+		setting := reference
+		setting.For.Key.FactID = fixtureHeatingSetpoint
+		setting.For.Key.Dimensions = append([]semreg.Dimension{{ID: "thermal.dimension.heating_setpoint", Value: id}}, reference.For.Key.Dimensions...)
+		setting.Owner = semdriver.SourceRef{For: setting.For, Producer: setting.For.Subject, PathKey: "heating"}
+		settings = append(settings, setting)
+		const modes = "thermal.room.setpoint_heating_modes"
+		values := []semreg.Symbol{{Namespace: modes, Token: "auto", Known: true}}
+		if i == 0 {
+			values = append(values, semreg.Symbol{Namespace: modes, Token: "on", Known: true})
+		}
+		facts = append(facts,
+			observed(fixtureHeatingSetpoint, setting.For.Key, roomSetpointQuantity([]string{"29415", "29315"}[i], -2, "unit.kelvin")),
+			observed("thermal.room.setpoint_heating_minimum", setting.For.Key, minimum),
+			observed("thermal.room.setpoint_heating_maximum", setting.For.Key, maximum),
+			observed("thermal.room.setpoint_heating_step", setting.For.Key, step),
+			observed(modes, setting.For.Key, semreg.Value{Kind: semreg.ValueSymbols, Symbols: values}),
+		)
+	}
+	return facts, settings, capability
+}
+
+func roomSetpointQuantity(coefficient string, exponent int32, unit semreg.DefinitionID) semreg.Value {
+	return semreg.Value{Kind: semreg.ValueQuantity, Quantity: &semreg.Quantity{
+		Number: semreg.Decimal{Coefficient: coefficient, Exponent10: exponent}, Unit: unit,
+	}}
+}

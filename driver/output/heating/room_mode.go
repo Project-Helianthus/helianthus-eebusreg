@@ -26,7 +26,8 @@ type roomModeRoutes map[model.HvacSystemFunctionIdType]roomModeRoute
 
 type roomModeFeature struct {
 	*spine.FeatureLocal
-	routes atomic.Pointer[roomModeRoutes]
+	routes                  atomic.Pointer[roomModeRoutes]
+	heatingSetpointRelation atomic.Bool
 }
 
 const roomModeFunction = model.FunctionTypeHvacSystemFunctionListData
@@ -38,6 +39,7 @@ func newRoomModeFeature(entity spineapi.EntityLocalInterface) (*roomModeFeature,
 		model.FunctionTypeHvacSystemFunctionDescriptionListData,
 		model.FunctionTypeHvacOperationModeDescriptionListData,
 		model.FunctionTypeHvacSystemFunctionOperationModeRelationListData,
+		roomSetpointRelation,
 		roomModeFunction,
 	} {
 		raw.AddFunctionType(function, true, function == roomModeFunction)
@@ -51,24 +53,35 @@ func newRoomModeFeature(entity spineapi.EntityLocalInterface) (*roomModeFeature,
 
 func (feature *roomModeFeature) Operations() map[model.FunctionType]spineapi.OperationsInterface {
 	operations := feature.FeatureLocal.Operations()
-	if feature.routes.Load() == nil {
+	writable := feature.routes.Load() != nil
+	relation := feature.heatingSetpointRelation.Load()
+	if !writable || !relation {
 		operations = maps.Clone(operations)
-		operations[roomModeFunction] = spine.NewOperations(true, false, false, false)
+		if !writable {
+			operations[roomModeFunction] = spine.NewOperations(true, false, false, false)
+		}
+		if !relation {
+			delete(operations, roomSetpointRelation)
+		}
 	}
 	return operations
 }
 
 func (feature *roomModeFeature) Information() *model.NodeManagementDetailedDiscoveryFeatureInformationType {
 	information := feature.FeatureLocal.Information()
-	if feature.routes.Load() != nil {
-		return information
-	}
-	for i, entry := range information.Description.SupportedFunction {
-		if entry.Function != nil && *entry.Function == roomModeFunction {
-			information.Description.SupportedFunction[i].PossibleOperations = spine.NewOperations(true, false, false, false).Information()
-			break
+	operations := feature.Operations()
+	visible := information.Description.SupportedFunction[:0]
+	for _, entry := range information.Description.SupportedFunction {
+		if entry.Function != nil {
+			allowed := operations[*entry.Function]
+			if allowed == nil {
+				continue
+			}
+			entry.PossibleOperations = allowed.Information()
 		}
+		visible = append(visible, entry)
 	}
+	information.Description.SupportedFunction = visible
 	return information
 }
 

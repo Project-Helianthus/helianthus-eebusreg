@@ -1,0 +1,137 @@
+package heating
+
+import (
+	"cmp"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	model "github.com/Project-Helianthus/helianthus-spine-go/model"
+)
+
+type roomHeatingSetpoints struct {
+	descriptions model.SetpointDescriptionListDataType
+	constraints  model.SetpointConstraintsListDataType
+	values       model.SetpointListDataType
+	relations    model.HvacSystemFunctionSetpointRelationListDataType
+	selectors    map[model.SetpointIdType]semreg.Value
+}
+
+func roomHeatingSetpointID(selector semreg.Value) (model.SetpointIdType, bool) {
+	if selector.Kind != semreg.ValueQuantity || selector.Quantity == nil || selector.Quantity.Unit != "unit.one" {
+		return 0, false
+	}
+	number := selector.Quantity.Number
+	if number.Validate() != nil || number.Exponent10 < 0 {
+		return 0, false
+	}
+	id, err := strconv.ParseUint(number.Coefficient+strings.Repeat("0", int(number.Exponent10)), 10, strconv.IntSize)
+	return model.SetpointIdType(id), err == nil
+}
+
+func roomHeatingStep(value semreg.Value) (*model.ScaledNumberType, bool) {
+	if value.Kind == "" {
+		return nil, true
+	}
+	if value.Kind != semreg.ValueQuantity || value.Quantity == nil || value.Quantity.Unit != kelvin {
+		return nil, false
+	}
+	number := value.Quantity.Number
+	coefficient, err := strconv.ParseInt(number.Coefficient, 10, 64)
+	if err != nil || number.Validate() != nil || coefficient <= 0 {
+		return nil, false
+	}
+	return scaled(coefficient, number.Exponent10), true
+}
+
+func roomHeatingModeRelations(row systemRow, supported []string, members map[string][]model.SetpointIdType) (model.HvacSystemFunctionSetpointRelationListDataType, bool) {
+	var result model.HvacSystemFunctionSetpointRelationListDataType
+	if len(supported) < 2 {
+		return result, false
+	}
+	matched := 0
+	for index, mode := range modeNames {
+		token := string(mode)
+		ids := members[token]
+		if !slices.Contains(supported, token) {
+			if len(ids) != 0 {
+				return result, false
+			}
+			continue
+		}
+		matched++
+		switch token {
+		case "auto":
+			if len(ids) == 0 || len(ids) > 4 {
+				return result, false
+			}
+		case "off":
+			if len(ids) > 1 {
+				return result, false
+			}
+		default:
+			if len(ids) != 1 {
+				return result, false
+			}
+		}
+		if len(ids) != 0 {
+			slices.Sort(ids)
+			result.HvacSystemFunctionSetpointRelationData = append(result.HvacSystemFunctionSetpointRelationData,
+				model.HvacSystemFunctionSetpointRelationDataType{
+					SystemFunctionId: ptr(row.id), OperationModeId: ptr(modeID(row, index)), SetpointId: ids,
+				})
+		}
+	}
+	return result, matched == len(supported)
+}
+
+func prepareRoomHeatingSetpoints(row systemRow, records []eebusfacade.RoomHeatingSetpoint, supported []string) (roomHeatingSetpoints, bool) {
+	var result roomHeatingSetpoints
+	if len(records) < 1 || len(records) > 4 {
+		return result, false
+	}
+	result.selectors = make(map[model.SetpointIdType]semreg.Value, len(records))
+	members := make(map[string][]model.SetpointIdType)
+	for _, record := range records {
+		id, valid := roomHeatingSetpointID(record.Selector)
+		value, minimum, maximum := inCelsius(record.Value), inCelsius(record.Minimum), inCelsius(record.Maximum)
+		step, stepValid := roomHeatingStep(record.Step)
+		if !valid || !stepValid || value == nil || minimum == nil || maximum == nil ||
+			decimalRat(record.Minimum.Quantity.Number).Cmp(decimalRat(record.Maximum.Quantity.Number)) > 0 ||
+			len(record.Modes) == 0 {
+			return roomHeatingSetpoints{}, false
+		}
+		if _, duplicate := result.selectors[id]; duplicate {
+			return roomHeatingSetpoints{}, false
+		}
+		result.selectors[id] = record.Selector
+		for _, mode := range record.Modes {
+			if !slices.Contains(supported, mode) || slices.Contains(members[mode], id) {
+				return roomHeatingSetpoints{}, false
+			}
+			members[mode] = append(members[mode], id)
+		}
+		result.descriptions.SetpointDescriptionData = append(result.descriptions.SetpointDescriptionData,
+			model.SetpointDescriptionDataType{
+				SetpointId: &id, MeasurementId: ptr(model.MeasurementIdType(1)), ScopeType: ptr(roomTemperature),
+				Unit: ptr(celsius), SetpointType: ptr(model.SetpointTypeTypeValueAbsolute),
+			})
+		result.constraints.SetpointConstraintsData = append(result.constraints.SetpointConstraintsData,
+			model.SetpointConstraintsDataType{SetpointId: &id, SetpointRangeMin: minimum, SetpointRangeMax: maximum, SetpointStepSize: step})
+		result.values.SetpointData = append(result.values.SetpointData, model.SetpointDataType{SetpointId: &id, Value: value})
+	}
+	slices.SortFunc(result.descriptions.SetpointDescriptionData, func(a, b model.SetpointDescriptionDataType) int {
+		return cmp.Compare(*a.SetpointId, *b.SetpointId)
+	})
+	slices.SortFunc(result.constraints.SetpointConstraintsData, func(a, b model.SetpointConstraintsDataType) int {
+		return cmp.Compare(*a.SetpointId, *b.SetpointId)
+	})
+	slices.SortFunc(result.values.SetpointData, func(a, b model.SetpointDataType) int {
+		return cmp.Compare(*a.SetpointId, *b.SetpointId)
+	})
+	relations, valid := roomHeatingModeRelations(row, supported, members)
+	result.relations = relations
+	return result, valid
+}

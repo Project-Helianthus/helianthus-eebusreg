@@ -322,15 +322,16 @@ func copyReason(reason Reason) Reason {
 // of output resources the cut still holds. partial cuts do not withdraw the
 // resources they omit.
 type preparedCut struct {
-	results   []eebusruntime.LensResult
-	vehicles  map[string]vehicleCut
-	overruns  map[string]*eebusfacade.DHWOverrunObservation
-	grouping  map[string]string
-	assets    map[string]string
-	seen      map[string]struct{}
-	omissions []AssetGap
-	partial   bool
-	note      string
+	results     []eebusruntime.LensResult
+	vehicles    map[string]vehicleCut
+	overruns    map[string]*eebusfacade.DHWOverrunObservation
+	roomHeating map[string]roomHeatingObservations
+	grouping    map[string]string
+	assets      map[string]string
+	seen        map[string]struct{}
+	omissions   []AssetGap
+	partial     bool
+	note        string
 }
 
 type retainedSettingSession struct {
