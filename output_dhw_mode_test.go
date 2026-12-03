@@ -1,13 +1,16 @@
 package eebusruntime_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/netip"
 	"slices"
 	"testing"
+	"time"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/offlinepeer"
 )
 
 func TestOutputBindingServesQualifiedDHWModeReadOnly(t *testing.T) {
@@ -120,5 +123,58 @@ func writeReadOnlyHVACMode(t *testing.T, peer *vehicleReader, destination vehicl
 	peer.receiver.HandleShipPayloadMessage(request)
 	if peer.err == nil {
 		t.Fatal("read-only HVAC mode write did not return a native rejection")
+	}
+}
+
+func TestManagedDHWModeWithdrawalPreservesMonitoringAndTemperature(t *testing.T) {
+	input := dhwTemperatureSetpointInput()
+	owner := roomModeOwner{requests: make(chan roomModeRequest, 4)}
+	service, _ := startOutputWithOperations(t, input, owner)
+	input.settled(t)
+	peer := newVehicleReader(t, service)
+	circuits := peer.discover(t)["DHWCircuit"]
+	if len(circuits) != 2 {
+		t.Fatalf("managed output DHW circuits: %v", circuits)
+	}
+	const actor = "DHWCircuit"
+	const configuration = "configurationOfDhwSystemFunction"
+	const monitoring = "monitoringOfDhwSystemFunction"
+	for _, circuit := range circuits {
+		scenarios, available := heatingUseCaseScenarios(t, peer, circuit, actor, configuration)
+		if !available || !slices.Equal(scenarios, []uint{1}) {
+			t.Fatalf("DHW mode scenario unavailable: %v", scenarios)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	hvac := peer.discovery(t).server(t, circuits[0], "HVAC")
+	write := offlinepeer.RoomHeatingModeClient(t, service.LocalDevice(), hvac.Entity, hvac.Feature)
+	if result := write(ctx, 1, 1); result != offlinepeer.Accepted {
+		t.Fatalf("qualified DHW mode write refused: %d", result)
+	}
+	select {
+	case <-owner.requests:
+	case <-ctx.Done():
+		t.Fatal("addressed write never reached the setting owner")
+	}
+	var observed struct {
+		Functions []struct {
+			Mode uint `json:"currentOperationModeId"`
+		} `json:"hvacSystemFunctionData"`
+	}
+	peer.read(t, hvac, "hvacSystemFunctionListData", &observed)
+	if len(observed.Functions) != 1 || observed.Functions[0].Mode != 2 {
+		t.Fatalf("acknowledgment replaced the observed DHW mode: %+v", observed)
+	}
+	input.advance(t, "withdraw-mode")
+	if heatingUseCaseAvailable(t, peer, circuits[0], actor, configuration) ||
+		!heatingUseCaseAvailable(t, peer, circuits[1], actor, configuration) ||
+		!heatingUseCaseAvailable(t, peer, circuits[0], actor, monitoring) ||
+		!heatingUseCaseAvailable(t, peer, circuits[0], actor, "configurationOfDhwTemperature") {
+		t.Fatal("circuit-local mode owner loss disturbed independent DHW publication")
+	}
+	writeReadOnlyHVACMode(t, peer, peer.discovery(t).server(t, circuits[0], "HVAC"), 1, 1)
+	if len(owner.requests) != 0 {
+		t.Fatal("withdrawn mode reached a setting owner")
 	}
 }
