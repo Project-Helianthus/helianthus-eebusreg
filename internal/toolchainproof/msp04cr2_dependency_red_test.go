@@ -28,7 +28,7 @@ func TestDependencyClosurePinsReviewedHelianthusModules(t *testing.T) {
 		version       string
 		pseudoVersion bool
 	}{
-		{path: "github.com/Project-Helianthus/helianthus-eebus-go", version: "v0.7.1-helianthus.21.0.20261126075621-2afa66c19440", pseudoVersion: true},
+		{path: "github.com/Project-Helianthus/helianthus-eebus-go", version: "v0.7.1-helianthus.21.0.20261203081530-53f7a0275cd4", pseudoVersion: true},
 		{path: "github.com/Project-Helianthus/helianthus-ship-go", version: "v0.6.1-helianthus.19"},
 		{path: "github.com/Project-Helianthus/helianthus-spine-go", version: "v0.7.1-helianthus.9.0.20261203021543-4d0b84098e0f", pseudoVersion: true},
 	}

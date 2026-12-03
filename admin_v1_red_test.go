@@ -203,7 +203,7 @@ func TestIssue124PinsTypedCallbackDependenciesExactly(t *testing.T) {
 		t.Fatalf("read go.mod: %v", err)
 	}
 	for _, want := range []string{
-		"github.com/Project-Helianthus/helianthus-eebus-go v0.7.1-helianthus.21.0.20261126075621-2afa66c19440",
+		"github.com/Project-Helianthus/helianthus-eebus-go v0.7.1-helianthus.21.0.20261203081530-53f7a0275cd4",
 		"github.com/Project-Helianthus/helianthus-ship-go v0.6.1-helianthus.19",
 	} {
 		if !strings.Contains(string(module), want) {
