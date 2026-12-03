@@ -107,10 +107,35 @@ func TestRemoteAggregateDirectionUsesCurrentAddressedConnection(t *testing.T) {
 			send(decoy, parameters, link, notify)
 			assertObservation(nil)
 			send(decoy, parameters, &spinemodel.ElectricalConnectionParameterDescriptionListDataType{}, notify)
-			send(electrical, connections, connection(&produce), notify)
+			partial := spinemodel.NewFilterTypePartial()
+			partial.ElectricalConnectionDescriptionListDataSelectors = &spinemodel.ElectricalConnectionDescriptionListDataSelectorsType{
+				ElectricalConnectionId: &connectionID,
+			}
+			changed := connection(&produce)
+			if _, err := electrical.UpdateData(true, connections, changed, partial, nil); err != nil {
+				t.Fatalf("partial direction update: %v", err)
+			}
+			assertObservation(expected)
+			event := addressedUseCaseEvent(rig.ski, rig.peer, entity, connections, changed, notify)
+			event.Feature, event.FilterPartial = electrical, partial
+			rig.publishDirect(t, event)
 			expected.PositiveDirection = "produce"
 			assertObservation(expected)
-			send(electrical, connections, connection(nil), notify)
+			deleteDirection := &spinemodel.FilterType{
+				CmdControl: &spinemodel.CmdControlType{Delete: &spinemodel.ElementTagType{}},
+				ElectricalConnectionDescriptionListDataSelectors: partial.ElectricalConnectionDescriptionListDataSelectors,
+				ElectricalConnectionDescriptionDataElements: &spinemodel.ElectricalConnectionDescriptionDataElementsType{
+					PositiveEnergyDirection: &spinemodel.ElementTagType{},
+				},
+			}
+			cleared := &spinemodel.ElectricalConnectionDescriptionListDataType{}
+			if _, err := electrical.UpdateData(true, connections, cleared, nil, deleteDirection); err != nil {
+				t.Fatalf("delete direction from matching connection: %v", err)
+			}
+			assertObservation(expected)
+			event = addressedUseCaseEvent(rig.ski, rig.peer, entity, connections, cleared, notify)
+			event.Feature, event.FilterDelete = electrical, deleteDirection
+			rig.publishDirect(t, event)
 			expected.PositiveDirection = "consume"
 			expected.DirectionDefaulted = true
 			assertObservation(expected)

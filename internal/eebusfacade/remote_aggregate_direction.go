@@ -61,7 +61,7 @@ func (entity *remoteRetainedEntity) recordAggregateEvidence(payload spineapi.Eve
 }
 
 func aggregateData[T any](feature spineapi.FeatureRemoteInterface, fn spinemodel.FunctionType, session uint64) aggregateList[T] {
-	data, _ := feature.DataCopy(fn).(*T)
+	data, _ := remoteNotifiedSnapshot(feature, fn).(*T)
 	return aggregateList[T]{session: session, data: data}
 }
 
@@ -147,13 +147,14 @@ func (measurement aggregateMeasurementFeature) number(rule remoteUseCaseRule, id
 	}
 	var matched *spinemodel.ScaledNumberType
 	for _, row := range values.data.MeasurementData {
-		if row.MeasurementId != nil && *row.MeasurementId == id && row.Value != nil && row.Value.Number != nil &&
-			(row.ValueType == nil || *row.ValueType == spinemodel.MeasurementValueTypeTypeValue) && row.Value.GetValue() == number {
-			if matched != nil {
-				return nil
-			}
-			matched = row.Value
+		if row.MeasurementId == nil || *row.MeasurementId != id ||
+			(row.ValueType != nil && *row.ValueType != spinemodel.MeasurementValueTypeTypeValue) {
+			continue
 		}
+		if matched != nil || row.Value == nil || row.Value.Number == nil || row.Value.GetValue() != number {
+			return nil
+		}
+		matched = row.Value
 	}
 	if !described {
 		return nil
