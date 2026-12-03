@@ -88,9 +88,12 @@ func TestSecondHostDHWRoutesExactMode(t *testing.T) {
 	owners := eebusruntime.NewSecondHostDHWOwnerFactory(t, true)
 	factory, startup := startSecondHostDHW(t, ctx, owners)
 	wire := factory.runtime.GridGuard(t)
-	for _, name := range []string{"circuit-a", "circuit-b"} {
+	circuits := []string{"circuit-a", "circuit-b"}
+	for _, name := range circuits {
+		waitSecondHostDHWSystemFunction(t, ctx, factory.runtime, startup.binding, "resource:"+name, 1)
+	}
+	for _, name := range circuits {
 		resource := "resource:" + name
-		waitSecondHostDHWSystemFunction(t, ctx, factory.runtime, startup.binding, resource, 1)
 		native := secondHostNativeEntity(t, wire, startup.binding, resource)
 		expiry := make(chan time.Time, 3)
 		write := native.ModeWrite(t, func(deadline time.Time) { expiry <- deadline })
