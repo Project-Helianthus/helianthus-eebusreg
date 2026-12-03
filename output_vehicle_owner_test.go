@@ -30,12 +30,17 @@ func (r *vehicleOwnerRecorder) Invoke(_ context.Context, request semdriver.Opera
 
 func (p *vehicleReader) installSettingClient(t *testing.T, actor string, kinds []string) []vehicleWireAddress {
 	t.Helper()
+	return p.installVehicleClients(t, actor, 1, 1, kinds)
+}
+
+func (p *vehicleReader) installVehicleClients(t *testing.T, entityType string, entity, firstFeature uint, kinds []string) []vehicleWireAddress {
+	t.Helper()
 	method := reflect.ValueOf(p.remote).MethodByName("AddEntityAndFeatures")
 	arg := reflect.New(method.Type().In(1).Elem())
 	var addresses []vehicleWireAddress
 	var features []map[string]any
 	for index, kind := range kinds {
-		address := vehicleWireAddress{Device: p.name, Entity: []uint{1}, Feature: uint(index + 1)}
+		address := vehicleWireAddress{Device: p.name, Entity: []uint{entity}, Feature: firstFeature + uint(index)}
 		addresses = append(addresses, address)
 		features = append(features, map[string]any{"description": map[string]any{
 			"featureAddress": address, "featureType": kind, "role": "client",
@@ -44,7 +49,7 @@ func (p *vehicleReader) installSettingClient(t *testing.T, actor string, kinds [
 	data, err := json.Marshal(map[string]any{
 		"deviceInformation": map[string]any{"description": map[string]any{"deviceAddress": map[string]any{"device": p.name}}},
 		"entityInformation": []any{map[string]any{"description": map[string]any{
-			"entityAddress": map[string]any{"entity": []uint{1}}, "entityType": actor,
+			"entityAddress": map[string]any{"entity": []uint{entity}}, "entityType": entityType,
 		}}},
 		"featureInformation": features,
 	})
@@ -106,6 +111,24 @@ type vehicleTestFact struct {
 	Element, Subject string
 	Value            semreg.Value
 	Dimensions       map[string]semreg.Value
+}
+
+func (row vehicleTestFact) lensFact() graph.LensFact {
+	fact := vehicleFact(row.Element, "", &row.Value)
+	fact.Subject = semreg.ResourceID(row.Subject)
+	fact.Definition = vehicleDefinition(strings.TrimPrefix(row.Element, "evse."))
+	fact.Key.PackID, fact.Key.PackVersion = fact.Definition.Pack.ID, fact.Definition.Pack.Version
+	dimensions := make([]string, 0, len(row.Dimensions))
+	for dimension := range row.Dimensions {
+		dimensions = append(dimensions, dimension)
+	}
+	slices.Sort(dimensions)
+	for _, dimension := range dimensions {
+		fact.Key.Dimensions = append(fact.Key.Dimensions, semreg.Dimension{
+			ID: semreg.DefinitionID("evse.dimension." + dimension), Value: row.Dimensions[dimension],
+		})
+	}
+	return fact
 }
 
 type vehicleTestRead struct {
@@ -170,24 +193,10 @@ func TestOutputVehicleOrdinarySessionOwners(t *testing.T) {
 			energy.Cut = page.Cut
 		}
 		for _, row := range cut.facts {
-			fact := vehicleFact(row.Element, "", &row.Value)
-			fact.Subject = semreg.ResourceID(row.Subject)
-			fact.Definition = vehicleDefinition(strings.TrimPrefix(row.Element, "evse."))
-			fact.Key.PackID, fact.Key.PackVersion = fact.Definition.Pack.ID, fact.Definition.Pack.Version
-			var dimensions []string
-			for dimension := range row.Dimensions {
-				dimensions = append(dimensions, dimension)
-			}
-			slices.Sort(dimensions)
-			for _, dimension := range dimensions {
-				fact.Key.Dimensions = append(fact.Key.Dimensions, semreg.Dimension{
-					ID: semreg.DefinitionID("evse.dimension." + dimension), Value: row.Dimensions[dimension],
-				})
-			}
 			if row.Subject == "vehicle" {
-				page.Facts = append(page.Facts, fact)
+				page.Facts = append(page.Facts, row.lensFact())
 			} else {
-				energy.Facts = append(energy.Facts, fact)
+				energy.Facts = append(energy.Facts, row.lensFact())
 			}
 		}
 		input.pages[cut.name], input.energyPages[cut.name] = page, energy
