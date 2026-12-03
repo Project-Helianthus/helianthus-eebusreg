@@ -32,18 +32,21 @@ func overrunIsActive(status model.HvacOverrunStatusType) bool {
 	return status == model.HvacOverrunStatusTypeActive || status == model.HvacOverrunStatusTypeRunning
 }
 
-func publishDHWOverrun(feature spineapi.FeatureLocalInterface, systemID model.HvacSystemFunctionIdType, status model.HvacOverrunStatusType, notifyCompletion bool) error {
+func publishDHWOverrun(feature spineapi.FeatureLocalInterface, systemID model.HvacSystemFunctionIdType, status model.HvacOverrunStatusType, notifyCompletion, changeable bool) error {
 	const descriptionFunction = model.FunctionTypeHvacOverrunDescriptionListData
 	const statusFunction = model.FunctionTypeHvacOverrunListData
-	if status == "" && !slices.Contains(feature.Functions(), statusFunction) {
-		return nil
-	}
 	if status == "" {
-		return errors.Join(writeData(feature, descriptionFunction, &model.HvacOverrunDescriptionListDataType{}),
-			writeData(feature, statusFunction, &model.HvacOverrunListDataType{}))
+		var clearDescription, clearStatus error
+		if existing, _ := feature.DataCopy(descriptionFunction).(*model.HvacOverrunDescriptionListDataType); existing != nil && len(existing.HvacOverrunDescriptionData) != 0 {
+			clearDescription = writeData(feature, descriptionFunction, &model.HvacOverrunDescriptionListDataType{})
+		}
+		if existing, _ := feature.DataCopy(statusFunction).(*model.HvacOverrunListDataType); existing != nil && len(existing.HvacOverrunData) != 0 {
+			clearStatus = writeData(feature, statusFunction, &model.HvacOverrunListDataType{})
+		}
+		return errors.Join(clearDescription, clearStatus)
 	}
 
-	id := model.HvacOverrunIdType(1)
+	id := dhwOverrunID
 	if !slices.Contains(feature.Functions(), statusFunction) {
 		feature.AddFunctionType(descriptionFunction, true, false)
 		feature.AddFunctionType(statusFunction, true, false)
@@ -64,8 +67,8 @@ func publishDHWOverrun(feature spineapi.FeatureLocalInterface, systemID model.Hv
 	if status == model.HvacOverrunStatusTypeFinished {
 		status = model.HvacOverrunStatusTypeInactive
 	}
-	if !hasDHWOverrunStatus(feature, id, status) {
-		data := dhwOverrunStatus(id, status)
+	if !hasDHWOverrunStatus(feature, id, status, changeable) {
+		data := dhwOverrunStatus(id, status, changeable)
 		if status == model.HvacOverrunStatusTypeInactive {
 			if err := storeDHWOverrun(feature, data); err != nil {
 				return err
@@ -76,25 +79,26 @@ func publishDHWOverrun(feature spineapi.FeatureLocalInterface, systemID model.Hv
 	}
 	if notifyCompletion {
 		feature.Device().NotifySubscribers(feature.Address(), model.CmdType{
-			Function: ptr(statusFunction), HvacOverrunListData: dhwOverrunStatus(id, model.HvacOverrunStatusTypeFinished),
+			Function: ptr(statusFunction), HvacOverrunListData: dhwOverrunStatus(id, model.HvacOverrunStatusTypeFinished, changeable),
 		})
 	}
 	return nil
 }
 
-func hasDHWOverrunStatus(feature spineapi.FeatureLocalInterface, id model.HvacOverrunIdType, status model.HvacOverrunStatusType) bool {
+func hasDHWOverrunStatus(feature spineapi.FeatureLocalInterface, id model.HvacOverrunIdType, status model.HvacOverrunStatusType, changeable bool) bool {
 	existing, ok := feature.DataCopy(model.FunctionTypeHvacOverrunListData).(*model.HvacOverrunListDataType)
 	if !ok || existing == nil || len(existing.HvacOverrunData) != 1 {
 		return false
 	}
 	entry := existing.HvacOverrunData[0]
 	return entry.OverrunId != nil && *entry.OverrunId == id &&
-		entry.OverrunStatus != nil && *entry.OverrunStatus == status
+		entry.OverrunStatus != nil && *entry.OverrunStatus == status &&
+		entry.IsOverrunStatusChangeable != nil && *entry.IsOverrunStatusChangeable == changeable
 }
 
-func dhwOverrunStatus(id model.HvacOverrunIdType, status model.HvacOverrunStatusType) *model.HvacOverrunListDataType {
+func dhwOverrunStatus(id model.HvacOverrunIdType, status model.HvacOverrunStatusType, changeable bool) *model.HvacOverrunListDataType {
 	return &model.HvacOverrunListDataType{HvacOverrunData: []model.HvacOverrunDataType{{
-		OverrunId: &id, OverrunStatus: &status, IsOverrunStatusChangeable: ptr(false),
+		OverrunId: &id, OverrunStatus: &status, IsOverrunStatusChangeable: ptr(changeable),
 	}}}
 }
 
