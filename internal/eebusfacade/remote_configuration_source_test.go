@@ -51,3 +51,17 @@ func TestGridConfigurationValueUsesItsFeatureDescription(t *testing.T) {
 		t.Fatalf("use-case value = %v (%s), want 62 from the feature that described the key", got.Number, got.Source)
 	}
 }
+
+func addressedUseCaseEvent(ski string, device spineapi.DeviceRemoteInterface, entity spineapi.EntityRemoteInterface,
+	function spinemodel.FunctionType, data any, classifier spinemodel.CmdClassifierType,
+) spineapi.EventPayload {
+	event := spineapi.EventPayload{
+		Ski: ski, EventType: spineapi.EventTypeDataChange, ChangeType: spineapi.ElementChangeUpdate,
+		Device: device, Entity: entity, Function: function, CmdClassifier: &classifier, Data: data,
+	}
+	switch function {
+	case spinemodel.FunctionTypeDeviceConfigurationKeyValueDescriptionListData, spinemodel.FunctionTypeDeviceConfigurationKeyValueListData:
+		event.Feature = entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeDeviceConfiguration, spinemodel.RoleTypeServer)
+	}
+	return event
+}

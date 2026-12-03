@@ -152,20 +152,6 @@ func (rig *useCaseRig) dataEvent(function spinemodel.FunctionType, data any, cla
 	return addressedUseCaseEvent(rig.ski, rig.peer, rig.entity, function, data, classifier)
 }
 
-func addressedUseCaseEvent(ski string, device spineapi.DeviceRemoteInterface, entity spineapi.EntityRemoteInterface,
-	function spinemodel.FunctionType, data any, classifier spinemodel.CmdClassifierType,
-) spineapi.EventPayload {
-	event := spineapi.EventPayload{
-		Ski: ski, EventType: spineapi.EventTypeDataChange, ChangeType: spineapi.ElementChangeUpdate,
-		Device: device, Entity: entity, Function: function, CmdClassifier: &classifier, Data: data,
-	}
-	switch function {
-	case spinemodel.FunctionTypeDeviceConfigurationKeyValueDescriptionListData, spinemodel.FunctionTypeDeviceConfigurationKeyValueListData:
-		event.Feature = entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeDeviceConfiguration, spinemodel.RoleTypeServer)
-	}
-	return event
-}
-
 func (rig *useCaseRig) publishDirect(t *testing.T, payload spineapi.EventPayload) {
 	t.Helper()
 	rig.useCases.HandleEvent(payload)
