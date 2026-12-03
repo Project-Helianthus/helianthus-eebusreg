@@ -357,7 +357,7 @@ func (instance *peerInstance) untrustRemote(ctx context.Context, raw []byte) ([]
 		instance.mu.Lock()
 		monitoring := instance.monitoring
 		instance.mu.Unlock()
-		if err := monitoring.revoke(ctx, args.SKI); err != nil {
+		if err := monitoring.revoke(ctx, normalizeSKI(args.SKI)); err != nil {
 			slog.Error("eeBUS monitoring withdrawal failed")
 		}
 	}
