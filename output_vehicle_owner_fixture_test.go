@@ -3,10 +3,10 @@ package eebusruntime_test
 import (
 	"encoding/json"
 	"reflect"
-	"sync"
 	"testing"
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusservicebridge"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/outputpeer"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
 )
@@ -217,22 +217,12 @@ func (m vehicleSeriesMessage) assertHeader(t *testing.T, source, destination veh
 }
 
 type vehicleSeriesWire struct {
-	mu     sync.Mutex
-	frames [][]byte
-}
-
-func (w *vehicleSeriesWire) WriteShipMessageWithPayload(payload []byte) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.frames = append(w.frames, append([]byte(nil), payload...))
+	outputpeer.FrameCapture
 }
 
 func (w *vehicleSeriesWire) take(t *testing.T, classifier, function string) vehicleSeriesMessage {
 	t.Helper()
-	w.mu.Lock()
-	frames := w.frames
-	w.frames = nil
-	w.mu.Unlock()
+	frames := w.Drain()
 
 	var matches []vehicleSeriesMessage
 	for _, frame := range frames {
