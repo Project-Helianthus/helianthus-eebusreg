@@ -11,7 +11,7 @@ import (
 
 func TestManagedGridConfigurationArrivesThroughAddressedSpine(t *testing.T) {
 	ski := strings.Repeat("a", 39) + "b"
-	notices := make(chan RemoteSourceNotice, 2)
+	notices := make(chan RemoteSourceNotice, 4)
 	handler := &runtimeServiceHandler{
 		observations: map[string]runtimeGraphObservation{
 			ski: {RemoteSKI: ski, SessionState: "connected", SessionIndex: 1, Paired: true},
@@ -55,9 +55,10 @@ func TestManagedGridConfigurationArrivesThroughAddressedSpine(t *testing.T) {
 	key := spinemodel.DeviceConfigurationKeyIdType(3)
 	name := spinemodel.DeviceConfigurationKeyNameTypePvCurtailmentLimitFactor
 	kind := spinemodel.DeviceConfigurationKeyValueTypeTypeScaledNumber
+	unit := spinemodel.UnitOfMeasurementTypepct
 	send(spinemodel.CmdType{DeviceConfigurationKeyValueDescriptionListData: &spinemodel.DeviceConfigurationKeyValueDescriptionListDataType{
 		DeviceConfigurationKeyValueDescriptionData: []spinemodel.DeviceConfigurationKeyValueDescriptionDataType{
-			{KeyId: &key, KeyName: &name, ValueType: &kind},
+			{KeyId: &key, KeyName: &name, ValueType: &kind, Unit: &unit},
 		},
 	}}, spinemodel.CmdClassifierTypeReply)
 
@@ -71,22 +72,44 @@ func TestManagedGridConfigurationArrivesThroughAddressedSpine(t *testing.T) {
 				}},
 			},
 		}}, classifier)
-		select {
-		case notice := <-notices:
-			if notice.SKI != ski || notice.Generation != 1 || len(notice.Configuration) != 1 {
-				t.Fatalf("qualified native notification = %+v", notice)
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case notice := <-notices:
+				if len(notice.Configuration) == 0 {
+					continue
+				}
+				if notice.SKI != ski || notice.Generation != 1 || len(notice.Configuration) != 1 {
+					t.Fatalf("qualified native notification = %+v", notice)
+				}
+				value := notice.Configuration[0]
+				if value.Coefficient != int64(coefficient) || value.Exponent10 != int8(exponent) ||
+					value.Feature != uint64(*server.Address().Feature) || value.Carrier != string(classifier) {
+					t.Fatalf("qualified native value = %+v", value)
+				}
+				return
+			case <-deadline:
+				t.Fatal("addressed native value was not handed to the driver")
 			}
-			value := notice.Configuration[0]
-			if value.Coefficient != int64(coefficient) || value.Exponent10 != int8(exponent) ||
-				value.Feature != uint64(*server.Address().Feature) || value.Carrier != string(classifier) {
-				t.Fatalf("qualified native value = %+v", value)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("addressed native value was not handed to the driver")
 		}
 	}
 	expect(spinemodel.CmdClassifierTypeReply, 6125)
 	expect(spinemodel.CmdClassifierTypeNotify, 6238)
+	send(spinemodel.CmdType{
+		Filter: []spinemodel.FilterType{{
+			CmdControl: &spinemodel.CmdControlType{Delete: &spinemodel.ElementTagType{}},
+			DeviceConfigurationKeyValueListDataSelectors: &spinemodel.DeviceConfigurationKeyValueListDataSelectorsType{KeyId: &key},
+		}},
+		DeviceConfigurationKeyValueListData: &spinemodel.DeviceConfigurationKeyValueListDataType{},
+	}, spinemodel.CmdClassifierTypeNotify)
+	select {
+	case notice := <-notices:
+		if len(notice.Configuration) != 0 || notice.Generation != 1 {
+			t.Fatalf("deleted native configuration is still present: %+v", notice)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the addressed deletion was not handed to the driver")
+	}
 	rig.sender.mu.Lock()
 	defer rig.sender.mu.Unlock()
 	if len(rig.sender.responses) != 2 {

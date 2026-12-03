@@ -14,6 +14,7 @@ type QualifiedConfigurationValue struct {
 	Device      string
 	Entity      []uint64
 	EntityType  string
+	Actor       string
 	Feature     uint64
 	Key         uint64
 	Field       string
@@ -48,6 +49,11 @@ func (useCases *remoteUseCases) qualifiedConfiguration(observation runtimeGraphO
 				!slices.Contains(announcement.scenarios, rule.scenario) {
 				continue
 			}
+			switch entity.entityType {
+			case "GridConnectionPointOfPremises", "CEM":
+			default:
+				continue
+			}
 			values := entity.qualifiedConfigurationValues(rule, session)
 			for index := range values {
 				values[index].Device = remote.deviceAddress
@@ -67,11 +73,12 @@ func (entity *remoteRetainedEntity) qualifiedConfigurationValues(rule remoteUseC
 			stored, ok := configuration.values[id]
 			value := stored.retained
 			if !ok || description.name != rule.configKey || description.generation != session ||
-				description.valueType != spinemodel.DeviceConfigurationKeyValueTypeTypeScaledNumber || value.session != session || value.kind != RemoteMonitoringKindNumber {
+				description.valueType != spinemodel.DeviceConfigurationKeyValueTypeTypeScaledNumber ||
+				description.unit != spinemodel.UnitOfMeasurementTypepct || value.session != session || value.kind != RemoteMonitoringKindNumber {
 				continue
 			}
 			out = append(out, QualifiedConfigurationValue{
-				Entity: slices.Clone(entity.address), EntityType: entity.entityType, Feature: uint64(feature), Key: uint64(id),
+				Entity: slices.Clone(entity.address), EntityType: entity.entityType, Actor: string(rule.actor), Feature: uint64(feature), Key: uint64(id),
 				Field: rule.name, Unit: rule.unit, Generation: session, ObservedAt: value.at, Carrier: value.source,
 				Coefficient: stored.coefficient, Exponent10: stored.exponent10,
 			})
@@ -95,9 +102,11 @@ func (handler *runtimeServiceHandler) publishQualifiedConfiguration(useCases *re
 	handler.mu.Lock()
 	observation := handler.observations[ski]
 	handler.mu.Unlock()
-	if values := useCases.qualifiedConfiguration(observation); len(values) != 0 {
-		handler.notifySource(RemoteSourceNotice{
-			Kind: RemoteSourceQualifiedConfiguration, SKI: ski, Generation: observation.SessionIndex, Configuration: values,
-		})
+	if !observation.Paired || observation.SessionState != "connected" || observation.SessionIndex == 0 {
+		return
 	}
+	handler.notifySource(RemoteSourceNotice{
+		Kind: RemoteSourceQualifiedConfiguration, SKI: ski, Generation: observation.SessionIndex,
+		Configuration: useCases.qualifiedConfiguration(observation),
+	})
 }

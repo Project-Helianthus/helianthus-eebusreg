@@ -13,10 +13,11 @@ func TestManagedConfigurationKeepsNativeScaledNumberAndSession(t *testing.T) {
 	key := spinemodel.DeviceConfigurationKeyIdType(3)
 	name := spinemodel.DeviceConfigurationKeyNameTypePvCurtailmentLimitFactor
 	valueType := spinemodel.DeviceConfigurationKeyValueTypeTypeScaledNumber
+	unit := spinemodel.UnitOfMeasurementTypepct
 	description := rig.dataEvent(spinemodel.FunctionTypeDeviceConfigurationKeyValueDescriptionListData,
 		&spinemodel.DeviceConfigurationKeyValueDescriptionListDataType{
 			DeviceConfigurationKeyValueDescriptionData: []spinemodel.DeviceConfigurationKeyValueDescriptionDataType{
-				{KeyId: &key, KeyName: &name, ValueType: &valueType},
+				{KeyId: &key, KeyName: &name, ValueType: &valueType, Unit: &unit},
 			},
 		}, spinemodel.CmdClassifierTypeReply)
 	coefficient, exponent := spinemodel.NumberType(123456789012345678), spinemodel.ScaleType(-16)
@@ -42,6 +43,22 @@ func TestManagedConfigurationKeepsNativeScaledNumberAndSession(t *testing.T) {
 		t.Fatalf("native value = %+v, want the exact scaled reply, source address and session", value)
 	}
 
+	for _, entity := range rig.useCases.remotes[rig.ski].entities {
+		entity.entityType = "CEM"
+	}
+	relayed := rig.useCases.qualifiedConfiguration(rig.observation(true))
+	if len(relayed) != 1 || relayed[0].EntityType != "CEM" || relayed[0].Actor != "GridConnectionPoint" {
+		t.Fatalf("qualified CEM surrogate = %+v", relayed)
+	}
+	for _, entity := range rig.useCases.remotes[rig.ski].entities {
+		entity.entityType = "Inverter"
+	}
+	if got := rig.useCases.qualifiedConfiguration(rig.observation(true)); len(got) != 0 {
+		t.Fatalf("incompatible role carrier supplied %d authoritative observations", len(got))
+	}
+	for _, entity := range rig.useCases.remotes[rig.ski].entities {
+		entity.entityType = "GridConnectionPointOfPremises"
+	}
 	unpaired := rig.observation(true)
 	unpaired.Paired = false
 	if got := rig.useCases.qualifiedConfiguration(unpaired); len(got) != 0 {

@@ -99,7 +99,10 @@ func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice) e
 	}
 	remote := configurationRemote(notice.SKI, notice.Generation, notice.Configuration)
 	if len(remote.Entities) == 0 {
-		return nil
+		if current.generation != notice.Generation || !current.published {
+			return nil
+		}
+		remote.Ready = false
 	}
 	if _, err := monitoring.publisher.Apply(context.Background(), monitoring.session, []inbound.Remote{remote}); err != nil {
 		return err
@@ -134,12 +137,16 @@ func configurationRemote(ski string, generation uint64, values []eebusfacade.Qua
 		if !exists {
 			index = len(remote.Entities)
 			entities[address] = index
-			remote.Entities = append(remote.Entities, inbound.Entity{Type: value.EntityType, Address: value.Entity})
+			remote.Entities = append(remote.Entities, inbound.Entity{Type: value.EntityType, Actor: value.Actor, Address: value.Entity})
 		}
 		entity := &remote.Entities[index]
+		rank := ""
+		if value.EntityType == "CEM" && value.Actor == "GridConnectionPoint" {
+			rank = "relayed"
+		}
 		entity.Readings = append(entity.Readings, inbound.Reading{
 			Field: value.Field, Text: fmt.Sprintf("%de%d", value.Coefficient, value.Exponent10), Unit: value.Unit,
-			Carrier: value.Carrier, Generation: generation, ObservedUnix: value.ObservedAt.UnixNano(),
+			Carrier: value.Carrier, Rank: rank, Generation: generation, ObservedUnix: value.ObservedAt.UnixNano(),
 			Feature: fmt.Sprintf("device_configuration/%d/key/%d", value.Feature, value.Key),
 		})
 	}

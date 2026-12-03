@@ -45,7 +45,7 @@ func (w *world) applyElectrical(remote Remote, entity Entity, reading Reading, u
 	if manufacturerField(reading.Field) {
 		return w.applyManufacturer(remote, entity, reading, updated)
 	}
-	row, ok := findElectricalRow(entity.Type, reading.Field)
+	row, ok := findElectricalRow(electricalEntityType(entity), reading.Field)
 	if !ok {
 		if reading.Field != "" {
 			w.note(remote.Device, "field:"+reading.Field)

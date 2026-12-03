@@ -63,6 +63,16 @@ func monitoringFactor(t *testing.T, ctx context.Context, site *host.Site) semreg
 }
 
 func TestManagedPeerPublishesQualifiedConfiguration(t *testing.T) {
+	t.Run("direct", func(t *testing.T) {
+		testManagedPeerPublishesQualifiedConfiguration(t, "GridConnectionPointOfPremises", "")
+	})
+	t.Run("cem surrogate", func(t *testing.T) {
+		testManagedPeerPublishesQualifiedConfiguration(t, "CEM", "relayed")
+	})
+}
+
+func testManagedPeerPublishesQualifiedConfiguration(t *testing.T, entityType, rank string) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	at := time.Now().UTC().Truncate(time.Second).Add(-time.Second + 123456789*time.Nanosecond)
@@ -70,10 +80,14 @@ func TestManagedPeerPublishesQualifiedConfiguration(t *testing.T) {
 	source := eebusfacade.RemoteSourceNotice{
 		Kind: eebusfacade.RemoteSourceQualifiedConfiguration, SKI: ski, Generation: 1,
 		Configuration: []eebusfacade.QualifiedConfigurationValue{{
-			Device: "test-grid-device", Entity: []uint64{3}, EntityType: "GridConnectionPointOfPremises", Feature: 5, Key: 3,
+			Device: "test-grid-device", Entity: []uint64{3}, EntityType: entityType, Actor: "GridConnectionPoint", Feature: 5, Key: 3,
 			Field: "powerLimitationFactor", Unit: "%", Generation: 1, ObservedAt: at, Carrier: "reply",
 			Coefficient: 123456789012345678, Exponent10: -16,
 		}},
+	}
+	native := configurationRemote(ski, 1, source.Configuration)
+	if len(native.Entities) != 1 || native.Entities[0].Type != entityType || native.Entities[0].Readings[0].Rank != rank {
+		t.Fatalf("configuration provenance = %+v, want %s and rank %q", native.Entities, entityType, rank)
 	}
 	runtime := &startupMonitoringRuntime{source: source}
 	factory := &monitoredPeerFactory{Factory: NewFactory(), runtime: runtime}
@@ -133,5 +147,12 @@ func TestManagedPeerPublishesQualifiedConfiguration(t *testing.T) {
 	if successor.Value == nil || successor.Value.Quantity == nil || successor.Value.Quantity.Number.Coefficient != "25" ||
 		successor.Quality.Freshness == semreg.FreshnessStale {
 		t.Fatalf("the old connection retirement affected the new connection: %+v", successor)
+	}
+	source.Configuration = nil
+	runtime.sourceNotice(source)
+	omitted := monitoringFactor(t, ctx, site)
+	if omitted.Value == nil || omitted.Value.Quantity == nil || omitted.Value.Quantity.Number != successor.Value.Quantity.Number ||
+		omitted.Quality.Availability != semreg.AvailabilityUnavailable {
+		t.Fatalf("the observed omission did not hold the value as unavailable: %+v", omitted)
 	}
 }

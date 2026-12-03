@@ -456,7 +456,7 @@ func (entity *remoteRetainedEntity) record(payload spineapi.EventPayload, value 
 			entity.measurements[uint(*item.MeasurementId)] = value.asNumber(item.Value.GetValue())
 		}
 	case *spinemodel.DeviceConfigurationKeyValueDescriptionListDataType, *spinemodel.DeviceConfigurationKeyValueListDataType:
-		entity.recordConfiguration(payload.Feature, data, value)
+		entity.recordConfiguration(payload, value)
 	default:
 		entity.recordElectricalAndText(data, value)
 	}
