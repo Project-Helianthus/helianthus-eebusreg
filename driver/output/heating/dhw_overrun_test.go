@@ -4,6 +4,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	model "github.com/Project-Helianthus/helianthus-spine-go/model"
 )
@@ -89,5 +90,55 @@ func TestDHWOverrunPublishesCompletionOnlyAsANotification(t *testing.T) {
 	peer.read(t, model.CmdType{HvacOverrunListData: &model.HvacOverrunListDataType{}})
 	if len(peer.reply.HvacOverrunListData.HvacOverrunData) != 0 {
 		t.Fatal("withdrawn overrun can still be read")
+	}
+}
+
+func TestDHWLoadingAndMonitoringKeepOneFeatureAcrossWithdrawals(t *testing.T) {
+	node := preparedNode(t)
+	entity := outputEntity(node, "e")
+	const actor = model.UseCaseActorTypeDHWCircuit
+	const configure = model.UseCaseNameTypeConfigurationOfDhwSystemFunction
+	const monitor = model.UseCaseNameTypeMonitoringOfDhwSystemFunction
+	const modeID = semreg.DefinitionID("thermal.mode.dhw")
+	const supported = modeID + "_supported"
+	symbol := func(field semreg.DefinitionID, token string) semreg.Symbol {
+		return semreg.Symbol{Namespace: field, Token: token, Known: true}
+	}
+	observed := func(field semreg.DefinitionID, token string) fact {
+		value := symbol(field, token)
+		return fact{Element: string(field), Assertion: semreg.AssertionObserved, Value: semreg.Value{Kind: semreg.ValueSymbol, Symbol: &value}}
+	}
+	overrun := observed(dhwOverrunElement, "inactive")
+	mode := observed(modeID, "off")
+	choices := fact{Element: string(supported), Assertion: semreg.AssertionObserved,
+		Value: semreg.Value{Kind: semreg.ValueSymbols, Symbols: []semreg.Symbol{symbol(supported, "off"), symbol(supported, "on")}}}
+	loading := DHWControls{StartLoading: func(semreg.DefinitionRef, []semreg.TypedField, operations.Budget, string, string) (operations.Outcome, error) {
+		t.Fatal("advertising a scenario must not call its route")
+		return operations.Outcome{}, nil
+	}}
+	apply := func(facts []fact, controls DHWControls, config, monitoring []model.UseCaseScenarioSupportType) {
+		t.Helper()
+		if _, err := ServeDHWSystemFunction(node, "e", facts, controls, false); err != nil {
+			t.Fatal(err)
+		}
+		for useCase, want := range map[model.UseCaseNameType][]model.UseCaseScenarioSupportType{configure: config, monitor: monitoring} {
+			got, available := node.UseCaseScenarios("e", actor, useCase)
+			if !slices.Equal(got, want) || available != (len(want) > 0) {
+				t.Fatalf("%s scenarios = %v (%v), want %v", useCase, got, available, want)
+			}
+		}
+	}
+	apply([]fact{overrun}, loading, []model.UseCaseScenarioSupportType{2}, nil)
+	feature := serverFeature(entity, model.FeatureTypeTypeHvac)
+	if feature == nil {
+		t.Fatal("loading scenario did not install its HVAC feature")
+	}
+	apply([]fact{mode, choices, overrun}, DHWControls{}, nil, []model.UseCaseScenarioSupportType{1, 2})
+	if serverFeature(entity, model.FeatureTypeTypeHvac) != feature {
+		t.Fatal("withdrawing loading replaced the monitoring feature")
+	}
+	apply([]fact{overrun}, loading, []model.UseCaseScenarioSupportType{2}, nil)
+	if serverFeature(entity, model.FeatureTypeTypeHvac) != feature {
+		t.Fatal("withdrawing monitoring replaced the loading feature")
 	}
 }
