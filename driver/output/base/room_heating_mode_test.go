@@ -17,6 +17,12 @@ func TestRoomHeatingModeRequiresOneCurrentAddressedRoute(t *testing.T) {
 	snapshot.Resources[0].Kind = "resource.room"
 	capability := &snapshot.Capabilities[0]
 	capability.Definition.ID = "thermal.room.capability_set_zone_mode"
+	const choices = "thermal.room.mode_zone_supported"
+	capability.Constraints = []semreg.TypedField{{ID: choices, Value: semreg.Value{
+		Kind: semreg.ValueSymbols, Symbols: []semreg.Symbol{
+			{Namespace: choices, Token: "off", Known: true}, {Namespace: choices, Token: "on", Known: true},
+		},
+	}}}
 	route := semdriver.SettingRoute{
 		For: semdriver.Element{Subject: semdriver.NodeRef{Bridge: "bridge:room", ID: room}, Key: semreg.FactKey{
 			PackID: pack.ID, PackVersion: pack.Version, FactID: "thermal.room.mode_zone",

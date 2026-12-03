@@ -4,6 +4,7 @@ import (
 	"context"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -79,6 +80,18 @@ func newPeerRouter(t *testing.T, ref semreg.DefinitionRef, primary semreg.TypedF
 		DriverGeneration: generation, Qualification: semreg.QualificationQualified, Availability: semreg.AvailabilityAvailable,
 		Revision: "1", Constraints: []semreg.TypedField{primary}, ActivationEvidence: []semreg.EvidenceRef{routerEvidence("peer-activation")},
 	}}
+	switch primary.ID {
+	case "thermal.room.mode_zone", "thermal.room.mode_zone_cooling", "thermal.mode.dhw":
+		choices := primary.ID + "_supported"
+		token := strings.TrimPrefix(primary.Value.Symbol.Token, string(primary.ID)+".")
+		selected := semreg.Value{Kind: semreg.ValueSymbols, Symbols: []semreg.Symbol{{Namespace: choices, Token: token, Known: true}}}
+		batch.CapabilityUpserts[0].Constraints = []semreg.TypedField{{ID: choices, Value: selected}}
+		observed := routerMeasuredFact("candidate:peer-mode-choices", string(choices), string(field.Dimension.ID), string(resource),
+			"1", "unit.watt", binding, source, epoch, generation)
+		observed.Key.PackID = ref.Pack.ID
+		observed.Value = &selected
+		batch.FactUpserts = []semreg.FactCandidate{observed}
+	}
 	publication, err := semreg.NewGraphPublicationKernel(asset, catalog, validator)
 	if err != nil {
 		t.Fatal(err)

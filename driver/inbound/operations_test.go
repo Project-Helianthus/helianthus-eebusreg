@@ -153,8 +153,8 @@ func TestDeclaredWritableFieldsGainRoutes(t *testing.T) {
 	if routeCount(result, "thermal.operation.set_zone_mode") != 3 {
 		t.Fatalf("zone mode routes = %d", routeCount(result, "thermal.operation.set_zone_mode"))
 	}
-	if routeCount(result, "thermal.operation.set_dhw_temperature") != 1 || routeCount(result, "thermal.operation.set_dhw_mode") != 1 {
-		t.Fatalf("dhw routes missing: %+v", result.Routes)
+	if routeCount(result, "thermal.operation.set_dhw_temperature") != 1 || routeCount(result, "thermal.operation.set_dhw_mode") != 0 {
+		t.Fatalf("DHW mode without an observed relation qualified or the temperature route was lost: %+v", result.Routes)
 	}
 	overrun := onlyRoute(t, result, "thermal.operation.set_overrun_one_time_dhw")
 	if overrun.Route.DriverGeneration != "4" {
@@ -525,12 +525,39 @@ func TestCapabilityConstraintUsesTheAdmittedObservation(t *testing.T) {
 			setpoints[quantity.Number.Coefficient]++
 		case "thermal.room.capability_set_zone_mode":
 			modes++
-			if len(capability.Constraints) != 1 || capability.Constraints[0].ID != "thermal.room.mode_zone" || capability.Constraints[0].Value.Symbol == nil || !capability.Constraints[0].Value.Symbol.Known || capability.Constraints[0].Value.Symbol.Token != "on" || capability.Constraints[0].Value.Symbol.Namespace != "thermal.room.mode_zone" {
-				t.Fatalf("mode constraint %+v, catches admittedSample skipping an unknown symbol", capability.Constraints)
+			if len(capability.Constraints) != 1 || capability.Constraints[0].ID != "thermal.room.mode_zone_supported" {
+				t.Fatalf("mode constraint %+v", capability.Constraints)
+			}
+			choices := capability.Constraints[0].Value.Symbols
+			if len(choices) != 1 || !choices[0].Known || choices[0].Token != "on" || choices[0].Namespace != "thermal.room.mode_zone_supported" {
+				t.Fatalf("selected room mode fallback %+v", choices)
 			}
 		}
 	}
 	if setpoints["29315"] != 1 || setpoints["29215"] != 1 || len(setpoints) != 2 || modes != 1 {
 		t.Fatalf("setpoints %+v modes %d, catches a constraint copied from the other room or an unknown mode published as known", setpoints, modes)
+	}
+}
+
+func TestRoomChoicePublicationWithdrawsWithNativeMode(t *testing.T) {
+	fact := placedFact{operation: roomModeOperation, symbol: &semreg.Symbol{
+		Namespace: "thermal.room.mode_zone", Token: "thermal.room.mode_zone.auto", Known: true,
+	}}
+	mode := factValue(fact)
+	sample := driver.Sample{Candidate: semreg.FactCandidate{
+		CandidateID: "candidate.mode", Value: mode,
+	}}
+	sample.From.PathKey = "native.mode"
+	choice, ok := roomChoiceSample(fact, sample)
+	if !ok || choice.Candidate.Value == nil || len(choice.Candidate.Value.Symbols) != 1 ||
+		choice.Candidate.Value.Symbols[0].Token != "auto" || choice.Candidate.Key.FactID != roomModeSupported {
+		t.Fatalf("choice publication: %+v", choice)
+	}
+	sample.Candidate.Value = nil
+	sample.Candidate.Quality.Availability = semreg.AvailabilityWithdrawn
+	withdrawn, ok := roomChoiceSample(fact, sample)
+	if !ok || withdrawn.Candidate.Value != nil || withdrawn.Candidate.CandidateID != choice.Candidate.CandidateID ||
+		withdrawn.From.PathKey != choice.From.PathKey || withdrawn.Candidate.Quality.Availability != semreg.AvailabilityWithdrawn {
+		t.Fatalf("choice withdrawal: %+v", withdrawn)
 	}
 }

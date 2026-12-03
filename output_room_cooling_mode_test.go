@@ -96,6 +96,7 @@ func roomCoolingModeInput() *vehicleCutInput {
 			capability := cut.Snapshots[i].Capabilities[0]
 			capability.InstanceID += ":cooling"
 			capability.Definition.ID = fixtureCoolingCapability
+			capability.Constraints = []semreg.TypedField{{ID: fixtureCoolingMode + "_supported", Value: *roomCoolingModeFacts(room)[1].Candidates[0].Value}}
 			cut.Snapshots[i].Capabilities = append(cut.Snapshots[i].Capabilities, capability)
 			if name != "withdraw" || room != "room-a" {
 				cut.SettingRoutes = append(cut.SettingRoutes, cooling)
