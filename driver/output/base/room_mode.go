@@ -23,10 +23,15 @@ var roomModeSettings = map[string]struct {
 	"thermal.mode.dhw":               {"dhw", "thermal.dimension.dhw", "thermal.operation.set_dhw_mode", "thermal.capability.set_dhw_mode"},
 }
 
-func roomModeRoutes(routes []semdriver.SettingRoute, resources map[string]operations.Capture) map[roomModeKey]int {
+type roomModeRoute struct {
+	count   int
+	choices []semreg.Symbol
+}
+
+func roomModeRoutes(routes []semdriver.SettingRoute, resources map[string]operations.Capture) map[roomModeKey]roomModeRoute {
 	const version = "1.0.0"
 	pack := semreg.PackRef{ID: "helianthus.pack.thermal", Version: version}
-	current := map[roomModeKey]int{}
+	current := map[roomModeKey]roomModeRoute{}
 	for _, route := range routes {
 		resource := string(route.For.Subject.ID)
 		capture, ok := resources[resource]
@@ -38,15 +43,28 @@ func roomModeRoutes(routes []semdriver.SettingRoute, resources map[string]operat
 			continue
 		}
 		capability := semreg.DefinitionRef{Pack: pack, ID: setting.capability, Version: version}
-		if capture.MatchesSettingRoute(capability, resource, route.Route) {
-			current[roomModeKey{resource, string(key.FactID)}]++
+		if !capture.MatchesSettingRoute(capability, resource, route.Route) {
+			continue
 		}
+		index := roomModeKey{resource, string(key.FactID)}
+		qualified := current[index]
+		qualified.count++
+		for _, instance := range capture.Snapshot.Capabilities {
+			if instance.InstanceID != route.Route.CapabilityInstance || len(instance.Constraints) != 1 {
+				continue
+			}
+			constraint := instance.Constraints[0]
+			if constraint.ID == key.FactID+"_supported" && constraint.Value.Kind == semreg.ValueSymbols {
+				qualified.choices = constraint.Value.Symbols
+			}
+		}
+		current[index] = qualified
 	}
 	return current
 }
 
 func admittedRoomModes(routes []semdriver.SettingRoute, resources map[string]operations.Capture, results []eebusruntime.LensResult) map[roomModeKey][]string {
-	counts := roomModeRoutes(routes, resources)
+	qualified := roomModeRoutes(routes, resources)
 	admitted := map[roomModeKey][]string{}
 	for _, result := range results {
 		if !result.RuntimeEnabled || !result.LensAdmitted || result.Overlapping {
@@ -57,14 +75,26 @@ func admittedRoomModes(routes []semdriver.SettingRoute, resources map[string]ope
 				continue
 			}
 			key := roomModeKey{result.ResourceID, element}
-			if counts[key] == 1 {
-				if modes := currentRoomModes(result.Facts, element); len(modes) >= 2 {
+			if route := qualified[key]; route.count == 1 {
+				modes := currentRoomModes(result.Facts, element)
+				if len(modes) >= 2 && declaredRoomModes(route.choices, element, modes) {
 					admitted[key] = modes
 				}
 			}
 		}
 	}
 	return admitted
+}
+
+func declaredRoomModes(choices []semreg.Symbol, element string, modes []string) bool {
+	for _, mode := range modes {
+		if !slices.ContainsFunc(choices, func(choice semreg.Symbol) bool {
+			return choice.Known && string(choice.Namespace) == element+"_supported" && choice.Token == mode
+		}) {
+			return false
+		}
+	}
+	return true
 }
 
 func currentRoomModes(facts []eebusruntime.LensFact, element string) []string {
