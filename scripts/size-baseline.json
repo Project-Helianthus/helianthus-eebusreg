@@ -107,13 +107,13 @@
       "path": "internal/eebusfacade/operator_admin_v1.go",
       "symbol": "<file>",
       "metric": "file_lines",
-      "value": 1574
+      "value": 1560
     },
     {
       "path": "internal/eebusfacade/operator_admin_v1.go",
       "symbol": "<file>",
       "metric": "functions_per_file",
-      "value": 74
+      "value": 73
     },
     {
       "path": "internal/eebusfacade/raw_feature_runtime.go",
