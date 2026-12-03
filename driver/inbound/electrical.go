@@ -50,6 +50,13 @@ func electricalOnly(remote Remote) bool {
 	return false
 }
 
+func electricalEntityType(entity Entity) string {
+	if entity.Type == "CEM" && entity.Actor == "GridConnectionPoint" {
+		return "GridConnectionPointOfPremises"
+	}
+	return entity.Type
+}
+
 func electricalKind(entityType string) (string, semreg.AnchorClass, bool) {
 	switch entityType {
 	case "GridConnectionPointOfPremises":
@@ -125,7 +132,7 @@ func (w *world) placeElectricalEntity(remote Remote, entity Entity) (string, boo
 		w.note(remote.Device, "missing_identity:"+slot)
 		return "", false
 	}
-	kind, class, known := electricalKind(entity.Type)
+	kind, class, known := electricalKind(electricalEntityType(entity))
 	if !known {
 		kind, class = "resource.meter", semreg.AnchorEquipment
 		w.note(remote.Device, "monitored_unit:"+entity.Type)

@@ -19,13 +19,16 @@ func TestSecondHostReadsAndWrites(t *testing.T) {
 	if secondHostRaceEnabled() && !strings.Contains(os.Getenv("GOFLAGS"), "-race") {
 		args = append(args, "-race")
 	}
-	args = append(args, "./internal/eebusservicebridge", "-run", "^TestSecondHostReadsAndWrites$")
+	const nativeProof = "TestSecondHostReadsAndWrites"
+	const monitoringProof = "TestManagedPeerPublishesQualifiedConfiguration"
+	args = append(args, "./internal/eebusservicebridge", "-run", "^("+nativeProof+"|"+monitoringProof+")$")
 	cmd := exec.Command("go", args...)
 	cmd.Dir = moduleRoot(t)
 	cmd.Env = withoutGowork(os.Environ())
 	out, err := cmd.CombinedOutput()
 	text := string(out)
-	if err != nil || strings.Contains(text, "no tests to run") || !strings.Contains(text, "--- PASS: TestSecondHostReadsAndWrites") {
+	if err != nil || strings.Contains(text, "no tests to run") ||
+		!strings.Contains(text, "--- PASS: "+nativeProof) || !strings.Contains(text, "--- PASS: "+monitoringProof) {
 		t.Fatalf("second host proof: %v\n%s", err, text)
 	}
 }

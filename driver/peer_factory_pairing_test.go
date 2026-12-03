@@ -373,7 +373,7 @@ func TestPairingDisconnectKeepsStaleSourceAndUntrustWithdrawsOnlyThatRemote(t *t
 		t.Fatalf("after reconnect = %+v declarations %d", restored, len(world.session.sources))
 	}
 	world.admin.trusted = []eebusruntime.TrustedPartnerV1{{SKI: first}, {SKI: second}}
-	world.call(t, "untrust", map[string]any{"ski": first})
+	world.call(t, "untrust", map[string]any{"ski": " " + strings.ToUpper(first) + " "})
 	if strings.Join(world.admin.calls, ",") != "untrust" {
 		t.Fatalf("calls = %v", world.admin.calls)
 	}

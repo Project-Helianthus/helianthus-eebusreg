@@ -255,6 +255,7 @@ type remoteUseCases struct {
 	now     func() time.Time
 	revoked func(string) bool
 	session func(string) (uint64, bool)
+	publish func(*remoteUseCases, string)
 	clients []remoteUseCaseClient
 	remotes map[string]*remoteRetainedRemote
 }
@@ -264,6 +265,7 @@ func registerRemoteUseCases(
 	now func() time.Time,
 	revoked func(string) bool,
 	session func(string) (uint64, bool),
+	publish func(*remoteUseCases, string),
 ) (*remoteUseCases, error) {
 	adder, ok := service.(runtimeUseCaseService)
 	if !ok || service == nil || isNilRawRuntimeValue(service.LocalDevice()) {
@@ -285,7 +287,7 @@ func registerRemoteUseCases(
 	batteryData := vabd.NewVABD(cem, callback)
 	photovoltaicData := vapd.NewVAPD(cem, callback)
 	useCases := &remoteUseCases{
-		local: local, cem: cem, now: now, revoked: revoked, session: session,
+		local: local, cem: cem, now: now, revoked: revoked, session: session, publish: publish,
 		remotes: make(map[string]*remoteRetainedRemote),
 		clients: []remoteUseCaseClient{
 			{client: grid, base: grid.UseCaseBase, stop: grid.Stop},
@@ -387,6 +389,7 @@ func (useCases *remoteUseCases) HandleEvent(payload spineapi.EventPayload) {
 	for _, entity := range useCases.record(ski, payload, value) {
 		useCases.requestCharacteristics(entity)
 	}
+	useCases.publishConfiguration(ski, payload)
 }
 
 func (useCases *remoteUseCases) entityRemoved(payload spineapi.EventPayload) {
@@ -396,15 +399,19 @@ func (useCases *remoteUseCases) entityRemoved(payload spineapi.EventPayload) {
 	}
 	_, key := remoteEntityKey(payload.Entity.Address().Entity)
 	useCases.mu.Lock()
-	defer useCases.mu.Unlock()
 	remote := useCases.remotes[ski]
 	if useCases.stopped || remote == nil {
+		useCases.mu.Unlock()
 		return
 	}
 	for existing := range remote.entities {
 		if existing == key || strings.HasPrefix(existing, key+".") {
 			delete(remote.entities, existing)
 		}
+	}
+	useCases.mu.Unlock()
+	if useCases.publish != nil {
+		useCases.publish(useCases, ski)
 	}
 }
 
@@ -453,7 +460,7 @@ func (entity *remoteRetainedEntity) record(payload spineapi.EventPayload, value 
 			entity.measurements[uint(*item.MeasurementId)] = value.asNumber(item.Value.GetValue())
 		}
 	case *spinemodel.DeviceConfigurationKeyValueDescriptionListDataType, *spinemodel.DeviceConfigurationKeyValueListDataType:
-		entity.recordConfiguration(payload.Feature, data, value)
+		entity.recordConfiguration(payload, value)
 	default:
 		entity.recordElectricalAndText(data, value)
 	}
@@ -900,12 +907,18 @@ func (useCases *remoteUseCases) snapshot(observations []runtimeGraphObservation)
 
 func (handler *runtimeServiceHandler) remoteMonitoringObservations() []runtimeGraphObservation {
 	handler.mu.Lock()
-	defer handler.mu.Unlock()
-	out := make([]runtimeGraphObservation, 0, len(handler.observations))
+	capture := handler.projectionCapture
+	remotes := append([]string(nil), handler.projectionRemotes...)
+	observations := make([]runtimeGraphObservation, 0, len(handler.observations))
 	for _, observation := range handler.observations {
-		out = append(out, observation)
+		observation.Paired = false
+		observations = append(observations, observation)
 	}
-	return out
+	handler.mu.Unlock()
+	if capture != nil {
+		applyTrustAdminProjection(observations, remotes, capture())
+	}
+	return observations
 }
 
 func (handler *runtimeServiceHandler) remoteMonitoringSession(ski string) (uint64, bool) {
@@ -943,14 +956,20 @@ func (acquisition *runtimeAcquisition) registerUseCases() error {
 		return predicate != nil && predicate(ski)
 	}
 	useCases, err := registerRemoteUseCases(
-		acquisition.service, acquisition.dependencies.now, revoked, acquisition.handler.remoteMonitoringSession,
+		acquisition.service, acquisition.dependencies.now, revoked, acquisition.handler.remoteMonitoringSession, acquisition.handler.publishQualifiedConfiguration,
 	)
 	if err != nil {
 		return acquisition.closeRuntimeWithSPINE(fmt.Errorf("register eebus use cases: %w", err))
 	}
 	acquisition.useCases = useCases
+	acquisition.handler.mu.Lock()
+	acquisition.handler.remoteUseCases = useCases
+	acquisition.handler.mu.Unlock()
 	unsubscribe := acquisition.unsubscribeSPINE
 	acquisition.unsubscribeSPINE = func() error {
+		acquisition.handler.mu.Lock()
+		acquisition.handler.remoteUseCases = nil
+		acquisition.handler.mu.Unlock()
 		useCases.stop()
 		return unsubscribe()
 	}

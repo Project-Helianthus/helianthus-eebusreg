@@ -47,6 +47,7 @@ type Remote struct {
 // sits directly on the device.
 type Entity struct {
 	Type     string
+	Actor    string
 	Address  []uint64
 	Parent   []uint64
 	Name     string
