@@ -49,6 +49,7 @@ var peerWriters = map[semreg.DefinitionID]peerWriter{
 	"thermal.room.operation_set_zone_mode":             {packThermal, "CRHSF-sc1", "thermal.room.capability_set_zone_mode"},
 	"thermal.room.operation_set_zone_cooling_mode":     {packThermal, "CRCSF-sc1", "thermal.room.capability_set_zone_cooling_mode"},
 	"thermal.operation.set_dhw_temperature":            {packThermal, "CDT-sc1", "thermal.capability.set_dhw_temperature"},
+	"thermal.dhw.operation_set_temperature_setpoint":   {packThermal, "CDT-sc1", "thermal.dhw.capability_set_temperature_setpoint"},
 	"thermal.operation.set_dhw_mode":                   {packThermal, "CDSF-sc1", "thermal.capability.set_dhw_mode"},
 	"energy.operation.set_consumption_limit":           {packEnergy, "LPC-sc1", "energy.capability.set_consumption_limit"},
 }
@@ -78,7 +79,8 @@ func peerCapability(operation semreg.DefinitionRef, arguments []semreg.TypedFiel
 	}
 	actor := actorAndScenario[0]
 	addressedSetpoint := operation.ID == "thermal.room.operation_set_heating_setpoint" ||
-		operation.ID == "thermal.room.operation_set_cooling_setpoint"
+		operation.ID == "thermal.room.operation_set_cooling_setpoint" ||
+		operation.ID == "thermal.dhw.operation_set_temperature_setpoint"
 	if actor == "" || (writer.pack == packStorage && actor != "CEM") ||
 		(writer.pack == packEnergy && actor != "EnergyGuard") ||
 		(addressedSetpoint && actor != "ConfigurationAppliance") {

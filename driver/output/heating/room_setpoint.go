@@ -94,6 +94,10 @@ func prepareRoomSetpoints(row systemRow, records []eebusfacade.RoomSetpoint, sup
 	}
 	result.targets = make(map[model.SetpointIdType]roomSetpointTarget, len(records))
 	members := make(map[string][]model.SetpointIdType)
+	scope := roomTemperature
+	if row.entity == dhw {
+		scope = dhwTemperature
+	}
 	for _, record := range records {
 		selector, valid := roomSetpointID(record.Selector)
 		id := selector
@@ -119,7 +123,7 @@ func prepareRoomSetpoints(row systemRow, records []eebusfacade.RoomSetpoint, sup
 		}
 		result.descriptions.SetpointDescriptionData = append(result.descriptions.SetpointDescriptionData,
 			model.SetpointDescriptionDataType{
-				SetpointId: &id, MeasurementId: ptr(model.MeasurementIdType(1)), ScopeType: ptr(roomTemperature),
+				SetpointId: &id, MeasurementId: ptr(temperatureMeasurementID), ScopeType: &scope,
 				Unit: ptr(celsius), SetpointType: ptr(model.SetpointTypeTypeValueAbsolute),
 			})
 		result.constraints.SetpointConstraintsData = append(result.constraints.SetpointConstraintsData,

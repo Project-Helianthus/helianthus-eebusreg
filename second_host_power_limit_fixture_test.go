@@ -43,6 +43,7 @@ type SecondHostPowerOwnerFactory struct {
 
 type secondHostPowerOwner struct {
 	plant       routerPlant
+	setting     *semdriver.SettingRoute
 	unregister  func()
 	executor    secondHostOwnerExecutor
 	t           *testing.T
@@ -155,6 +156,9 @@ func (owner *secondHostPowerOwner) Start(ctx context.Context, session semdriver.
 	}()
 	root := session.Native().Root()
 	route := routerRoute(owner.plant)
+	if owner.setting != nil {
+		route = *owner.setting
+	}
 	route.For.Subject.Bridge = root.Bridge
 	route.Owner.For, route.Owner.Producer = route.For, root
 	unregister, err := session.RegisterExecutor(route, &owner.executor)
