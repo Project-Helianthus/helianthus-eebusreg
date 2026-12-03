@@ -160,12 +160,23 @@ func TestOutputVehicleParentAdmissionLoss(t *testing.T) {
 
 func newVehicleReader(t *testing.T, service *eebusservicebridge.Service) *vehicleReader {
 	t.Helper()
+	return newVehicleReaderAt(t, service, "synthetic-peer")
+}
+
+func newVehicleReaderAt(t *testing.T, service *eebusservicebridge.Service, name string) *vehicleReader {
+	t.Helper()
 	device := service.LocalDevice()
-	peer := &vehicleReader{}
-	peer.receiver = device.SetupRemoteDevice("synthetic-peer", nil)
-	remote := device.RemoteDeviceForSki("synthetic-peer")
+	peer := &vehicleReader{name: name}
+	peer.receiver = device.SetupRemoteDevice(name, nil)
+	remote := device.RemoteDeviceForSki(name)
+	peer.receive = func(request []byte) error {
+		_, err := remote.HandleSpineMesssage(request)
+		return err
+	}
+	peer.results = make(chan error, 4)
+	peer.remote = remote
 	installVehicleSender(peer, remote, remote.Sender())
-	t.Cleanup(func() { device.RemoveRemoteDeviceConnection("synthetic-peer") })
+	t.Cleanup(func() { device.RemoveRemoteDeviceConnection(name) })
 	return peer
 }
 
@@ -258,7 +269,7 @@ func assertVehicleCommissioning(t *testing.T, peer *vehicleReader, address []uin
 
 func startVehicleOutput(t *testing.T, input *vehicleCutInput) (*eebusservicebridge.Service, *base.Output) {
 	t.Helper()
-	return startOutputWithOperations(t, input, nil)
+	return startOutputWithOperations(t, input, input.ops)
 }
 
 func startOutputWithOperations(t *testing.T, input *vehicleCutInput, operations semdriver.ScopedOperations) (*eebusservicebridge.Service, *base.Output) {
@@ -360,6 +371,8 @@ func (vehicleNative) View(semdriver.ViewSpec) error { return nil }
 type vehicleCut = semdriver.SemanticCut
 
 type vehicleCutInput struct {
+	ops         semdriver.ScopedOperations
+	snapshots   map[semreg.Digest][]semreg.Snapshot
 	pages       map[semreg.Digest]graph.LensResult
 	commits     map[semreg.Digest]semdriver.SemanticCut
 	energyPages map[semreg.Digest]graph.LensResult
@@ -541,7 +554,7 @@ func (i *vehicleCutInput) cut(name semreg.Digest) semdriver.SemanticCut {
 	if cut, ok := i.commits[name]; ok {
 		return cut
 	}
-	return semdriver.SemanticCut{Ref: i.pages[name].Cut}
+	return semdriver.SemanticCut{Ref: i.pages[name].Cut, Snapshots: i.snapshots[name]}
 }
 func (i *vehicleCutInput) Resume(ctx context.Context, _ semdriver.Cursor, _ semdriver.Filter) (semdriver.Changes, error) {
 	select {
@@ -589,10 +602,15 @@ func vehicleNodeManagement() vehicleWireAddress {
 }
 
 type vehicleReader struct {
-	receiver interface{ HandleShipPayloadMessage([]byte) }
-	counter  uint64
-	reply    []byte
-	err      error
+	name       string
+	receiver   interface{ HandleShipPayloadMessage([]byte) }
+	receive    func([]byte) error
+	counter    uint64
+	reply      []byte
+	err        error
+	waitResult bool
+	results    chan error
+	remote     any
 }
 
 // vehicleSenderPort lets the read recorder forward the rest of the remote
@@ -623,7 +641,19 @@ func (s *vehicleReadSender[Header, Address, Command, Result, Classifier, Counter
 }
 
 func (s *vehicleReadSender[Header, Address, Command, Result, Classifier, Counter, Feature, Datagram]) ResultError(_ *Header, _ *Address, result *Result) error {
-	s.peer.err = fmt.Errorf("read rejected: %+v", result)
+	failure := fmt.Errorf("peer rejected: %+v", result)
+	if s.peer.waitResult {
+		s.peer.results <- failure
+	} else {
+		s.peer.err = failure
+	}
+	return nil
+}
+
+func (s *vehicleReadSender[Header, Address, Command, Result, Classifier, Counter, Feature, Datagram]) ResultSuccess(_ *Header, _ *Address) error {
+	if s.peer.waitResult {
+		s.peer.results <- nil
+	}
 	return nil
 }
 

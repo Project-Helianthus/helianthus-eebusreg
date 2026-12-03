@@ -30,7 +30,7 @@ func (b *OutputBinding) serveHeatPump(resource string, overlapping bool) error {
 			PeerWrite      func(semreg.Snapshot, string, semreg.DefinitionRef, []semreg.TypedField, string, string) (bool, string)
 			PeerLimitWrite func(semreg.DefinitionRef, []semreg.TypedField, string, string, time.Time) bool
 		}{Resource: resource}
-		if feed, ok := b.operations.(heatPumpLimitFeed); ok && !overlapping {
+		if feed, ok := b.retainedSession().operations.(heatPumpLimitFeed); ok && !overlapping {
 			capture, write := feed.HeatPumpLimitFor(resource)
 			owner.Snapshot = capture.Snapshot
 			if write != nil {
@@ -87,7 +87,7 @@ func (b *OutputBinding) serveHeatingTemperature(result LensResult) error {
 	entity := b.byResource[result.ResourceID]
 	entity.heatingFacts = retainScopedFacts(entity.heatingFacts, update)
 	var stamp *eebusfacade.DHWOverrunObservation
-	if feed, ok := b.operations.(interface {
+	if feed, ok := b.retainedSession().operations.(interface {
 		DHWOverrunFor(string) any
 	}); ok && result.Family == "dhw" {
 		stamp, _ = feed.DHWOverrunFor(result.ResourceID).(*eebusfacade.DHWOverrunObservation)
@@ -184,7 +184,7 @@ func (b *OutputBinding) roomModeWrites(result LensResult) map[string]roomModeWri
 	if result.Family != "room" || result.Overlapping {
 		return nil
 	}
-	feed, ok := b.operations.(interface {
+	feed, ok := b.retainedSession().operations.(interface {
 		RoomModeFor(string, string) roomModeWrite
 	})
 	if !ok {

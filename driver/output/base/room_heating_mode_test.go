@@ -39,7 +39,7 @@ func TestRoomHeatingModeRequiresOneCurrentAddressedRoute(t *testing.T) {
 		{Element: "thermal.room.mode_zone", Quality: observed, Value: eebusruntime.LensValue{Kind: "symbol", Symbol: "off"}},
 		{Element: "thermal.room.mode_zone_supported", Quality: observed, Value: eebusruntime.LensValue{Kind: "symbols", Symbols: []string{"off", "on"}}},
 	}}
-	session := retainedOutputSession{newOutputSession(&settingPort{}), context.Background()}
+	session := retainedOutputSession{retainedSettingSession{newOutputSession(&settingPort{})}, context.Background()}
 	for _, test := range []struct {
 		name   string
 		routes []semdriver.SettingRoute

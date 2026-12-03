@@ -11,6 +11,9 @@ import (
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/outputpeer"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 )
 
 const (
@@ -116,18 +119,37 @@ type OutputBinding struct {
 	fallbacks  []OutputPowerLimitFallback
 }
 
+type retainedBindingSession struct {
+	operations interface{}
+	diagnosis  vehiclePeerObservations
+}
+
+func (b *OutputBinding) retainedSession() retainedBindingSession {
+	if session, ok := b.operations.(retainedBindingSession); ok {
+		return session
+	}
+	return retainedBindingSession{operations: b.operations}
+}
+
+type vehiclePeerObservations interface {
+	Observe(semreg.ResourceID, outputpeer.Observation)
+	Current(semreg.ResourceID, string, any, string, ...string) bool
+}
+
 type boundEntity struct {
-	kind          string
-	address       string
-	parent        string
-	withdrawn     bool
-	setting       any
-	powerLimit    any
-	render        func() error
-	vehicleFacts  []LensFact
-	heatingFacts  []LensFact
-	dhwOverrun    *dhwOverrunState
-	pvStringFacts []LensFact
+	kind             string
+	address          string
+	parent           string
+	withdrawn        bool
+	setting          any
+	powerLimit       any
+	render           func() error
+	vehicleFacts     []vehicleLeafFact
+	vehiclePhases    map[string]string
+	vehicleConnector string
+	heatingFacts     []LensFact
+	dhwOverrun       *dhwOverrunState
+	pvStringFacts    []LensFact
 }
 
 // LensResult is an admitted lens result. It carries no SPINE type.
@@ -263,6 +285,10 @@ func (b *OutputBinding) Apply(result LensResult) []string {
 var heldPowerLimitRelay = operations.NewRelay()
 
 func (b *OutputBinding) apply(result LensResult, relay powerLimitRelay) []string {
+	return b.applyResult(result, relay, nil)
+}
+
+func (b *OutputBinding) applyResult(result LensResult, relay powerLimitRelay, original *LensResult) []string {
 	if b == nil {
 		return applyLoss(errExistingNode)
 	}
@@ -308,7 +334,7 @@ func (b *OutputBinding) apply(result LensResult, relay powerLimitRelay) []string
 			b.byResource[result.ResourceID] = entity
 		}
 	}
-	if err := b.serveEntity(result, relay); err != nil {
+	if err := b.serveEntity(result, relay, original); err != nil {
 		return applyLoss(err)
 	}
 	_, native := node.(*eebusfacade.OutputNode)
@@ -321,7 +347,7 @@ func (b *OutputBinding) apply(result LensResult, relay powerLimitRelay) []string
 	return announcementLoss(result)
 }
 
-func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay) error {
+func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay, original *LensResult) error {
 	if result.Family == "heat pump" {
 		return b.serveHeatPump(result.ResourceID, result.Overlapping)
 	}
@@ -332,7 +358,7 @@ func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay) er
 		return nil
 	}
 	if result.Family == "ev" {
-		return b.applyVehicle(result)
+		return b.applyVehicle(result, original)
 	}
 	if _, native := b.node.(*eebusfacade.OutputNode); native && result.Family == "pv string" {
 		return b.applyPVString(result)
@@ -383,7 +409,7 @@ func (b *OutputBinding) ApplyCut(results []LensResult) [][]string {
 				continue
 			}
 		}
-		losses[index] = b.Apply(result)
+		losses[index] = b.applyResult(result, heldPowerLimitRelay, &results[index])
 	}
 	return losses
 }
@@ -396,7 +422,16 @@ func (b *OutputBinding) RetainSession(operations interface{}, fallbacks []Output
 	}
 	outputBindingGate.Lock()
 	defer outputBindingGate.Unlock()
-	b.operations = operations
+	retained := b.retainedSession()
+	if session, ok := operations.(semdriver.Session); ok {
+		operations = session.ScopedOperations()
+		retained.diagnosis = nil
+		if observing, ok := session.(semdriver.ObservationSession); ok {
+			retained.diagnosis = outputpeer.NewPublisher(observing)
+		}
+	}
+	retained.operations = operations
+	b.operations = retained
 	b.fallbacks = append([]OutputPowerLimitFallback(nil), fallbacks...)
 }
 
@@ -422,7 +457,7 @@ func (b *OutputBinding) withdraw(resourceID, kind string) error {
 	}
 	entity = b.byResource[resourceID]
 	entity.render, entity.setting, entity.powerLimit = nil, nil, nil
-	entity.vehicleFacts = nil
+	entity.vehicleFacts, entity.vehiclePhases, entity.vehicleConnector = nil, nil, ""
 	entity.heatingFacts = nil
 	entity.dhwOverrun = nil
 	entity.pvStringFacts = nil
@@ -466,7 +501,7 @@ func (b *OutputBinding) RetainedOperations() interface{} {
 		port, _, _ := feed("")
 		return port
 	}
-	return b.operations
+	return b.retainedSession().operations
 }
 
 // PowerLimitFallbacks returns a copy of the power-limit fallbacks retained for this binding.
@@ -960,31 +995,4 @@ func applyLoss(err error) []string {
 	default:
 		return []string{"address_store"}
 	}
-}
-
-// outputNode returns the node owned by this runtime instance.
-func (runtime *runtimeImplementation) outputNode() (*eebusfacade.OutputNode, error) {
-	if runtime == nil {
-		return nil, errExistingNode
-	}
-	runtime.mu.Lock()
-	backend := runtime.backend
-	runtime.mu.Unlock()
-	source, ok := backend.(outputNodeSource)
-	if !ok {
-		return nil, errExistingNode
-	}
-	return source.outputNode()
-}
-
-// outputNode returns the node stored with this runtime's service backend.
-func (backend *facadeRuntimeBackend) outputNode() (*eebusfacade.OutputNode, error) {
-	if backend == nil || backend.backend == nil {
-		return nil, errExistingNode
-	}
-	node, err := eebusfacade.OpenOutputNode(backend.backend)
-	if err != nil || node == nil {
-		return nil, errExistingNode
-	}
-	return node, nil
 }

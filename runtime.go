@@ -3,12 +3,12 @@ package eebusruntime
 import (
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -85,6 +85,8 @@ type Config struct {
 	// A missing entry is not a configured zero. An unrelated resource or instance does not
 	// inherit an entry.
 	OutputPowerLimitFallbacks []OutputPowerLimitFallback
+	// OutputVehiclePeers associates each vehicle and coordination role with an authenticated peer.
+	OutputVehiclePeers []OutputVehiclePeer
 }
 
 // PowerLimitDirection is the declared direction of one power-limit fallback.
@@ -764,7 +766,7 @@ func normalizeRuntimeConfig(config Config) (Config, error) {
 		if config.StateRoot != "" || config.Interface != "" ||
 			config.ListenAddress != (netip.AddrPort{}) || config.DiscoveryEnabled ||
 			config.Remotes != nil || config.PairingPolicy != "" ||
-			config.MutationLabProfiles != nil || config.OutputPowerLimitFallbacks != nil {
+			config.MutationLabProfiles != nil || config.OutputPowerLimitFallbacks != nil || config.OutputVehiclePeers != nil {
 			return Config{}, errors.New("disabled runtime configuration must be empty")
 		}
 		return Config{}, nil
@@ -858,6 +860,11 @@ func normalizeRuntimeConfig(config Config) (Config, error) {
 		return Config{}, err
 	}
 	config.OutputPowerLimitFallbacks = fallbacks
+	peers, err := normalizeOutputVehiclePeers(config.OutputVehiclePeers)
+	if err != nil {
+		return Config{}, err
+	}
+	config.OutputVehiclePeers = peers
 	return config, nil
 }
 
@@ -926,13 +933,11 @@ func validateRuntimeListenAddress(endpoint netip.AddrPort) error {
 }
 
 func normalizeRuntimeRemote(remote Remote) (Remote, error) {
-	remote.SKI = strings.ToLower(strings.TrimSpace(remote.SKI))
-	if len(remote.SKI) != 40 {
-		return Remote{}, errors.New("remote SKI must contain 40 hexadecimal characters")
+	ski, err := normalizeRemoteSKI(remote.SKI)
+	if err != nil {
+		return Remote{}, err
 	}
-	if _, err := hex.DecodeString(remote.SKI); err != nil {
-		return Remote{}, errors.New("remote SKI must contain 40 hexadecimal characters")
-	}
+	remote.SKI = ski
 	return remote, nil
 }
 
@@ -949,6 +954,10 @@ func cloneRuntimeConfig(config Config) Config {
 	}
 	if config.OutputPowerLimitFallbacks != nil {
 		config.OutputPowerLimitFallbacks = append([]OutputPowerLimitFallback(nil), config.OutputPowerLimitFallbacks...)
+	}
+	config.OutputVehiclePeers = slices.Clone(config.OutputVehiclePeers)
+	for index := range config.OutputVehiclePeers {
+		config.OutputVehiclePeers[index].RemoteEntity = slices.Clone(config.OutputVehiclePeers[index].RemoteEntity)
 	}
 	return config
 }

@@ -36,7 +36,10 @@ func (s retainedOutputSession) HeatPumpLimitFor(resource string) (operations.Cap
 	if current == nil || current.heatPumpLimits[resource] != 1 {
 		return operations.Capture{}, nil
 	}
-	_, capture, write := s.settingAt(resource, current)
+	_, capture, write := s.settingFrom(current, resource)
+	if write == nil {
+		return capture, nil
+	}
 	return capture, func(ref semreg.DefinitionRef, args []semreg.TypedField, budget operations.Budget, actor, scenario string) (operations.Outcome, error) {
 		return write(s.ctx, ref, args, budget, actor, scenario)
 	}

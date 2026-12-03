@@ -16,7 +16,9 @@ func checkImportBoundary(fset *token.FileSet, rel string, file *ast.File, direct
 		rootRuntimeImplementation := !internal && !testFile && directory == "." && file.Name.Name == "eebusruntime"
 		facadeImport := importPath == modulePath+"/internal/eebusfacade" && (imp.Name == nil || imp.Name.Name != ".")
 		facadeImplementationImport := facadeImport && (rootRuntimeImplementation || (!testFile && driverDirectory))
-		if !internal && !testFile && strings.HasPrefix(importPath, modulePath+"/internal/") && !facadeImplementationImport {
+		outputObservationImport := importPath == modulePath+"/internal/outputpeer" && (imp.Name == nil || imp.Name.Name != ".") &&
+			rootRuntimeImplementation && (rel == "output_binding.go" || rel == "output_selection.go")
+		if !internal && !testFile && strings.HasPrefix(importPath, modulePath+"/internal/") && !facadeImplementationImport && !outputObservationImport {
 			*violations = append(*violations, at(fset, imp.Pos(), rel, "public API packages must not import internal implementation types"))
 		}
 		if !internal && driverDirectory && isSemregImport(importPath) && !driverSemregImportAdmitted(importPath) {

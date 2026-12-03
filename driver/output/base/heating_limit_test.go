@@ -33,7 +33,7 @@ func TestHeatPumpLimitRequiresOneCurrentRouteForTheSameResource(t *testing.T) {
 	oldGeneration.Route.DriverGeneration = "3"
 	cut := semdriver.SemanticCut{Snapshots: []semreg.Snapshot{snapshot}}
 	assets := map[string]string{resource: string(snapshot.AssetID)}
-	session := retainedOutputSession{newOutputSession(&settingPort{}), context.Background()}
+	session := retainedOutputSession{retainedSettingSession{newOutputSession(&settingPort{})}, context.Background()}
 	for _, tc := range []struct {
 		name   string
 		change func(*semreg.Snapshot)
@@ -71,5 +71,12 @@ func TestHeatPumpLimitRequiresOneCurrentRouteForTheSameResource(t *testing.T) {
 				t.Fatalf("capture asset %q, writer present %t, want writer %t", capture.Snapshot.AssetID, write != nil, tc.want)
 			}
 		})
+	}
+	cut.Snapshots[0] = snapshot
+	cut.SettingRoutes = []semdriver.SettingRoute{route}
+	withoutOperations := retainedOutputSession{retainedSettingSession{newOutputSession(nil)}, context.Background()}
+	withoutOperations.retain(cut, preparedCut{assets: assets})
+	if _, write := withoutOperations.HeatPumpLimitFor(resource); write != nil {
+		t.Fatal("a missing operation writer appeared callable")
 	}
 }

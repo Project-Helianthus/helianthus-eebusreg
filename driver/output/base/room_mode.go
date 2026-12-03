@@ -106,7 +106,10 @@ func (s retainedOutputSession) RoomModeFor(resource, element string) func(semreg
 	if current == nil || len(current.roomModes[key]) < 2 {
 		return nil
 	}
-	_, _, write := s.settingAt(resource, current)
+	_, _, write := s.settingFrom(current, resource)
+	if write == nil {
+		return nil
+	}
 	return func(ref semreg.DefinitionRef, args []semreg.TypedField, budget operations.Budget, actor, scenario string) (operations.Outcome, error) {
 		if len(args) != 1 || args[0].ID != semreg.DefinitionID(element) || args[0].Value.Symbol == nil ||
 			!slices.Contains(current.roomModes[key], args[0].Value.Symbol.Token) {

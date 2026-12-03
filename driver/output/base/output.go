@@ -120,11 +120,12 @@ func (o *Output) StartOutput(ctx context.Context, input semdriver.SemanticInput,
 	defer cancel()
 	session := newOutputSession(operations)
 	if o.binding != nil {
-		var feed any = session
-		if operations != nil {
-			feed = retainedOutputSession{session, ctx}
+		feed := retainedSettingSession{session}
+		if operations == nil {
+			o.binding.RetainSession(feed, o.fallbacks)
+		} else {
+			o.binding.RetainSession(retainedOutputSession{feed, ctx}, o.fallbacks)
 		}
-		o.binding.RetainSession(feed, o.fallbacks)
 		defer session.current.Store(nil)
 	}
 	if input == nil {
@@ -322,6 +323,7 @@ func copyReason(reason Reason) Reason {
 // resources they omit.
 type preparedCut struct {
 	results   []eebusruntime.LensResult
+	vehicles  map[string]vehicleCut
 	overruns  map[string]*eebusfacade.DHWOverrunObservation
 	grouping  map[string]string
 	assets    map[string]string
@@ -331,13 +333,21 @@ type preparedCut struct {
 	note      string
 }
 
-type retainedOutputSession struct {
+type retainedSettingSession struct {
 	*outputSession
+}
+
+type retainedOutputSession struct {
+	retainedSettingSession
 	ctx context.Context
 }
 
-func (s retainedOutputSession) SettingFor(resource string) (semdriver.ScopedOperations, operations.Capture, settingWrite) {
+func (s retainedSettingSession) SettingFor(resource string) (semdriver.ScopedOperations, operations.Capture, settingWrite) {
 	return s.settingFor(resource)
+}
+
+func (s retainedSettingSession) VehicleFor(lens *eebusruntime.LensResult) ([]vehicleFact, map[string]string, string, bool, settingFeed) {
+	return s.vehicleFor(lens)
 }
 
 func (s retainedOutputSession) PowerLimitFor(resource string, use operations.UseCase) (operations.Capture, func(operations.LimitWrite, time.Time) (operations.Outcome, error)) {

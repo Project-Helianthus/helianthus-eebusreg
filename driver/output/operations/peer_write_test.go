@@ -303,3 +303,32 @@ func newPeerRoute(ref semreg.DefinitionRef) peerRouteFixture {
 func (f peerRouteFixture) invoke(ref semreg.DefinitionRef, args []semreg.TypedField, actor, scenario string) (Outcome, error) {
 	return NewRelay().PeerWrite(context.Background(), f.ops, f.capture, ref, args, string(f.resource), Budget{Timeout: 2 * time.Second}, actor, scenario)
 }
+
+func TestEVPeerWriteKeepsActorAndScenarioSeparate(t *testing.T) {
+	for _, row := range []struct {
+		operation, actor, scenario, wrongActor string
+	}{
+		{"set_allocated_current_phase", "EnergyGuard", "OPEV-003", "EnergyBroker"},
+		{"set_recommended_current_phase", "CEM", "OSCEV-003", "EnergyGuard"},
+		{"change_vehicle_power_curve", "EnergyGuard", "CEVC-sc2", "EnergyBroker"},
+		{"change_vehicle_tariff_description", "EnergyBroker", "CEVC-sc3", "EnergyGuard"},
+		{"change_vehicle_incentives", "EnergyBroker", "CEVC-sc3", "EnergyGuard"},
+	} {
+		ref := peerDefinition(packEVSE, "evse.operation."+row.operation)
+		if capability, _, stop := peerCapability(ref, nil, []string{row.actor, row.scenario}); stop ||
+			capability != "evse.capability."+row.operation {
+			t.Errorf("%s did not select its setting capability: %q", row.operation, capability)
+		}
+		for _, refused := range []struct{ actor, scenario, reason string }{
+			{row.wrongActor, row.scenario, reasonPeerActor}, {row.actor, "unknown", reasonPeerScenario},
+		} {
+			fixture := newPeerRoute(ref)
+			fixture.capture.Snapshot.Capabilities[0].Definition.ID = semreg.DefinitionID("evse.capability." + row.operation)
+			outcome, err := fixture.invoke(ref, []semreg.TypedField{}, refused.actor, refused.scenario)
+			if err != nil || outcome.Reason != refused.reason || outcome.Reply != ReplyNACK {
+				t.Errorf("%s refusal %+v %v, want %s", row.operation, outcome, err, refused.reason)
+			}
+			fixture.requireNoOwner(t)
+		}
+	}
+}

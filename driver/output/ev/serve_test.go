@@ -1,21 +1,154 @@
 package ev
 
 import (
+	"context"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"math"
 	"net/netip"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	model "github.com/Project-Helianthus/helianthus-spine-go/model"
 	"github.com/Project-Helianthus/helianthus-spine-go/spine"
 )
+
+func TestVehicleCurveWriteUsesSeriesPeriod(t *testing.T) {
+	_, entity := preparedVehicle(t)
+	const kind = model.FeatureTypeTypeTimeSeries
+	const function = model.FunctionTypeTimeSeriesListData
+	const seriesID = model.TimeSeriesIdType(2)
+	const slotID = model.TimeSeriesSlotIdType(1)
+	const duration = 10 * time.Minute
+	start := ptr(model.AbsoluteOrRelativeTimeType("PT5M"))
+	committedEnd := ptr(model.AbsoluteOrRelativeTimeType("PT25M"))
+	first := model.TimeSeriesSlotType{
+		TimeSeriesSlotId: ptr(slotID), Duration: model.NewDurationType(duration), MaxValue: scaledNumber(31, 2),
+	}
+	sibling := model.TimeSeriesSlotType{
+		TimeSeriesSlotId: ptr(model.TimeSeriesSlotIdType(6)), Duration: model.NewDurationType(duration), MaxValue: scaledNumber(33, 2),
+	}
+	committed := &model.TimeSeriesListDataType{TimeSeriesData: []model.TimeSeriesDataType{{
+		TimeSeriesId: ptr(seriesID), TimePeriod: &model.TimePeriodType{StartTime: start, EndTime: committedEnd},
+		TimeSeriesSlot: []model.TimeSeriesSlotType{first, sibling},
+	}}}
+	feature := &seriesFeature{
+		entity: entity, curves: map[model.TimeSeriesIdType]bool{seriesID: true},
+		FeatureLocalInterface: spine.NewFeatureLocal(entity.NextFeatureId(), entity, kind, model.RoleTypeServer),
+	}
+	feature.AddFunctionType(function, true, true)
+	entity.AddFeature(feature)
+	if err := writeData(feature, function, committed); err != nil {
+		t.Fatal(err)
+	}
+	remote := spine.NewDeviceRemote(entity.Device(), "synthetic-curve-peer", &readingPeer{})
+	remote.UpdateDevice(&model.NetworkManagementDeviceDescriptionDataType{
+		DeviceAddress: &model.DeviceAddressType{Device: ptr(model.AddressDeviceType("synthetic-curve-peer"))},
+	})
+	actor := spine.NewEntityRemote(remote, model.EntityTypeTypeCEM, []model.AddressEntityType{1})
+	client := spine.NewFeatureRemote(1, actor, kind, model.RoleTypeClient)
+	actor.AddFeature(client)
+	remote.AddEntity(actor)
+	if err := entity.Device().BindingManager().AddBinding(remote, model.BindingManagementRequestCallType{
+		ClientAddress: client.Address(), ServerAddress: feature.Address(), ServerFeatureType: ptr(kind),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, test := range []struct {
+		name string
+		end  *model.AbsoluteOrRelativeTimeType
+		want time.Duration
+	}{
+		{"explicit end", ptr(model.AbsoluteOrRelativeTimeType("PT30M")), 30 * time.Minute},
+		{"omitted end", nil, 25 * time.Minute},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			changed := first
+			changed.MaxValue = scaledNumber(39, 2)
+			wantArgs := []semreg.TypedField{
+				coordinationField("key.series", unsignedValue(uint(seriesID))),
+				coordinationField("key.series_slot", unsignedValue(uint(slotID))),
+				coordinationField("curve.start", secondsValue(5*time.Minute)),
+				coordinationField("curve.end", secondsValue(test.want)),
+				coordinationField("curve.duration", secondsValue(duration)),
+				coordinationField("curve.maximum_power", wireQuantity(changed.MaxValue, "unit.watt")),
+				coordinationField("curve.slots_present", semreg.Value{Kind: semreg.ValueBoolean, Boolean: ptr(true)}),
+			}
+			calls := 0
+			feature.target.Write = func(_ context.Context, operation semreg.DefinitionRef, args []semreg.TypedField, _ operations.Budget, role, scenario string) (operations.Outcome, error) {
+				calls++
+				if operation != evDefinition("evse.operation."+curveOperation) || role != "CEM" || scenario != "CEVC-sc2" {
+					t.Fatalf("unexpected owner route %s for %s %s", operation.ID, role, scenario)
+				}
+				if len(args) != len(wantArgs) {
+					t.Fatalf("owner received %d arguments, want %d", len(args), len(wantArgs))
+				}
+				for i, want := range wantArgs {
+					if !reflect.DeepEqual(args[i], want) {
+						t.Errorf("owner argument %d = %s %+v, want %s %+v", i, args[i].ID, args[i].Value.Quantity, want.ID, want.Value.Quantity)
+					}
+				}
+				return operations.Outcome{Reply: operations.ReplyACK}, nil
+			}
+			msg := &spineapi.Message{EntityRemote: actor, FeatureRemote: client, FilterPartial: model.NewFilterTypePartial(),
+				Cmd: model.CmdType{TimeSeriesListData: &model.TimeSeriesListDataType{TimeSeriesData: []model.TimeSeriesDataType{{
+					TimeSeriesId: ptr(seriesID), TimePeriod: &model.TimePeriodType{StartTime: start, EndTime: test.end},
+					TimeSeriesSlot: []model.TimeSeriesSlotType{changed, sibling},
+				}}}},
+			}
+			if result := feature.write(msg); result.ErrorNumber != model.ErrorNumberTypeNoError || calls != 1 {
+				t.Fatalf("write returned %s and invoked owner %d times", result.String(), calls)
+			}
+			if !reflect.DeepEqual(msg.Cmd.TimeSeriesListData, committed) {
+				t.Fatalf("write reply changed the committed series or its sibling slot: %+v", msg.Cmd.TimeSeriesListData)
+			}
+			if got := localData[*model.TimeSeriesListDataType](feature, function); !reflect.DeepEqual(got, committed) {
+				t.Fatalf("write changed the committed series or its sibling slot: %+v", got)
+			}
+		})
+	}
+	t.Run("scoped deletion and approval deadline", func(t *testing.T) {
+		deadline := time.Now().Add(time.Second)
+		calls := 0
+		feature.target.Write = func(_ context.Context, operation semreg.DefinitionRef, args []semreg.TypedField, budget operations.Budget, _, _ string) (operations.Outcome, error) {
+			calls++
+			want := []semreg.TypedField{
+				coordinationField("key.series", unsignedValue(uint(seriesID))),
+				coordinationField("curve.slots_present", semreg.Value{Kind: semreg.ValueBoolean, Boolean: ptr(false)}),
+				coordinationField("key.series_slot", unsignedValue(uint(slotID))),
+			}
+			if operation.ID != "evse.operation."+curveOperation || !reflect.DeepEqual(args, want) || budget.Absolute != deadline {
+				t.Fatalf("unexpected owner call: %s, %+v, %+v", operation.ID, args, budget)
+			}
+			return operations.Outcome{Reply: operations.ReplyACK}, nil
+		}
+		msg := &spineapi.Message{EntityRemote: actor, FeatureRemote: client, WriteApprovalDeadline: deadline,
+			FilterDelete: &model.FilterType{TimeSeriesListDataSelectors: &model.TimeSeriesListDataSelectorsType{
+				TimeSeriesId: ptr(seriesID), TimeSeriesSlotId: ptr(slotID),
+			}},
+			Cmd: model.CmdType{TimeSeriesListData: &model.TimeSeriesListDataType{}},
+		}
+		compound := *msg
+		compound.FilterPartial = model.NewFilterTypePartial()
+		if result := feature.write(&compound); result.ErrorNumber == model.ErrorNumberTypeNoError || calls != 0 {
+			t.Fatalf("compound request returned %s and invoked owner %d times", result.String(), calls)
+		}
+		if result := feature.write(msg); result.ErrorNumber != model.ErrorNumberTypeNoError || calls != 1 || msg.FilterDelete != nil ||
+			!reflect.DeepEqual(msg.Cmd.TimeSeriesListData, committed) {
+			t.Fatalf("scoped deletion returned %s and invoked owner %d times", result.String(), calls)
+		}
+	})
+
+}
 
 func TestServeHasGodoc(t *testing.T) {
 	file, err := parser.ParseFile(token.NewFileSet(), "serve.go", nil, parser.ParseComments)
@@ -441,6 +574,42 @@ func (p *readingPeer) Reply(_ *model.HeaderType, _ *model.FeatureAddressType, da
 func (p *readingPeer) ResultError(_ *model.HeaderType, _ *model.FeatureAddressType, err *model.ErrorType) error {
 	p.rejection = err
 	return nil
+}
+
+func TestChargingUseCaseDiscoveryRequiresMandatoryScenarios(t *testing.T) {
+	for _, useCase := range useCases {
+		switch useCase.name {
+		case opev, oscev, cevc:
+		default:
+			continue
+		}
+		t.Run(string(useCase.name), func(t *testing.T) {
+			node, entity := preparedVehicle(t)
+			ready := map[scenarioKey]bool{}
+			var mandatoryScenarios []model.UseCaseScenarioSupportType
+			for _, scenario := range useCase.scenarios {
+				if scenario.obligation == mandatory {
+					ready[scenarioKey{useCase.name, scenario.number}] = true
+					mandatoryScenarios = append(mandatoryScenarios, scenario.number)
+				}
+			}
+			for _, missing := range mandatoryScenarios {
+				if _, err := publishUseCases(node, "b", ready); err != nil {
+					t.Fatal(err)
+				}
+				assertSupport(t, entity, useCase.name, "1.0.1", mandatoryScenarios)
+
+				delete(ready, scenarioKey{useCase.name, missing})
+				if _, err := publishUseCases(node, "b", ready); err != nil {
+					t.Fatal(err)
+				}
+				if node.HasUseCaseSupport("b", model.UseCaseActorTypeEV, useCase.name) {
+					t.Errorf("scenario %d missing, but %s is still announced", missing, useCase.name)
+				}
+				ready[scenarioKey{useCase.name, missing}] = true
+			}
+		})
+	}
 }
 
 func TestCommissioningPublishesOnlyAdmittedScenarios(t *testing.T) {

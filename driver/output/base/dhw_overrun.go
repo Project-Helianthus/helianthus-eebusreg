@@ -8,6 +8,16 @@ import (
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
 )
 
+func (cut *preparedCut) retainOverrun(resource string, overrun *eebusfacade.DHWOverrunObservation) {
+	if overrun == nil {
+		return
+	}
+	if cut.overruns == nil {
+		cut.overruns = make(map[string]*eebusfacade.DHWOverrunObservation)
+	}
+	cut.overruns[resource] = overrun
+}
+
 func effectiveFreshness(fact graph.LensFact, candidate *semreg.FactCandidate) semreg.Freshness {
 	if evaluation, ok := evaluationFor(fact.Evaluation, candidate.CandidateID); ok {
 		return evaluation.Freshness

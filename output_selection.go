@@ -1,11 +1,15 @@
 package eebusruntime
 
 import (
+	"encoding/json"
+	"maps"
 	"slices"
 	"strings"
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/ev"
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/outputpeer"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 )
 
@@ -225,29 +229,165 @@ func (b *OutputBinding) parentAdmitted(result LensResult, kind string) bool {
 	return ok && !parent.withdrawn && parent.kind == kind
 }
 
-func (b *OutputBinding) applyVehicle(result LensResult) error {
-	if err := b.serveVehicle(result); err != nil {
+func (b *OutputBinding) applyVehicle(result LensResult, original *LensResult) error {
+	entity := b.byResource[result.ResourceID]
+	facts := vehicleLeafFacts(result.Facts)
+	targets := vehicleTargets{Owner: result.ResourceID, Settings: map[string]vehicleSetting{}}
+	var connector string
+	if feed := b.vehicleFeed(); feed != nil && original != nil {
+		typed, phases, scope, partial, settingFor := feed(original)
+		connector, targets.Phases, targets.Partial = scope, phases, partial
+		if settingFor != nil {
+			for _, resource := range phases {
+				bindVehicleSetting(targets.Settings, settingFor, resource)
+			}
+			bindVehicleSetting(targets.Settings, settingFor, result.ResourceID)
+		}
+		facts = append(facts, typed...)
+	}
+	sameConnector := connector == entity.vehicleConnector
+	if targets.Partial && sameConnector {
+		targets.Phases = maps.Clone(targets.Phases)
+		if targets.Phases == nil {
+			targets.Phases = map[string]string{}
+		}
+		for phase, id := range entity.vehiclePhases {
+			if _, current := targets.Phases[phase]; !current {
+				targets.Phases[phase] = id
+			}
+		}
+	}
+	facts = retainVehicleFacts(entity.vehicleFacts, facts, targets.Partial, sameConnector)
+	resource := result.ResourceID
+	missing := slices.Clone(result.MissingElements)
+	if err := b.serveVehicle(resource, facts, targets, missing); err != nil {
 		return err
 	}
-	entity := b.byResource[result.ResourceID]
-	result.Facts = retainScopedFacts(entity.vehicleFacts, result.Facts)
-	result.MissingElements = slices.Clone(result.MissingElements)
-	entity.vehicleFacts = result.Facts
-	entity.render = func() error { return b.serveVehicle(result) }
-	b.byResource[result.ResourceID] = entity
+	for id, setting := range targets.Settings {
+		setting.Write = nil
+		targets.Settings[id] = setting
+	}
+	entity.vehicleFacts, entity.vehiclePhases, entity.vehicleConnector = facts, targets.Phases, connector
+	entity.render = func() error {
+		return b.serveVehicle(resource, facts, targets, missing)
+	}
+	b.byResource[resource] = entity
 	return nil
 }
 
-func (b *OutputBinding) serveVehicle(result LensResult) error {
-	entity := b.byResource[result.ResourceID]
-	loss, err := ev.Serve(b.node, entity.address, b.byResource[entity.parent].address, publicationLeafFacts(result.Facts))
-	loss = append(loss, result.MissingElements...)
+func (b *OutputBinding) serveVehicle(resource string, facts []vehicleLeafFact, targets vehicleTargets, missing []string) error {
+	entity := b.byResource[resource]
+	if publisher := b.retainedSession().diagnosis; publisher != nil {
+		targets.Observe = func(observation outputpeer.Observation) {
+			publisher.Observe(semreg.ResourceID(resource), observation)
+		}
+		targets.PeerCurrent = func(role string, connection any, route string, fields ...string) bool {
+			return publisher.Current(semreg.ResourceID(resource), role, connection, route, fields...)
+		}
+	}
+	if runtime, ok := b.runtime.(*runtimeImplementation); ok {
+		for _, peer := range runtime.config.OutputVehiclePeers {
+			if string(peer.Vehicle) == resource {
+				targets.Peers = append(targets.Peers, vehiclePeerSelector{Role: peer.Role, RemoteSKI: peer.RemoteSKI, RemoteEntity: peer.RemoteEntity})
+			}
+		}
+	}
+	loss, err := ev.Serve(b.node, entity.address, b.byResource[entity.parent].address, facts, targets)
+	loss = append(loss, missing...)
 	slices.Sort(loss)
-	b.recordGaps(result.ResourceID, slices.Compact(loss))
+	b.recordGaps(resource, slices.Compact(loss))
 	if err != nil {
 		return errExistingNode
 	}
 	return nil
+}
+
+func bindVehicleSetting(settings map[string]vehicleSetting, feed outputSettingFeed, resource string) {
+	if _, capture, write := feed(resource); capture.Snapshot.AssetID != "" {
+		settings[resource] = vehicleSetting{capture, write}
+	}
+}
+
+func retainVehicleFacts(previous, update []vehicleLeafFact, partial, sameConnector bool) []vehicleLeafFact {
+	type scope struct{ element, phase, resource, native string }
+	key := func(fact vehicleLeafFact) scope {
+		if fact.Key == nil {
+			return scope{element: fact.Element, phase: fact.Phase, resource: fact.PhaseResource}
+		}
+		wire, _ := json.Marshal(fact.Key)
+		return scope{native: string(wire)}
+	}
+	replaced := make(map[scope]struct{}, len(update))
+	for _, fact := range update {
+		replaced[key(fact)] = struct{}{}
+	}
+	for _, fact := range previous {
+		if !partial && (fact.Key != nil || fact.PhaseResource != "") {
+			continue
+		}
+		if _, present := replaced[key(fact)]; present {
+			continue
+		}
+		if !sameConnector && (fact.PhaseResource != "" || strings.HasPrefix(fact.Element, "evse.ac.") ||
+			strings.HasPrefix(fact.Element, "evse.session.") || fact.Element == "evse.energy.session") {
+			if fact.PhaseResource != "" {
+				continue
+			}
+			fact.Value, fact.Assertion = semreg.Value{}, ""
+		}
+		update = append(update, fact)
+	}
+	return update
+}
+
+type outputSessionFeed = struct {
+	SettingFor outputSettingFeed
+	VehicleFor vehicleFeed
+}
+
+type vehicleFeed = func(*LensResult) ([]vehicleLeafFact, map[string]string, string, bool, outputSettingFeed)
+
+func (b *OutputBinding) vehicleFeed() vehicleFeed {
+	switch feed := b.retainedSession().operations.(type) {
+	case interface {
+		VehicleFor(*LensResult) ([]vehicleLeafFact, map[string]string, string, bool, outputSettingFeed)
+	}:
+		return feed.VehicleFor
+	case outputSessionFeed:
+		return feed.VehicleFor
+	default:
+		return nil
+	}
+}
+
+type vehicleSetting = struct {
+	Capture operations.Capture
+	Write   settingWrite
+}
+
+type vehiclePeerSelector = struct {
+	Role         string
+	RemoteSKI    string
+	RemoteEntity []uint
+}
+
+type vehicleTargets = struct {
+	Owner       string
+	Phases      map[string]string
+	Settings    map[string]vehicleSetting
+	Partial     bool
+	Peers       []vehiclePeerSelector
+	Observe     func(outputpeer.Observation)
+	PeerCurrent func(string, any, string, ...string) bool
+}
+
+type vehicleLeafFact = struct {
+	Element       string
+	Phase         string
+	Value         semreg.Value
+	Assertion     semreg.AssertionKind
+	Key           *semreg.FactKey
+	PhaseResource string
 }
 
 func retainScopedFacts(previous, update []LensFact) []LensFact {
@@ -275,6 +415,17 @@ type publicationLeafFact = struct {
 	Phase     string
 	Value     semreg.Value
 	Assertion semreg.AssertionKind
+}
+
+func vehicleLeafFacts(input []LensFact) []vehicleLeafFact {
+	facts := make([]vehicleLeafFact, 0, len(input))
+	for _, fact := range input {
+		facts = append(facts, vehicleLeafFact{
+			Element: fact.Element, Phase: fact.Phase, Value: lensFactValue(fact),
+			Assertion: semreg.AssertionKind(fact.Quality.Assertion),
+		})
+	}
+	return facts
 }
 
 func publicationLeafFacts(input []LensFact) []publicationLeafFact {
