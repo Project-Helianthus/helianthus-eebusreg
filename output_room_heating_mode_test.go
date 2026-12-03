@@ -166,6 +166,7 @@ func roomModeFixture(room string) (semreg.Snapshot, semdriver.SettingRoute) {
 		BindingID: binding, SourceEpochID: epoch, DriverGeneration: "4", Revision: "13",
 		Definition:    semreg.DefinitionRef{Pack: pack, ID: "thermal.room.capability_set_zone_mode", Version: "1.0.0"},
 		Qualification: semreg.QualificationQualified, Availability: semreg.AvailabilityAvailable,
+		Constraints: []semreg.TypedField{{ID: fixtureRoomMode + "_supported", Value: *roomModeFixtureFacts(room)[1].Candidates[0].Value}},
 	}
 	snapshot := semreg.Snapshot{
 		AssetID: asset, Revisions: semreg.RevisionVector{Semantic: "10", Capabilities: "11"},

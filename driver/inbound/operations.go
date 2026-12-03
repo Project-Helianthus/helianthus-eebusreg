@@ -343,6 +343,9 @@ func factRecords(scope Scope, current *world, ids map[string]semreg.ResourceID) 
 			return nil, nil, nil, err
 		}
 		facts = append(facts, sample.Candidate)
+		if choices, ok := roomChoiceSample(fact, sample); ok {
+			facts = append(facts, choices.Candidate)
+		}
 		if sample.Candidate.BindingID != nil {
 			if err := putBinding(bindings, *sample.Candidate.BindingID, fact.device); err != nil {
 				return nil, nil, nil, err
@@ -357,6 +360,10 @@ func factRecords(scope Scope, current *world, ids map[string]semreg.ResourceID) 
 }
 
 func operationConstraints(operationID, argument string, value *semreg.Value) ([]semreg.TypedField, bool) {
+	if operationID == roomModeOperation {
+		choice, ok := observedRoomChoice(value)
+		return []semreg.TypedField{choice}, ok
+	}
 	if strings.HasPrefix(operationID, "energy.") {
 		return []semreg.TypedField{}, true
 	}

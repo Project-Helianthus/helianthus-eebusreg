@@ -112,7 +112,7 @@ func (b *OutputBinding) serveHeatingTemperature(result LensResult) error {
 		case "room":
 			modeLoss, modeErr = heating.ServeRoomModes(b.node, entity.address, facts, roomWrites)
 		case "dhw":
-			modeLoss, modeErr = heating.ServeSystemFunctionModes(b.node, entity.address, facts, notifyCompletion)
+			modeLoss, modeErr = heating.ServeDHWSystemFunction(b.node, entity.address, facts, roomWrites["thermal.mode.dhw"], notifyCompletion)
 		}
 		if result.Family == "room" || result.Family == "dhw" {
 			setpointLoss, setpointErr := b.serveRoomSetpoints(result.ResourceID, entity.address)
@@ -194,7 +194,7 @@ func newDHWOverrunObservation(previous, current dhwOverrunLineage) bool {
 type roomModeWrite = func(semreg.DefinitionRef, []semreg.TypedField, operations.Budget, string, string) (operations.Outcome, error)
 
 func (b *OutputBinding) roomModeWrites(result LensResult) map[string]roomModeWrite {
-	if result.Family != "room" || result.Overlapping {
+	if (result.Family != "room" && result.Family != "dhw") || result.Overlapping {
 		return nil
 	}
 	feed, ok := b.retainedSession().operations.(interface {
@@ -204,7 +204,7 @@ func (b *OutputBinding) roomModeWrites(result LensResult) map[string]roomModeWri
 		return nil
 	}
 	writes := make(map[string]roomModeWrite, 2)
-	for _, element := range []string{"thermal.room.mode_zone", "thermal.room.mode_zone_cooling"} {
+	for _, element := range []string{"thermal.room.mode_zone", "thermal.room.mode_zone_cooling", "thermal.mode.dhw"} {
 		if hasCurrentRoomModes(result.Facts, element) {
 			if writer := feed.RoomModeFor(result.ResourceID, element); writer != nil {
 				writes[element] = writer

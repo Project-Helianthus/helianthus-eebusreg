@@ -4,7 +4,7 @@ go 1.22.0
 
 require (
 	github.com/Project-Helianthus/helianthus-eebus-go v0.7.1-helianthus.21.0.20261126075621-2afa66c19440
-	github.com/Project-Helianthus/helianthus-semreg v0.0.0-20261203055018-9c0489fa5862
+	github.com/Project-Helianthus/helianthus-semreg v0.0.0-20261203072349-8bf61554ff62
 	github.com/Project-Helianthus/helianthus-ship-go v0.6.1-helianthus.19
 	github.com/Project-Helianthus/helianthus-spine-go v0.7.1-helianthus.9.0.20261203065347-22f133310a38
 	github.com/gorilla/websocket v1.5.3

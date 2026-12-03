@@ -150,18 +150,29 @@ func dhwTemperatureSetpointInput() *vehicleCutInput {
 		pages: map[semreg.Digest]graph.LensResult{}, commits: map[semreg.Digest]semdriver.SemanticCut{},
 		next: make(chan semdriver.SemanticCut), resume: make(chan struct{}),
 	}
-	for _, name := range []semreg.Digest{"bare", "withdraw"} {
+	for _, name := range []semreg.Digest{"bare", "withdraw", "withdraw-mode"} {
 		ref := graph.CutRef{CutID: name, Completeness: graph.CutComplete}
 		page := graph.LensResult{Cut: ref}
 		cut := semdriver.SemanticCut{Ref: ref}
 		for index, circuit := range []string{"circuit-a", "circuit-b"} {
-			snapshot, _ := roomModeFixture(circuit)
+			snapshot, modeRoute := roomModeFixture(circuit)
 			snapshot.Resources[0].Kind = "resource.domestic_hot_water"
 			facts, settings, capability := roomSetpointFixture(circuit, index, "temperature")
-			snapshot.Capabilities = []semreg.CapabilityInstance{capability}
+			modeFacts := dhwSetpointModeFacts(circuit)
+			modeCapability := snapshot.Capabilities[0]
+			modeCapability.Definition.ID = "thermal.capability.set_dhw_mode"
+			modeCapability.Constraints = []semreg.TypedField{{ID: modeFacts[1].Key.FactID, Value: *modeFacts[1].Candidates[0].Value}}
+			modeRoute.For.Key.FactID = modeFacts[0].Key.FactID
+			modeRoute.For.Key.Dimensions = modeFacts[0].Key.Dimensions
+			modeRoute.Operation.ID = "thermal.operation.set_dhw_mode"
+			modeRoute.Owner.For = modeRoute.For
+			snapshot.Capabilities = []semreg.CapabilityInstance{capability, modeCapability}
 			page.Resources = append(page.Resources, graph.LensResource{AssetID: snapshot.AssetID, Resource: snapshot.Resources[0]})
 			page.Facts = append(page.Facts, facts...)
-			page.Facts = append(page.Facts, dhwSetpointModeFacts(circuit)...)
+			page.Facts = append(page.Facts, modeFacts...)
+			if name != "withdraw-mode" || index != 0 {
+				cut.SettingRoutes = append(cut.SettingRoutes, modeRoute)
+			}
 			if index == 0 {
 				value := roomSetpointQuantity("32315", -2, "unit.kelvin")
 				measurement := vehicleFact("thermal.measurement.dhw_temperature", "", &value)

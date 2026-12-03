@@ -344,7 +344,8 @@ func convertDraft(item draft, parent string, cited, enabled bool, phases map[str
 			value, quality = *candidate.Value, candidate.Quality
 			switch element {
 			case "thermal.room.mode_zone", "thermal.room.mode_zone_supported",
-				"thermal.room.mode_zone_cooling", "thermal.room.mode_zone_cooling_supported", "thermal.dhw.one_time_overrun":
+				"thermal.room.mode_zone_cooling", "thermal.room.mode_zone_cooling_supported",
+				"thermal.mode.dhw", "thermal.mode.dhw_supported", "thermal.dhw.one_time_overrun":
 				quality.Freshness = effectiveFreshness(fact, candidate)
 			}
 			if element == "thermal.dhw.one_time_overrun" {

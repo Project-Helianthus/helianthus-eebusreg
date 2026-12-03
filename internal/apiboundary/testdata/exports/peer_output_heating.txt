@@ -1,4 +1,5 @@
 func Serve
+func ServeDHWSystemFunction
 func ServeRoomModes
 func ServeRoomSetpoints
 func ServeSystemFunctionModes
