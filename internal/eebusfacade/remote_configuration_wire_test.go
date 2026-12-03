@@ -1,0 +1,104 @@
+package eebusfacade
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	spinemodel "github.com/Project-Helianthus/helianthus-spine-go/model"
+)
+
+func TestManagedGridConfigurationArrivesThroughAddressedSpine(t *testing.T) {
+	ski := strings.Repeat("a", 39) + "b"
+	notices := make(chan RemoteSourceNotice, 2)
+	handler := &runtimeServiceHandler{
+		observations: map[string]runtimeGraphObservation{
+			ski: {RemoteSKI: ski, SessionState: "connected", SessionIndex: 1, Paired: true},
+		},
+		remoteSource: func(notice RemoteSourceNotice) { notices <- notice },
+	}
+	rig := newUseCaseRig(t, "wire", ski, 3, announceBoth(scenarioRange(1), nil), handler.publishQualifiedConfiguration)
+	server := rig.entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeDeviceConfiguration, spinemodel.RoleTypeServer)
+	local := rig.local.EntityForType(spinemodel.EntityTypeTypeCEM).GetOrAddFeature(
+		spinemodel.FeatureTypeTypeDeviceConfiguration, spinemodel.RoleTypeClient,
+	)
+	counter := spinemodel.MsgCounterType(1)
+	send := func(command spinemodel.CmdType, classifier spinemodel.CmdClassifierType) {
+		t.Helper()
+		header := spinemodel.HeaderType{
+			AddressSource: server.Address(), AddressDestination: local.Address(), MsgCounter: &counter, CmdClassifier: &classifier,
+		}
+		if classifier == spinemodel.CmdClassifierTypeReply {
+			data, err := command.Data()
+			if err != nil {
+				t.Fatal(err)
+			}
+			reference, requestErr := local.RequestRemoteData(*data.Function, nil, nil, server)
+			if requestErr != nil {
+				t.Fatalf("read from the addressed SPINE feature: %v", requestErr)
+			}
+			header.MsgCounterReference = reference
+		}
+		payload, err := json.Marshal(spinemodel.Datagram{Datagram: spinemodel.DatagramType{
+			Header:  header,
+			Payload: spinemodel.PayloadType{Cmd: []spinemodel.CmdType{command}},
+		}})
+		counter++
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rig.peer.HandleSpineMesssage(payload); err != nil {
+			t.Fatalf("deliver %s to the addressed SPINE feature: %v", classifier, err)
+		}
+	}
+	key := spinemodel.DeviceConfigurationKeyIdType(3)
+	name := spinemodel.DeviceConfigurationKeyNameTypePvCurtailmentLimitFactor
+	kind := spinemodel.DeviceConfigurationKeyValueTypeTypeScaledNumber
+	send(spinemodel.CmdType{DeviceConfigurationKeyValueDescriptionListData: &spinemodel.DeviceConfigurationKeyValueDescriptionListDataType{
+		DeviceConfigurationKeyValueDescriptionData: []spinemodel.DeviceConfigurationKeyValueDescriptionDataType{
+			{KeyId: &key, KeyName: &name, ValueType: &kind},
+		},
+	}}, spinemodel.CmdClassifierTypeReply)
+
+	expect := func(classifier spinemodel.CmdClassifierType, coefficient spinemodel.NumberType) {
+		t.Helper()
+		exponent := spinemodel.ScaleType(-2)
+		send(spinemodel.CmdType{DeviceConfigurationKeyValueListData: &spinemodel.DeviceConfigurationKeyValueListDataType{
+			DeviceConfigurationKeyValueData: []spinemodel.DeviceConfigurationKeyValueDataType{
+				{KeyId: &key, Value: &spinemodel.DeviceConfigurationKeyValueValueType{
+					ScaledNumber: &spinemodel.ScaledNumberType{Number: &coefficient, Scale: &exponent},
+				}},
+			},
+		}}, classifier)
+		select {
+		case notice := <-notices:
+			if notice.SKI != ski || notice.Generation != 1 || len(notice.Configuration) != 1 {
+				t.Fatalf("qualified native notification = %+v", notice)
+			}
+			value := notice.Configuration[0]
+			if value.Coefficient != int64(coefficient) || value.Exponent10 != int8(exponent) ||
+				value.Feature != uint64(*server.Address().Feature) || value.Carrier != string(classifier) {
+				t.Fatalf("qualified native value = %+v", value)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("addressed native value was not handed to the driver")
+		}
+	}
+	expect(spinemodel.CmdClassifierTypeReply, 6125)
+	expect(spinemodel.CmdClassifierTypeNotify, 6238)
+	rig.sender.mu.Lock()
+	defer rig.sender.mu.Unlock()
+	if len(rig.sender.responses) != 2 {
+		t.Fatalf("the addressed replies correlated to %v, want the two dispatched reads", rig.sender.responses)
+	}
+}
+
+func (sender *useCaseSender) ProcessResponseForMsgCounterReference(reference *spinemodel.MsgCounterType) {
+	sender.mu.Lock()
+	defer sender.mu.Unlock()
+	if reference == nil || *reference == 0 || uint64(*reference) > uint64(len(sender.calls)) {
+		return
+	}
+	sender.responses = append(sender.responses, *reference)
+}
