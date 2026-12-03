@@ -33,6 +33,14 @@ type outputPowerLimitOwnerFeed interface {
 	PowerLimitOwnerFor(string, operations.UseCase) (context.Context, string, powerLimitOwnerWrite)
 }
 
+type powerLimitOwnerLifetime struct {
+	context.Context
+}
+
+func (powerLimitOwnerLifetime) Deadline() (time.Time, bool) {
+	return time.Time{}, false
+}
+
 func (b *OutputBinding) settingFeed() outputSettingFeed {
 	switch feed := b.retainedSession().operations.(type) {
 	case outputSettingFeed:
@@ -122,7 +130,7 @@ func (b *OutputBinding) serveBoundPowerLimit(result LensResult, kind eebusfacade
 		write: write, ownerKey: ownerKey, owner: owner,
 	}
 	if owner != nil {
-		limit.ctx, limit.cancel = context.WithCancel(parent)
+		limit.ctx, limit.cancel = context.WithCancel(powerLimitOwnerLifetime{parent})
 	}
 	failsafe := machine.service.Failsafe()
 	config := eebusfacade.PowerLimitConfiguration{Watts: float64(failsafe.Watts), Duration: failsafe.Duration}
@@ -169,22 +177,11 @@ func (limit *boundPowerLimit) handle(event eebusfacade.PowerLimitEvent) eebusfac
 		if err == nil && limit.owner != nil {
 			limit.queueDecision(previous.State, decision)
 		}
-	case eebusfacade.PowerLimitSignalFailsafeLimit:
-		if watts, ok := powerLimitWatts(event.Watts); ok && event.Changeable {
-			decision, err := limit.service.WriteFailsafePower(now, watts)
-			return limit.finishFailsafeWrite(previous, decision, err)
+	case eebusfacade.PowerLimitSignalFailsafeLimit, eebusfacade.PowerLimitSignalFailsafeDuration, eebusfacade.PowerLimitSignalFailsafePair:
+		if deadline := event.WriteApprovalDeadline; !deadline.IsZero() && !time.Now().Before(deadline) {
+			return eebusfacade.PowerLimitAnswer{Answered: true}
 		}
-	case eebusfacade.PowerLimitSignalFailsafeDuration:
-		if event.Changeable {
-			decision, err := limit.service.WriteFailsafeDuration(now, event.Duration)
-			return limit.finishFailsafeWrite(previous, decision, err)
-		}
-	case eebusfacade.PowerLimitSignalFailsafePair:
-		watts, ok := powerLimitWatts(event.Watts)
-		if ok && event.Changeable {
-			decision, err := limit.service.WriteFailsafePair(now, watts, event.Duration)
-			return limit.finishFailsafeWrite(previous, decision, err)
-		}
+		return limit.writeFailsafe(now, event, previous)
 	case eebusfacade.PowerLimitSignalLimit:
 		decision, outcome := limit.evaluate(now, event)
 		if limit.owner != nil {
@@ -200,6 +197,32 @@ func (limit *boundPowerLimit) handle(event eebusfacade.PowerLimitEvent) eebusfac
 			}
 		}
 		return eebusfacade.PowerLimitAnswer{Answered: true, Approve: decision.Reply == operations.ReplyACK}
+	}
+	return eebusfacade.PowerLimitAnswer{}
+}
+
+func (limit *boundPowerLimit) writeFailsafe(now time.Time, event eebusfacade.PowerLimitEvent, previous operations.Obligation) eebusfacade.PowerLimitAnswer {
+	deadline := event.WriteApprovalDeadline
+	approvalOpen := func() bool {
+		return deadline.IsZero() || time.Now().Before(deadline)
+	}
+	switch event.Signal {
+	case eebusfacade.PowerLimitSignalFailsafeLimit:
+		if watts, ok := powerLimitWatts(event.Watts); ok && event.Changeable {
+			decision, err := limit.service.WriteFailsafePower(now, watts, approvalOpen)
+			return limit.finishFailsafeWrite(previous, decision, err)
+		}
+	case eebusfacade.PowerLimitSignalFailsafeDuration:
+		if event.Changeable {
+			decision, err := limit.service.WriteFailsafeDuration(now, event.Duration, approvalOpen)
+			return limit.finishFailsafeWrite(previous, decision, err)
+		}
+	case eebusfacade.PowerLimitSignalFailsafePair:
+		watts, ok := powerLimitWatts(event.Watts)
+		if ok && event.Changeable {
+			decision, err := limit.service.WriteFailsafePair(now, watts, event.Duration, approvalOpen)
+			return limit.finishFailsafeWrite(previous, decision, err)
+		}
 	}
 	return eebusfacade.PowerLimitAnswer{}
 }

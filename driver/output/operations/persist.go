@@ -20,6 +20,8 @@ const configurationTempPattern = configurationFileName + ".*.tmp"
 
 var persistGate sync.Mutex
 
+var errApprovalExpired = errors.New("power limit write approval expired")
+
 const configurationPreviousName = configurationFileName + ".previous"
 
 const configurationMissingImage = "missing power-limit-configuration\n"
@@ -51,23 +53,26 @@ func configurationKey(resource string, use UseCase) string {
 	return resource + "\n" + string(use)
 }
 
-func (s *Service) persistPower() error {
-	return s.persistRecord(func(record *storedRecord) {
+func (s *Service) persistPower(approval []func() bool) error {
+	return s.persistRecord(approval, func(record *storedRecord) {
 		record.hasPower = true
 		record.power = s.failsafeWatts
 	})
 }
 
-func (s *Service) persistDuration() error {
-	return s.persistRecord(func(record *storedRecord) {
+func (s *Service) persistDuration(approval []func() bool) error {
+	return s.persistRecord(approval, func(record *storedRecord) {
 		record.hasDuration = true
 		record.duration = s.failsafeDuration
 	})
 }
 
-func (s *Service) persistRecord(update func(*storedRecord)) error {
+func (s *Service) persistRecord(approval []func() bool, update func(*storedRecord)) error {
 	persistGate.Lock()
 	defer persistGate.Unlock()
+	if approvalExpired(approval) {
+		return errApprovalExpired
+	}
 	records, previous, err := readConfiguration(s.directory, true)
 	if err != nil {
 		return err
@@ -76,7 +81,16 @@ func (s *Service) persistRecord(update func(*storedRecord)) error {
 	record := records[key]
 	update(&record)
 	records[key] = record
-	return writeConfiguration(s.directory, previous, renderConfiguration(records))
+	return writeConfiguration(s.directory, previous, renderConfiguration(records), approval)
+}
+
+func approvalExpired(approval []func() bool) bool {
+	for _, open := range approval {
+		if open != nil && !open() {
+			return true
+		}
+	}
+	return false
 }
 
 func loadConfiguration(directory string) (map[string]storedRecord, error) {
@@ -232,7 +246,7 @@ func renderConfiguration(records map[string]storedRecord) []byte {
 	return []byte(builder.String())
 }
 
-func writeConfiguration(directory string, previous, payload []byte) error {
+func writeConfiguration(directory string, previous, payload []byte, approval []func() bool) error {
 	handle, err := os.Open(directory)
 	if err != nil {
 		return errConfiguration
@@ -257,10 +271,23 @@ func writeConfiguration(directory string, previous, payload []byte) error {
 	if err := syncDirectory(handle); err != nil {
 		return errConfiguration
 	}
+	if approvalExpired(approval) {
+		return errApprovalExpired
+	}
 	if err := configurationFileOps.remove(previousPath); err != nil {
 		return errConfiguration
 	}
-	if err := syncDirectory(handle); err != nil {
+	syncErr := syncDirectory(handle)
+	if approvalExpired(approval) {
+		if err := publishConfiguration(directory, previousPath, previous); err != nil {
+			return err
+		}
+		if err := syncDirectory(handle); err != nil {
+			return errConfiguration
+		}
+		return errApprovalExpired
+	}
+	if syncErr != nil {
 		return errConfiguration
 	}
 	return nil

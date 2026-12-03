@@ -586,9 +586,10 @@ func (f *expiryFeed) PowerLimitFor(resource string, use operations.UseCase) (ope
 
 type expiryPort struct {
 	semdriver.ScopedOperations
-	status   operations.RouteResult
-	calls    chan expiryCall
-	outcomes chan operations.Outcome
+	status    operations.RouteResult
+	calls     chan expiryCall
+	callBound chan expiryCall
+	outcomes  chan operations.Outcome
 }
 
 type expiryCall struct {
@@ -815,7 +816,7 @@ func TestOutputBindingPowerLimitFailsafeDecision(t *testing.T) {
 	initial := limit.service.Failsafe()
 	power := eebusfacade.PowerLimitEvent{
 		Address: limit.address, Kind: limit.kind, Signal: eebusfacade.PowerLimitSignalFailsafeLimit,
-		Watts: 5500, Changeable: true,
+		Watts: 5500, Changeable: true, WriteApprovalDeadline: time.Now().Add(10 * time.Second),
 	}
 	duration := power
 	duration.Signal = eebusfacade.PowerLimitSignalFailsafeDuration
@@ -829,6 +830,38 @@ func TestOutputBindingPowerLimitFailsafeDecision(t *testing.T) {
 		}
 	}
 	limit.handle(eebusfacade.PowerLimitEvent{Address: limit.address, Kind: limit.kind, Signal: eebusfacade.PowerLimitSignalHeartbeat})
+	capture := feed.captures[resource]
+	source, _ := capture.PowerLimitSource(resource, operations.UseCaseProduction, &fallbacks[1].Power)
+	checkFailsafe := func(t *testing.T, want operations.Failsafe) {
+		t.Helper()
+		reopened, err := operations.Open(binding.directory, resource, operations.UseCaseProduction, source, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, persisted := limit.service.Failsafe(), reopened.Failsafe(); got != want || persisted != want {
+			t.Fatalf("current failsafe %+v, persisted failsafe %+v, want %+v", got, persisted, want)
+		}
+	}
+	for _, event := range []eebusfacade.PowerLimitEvent{power, duration, pair} {
+		t.Run(string(event.Signal)+" expired", func(t *testing.T) {
+			before := limit.service.Failsafe()
+			event.WriteApprovalDeadline = time.Now().Add(-time.Second)
+			if answer := limit.handle(event); !answer.Answered || answer.Approve {
+				t.Errorf("expired %s answered %+v", event.Signal, answer)
+			}
+			// Exercise the service handoff independently of the handler's entry check.
+			limit.mu.Lock()
+			answer := limit.writeFailsafe(time.Now(), event, limit.service.Obligation())
+			limit.mu.Unlock()
+			if !answer.Answered || answer.Approve {
+				t.Errorf("expired %s reached storage without its approval deadline: %+v", event.Signal, answer)
+			}
+			checkFailsafe(t, before)
+		})
+	}
+	if t.Failed() {
+		return
+	}
 
 	configPath := filepath.Join(binding.directory, "power-limit-configuration")
 	if err := os.Mkdir(configPath, 0700); err != nil {
@@ -850,23 +883,11 @@ func TestOutputBindingPowerLimitFailsafeDecision(t *testing.T) {
 			t.Fatalf("with a fresh heartbeat and writable storage, %s answered %+v", event.Signal, answer)
 		}
 	}
-	capture := feed.captures[resource]
-	source, _ := capture.PowerLimitSource(resource, operations.UseCaseProduction, &fallbacks[1].Power)
-	checkFailsafe := func(want operations.Failsafe) {
-		t.Helper()
-		reopened, err := operations.Open(binding.directory, resource, operations.UseCaseProduction, source, time.Now())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got, persisted := limit.service.Failsafe(), reopened.Failsafe(); got != want || persisted != want {
-			t.Fatalf("current failsafe %+v, persisted failsafe %+v, want %+v", got, persisted, want)
-		}
-	}
 	accepted := operations.Failsafe{
 		Watts: 5500, Duration: 4 * time.Hour,
 		PowerOrigin: operations.OriginEnergyGuard, DurationOrigin: operations.OriginEnergyGuard,
 	}
-	checkFailsafe(accepted)
+	checkFailsafe(t, accepted)
 
 	short, fractional := pair, pair
 	short.Duration = time.Hour
@@ -875,13 +896,101 @@ func TestOutputBindingPowerLimitFailsafeDecision(t *testing.T) {
 		if answer := limit.handle(invalid); answer.Approve {
 			t.Fatalf("invalid pair %+v answered %+v", invalid, answer)
 		}
-		checkFailsafe(accepted)
+		checkFailsafe(t, accepted)
 	}
 	if answer := limit.handle(pair); !answer.Answered || !answer.Approve {
 		t.Fatalf("valid pair answered %+v", answer)
 	}
 	accepted.Watts, accepted.Duration = int64(pair.Watts), pair.Duration
-	checkFailsafe(accepted)
+	checkFailsafe(t, accepted)
+}
+
+type deadlineOwnerFeed struct {
+	*expiryFeed
+}
+
+func (f deadlineOwnerFeed) PowerLimitOwnerFor(resource string, use operations.UseCase) (context.Context, string, powerLimitOwnerWrite) {
+	capture := f.captures[resource]
+	owner, ok := capture.PowerLimitOwnerKey(resource, use)
+	if !ok {
+		return nil, "", nil
+	}
+	return f.ctx, owner, func(ctx context.Context, write operations.LimitWrite) (operations.Outcome, error) {
+		return f.relay.CallBoundLimit(ctx, f.port, capture, resource, use, write)
+	}
+}
+
+func (p *expiryPort) InvokeCallBound(ctx context.Context, request semdriver.OperationRequest) (semdriver.OperationResult, error) {
+	deadline, _ := ctx.Deadline()
+	p.callBound <- expiryCall{deadline: deadline, request: request}
+	return semdriver.OperationResult{Status: semdriver.OperationStatus(operations.RouteResultProtocolAck), Delivery: operation.DeliverySent}, nil
+}
+
+func TestOutputBindingPowerLimitAutomaticDispatchWithHostDeadline(t *testing.T) {
+	binding, fallbacks, cuts, _ := NewPowerLimitHostFixture(t)
+	const resource = "resource:inverter:plant"
+	parent, cancel := context.WithTimeout(context.Background(), time.Minute)
+	t.Cleanup(cancel)
+	port := &expiryPort{callBound: make(chan expiryCall, 4), calls: make(chan expiryCall, 4)}
+	binding.RetainSession(deadlineOwnerFeed{&expiryFeed{
+		ctx: parent, port: port, relay: operations.NewRelay(),
+		captures: map[string]operations.Capture{resource: routerMeasure(cuts[0].Snapshots[0])},
+	}}, fallbacks)
+	binding.Apply(LensResult{Family: "inverter", ResourceID: resource, LensAdmitted: true, RuntimeEnabled: true})
+	limit := binding.byResource[resource].powerLimit.(*boundPowerLimit)
+	t.Cleanup(limit.retire)
+	assertCall := func(transition string, active bool) {
+		t.Helper()
+		select {
+		case got := <-port.callBound:
+			request := got.request
+			if !got.deadline.IsZero() || request.Timeout != 0 || request.Operation.ID != operationProductionLimit {
+				t.Fatalf("%s used a deadline, timeout or wrong operation: %+v", transition, got)
+			}
+			dispatch := semdriver.Dispatch{Request: request}
+			if active {
+				if len(request.Arguments) != 1 || request.Arguments[0].Value.Quantity == nil || request.Arguments[0].Value.Quantity.Number != routerDecimal("6000") {
+					t.Fatalf("%s did not dispatch the configured failsafe: %+v", transition, request.Arguments)
+				}
+			} else if !routerRelease(dispatch, "pv.limit.active_power") {
+				t.Fatalf("%s did not dispatch the typed release: %+v", transition, request.Arguments)
+			}
+		case unexpected := <-port.calls:
+			t.Fatalf("%s used finite Invoke: %+v", transition, unexpected)
+		case <-time.After(time.Second):
+			t.Fatalf("%s did not reach InvokeCallBound", transition)
+		}
+	}
+	assertCall("initial failsafe", true)
+	settledBy := time.Now().Add(time.Second)
+	for {
+		limit.mu.Lock()
+		if limit.inFlight == nil {
+			limit.stopTimerLocked()
+			limit.mu.Unlock()
+			break
+		}
+		limit.mu.Unlock()
+		if time.Now().After(settledBy) {
+			t.Fatal("initial failsafe did not settle")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	start := time.Now()
+	acceptTimerTestLimit(t, limit.service, start, time.Minute)
+	reconcileTimerTest(limit, start.Add(time.Minute))
+	assertCall("active-period expiry", false)
+	lost := start.Add(120 * time.Second)
+	reconcileTimerTest(limit, lost)
+	assertCall("heartbeat loss entering failsafe", true)
+	reconcileTimerTest(limit, lost.Add(2*time.Hour))
+	assertCall("failsafe expiry", false)
+	cancel()
+	select {
+	case <-limit.ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("host cancellation did not stop the owner lifetime")
+	}
 }
 
 func checkExpiryCall(t *testing.T, call expiryCall, deadline time.Time, plant routerPlant) {

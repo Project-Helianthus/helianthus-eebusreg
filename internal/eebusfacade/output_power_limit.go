@@ -450,8 +450,8 @@ func (record *powerLimitRecord) onLimitWrite(msg *spineapi.Message) {
 		return
 	}
 
-	limit := limitFromItem(item)
-	if limit.active && (item.Value == nil || item.Value.Number == nil ||
+	limit, err := limitFromItem(item)
+	if limit.active && (err != nil || item.Value == nil || item.Value.Number == nil ||
 		(record.kind == PowerLimitKindConsumption && limit.watts < 0)) {
 		record.voteFeature(spinemodel.FeatureTypeTypeLoadControl, msg, false)
 		return
@@ -547,8 +547,11 @@ func (record *powerLimitRecord) approveConfiguredFailsafe(msg *spineapi.Message,
 	record.mu.Lock()
 	handler := record.handler
 	record.mu.Unlock()
+	if !time.Now().Before(event.WriteApprovalDeadline) {
+		return false
+	}
 	answer := handler(event)
-	return answer.Answered && answer.Approve
+	return answer.Answered && answer.Approve && time.Now().Before(event.WriteApprovalDeadline)
 }
 
 // Compare the effective list so partial selectors and complete replacements
@@ -645,7 +648,7 @@ func (record *powerLimitRecord) limitID() (spinemodel.LoadControlLimitIdType, bo
 	}
 	return *descriptions[0].LimitId, true
 }
-func limitFromItem(item spinemodel.LoadControlLimitDataType) powerLimitValue {
+func limitFromItem(item spinemodel.LoadControlLimitDataType) (powerLimitValue, error) {
 	limit := powerLimitValue{}
 	if item.IsLimitActive != nil {
 		limit.active = *item.IsLimitActive
@@ -654,11 +657,11 @@ func limitFromItem(item spinemodel.LoadControlLimitDataType) powerLimitValue {
 		limit.watts = item.Value.GetValue()
 	}
 	if item.TimePeriod != nil {
-		if duration, err := item.TimePeriod.GetDuration(); err == nil {
-			limit.duration = duration
-		}
+		duration, err := item.TimePeriod.GetDuration()
+		limit.duration = duration
+		return limit, err
 	}
-	return limit
+	return limit, nil
 }
 func (record *powerLimitRecord) voteFeature(featureType spinemodel.FeatureTypeType, msg *spineapi.Message, approve bool) {
 	if record == nil || record.entity == nil || msg == nil || msg.DeviceRemote == nil || msg.RequestHeader == nil || msg.RequestHeader.MsgCounter == nil {
