@@ -26,17 +26,24 @@ type QualifiedConfigurationValue struct {
 	Scale       int8
 }
 
-func (useCases *remoteUseCases) qualifiedConfiguration(observation runtimeGraphObservation) []QualifiedConfigurationValue {
+func (useCases *remoteUseCases) qualifiedReadings(observation runtimeGraphObservation) RemoteSourceNotice {
 	session := observation.SessionIndex
+	notice := RemoteSourceNotice{Kind: RemoteSourceQualifiedReadings, SKI: observation.RemoteSKI, Generation: session}
 	if !observation.Paired || observation.SessionState != "connected" || session == 0 {
-		return nil
+		return notice
 	}
 	useCases.mu.Lock()
 	defer useCases.mu.Unlock()
 	remote := useCases.remotes[observation.RemoteSKI]
 	if useCases.stopped || remote == nil || remote.deviceAddress == "" {
-		return nil
+		return notice
 	}
+	notice.Configuration = remote.qualifiedConfiguration(session)
+	notice.AggregateEnergy = remote.qualifiedAggregateEnergy(session)
+	return notice
+}
+
+func (remote *remoteRetainedRemote) qualifiedConfiguration(session uint64) []QualifiedConfigurationValue {
 	var out []QualifiedConfigurationValue
 	for _, slot := range remoteSortedKeys(remote.entities) {
 		entity := remote.entities[slot]
@@ -87,7 +94,7 @@ func (entity *remoteRetainedEntity) qualifiedConfigurationValues(rule remoteUseC
 	return out
 }
 
-func (useCases *remoteUseCases) publishConfiguration(ski string, payload spineapi.EventPayload) {
+func (useCases *remoteUseCases) publishReadings(ski string, payload spineapi.EventPayload) {
 	if useCases.publish == nil {
 		return
 	}
@@ -95,24 +102,32 @@ func (useCases *remoteUseCases) publishConfiguration(ski string, payload spineap
 	case *spinemodel.DeviceConfigurationKeyValueDescriptionListDataType, *spinemodel.DeviceConfigurationKeyValueListDataType,
 		*spinemodel.NodeManagementUseCaseDataType:
 		useCases.publish(useCases, ski)
+	case *spinemodel.MeasurementDescriptionListDataType, *spinemodel.MeasurementListDataType,
+		*spinemodel.ElectricalConnectionDescriptionListDataType, *spinemodel.ElectricalConnectionParameterDescriptionListDataType:
+		if !isNilRawRuntimeValue(payload.Entity) {
+			switch payload.Entity.EntityType() {
+			case spinemodel.EntityTypeTypeBatterySystem, spinemodel.EntityTypeTypePVSystem:
+				useCases.publish(useCases, ski)
+			}
+		}
 	}
 }
 
-func (handler *runtimeServiceHandler) publishQualifiedConfiguration(useCases *remoteUseCases, ski string) {
-	handler.qualifiedConfigurationMu.Lock()
-	defer handler.qualifiedConfigurationMu.Unlock()
+func (handler *runtimeServiceHandler) publishQualifiedReadings(useCases *remoteUseCases, ski string) {
+	handler.qualifiedReadingsMu.Lock()
+	defer handler.qualifiedReadingsMu.Unlock()
 	for _, observation := range handler.remoteMonitoringObservations() {
 		if observation.RemoteSKI != ski || !observation.Paired || observation.SessionState != "connected" || observation.SessionIndex == 0 {
 			continue
 		}
-		handler.sendQualifiedConfiguration(observation, useCases.qualifiedConfiguration(observation))
+		handler.notifySource(useCases.qualifiedReadings(observation))
 		return
 	}
 }
 
-func (handler *runtimeServiceHandler) reconcileQualifiedConfigurationTrust() {
-	handler.qualifiedConfigurationMu.Lock()
-	defer handler.qualifiedConfigurationMu.Unlock()
+func (handler *runtimeServiceHandler) reconcileQualifiedReadingsTrust() {
+	handler.qualifiedReadingsMu.Lock()
+	defer handler.qualifiedReadingsMu.Unlock()
 	handler.mu.Lock()
 	useCases := handler.remoteUseCases
 	handler.mu.Unlock()
@@ -123,16 +138,9 @@ func (handler *runtimeServiceHandler) reconcileQualifiedConfigurationTrust() {
 		if observation.SessionState != "connected" || observation.SessionIndex == 0 {
 			continue
 		}
-		values := useCases.qualifiedConfiguration(observation)
-		if !observation.Paired || len(values) != 0 {
-			handler.sendQualifiedConfiguration(observation, values)
+		notice := useCases.qualifiedReadings(observation)
+		if !observation.Paired || len(notice.Configuration) != 0 || len(notice.AggregateEnergy) != 0 {
+			handler.notifySource(notice)
 		}
 	}
-}
-
-func (handler *runtimeServiceHandler) sendQualifiedConfiguration(observation runtimeGraphObservation, values []QualifiedConfigurationValue) {
-	handler.notifySource(RemoteSourceNotice{
-		Kind: RemoteSourceQualifiedConfiguration, SKI: observation.RemoteSKI, Generation: observation.SessionIndex,
-		Configuration: values,
-	})
 }

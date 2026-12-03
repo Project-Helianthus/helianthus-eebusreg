@@ -70,6 +70,9 @@ type Reading struct {
 	Writable     bool
 	ObservedUnix int64
 	Feature      string
+
+	// EnergyDirection is the effective AC direction of a managed aggregate measurement.
+	EnergyDirection string
 }
 
 // Result is one publication of the current graph.

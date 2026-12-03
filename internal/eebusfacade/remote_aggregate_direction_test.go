@@ -75,6 +75,16 @@ func TestRemoteAggregateDirectionUsesCurrentAddressedConnection(t *testing.T) {
 						(actual != nil && *actual != *expected) {
 						t.Fatalf("direction = %+v, want %+v", actual, expected)
 					}
+					qualified := rig.useCases.qualifiedReadings(rig.observation(true)).AggregateEnergy
+					if expected == nil || expected.PositiveDirection != "consume" {
+						if len(qualified) != 0 {
+							t.Fatalf("unqualified managed observations: %+v", qualified)
+						}
+					} else if len(qualified) != 1 || qualified[0].Field != test.observation ||
+						qualified[0].Direction != *expected || qualified[0].ObservedAt != observation.Updated ||
+						qualified[0].Carrier != observation.Source {
+						t.Fatalf("managed observation lost source evidence: %+v", qualified)
+					}
 					return
 				}
 				t.Fatal("native aggregate reading missing")

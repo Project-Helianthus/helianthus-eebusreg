@@ -20,8 +20,8 @@ const (
 	RemoteSourceValue = "value"
 	// RemoteSourceGenerationStopped is the end of one remote connection generation.
 	RemoteSourceGenerationStopped = "generation_stopped"
-	// RemoteSourceQualifiedConfiguration gives the full currently qualified configuration of a peer.
-	RemoteSourceQualifiedConfiguration = "qualified_configuration"
+	// RemoteSourceQualifiedReadings gives the full currently qualified readings of a peer.
+	RemoteSourceQualifiedReadings = "qualified_readings"
 )
 
 // RemoteTransportNotice is one SHIP connection notice for one remote SKI.
@@ -61,15 +61,16 @@ func RemoteTransportFrom(ctx context.Context) RemoteTransportFunc {
 // RemoteSourceNotice is one qualified observation or one stopped connection generation.
 // Priority zero asks the instance to use the producing remote's rank.
 type RemoteSourceNotice struct {
-	Kind          string
-	SKI           string
-	Generation    uint64
-	Value         string
-	ObservedAt    time.Time
-	Priority      int32
-	Path          string
-	Target        eebusraw.FeatureTargetV1
-	Configuration []QualifiedConfigurationValue
+	Kind            string
+	SKI             string
+	Generation      uint64
+	Value           string
+	ObservedAt      time.Time
+	Priority        int32
+	Path            string
+	Target          eebusraw.FeatureTargetV1
+	Configuration   []QualifiedConfigurationValue
+	AggregateEnergy []QualifiedAggregateEnergy
 }
 
 // RemoteSourceFunc receives qualified observations and stopped generations for one instance.
