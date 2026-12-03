@@ -92,7 +92,7 @@ func TestVehiclePeerDiagnosisInitialReadPublishesOnTheAddressedHomeVehicle(t *te
 		client := device.Entity(read.source.Entity).FeatureOfTypeAndRole(model.FeatureTypeTypeDeviceDiagnosis, model.RoleTypeClient)
 		if protocolErr := client.HandleMessage(&spineapi.Message{
 			CmdClassifier: model.CmdClassifierTypeReply,
-			RequestHeader: &model.HeaderType{MsgCounterReference: wirePeerPtr(model.MsgCounterType(2))},
+			RequestHeader: &model.HeaderType{MsgCounterReference: &read.counter},
 			Cmd:           model.CmdType{DeviceDiagnosisHeartbeatData: &model.DeviceDiagnosisHeartbeatDataType{HeartbeatCounter: &scenario.counter}},
 			FeatureRemote: scenario.server, EntityRemote: scenario.server.Entity(), DeviceRemote: scenario.server.Device(),
 		}); protocolErr != nil {
@@ -161,58 +161,66 @@ type wirePeerOptions = struct {
 	Observe     func(Observation)
 	PeerCurrent func(string, any, string, ...string) bool
 }
-type wireDiagnosisRead struct{ source, destination model.FeatureAddressType }
+type wireDiagnosisRead struct {
+	source, destination model.FeatureAddressType
+	function            model.FunctionType
+	counter             model.MsgCounterType
+}
 type wireDiagnosisSender struct {
 	spineapi.SenderInterface
 	reads         chan wireDiagnosisRead
 	subscriptions chan model.FeatureAddressType
+	counter       model.MsgCounterType
 }
 
 func (s *wireDiagnosisSender) Subscribe(_, destination *model.FeatureAddressType, _ model.FeatureTypeType) (*model.MsgCounterType, error) {
 	s.subscriptions <- *destination
 	return wirePeerPtr(model.MsgCounterType(1)), nil
 }
-func (s *wireDiagnosisSender) Request(class model.CmdClassifierType, source, destination *model.FeatureAddressType, _ bool, _ []model.CmdType) (*model.MsgCounterType, error) {
+func (s *wireDiagnosisSender) Request(class model.CmdClassifierType, source, destination *model.FeatureAddressType, _ bool, cmds []model.CmdType) (*model.MsgCounterType, error) {
+	s.counter++
+	counter := s.counter
 	if class == model.CmdClassifierTypeRead {
-		s.reads <- wireDiagnosisRead{source: *source, destination: *destination}
+		cmd, err := cmds[0].Data()
+		if err != nil {
+			return nil, err
+		}
+		s.reads <- wireDiagnosisRead{source: *source, destination: *destination, function: *cmd.Function, counter: counter}
 	}
-	return wirePeerPtr(model.MsgCounterType(2)), nil
+	return &counter, nil
 }
 
 func attachWireDiagnosisPeer(t *testing.T, local spineapi.DeviceLocalInterface, ski string) (spineapi.FeatureRemoteInterface, *wireDiagnosisSender) {
 	t.Helper()
-	return attachWireDiagnosisActor(t, local, ski, model.UseCaseActorTypeCEM, []model.UseCaseSupportType{
-		wireDiagnosisSupport(model.UseCaseNameTypeOptimizationOfSelfConsumptionDuringEVCharging, 2),
-	}, model.FunctionTypeDeviceDiagnosisHeartbeatData)
+	feature, sender := newWireDiagnosisPeer(t, local, ski, 1, 1, model.FunctionTypeDeviceDiagnosisHeartbeatData)
+	announceWireDiagnosis(t, feature, model.UseCaseActorTypeCEM, wireDiagnosisSupport(model.UseCaseNameTypeOptimizationOfSelfConsumptionDuringEVCharging, 2))
+	return feature, sender
 }
 
-func wireDiagnosisSupport(useCase model.UseCaseNameType, scenarios ...model.UseCaseScenarioSupportType) model.UseCaseSupportType {
-	return model.UseCaseSupportType{
-		UseCaseName: &useCase, UseCaseVersion: wirePeerPtr(model.SpecificationVersionType("1.0.1")),
-		UseCaseAvailable: wirePeerPtr(true), ScenarioSupport: scenarios,
-	}
-}
-
-func attachWireDiagnosisActor(t *testing.T, local spineapi.DeviceLocalInterface, ski string, actor model.UseCaseActorType,
-	support []model.UseCaseSupportType, functions ...model.FunctionType,
-) (spineapi.FeatureRemoteInterface, *wireDiagnosisSender) {
+func newWireDiagnosisPeer(t *testing.T, local spineapi.DeviceLocalInterface, ski string, entityID model.AddressEntityType, featureID uint, functions ...model.FunctionType) (spineapi.FeatureRemoteInterface, *wireDiagnosisSender) {
 	t.Helper()
-	sender := &wireDiagnosisSender{reads: make(chan wireDiagnosisRead, 2), subscriptions: make(chan model.FeatureAddressType, 2)}
+	sender := &wireDiagnosisSender{reads: make(chan wireDiagnosisRead, 16), subscriptions: make(chan model.FeatureAddressType, 16), counter: 1}
 	remote := spine.NewDeviceRemote(local, ski, sender)
 	remote.UpdateDevice(&model.NetworkManagementDeviceDescriptionDataType{DeviceAddress: &model.DeviceAddressType{Device: wirePeerPtr(model.AddressDeviceType(ski))}})
 	local.AddRemoteDeviceForSki(ski, remote)
 	t.Cleanup(func() { local.RemoveRemoteDevice(ski) })
-	entity := spine.NewEntityRemote(remote, model.EntityTypeTypeCEM, []model.AddressEntityType{1})
+	entity := spine.NewEntityRemote(remote, model.EntityTypeTypeCEM, []model.AddressEntityType{entityID})
 	remote.AddEntity(entity)
-	feature := spine.NewFeatureRemote(1, entity, model.FeatureTypeTypeDeviceDiagnosis, model.RoleTypeServer)
+	feature := spine.NewFeatureRemote(featureID, entity, model.FeatureTypeTypeDeviceDiagnosis, model.RoleTypeServer)
 	var operations []model.FunctionPropertyType
 	for _, function := range functions {
 		operations = append(operations, model.FunctionPropertyType{
-			Function: &function, PossibleOperations: &model.PossibleOperationsType{Read: &model.PossibleOperationsReadType{}},
+			Function: wirePeerPtr(function), PossibleOperations: &model.PossibleOperationsType{Read: &model.PossibleOperationsReadType{}},
 		})
 	}
 	feature.SetOperations(operations)
 	entity.AddFeature(feature)
+	return feature, sender
+}
+
+func announceWireDiagnosis(t *testing.T, feature spineapi.FeatureRemoteInterface, actor model.UseCaseActorType, support ...model.UseCaseSupportType) {
+	t.Helper()
+	remote := feature.Device()
 	manager := remote.Entity([]model.AddressEntityType{0}).FeatureOfTypeAndRole(model.FeatureTypeTypeNodeManagement, model.RoleTypeSpecial)
 	announcement := &model.NodeManagementUseCaseDataType{UseCaseInformation: []model.UseCaseInformationDataType{{
 		Address: feature.Address(), Actor: &actor, UseCaseSupport: support,
@@ -220,8 +228,14 @@ func attachWireDiagnosisActor(t *testing.T, local spineapi.DeviceLocalInterface,
 	if _, err := manager.UpdateData(true, model.FunctionTypeNodeManagementUseCaseData, announcement, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	spine.Events.Publish(spineapi.EventPayload{Ski: ski, Device: remote, EventType: spineapi.EventTypeDataChange, Data: announcement})
-	return feature, sender
+	spine.Events.Publish(spineapi.EventPayload{Ski: remote.Ski(), Device: remote, EventType: spineapi.EventTypeDataChange, Data: announcement})
+}
+
+func wireDiagnosisSupport(useCase model.UseCaseNameType, scenarios ...model.UseCaseScenarioSupportType) model.UseCaseSupportType {
+	return model.UseCaseSupportType{
+		UseCaseName: &useCase, UseCaseVersion: wirePeerPtr(model.SpecificationVersionType("1.0.1")),
+		UseCaseAvailable: wirePeerPtr(true), ScenarioSupport: scenarios,
+	}
 }
 
 func wirePeerPtr[T any](value T) *T { return &value }

@@ -18,7 +18,12 @@ func TestAddressedGuardAndBrokerDiagnosisPublishDistinctFacts(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	const vehicle = semreg.ResourceID("resource:vehicle:first")
-	session := openFixtureObserver(t, ctx, vehicle, "resource:vehicle:second", "energy_guard", "energy_broker")
+	fields := []string{"counter", "operating_state", "last_error_code", "timestamp", "timeout"}
+	const other = semreg.ResourceID("resource:vehicle:second")
+	session := openGrantedFixtureObserver(t, ctx, map[semreg.ResourceID][]semreg.FactKey{
+		vehicle: append(fixtureDiagnosisKeys(vehicle, "energy_guard", fields...), fixtureDiagnosisKeys(vehicle, "energy_broker", fields...)...),
+		other:   fixtureDiagnosisKeys(other, "cem", "counter"),
+	})
 	publisher := NewPublisher(session.(semdriver.ObservationSession))
 	service, err := eebusfacade.NewPreparedOutputService(eebusfacade.RuntimeConfig{
 		Interface: "offline-vehicle-peer", ListenAddress: netip.MustParseAddrPort("192.0.2.1:4711"), ListenPort: 4711,
@@ -43,10 +48,10 @@ func TestAddressedGuardAndBrokerDiagnosisPublishDistinctFacts(t *testing.T) {
 	cevc := model.UseCaseNameTypeCoordinatedEVCharging
 	opev := model.UseCaseNameTypeOverloadProtectionByEVChargingCurrentCurtailment
 	functions := []model.FunctionType{model.FunctionTypeDeviceDiagnosisHeartbeatData, model.FunctionTypeDeviceDiagnosisStateData}
-	guard, guardSender := attachWireDiagnosisActor(t, local, "fixture-guard", model.UseCaseActorTypeEnergyGuard,
-		[]model.UseCaseSupportType{wireDiagnosisSupport(opev, 2, 3), wireDiagnosisSupport(cevc, 5, 7)}, functions...)
-	broker, brokerSender := attachWireDiagnosisActor(t, local, "fixture-broker", model.UseCaseActorTypeEnergyBroker,
-		[]model.UseCaseSupportType{wireDiagnosisSupport(cevc, 6, 8)}, functions...)
+	guard, guardSender := newWireDiagnosisPeer(t, local, "fixture-guard", 1, 1, functions...)
+	announceWireDiagnosis(t, guard, model.UseCaseActorTypeEnergyGuard, wireDiagnosisSupport(opev, 2, 3), wireDiagnosisSupport(cevc, 5, 7))
+	broker, brokerSender := newWireDiagnosisPeer(t, local, "fixture-broker", 1, 1, functions...)
+	announceWireDiagnosis(t, broker, model.UseCaseActorTypeEnergyBroker, wireDiagnosisSupport(cevc, 6, 8))
 	observed := make(chan Observation, 8)
 	_, err = ev.Serve(node, "b", "a", nil, wirePeerOptions{
 		Owner: string(vehicle),
@@ -69,7 +74,7 @@ func TestAddressedGuardAndBrokerDiagnosisPublishDistinctFacts(t *testing.T) {
 		{"energy_guard", guard, guardSender, 31, 4 * time.Second},
 		{"energy_broker", broker, brokerSender, 47, 60 * time.Second},
 	} {
-		client := awaitVehicleDiagnosisReads(t, ctx, local, source.sender)
+		client, replies := awaitVehicleDiagnosisReads(t, ctx, local, source.sender)
 		heartbeat := model.CmdType{DeviceDiagnosisHeartbeatData: &model.DeviceDiagnosisHeartbeatDataType{
 			Timestamp:        wirePeerPtr(model.AbsoluteOrRelativeTimeType("2026-01-02T03:04:05Z")),
 			HeartbeatCounter: &source.counter, HeartbeatTimeout: model.NewDurationType(source.timeout),
@@ -90,7 +95,19 @@ func TestAddressedGuardAndBrokerDiagnosisPublishDistinctFacts(t *testing.T) {
 				LastErrorCode:  wirePeerPtr(model.LastErrorCodeType(source.role + "-updated")),
 			}}, 2},
 		} {
-			event := deliverVehicleDiagnosis(t, ctx, client, source.server, message.class, message.command, observed, source.role, message.fields)
+			command, err := message.command.Data()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var reference *model.MsgCounterType
+			if message.class == model.CmdClassifierTypeReply {
+				counter, found := replies[*command.Function]
+				if !found {
+					t.Fatalf("no matching read for %s", *command.Function)
+				}
+				reference = &counter
+			}
+			event := deliverVehicleDiagnosis(t, ctx, client, source.server, message.class, message.command, reference, observed, source.role, message.fields)
 			if err := publisher.publish(ctx, vehicle, event); err != nil {
 				t.Fatalf("publish addressed %s diagnosis: %v", source.role, err)
 			}
@@ -100,7 +117,7 @@ func TestAddressedGuardAndBrokerDiagnosisPublishDistinctFacts(t *testing.T) {
 	assertVehicleDiagnosisRoleFacts(t, ctx, session)
 }
 
-func awaitVehicleDiagnosisReads(t *testing.T, ctx context.Context, local spineapi.DeviceLocalInterface, sender *wireDiagnosisSender) spineapi.FeatureLocalInterface {
+func awaitVehicleDiagnosisReads(t *testing.T, ctx context.Context, local spineapi.DeviceLocalInterface, sender *wireDiagnosisSender) (spineapi.FeatureLocalInterface, map[model.FunctionType]model.MsgCounterType) {
 	t.Helper()
 	select {
 	case address := <-sender.subscriptions:
@@ -111,10 +128,12 @@ func awaitVehicleDiagnosisReads(t *testing.T, ctx context.Context, local spineap
 		t.Fatal("no scoped subscription:", ctx.Err())
 	}
 	var address model.FeatureAddressType
+	replies := make(map[model.FunctionType]model.MsgCounterType, 2)
 	for index := 0; index < 2; index++ {
 		select {
 		case read := <-sender.reads:
 			address = read.source
+			replies[read.function] = read.counter
 			if len(address.Entity) != 2 || address.Entity[1] != 3 || len(read.destination.Entity) != 1 || read.destination.Entity[0] != 1 {
 				t.Fatalf("diagnosis read addressed the wrong endpoint: %+v", read)
 			}
@@ -122,15 +141,15 @@ func awaitVehicleDiagnosisReads(t *testing.T, ctx context.Context, local spineap
 			t.Fatal("no initial diagnosis read:", ctx.Err())
 		}
 	}
-	return local.Entity(address.Entity).FeatureOfTypeAndRole(model.FeatureTypeTypeDeviceDiagnosis, model.RoleTypeClient)
+	return local.Entity(address.Entity).FeatureOfTypeAndRole(model.FeatureTypeTypeDeviceDiagnosis, model.RoleTypeClient), replies
 }
 
 func deliverVehicleDiagnosis(t *testing.T, ctx context.Context, client spineapi.FeatureLocalInterface, server spineapi.FeatureRemoteInterface,
-	class model.CmdClassifierType, command model.CmdType, observations <-chan Observation, role string, fields int,
+	class model.CmdClassifierType, command model.CmdType, reference *model.MsgCounterType, observations <-chan Observation, role string, fields int,
 ) Observation {
 	t.Helper()
 	if err := client.HandleMessage(&spineapi.Message{
-		CmdClassifier: class, Cmd: command, RequestHeader: &model.HeaderType{MsgCounterReference: wirePeerPtr(model.MsgCounterType(2))},
+		CmdClassifier: class, Cmd: command, RequestHeader: &model.HeaderType{MsgCounterReference: reference},
 		FeatureRemote: server, EntityRemote: server.Entity(), DeviceRemote: server.Device(),
 	}); err != nil {
 		t.Fatal(err)
