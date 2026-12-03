@@ -427,42 +427,6 @@ func (remote *remoteRetainedRemote) removeEntity(key string) {
 	}
 }
 
-func (useCases *remoteUseCases) record(
-	ski string, payload spineapi.EventPayload, source string,
-) ([]spineapi.EntityRemoteInterface, bool) {
-	useCases.mu.Lock()
-	defer useCases.mu.Unlock()
-	if useCases.stopped {
-		return nil, false
-	}
-	index, connected := useCases.session(ski)
-	if !connected {
-		useCases.recordDeferred(ski, payload, source)
-		return nil, false
-	}
-	if index == 0 {
-		return nil, false
-	}
-	entities := useCases.admitDeferredLocked(ski, index)
-	remote := useCases.remoteLocked(ski, payload.Device)
-	value := remoteRetainedValue{at: useCases.now(), source: source, session: index}
-	return append(entities, useCases.recordPayload(remote, payload, value)...), true
-}
-
-func (useCases *remoteUseCases) recordPayload(
-	remote *remoteRetainedRemote, payload spineapi.EventPayload, value remoteRetainedValue,
-) []spineapi.EntityRemoteInterface {
-	if nodeData, ok := payload.Data.(*spinemodel.NodeManagementUseCaseDataType); ok {
-		return useCases.recordAnnouncements(remote, payload.Device, nodeData, value)
-	}
-	if isNilRawRuntimeValue(payload.Entity) || payload.Entity.Address() == nil {
-		return nil
-	}
-	entity := remote.entityLocked(payload.Entity.Address().Entity, string(payload.Entity.EntityType()))
-	entity.record(payload, value)
-	return nil
-}
-
 func (value remoteRetainedValue) asNumber(number float64) remoteRetainedValue {
 	value.kind, value.number = RemoteMonitoringKindNumber, number
 	return value
