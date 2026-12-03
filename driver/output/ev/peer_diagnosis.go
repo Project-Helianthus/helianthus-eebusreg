@@ -11,6 +11,12 @@ import (
 	"github.com/Project-Helianthus/helianthus-spine-go/spine"
 )
 
+type diagnosisPeerSelector = struct {
+	Role         string
+	RemoteSKI    string
+	RemoteEntity []uint
+}
+
 type diagnosisRow struct {
 	useCase   model.UseCaseNameType
 	actor     model.UseCaseActorType
@@ -27,8 +33,8 @@ var peerDiagnoses = []diagnosisRow{
 	{cevc, model.UseCaseActorTypeEnergyBroker, "energy_broker", 6, 8, 60 * time.Second},
 }
 
-func servePeerDiagnosis(entity spineapi.EntityLocalInterface, facts []fact, ready map[scenarioKey]bool) {
-	if !ready[scenarioKey{opev, 1}] && !ready[scenarioKey{oscev, 1}] && !ready[scenarioKey{cevc, 2}] && !ready[scenarioKey{cevc, 3}] {
+func servePeerDiagnosis(entity spineapi.EntityLocalInterface, facts []fact, ready map[scenarioKey]bool, peers []diagnosisPeerSelector) {
+	if len(peers) == 0 {
 		return
 	}
 	local := entity.FeatureOfTypeAndRole(model.FeatureTypeTypeDeviceDiagnosis, model.RoleTypeClient)
@@ -37,47 +43,61 @@ func servePeerDiagnosis(entity spineapi.EntityLocalInterface, facts []fact, read
 		entity.AddFeature(local)
 	}
 	for _, row := range peerDiagnoses {
-		switch row.useCase {
-		case opev, oscev:
-			if !ready[scenarioKey{row.useCase, 1}] {
-				continue
-			}
-		case cevc:
-			if !ready[scenarioKey{cevc, 2}] && !ready[scenarioKey{cevc, 3}] {
-				continue
-			}
-		}
-		remote := diagnosisPeer(entity.Device(), row)
+		remote := connectPeerDiagnosis(local, entity.Device(), row, peers)
 		if remote == nil {
 			continue
 		}
-		if !local.HasSubscriptionToRemote(remote.Address()) {
-			if _, err := local.SubscribeToRemote(remote.Address()); err != nil {
-				continue
-			}
-			for _, function := range []model.FunctionType{model.FunctionTypeDeviceDiagnosisHeartbeatData, model.FunctionTypeDeviceDiagnosisStateData} {
-				if ops := remote.Operations()[function]; ops != nil && ops.Read() {
-					_, _ = local.RequestRemoteData(function, nil, nil, remote)
-				}
-			}
-		}
+		support := diagnosisScenarios(remote.Device(), row, remote.Address().Entity)
 		roleFacts := diagnosisFacts(facts, row.role)
 		stamp := roleFacts["timestamp"].Time
 		timeout := durationSeconds(roleFacts["timeout"])
 		_, hasCounter := indexValue(roleFacts["counter"])
-		if stamp != nil && stamp.ClockID == "clock.utc" && stamp.Validate() == nil && timeout != nil && hasCounter {
+		if slices.Contains(support, row.heartbeat) && stamp != nil && stamp.ClockID == "clock.utc" && stamp.Validate() == nil && timeout != nil && hasCounter {
 			if duration, err := timeout.GetTimeDuration(); err == nil && duration > 0 && duration <= row.timeout {
 				ready[scenarioKey{row.useCase, row.heartbeat}] = true
 			}
 		}
 		state := roleFacts["operating_state"].Symbol
 		code := roleFacts["last_error_code"]
-		if state != nil && state.Known && state.Namespace == coordination+"peer.operating_state" &&
+		if slices.Contains(support, row.state) && state != nil && state.Known && state.Namespace == coordination+"peer.operating_state" &&
 			(state.Token == "normal_operation" || state.Token == "failure") &&
 			(row.useCase != cevc || code.Kind == semreg.ValueText && code.Text != nil) {
 			ready[scenarioKey{row.useCase, row.state}] = true
 		}
 	}
+}
+
+func refreshPeerDiagnosis(vehicle spineapi.EntityLocalInterface, peers []diagnosisPeerSelector) {
+	local := vehicle.FeatureOfTypeAndRole(model.FeatureTypeTypeDeviceDiagnosis, model.RoleTypeClient)
+	if local == nil {
+		return
+	}
+	for _, row := range peerDiagnoses {
+		connectPeerDiagnosis(local, vehicle.Device(), row, peers)
+	}
+}
+
+func connectPeerDiagnosis(local spineapi.FeatureLocalInterface, device spineapi.DeviceLocalInterface, row diagnosisRow, peers []diagnosisPeerSelector) spineapi.FeatureRemoteInterface {
+	remote := diagnosisPeer(device, row, peers)
+	if remote == nil {
+		return nil
+	}
+	client, ok := local.(spineapi.ConnectedSubscriptionClient)
+	if !ok {
+		return nil
+	}
+	created, err := client.EnsureRemoteSubscription(remote)
+	if err != nil {
+		return nil
+	}
+	if created {
+		for _, function := range []model.FunctionType{model.FunctionTypeDeviceDiagnosisHeartbeatData, model.FunctionTypeDeviceDiagnosisStateData} {
+			if ops := remote.Operations()[function]; ops != nil && ops.Read() {
+				_, _ = local.RequestRemoteData(function, nil, nil, remote)
+			}
+		}
+	}
+	return remote
 }
 
 func diagnosisFacts(facts []fact, role string) map[string]semreg.Value {
@@ -105,34 +125,59 @@ func diagnosisFacts(facts []fact, role string) map[string]semreg.Value {
 	return values
 }
 
-func diagnosisPeer(device spineapi.DeviceLocalInterface, row diagnosisRow) spineapi.FeatureRemoteInterface {
+func diagnosisPeer(device spineapi.DeviceLocalInterface, row diagnosisRow, peers []diagnosisPeerSelector) spineapi.FeatureRemoteInterface {
+	for _, peer := range peers {
+		if peer.Role == row.role {
+			return admittedDiagnosisFeature(device.RemoteDeviceForSki(peer.RemoteSKI), row, peer.RemoteEntity)
+		}
+	}
+	return nil
+}
+
+func admittedDiagnosisFeature(remote spineapi.DeviceRemoteInterface, row diagnosisRow, path []uint) spineapi.FeatureRemoteInterface {
+	if remote == nil {
+		return nil
+	}
+	entityPath := make([]model.AddressEntityType, len(path))
+	for index, component := range path {
+		entityPath[index] = model.AddressEntityType(component)
+	}
+	entity := remote.Entity(entityPath)
+	if entity == nil || len(diagnosisScenarios(remote, row, entityPath)) == 0 {
+		return nil
+	}
 	var selected spineapi.FeatureRemoteInterface
-	for _, remote := range device.RemoteDevices() {
-		for _, info := range remote.UseCases() {
-			if info.Address == nil || info.Actor == nil || (*info.Actor != row.actor && *info.Actor != model.UseCaseActorTypeCEM) {
+	for _, feature := range entity.Features() {
+		if feature.Type() != model.FeatureTypeTypeDeviceDiagnosis || feature.Role() != model.RoleTypeServer {
+			continue
+		}
+		if selected != nil {
+			return nil
+		}
+		selected = feature
+	}
+	return selected
+}
+
+func diagnosisScenarios(remote spineapi.DeviceRemoteInterface, row diagnosisRow, path []model.AddressEntityType) []model.UseCaseScenarioSupportType {
+	var scenarios []model.UseCaseScenarioSupportType
+	for _, info := range remote.UseCases() {
+		if info.Address == nil || !slices.Equal(info.Address.Entity, path) || info.Actor == nil ||
+			(*info.Actor != row.actor && *info.Actor != model.UseCaseActorTypeCEM) {
+			continue
+		}
+		for _, support := range info.UseCaseSupport {
+			if support.UseCaseName == nil || *support.UseCaseName != row.useCase ||
+				support.UseCaseVersion == nil || *support.UseCaseVersion != "1.0.1" ||
+				support.UseCaseAvailable == nil || !*support.UseCaseAvailable {
 				continue
 			}
-			if !slices.ContainsFunc(info.UseCaseSupport, func(support model.UseCaseSupportType) bool {
-				return support.UseCaseName != nil && *support.UseCaseName == row.useCase && support.UseCaseVersion != nil &&
-					*support.UseCaseVersion == "1.0.1" && support.UseCaseAvailable != nil && *support.UseCaseAvailable &&
-					(slices.Contains(support.ScenarioSupport, row.heartbeat) || slices.Contains(support.ScenarioSupport, row.state))
-			}) {
-				continue
-			}
-			entity := remote.Entity(info.Address.Entity)
-			if entity == nil {
-				continue
-			}
-			for _, feature := range entity.Features() {
-				if feature.Type() != model.FeatureTypeTypeDeviceDiagnosis || feature.Role() != model.RoleTypeServer {
-					continue
+			for _, scenario := range support.ScenarioSupport {
+				if scenario == row.heartbeat || scenario == row.state {
+					scenarios = append(scenarios, scenario)
 				}
-				if selected != nil && selected != feature {
-					return nil
-				}
-				selected = feature
 			}
 		}
 	}
-	return selected
+	return scenarios
 }

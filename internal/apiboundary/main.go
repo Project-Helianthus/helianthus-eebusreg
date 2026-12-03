@@ -197,6 +197,7 @@ var allowedRuntimeExports = map[manifestExport]struct{}{
 	{Kind: "type", Name: "OpaqueValueV1"}:                              {},
 	{Kind: "type", Name: "PairingObservationV1"}:                       {},
 	{Kind: "type", Name: "OutputPowerLimitFallback"}:                   {},
+	{Kind: "type", Name: "OutputVehiclePeer"}:                          {},
 	{Kind: "type", Name: "PairingPolicy"}:                              {},
 	{Kind: "type", Name: "PowerLimitDirection"}:                        {},
 	{Kind: "type", Name: "RedactedDeviceV1"}:                           {},

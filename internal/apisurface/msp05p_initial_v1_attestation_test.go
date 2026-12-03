@@ -94,7 +94,7 @@ func TestMSP05PPublicAPIAttestationIsInitialV1(t *testing.T) {
 	}
 	root := msp05pRootSurface(t, doc)
 	want := map[string]string{
-		"Config":              "type Config struct{ Enabled bool; StateRoot string; Interface string; ListenAddress netip.AddrPort; DiscoveryEnabled bool; Remotes []Remote; PairingPolicy PairingPolicy; MutationLabProfiles []eebusraw.MutationLabProfileV1; OutputPowerLimitFallbacks []OutputPowerLimitFallback }",
+		"Config":              "type Config struct{ Enabled bool; StateRoot string; Interface string; ListenAddress netip.AddrPort; DiscoveryEnabled bool; Remotes []Remote; PairingPolicy PairingPolicy; MutationLabProfiles []eebusraw.MutationLabProfileV1; OutputPowerLimitFallbacks []OutputPowerLimitFallback; OutputVehiclePeers []OutputVehiclePeer }",
 		"New":                 "func New(Config) (Runtime, error)",
 		"PairingPolicy":       "type PairingPolicy string",
 		"PairingPolicyClosed": `const PairingPolicyClosed PairingPolicy = "closed"`,
@@ -305,7 +305,7 @@ func msp05pProjectFrozenV1(t *testing.T, source document) document {
 
 func powerLimitConfigurationSymbol(symbol symbol) bool {
 	switch symbol.Name {
-	case "OutputPowerLimitFallback", "PowerLimitDirection", "PowerLimitDirectionConsumption", "PowerLimitDirectionProduction":
+	case "OutputVehiclePeer", "OutputPowerLimitFallback", "PowerLimitDirection", "PowerLimitDirectionConsumption", "PowerLimitDirectionProduction":
 		return true
 	default:
 		return symbol.Receiver != nil && symbol.Receiver.Base == "OutputPowerLimitFallback"

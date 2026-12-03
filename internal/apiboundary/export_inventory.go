@@ -188,5 +188,6 @@ var outputPowerLimitRuntimeExports = map[manifestExport]struct{}{
 	{Kind: "const", Name: "PowerLimitDirectionConsumption"}: {},
 	{Kind: "const", Name: "PowerLimitDirectionProduction"}:  {},
 	{Kind: "type", Name: "OutputPowerLimitFallback"}:        {},
+	{Kind: "type", Name: "OutputVehiclePeer"}:               {},
 	{Kind: "type", Name: "PowerLimitDirection"}:             {},
 }

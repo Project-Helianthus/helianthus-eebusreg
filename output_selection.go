@@ -264,6 +264,13 @@ func (b *OutputBinding) applyVehicle(result LensResult, original *LensResult) er
 
 func (b *OutputBinding) serveVehicle(resource string, facts []vehicleLeafFact, targets vehicleTargets, missing []string) error {
 	entity := b.byResource[resource]
+	if runtime, ok := b.runtime.(*runtimeImplementation); ok {
+		for _, peer := range runtime.config.OutputVehiclePeers {
+			if string(peer.Vehicle) == resource {
+				targets.Peers = append(targets.Peers, vehiclePeerSelector{Role: peer.Role, RemoteSKI: peer.RemoteSKI, RemoteEntity: peer.RemoteEntity})
+			}
+		}
+	}
 	loss, err := ev.Serve(b.node, entity.address, b.byResource[entity.parent].address, facts, targets)
 	loss = append(loss, missing...)
 	slices.Sort(loss)
@@ -337,11 +344,18 @@ type vehicleSetting = struct {
 	Write   settingWrite
 }
 
+type vehiclePeerSelector = struct {
+	Role         string
+	RemoteSKI    string
+	RemoteEntity []uint
+}
+
 type vehicleTargets = struct {
 	Owner    string
 	Phases   map[string]string
 	Settings map[string]vehicleSetting
 	Partial  bool
+	Peers    []vehiclePeerSelector
 }
 
 type vehicleLeafFact = struct {

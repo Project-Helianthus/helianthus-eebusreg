@@ -32,6 +32,7 @@ func TestRuntimeConfigurationPublicShapeIsExact(t *testing.T) {
 		{name: "PairingPolicy", typ: reflect.TypeOf(PairingPolicy(""))},
 		{name: "MutationLabProfiles", typ: reflect.TypeOf([]eebusraw.MutationLabProfileV1(nil))},
 		{name: "OutputPowerLimitFallbacks", typ: reflect.TypeOf([]OutputPowerLimitFallback(nil))},
+		{name: "OutputVehiclePeers", typ: reflect.TypeOf([]OutputVehiclePeer(nil))},
 	})
 	assertMSP05PStructFields(t, reflect.TypeOf(OutputPowerLimitFallback{}), []msp05pField{
 		{name: "Resource", typ: reflect.TypeOf(semreg.ResourceID(""))},
@@ -280,6 +281,7 @@ func TestRuntimeConfigurationDisabledModeIsStrictlyInert(t *testing.T) {
 		{name: "remotes", config: Config{Remotes: []Remote{{SKI: strings.Repeat("a", 40)}}}},
 		{name: "pairing policy", config: Config{PairingPolicy: PairingPolicyClosed}},
 		{name: "power limit fallbacks", config: Config{OutputPowerLimitFallbacks: []OutputPowerLimitFallback{}}},
+		{name: "vehicle peers", config: Config{OutputVehiclePeers: []OutputVehiclePeer{}}},
 	}
 	for _, test := range mixed {
 		t.Run(test.name, func(t *testing.T) {
@@ -340,6 +342,33 @@ func TestOutputPowerLimitFallbacksAreCopiedBeforeStartup(t *testing.T) {
 	if _, err := os.Lstat(stateRoot); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("constructor touched the state root: %v", err)
 	}
+}
+
+func TestOutputVehiclePeerAssociationsAreScopedAndCopied(t *testing.T) {
+	config := validCleanupRuntimeConfig(filepath.Join(t.TempDir(), "runtime-state"), false, nil)
+	sharedSKI := " " + strings.Repeat("A", 40) + " "
+	config.OutputVehiclePeers = []OutputVehiclePeer{
+		{Vehicle: "resource.first.ev", Role: "energy_guard", RemoteSKI: sharedSKI, RemoteEntity: []uint{1, 2}},
+		{Vehicle: "resource.first.ev", Role: "energy_broker", RemoteSKI: sharedSKI, RemoteEntity: []uint{1, 2}},
+		{Vehicle: "resource.second.ev", Role: "energy_guard", RemoteSKI: sharedSKI, RemoteEntity: []uint{1, 2}},
+	}
+	instance, err := New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := instance.(*runtimeImplementation).config
+	snapshot := cloneRuntimeConfig(stored)
+	config.OutputVehiclePeers[0].RemoteEntity[0] = 9
+	if snapshot.OutputVehiclePeers[0].RemoteSKI != strings.Repeat("a", 40) ||
+		!reflect.DeepEqual(stored.OutputVehiclePeers[0].RemoteEntity, []uint{1, 2}) {
+		t.Fatalf("association was not normalized or copied: %+v", stored.OutputVehiclePeers[0])
+	}
+	stored.OutputVehiclePeers[0].RemoteEntity[1] = 8
+	if !reflect.DeepEqual(snapshot.OutputVehiclePeers[0].RemoteEntity, []uint{1, 2}) {
+		t.Fatal("startup clone shares the peer entity path")
+	}
+	config.OutputVehiclePeers[1].Role = "energy_guard"
+	assertMSP05PInitialV1RejectedWithoutConstruction(t, config)
 }
 
 func validCleanupRuntimeConfig(stateRoot string, discovery bool, remotes []Remote) Config {

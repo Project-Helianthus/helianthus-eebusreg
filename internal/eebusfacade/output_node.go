@@ -19,10 +19,11 @@ var errOutputNode = errors.New("existing node is unavailable")
 // OutputNode is the node of one runtime service. It adds entities and server
 // features on that service and never composes a second service.
 type OutputNode struct {
-	mu       sync.Mutex
-	service  *eebusservicebridge.Service
-	byLetter map[string]spineapi.EntityLocalInterface
-	useCases map[string]map[outputUseCaseKey][]string
+	mu           sync.Mutex
+	service      *eebusservicebridge.Service
+	byLetter     map[string]spineapi.EntityLocalInterface
+	useCases     map[string]map[outputUseCaseKey][]string
+	vehiclePeers *vehiclePeerTopology
 }
 
 // outputSession is the output node owned by one runtime instance.
@@ -328,6 +329,7 @@ func (n *OutputNode) RemoveEntity(address string) error {
 		return errOutputNode
 	}
 	n.stopHeartbeatLocked(entity)
+	n.dropVehiclePeerWatchLocked(address)
 	device.RemoveEntity(entity)
 	delete(n.byLetter, address)
 	if n.useCases != nil {
