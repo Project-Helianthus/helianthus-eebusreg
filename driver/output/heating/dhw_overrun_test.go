@@ -10,7 +10,20 @@ import (
 )
 
 func TestDHWOverrunPublishesCompletionOnlyAsANotification(t *testing.T) {
+	t.Run("read-only monitoring", func(t *testing.T) { testDHWOverrunCompletion(t, false) })
+	t.Run("qualified loading control", func(t *testing.T) { testDHWOverrunCompletion(t, true) })
+}
+
+func testDHWOverrunCompletion(t *testing.T, changeable bool) {
+	t.Helper()
 	node := preparedNode(t)
+	var controls DHWControls
+	if changeable {
+		controls.StartLoading = func(semreg.DefinitionRef, []semreg.TypedField, operations.Budget, string, string) (operations.Outcome, error) {
+			t.Fatal("an observation must not invoke a loading operation")
+			return operations.Outcome{}, nil
+		}
+	}
 	observed := func(element, token string) fact {
 		return fact{Element: element, Assertion: semreg.AssertionObserved,
 			Value: semreg.Value{Kind: semreg.ValueSymbol, Symbol: &semreg.Symbol{Namespace: semreg.DefinitionID(element), Token: token, Known: true}}}
@@ -28,7 +41,7 @@ func TestDHWOverrunPublishesCompletionOnlyAsANotification(t *testing.T) {
 		if token != "" {
 			facts = append(facts, observed(dhwOverrunElement, token))
 		}
-		if losses, err := ServeSystemFunctionModes(node, "e", facts, completed); err != nil || len(losses) != 0 {
+		if losses, err := ServeDHWSystemFunction(node, "e", facts, controls, completed); err != nil || len(losses) != 0 {
 			t.Fatalf("serve DHW system function: %v, %v", losses, err)
 		}
 	}
@@ -61,8 +74,9 @@ func TestDHWOverrunPublishesCompletionOnlyAsANotification(t *testing.T) {
 	apply("inactive", false)
 	peer.read(t, model.CmdType{HvacOverrunListData: &model.HvacOverrunListDataType{}})
 	status := peer.reply.HvacOverrunListData.HvacOverrunData[0]
-	if status.OverrunStatus == nil || *status.OverrunStatus != model.HvacOverrunStatusTypeInactive {
-		t.Fatalf("reply after completion must be inactive: %+v", status)
+	if status.OverrunStatus == nil || *status.OverrunStatus != model.HvacOverrunStatusTypeInactive ||
+		status.IsOverrunStatusChangeable == nil || *status.IsOverrunStatusChangeable != changeable {
+		t.Fatalf("reply after completion must be inactive with unchanged write qualification: %+v", status)
 	}
 	var notifications []model.HvacOverrunStatusType
 	for _, cmd := range peer.notifications {
@@ -73,14 +87,22 @@ func TestDHWOverrunPublishesCompletionOnlyAsANotification(t *testing.T) {
 		if len(rows) != 1 || rows[0].OverrunStatus == nil {
 			t.Fatalf("invalid overrun notification: %+v", cmd)
 		}
+		if rows[0].IsOverrunStatusChangeable == nil || *rows[0].IsOverrunStatusChangeable != changeable {
+			t.Fatalf("completion notification and readback disagree about changeability: %+v", rows[0])
+		}
 		notifications = append(notifications, *rows[0].OverrunStatus)
 	}
 	if !slices.Equal(notifications, []model.HvacOverrunStatusType{model.HvacOverrunStatusTypeFinished}) {
 		t.Fatalf("overrun notifications: %v", notifications)
 	}
-	peer.bind(t)
-	if err := peer.command(model.CmdClassifierTypeWrite, model.CmdType{HvacOverrunListData: dhwOverrunStatus(1, model.HvacOverrunStatusTypeActive)}); err == nil {
-		t.Fatal("read-only DHW overrun accepted a peer write")
+	if !changeable {
+		peer.bind(t)
+		start := &model.HvacOverrunListDataType{HvacOverrunData: []model.HvacOverrunDataType{{
+			OverrunId: ptr(dhwOverrunID), OverrunStatus: ptr(model.HvacOverrunStatusTypeActive),
+		}}}
+		if err := peer.command(model.CmdClassifierTypeWrite, model.CmdType{HvacOverrunListData: start}); err == nil {
+			t.Fatal("read-only DHW overrun accepted a peer write")
+		}
 	}
 	apply("", false)
 	scenarios, available := node.UseCaseScenarios("e", model.UseCaseActorTypeDHWCircuit, model.UseCaseNameTypeMonitoringOfDhwSystemFunction)

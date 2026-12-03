@@ -65,8 +65,7 @@ func publishDHWOverrun(feature spineapi.FeatureLocalInterface, systemID model.Hv
 		status = model.HvacOverrunStatusTypeInactive
 	}
 	if !hasDHWOverrunStatus(feature, id, status, changeable) {
-		data := dhwOverrunStatus(id, status)
-		data.HvacOverrunData[0].IsOverrunStatusChangeable = ptr(changeable)
+		data := dhwOverrunStatus(id, status, changeable)
 		if status == model.HvacOverrunStatusTypeInactive {
 			if err := storeDHWOverrun(feature, data); err != nil {
 				return err
@@ -77,7 +76,7 @@ func publishDHWOverrun(feature spineapi.FeatureLocalInterface, systemID model.Hv
 	}
 	if notifyCompletion {
 		feature.Device().NotifySubscribers(feature.Address(), model.CmdType{
-			Function: ptr(statusFunction), HvacOverrunListData: dhwOverrunStatus(id, model.HvacOverrunStatusTypeFinished),
+			Function: ptr(statusFunction), HvacOverrunListData: dhwOverrunStatus(id, model.HvacOverrunStatusTypeFinished, changeable),
 		})
 	}
 	return nil
@@ -94,9 +93,9 @@ func hasDHWOverrunStatus(feature spineapi.FeatureLocalInterface, id model.HvacOv
 		entry.IsOverrunStatusChangeable != nil && *entry.IsOverrunStatusChangeable == changeable
 }
 
-func dhwOverrunStatus(id model.HvacOverrunIdType, status model.HvacOverrunStatusType) *model.HvacOverrunListDataType {
+func dhwOverrunStatus(id model.HvacOverrunIdType, status model.HvacOverrunStatusType, changeable bool) *model.HvacOverrunListDataType {
 	return &model.HvacOverrunListDataType{HvacOverrunData: []model.HvacOverrunDataType{{
-		OverrunId: &id, OverrunStatus: &status, IsOverrunStatusChangeable: ptr(false),
+		OverrunId: &id, OverrunStatus: &status, IsOverrunStatusChangeable: ptr(changeable),
 	}}}
 }
 
