@@ -106,27 +106,30 @@ func canonicalLabeled(value *big.Rat, label string) (semreg.Decimal, error) {
 	}
 	numerator := new(big.Int).Set(value.Num())
 	denominator := new(big.Int).Set(value.Denom())
-	exponent := 0
+	one := big.NewInt(1)
 	two := big.NewInt(2)
 	five := big.NewInt(5)
 	ten := big.NewInt(10)
-	for denominator.Cmp(big.NewInt(1)) != 0 {
-		switch {
-		case new(big.Int).Mod(denominator, two).Sign() == 0:
-			denominator.Quo(denominator, two)
-			numerator.Mul(numerator, five)
-			exponent--
-		case new(big.Int).Mod(denominator, five).Sign() == 0:
-			denominator.Quo(denominator, five)
-			numerator.Mul(numerator, two)
-			exponent--
-		default:
-			return semreg.Decimal{}, errors.New("inbound: " + label + " is not a finite decimal")
-		}
-		if exponent < -18 {
-			return semreg.Decimal{}, errors.New("inbound: " + label + " exponent is out of range")
-		}
+	twos, fives := 0, 0
+	remainder := new(big.Int)
+	for remainder.Mod(denominator, two).Sign() == 0 {
+		denominator.Quo(denominator, two)
+		twos++
 	}
+	for remainder.Mod(denominator, five).Sign() == 0 {
+		denominator.Quo(denominator, five)
+		fives++
+	}
+	if denominator.Cmp(one) != 0 {
+		return semreg.Decimal{}, errors.New("inbound: " + label + " is not a finite decimal")
+	}
+	digits := max(twos, fives)
+	if digits > 18 {
+		return semreg.Decimal{}, errors.New("inbound: " + label + " exponent is out of range")
+	}
+	numerator.Mul(numerator, new(big.Int).Exp(two, big.NewInt(int64(digits-twos)), nil))
+	numerator.Mul(numerator, new(big.Int).Exp(five, big.NewInt(int64(digits-fives)), nil))
+	exponent := -digits
 	for numerator.Sign() != 0 && new(big.Int).Mod(numerator, ten).Sign() == 0 && exponent < 18 {
 		numerator.Quo(numerator, ten)
 		exponent++
