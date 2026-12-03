@@ -411,7 +411,12 @@ func (transport remoteSubscriptionTransport) SendSubscribe(peer string, pair ses
 }
 
 func (transport remoteSubscriptionTransport) SendDelete(peer string, del session.Delete) session.SendResult {
-	client := transport.bridge.local.FeatureByAddress(&del.Client)
+	local := transport.bridge.local
+	if local.Address() != nil && del.Server.Device != nil && *del.Server.Device == *local.Address() &&
+		del.Client.Device != nil && *del.Client.Device != *local.Address() {
+		return transport.sendLocalServerDelete(peer, del)
+	}
+	client := local.FeatureByAddress(&del.Client)
 	if isNilRawRuntimeValue(client) {
 		return session.SendResult{}
 	}

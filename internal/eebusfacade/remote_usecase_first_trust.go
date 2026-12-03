@@ -95,6 +95,7 @@ func (useCases *remoteUseCases) recordPayload(
 		return nil
 	}
 	entity := remote.entityLocked(payload.Entity.Address().Entity, string(payload.Entity.EntityType()))
+	value.measurementFeature = entity.recordAggregateEvidence(payload, value.session)
 	entity.record(payload, value)
 	return nil
 }

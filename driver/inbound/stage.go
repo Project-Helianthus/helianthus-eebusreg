@@ -341,7 +341,14 @@ func (p *Publisher) stampMembers(result *Result) {
 }
 
 func (w *world) sourceOf(scope Scope, fact placedFact, ids map[string]semreg.ResourceID) driver.Source {
-	producer := ids[deviceSlot(fact.device)]
+	device := deviceSlot(fact.device)
+	producer := ids[device]
+	if w.nodes[device].kind == "resource.thermal_system" {
+		grid := entitySlot(fact.device, w.nodes[fact.slot].entity)
+		if w.nodes[grid].kind == "resource.grid_connection" {
+			producer = ids[grid]
+		}
+	}
 	if producer == "" {
 		producer = ids[w.identitySlot(fact.device)]
 	}

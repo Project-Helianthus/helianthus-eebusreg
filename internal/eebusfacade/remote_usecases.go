@@ -94,6 +94,8 @@ type RemoteMonitoringObservation struct {
 	Updated  time.Time
 	Source   string
 	Stale    bool
+
+	Direction *AggregateDirection
 }
 
 type runtimeUseCaseService interface {
@@ -212,6 +214,8 @@ type remoteRetainedValue struct {
 	at      time.Time
 	source  string
 	session uint64
+
+	measurementFeature *spinemodel.AddressFeatureType
 }
 
 type remoteRetainedDescription struct {
@@ -239,6 +243,7 @@ type remoteRetainedEntity struct {
 	scopes        map[uint]spinemodel.ScopeTypeType
 	limits        map[uint]map[string]remoteRetainedValue
 	requested     uint64
+	aggregate     aggregateEvidence
 }
 
 type remoteRetainedRemote struct {
@@ -765,6 +770,9 @@ func (entity *remoteRetainedEntity) observations(
 			if found.name != "" {
 				observation.Name = rule.name + strings.ToUpper(found.name[:1]) + found.name[1:]
 			}
+			if !observation.Stale && announcement.announced.session == sessionIndex {
+				observation.Direction = entity.aggregate.direction(rule, found, sessionIndex)
+			}
 			out = append(out, observation)
 		}
 	}
@@ -772,9 +780,10 @@ func (entity *remoteRetainedEntity) observations(
 }
 
 type remoteRuleMatch struct {
-	phase string
-	value remoteRetainedValue
-	name  string
+	measurementID uint
+	phase         string
+	value         remoteRetainedValue
+	name          string
 }
 
 func (rule remoteUseCaseRule) observation(
@@ -864,7 +873,7 @@ func (entity *remoteRetainedEntity) measurementMatches(rule remoteUseCaseRule) [
 				continue
 			}
 		}
-		out = append(out, remoteRuleMatch{phase: phase, value: entity.measurements[id]})
+		out = append(out, remoteRuleMatch{measurementID: id, phase: phase, value: entity.measurements[id]})
 		if !rule.perPhase {
 			break
 		}

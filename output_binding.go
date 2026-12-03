@@ -411,6 +411,7 @@ func (b *OutputBinding) ApplyCut(results []LensResult) [][]string {
 		}
 		losses[index] = b.applyResult(result, heldPowerLimitRelay, &results[index])
 	}
+	b.reconcileOutputSubscriptions()
 	return losses
 }
 
