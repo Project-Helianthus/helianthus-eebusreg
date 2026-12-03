@@ -390,7 +390,7 @@ func (f *tariffFeature) writeDescription(msg *spineapi.Message) model.ErrorType 
 	if inc.Currency != nil {
 		args = append(args, coordinationField("tariff.currency", semreg.Value{Kind: semreg.ValueText, Text: ptr(string(*inc.Currency))}))
 	}
-	outcome := dispatchEV(f.owner, msg, tariffOperation, "CEVC-sc3", args)
+	outcome := dispatchCEVC(f.owner, f, msg, tariffOperation, model.UseCaseActorTypeEnergyBroker, 3, args)
 	if outcome.ErrorNumber == model.ErrorNumberTypeNoError {
 		msg.Cmd.IncentiveTableDescriptionData = localData[*model.IncentiveTableDescriptionDataType](f, tariffDescription)
 		msg.FilterPartial = nil
@@ -473,7 +473,7 @@ func (f *tariffFeature) deleteValues(msg *spineapi.Message) model.ErrorType {
 }
 
 func (f *tariffFeature) dispatchValues(msg *spineapi.Message, args []semreg.TypedField) model.ErrorType {
-	outcome := dispatchEV(f.owner, msg, incentiveOperation, "CEVC-sc3", args)
+	outcome := dispatchCEVC(f.owner, f, msg, incentiveOperation, model.UseCaseActorTypeEnergyBroker, 3, args)
 	if outcome.ErrorNumber == model.ErrorNumberTypeNoError {
 		msg.Cmd.IncentiveTableData = localData[*model.IncentiveTableDataType](f, tariffValues)
 		msg.FilterPartial, msg.FilterDelete = nil, nil

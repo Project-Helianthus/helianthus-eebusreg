@@ -62,6 +62,7 @@ func TestVehicleCurveWriteUsesSeriesPeriod(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	announceCoordinationPeer(t, remote, coordinationAnnouncement(client.Address(), model.UseCaseActorTypeCEM, 2))
 
 	for _, test := range []struct {
 		name string
@@ -99,7 +100,7 @@ func TestVehicleCurveWriteUsesSeriesPeriod(t *testing.T) {
 				}
 				return operations.Outcome{Reply: operations.ReplyACK}, nil
 			}
-			msg := &spineapi.Message{EntityRemote: actor, FeatureRemote: client, FilterPartial: model.NewFilterTypePartial(),
+			msg := &spineapi.Message{DeviceRemote: remote, EntityRemote: actor, FeatureRemote: client, FilterPartial: model.NewFilterTypePartial(),
 				Cmd: model.CmdType{TimeSeriesListData: &model.TimeSeriesListDataType{TimeSeriesData: []model.TimeSeriesDataType{{
 					TimeSeriesId: ptr(seriesID), TimePeriod: &model.TimePeriodType{StartTime: start, EndTime: test.end},
 					TimeSeriesSlot: []model.TimeSeriesSlotType{changed, sibling},
@@ -131,7 +132,7 @@ func TestVehicleCurveWriteUsesSeriesPeriod(t *testing.T) {
 			}
 			return operations.Outcome{Reply: operations.ReplyACK}, nil
 		}
-		msg := &spineapi.Message{EntityRemote: actor, FeatureRemote: client, WriteApprovalDeadline: deadline,
+		msg := &spineapi.Message{DeviceRemote: remote, EntityRemote: actor, FeatureRemote: client, WriteApprovalDeadline: deadline,
 			FilterDelete: &model.FilterType{TimeSeriesListDataSelectors: &model.TimeSeriesListDataSelectorsType{
 				TimeSeriesId: ptr(seriesID), TimeSeriesSlotId: ptr(slotID),
 			}},

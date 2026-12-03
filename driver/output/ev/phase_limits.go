@@ -230,8 +230,44 @@ func boundEVPeer(entity spineapi.EntityLocalInterface, feature spineapi.FeatureL
 		entity.Device().BindingManager().HasLocalFeatureRemoteBinding(feature.Address(), msg.FeatureRemote.Address())
 }
 
-func dispatchEV(target setting, msg *spineapi.Message, operation, scenario string, args []semreg.TypedField) model.ErrorType {
-	return dispatchEVAs(target, msg, string(msg.EntityRemote.EntityType()), operation, scenario, args)
+func dispatchCEVC(target setting, feature spineapi.FeatureLocalInterface, msg *spineapi.Message, operation string, role model.UseCaseActorType, scenario model.UseCaseScenarioSupportType, args []semreg.TypedField) model.ErrorType {
+	client := msg.FeatureRemote
+	if client.Entity() != msg.EntityRemote || client.Device() != msg.DeviceRemote || msg.EntityRemote.EntityType() != model.EntityTypeTypeCEM ||
+		!slices.ContainsFunc(feature.Device().BindingManager().BindingsOnFeature(*feature.Address()), func(binding *spineapi.BindingEntry) bool {
+			return binding.ServerFeature == feature && binding.ClientFeature.Device() == client.Device() &&
+				reflect.DeepEqual(binding.ClientFeature.Address(), client.Address())
+		}) {
+		return rejected("CEVC writer binding")
+	}
+	actor := cevcPeerActor(client, role, scenario)
+	if actor == "" {
+		return rejected("CEVC scenario owner")
+	}
+	return dispatchEVAs(target, msg, string(actor), operation, "CEVC-sc"+strconv.Itoa(int(scenario)), args)
+}
+
+func cevcPeerActor(client spineapi.FeatureRemoteInterface, role model.UseCaseActorType, scenario model.UseCaseScenarioSupportType) model.UseCaseActorType {
+	address := client.Address()
+	var actor model.UseCaseActorType
+	for _, info := range client.Device().UseCases() {
+		if info.Address == nil || !slices.Equal(info.Address.Entity, address.Entity) ||
+			(info.Address.Device != nil && !reflect.DeepEqual(info.Address.Device, address.Device)) ||
+			(info.Address.Feature != nil && !reflect.DeepEqual(info.Address.Feature, address.Feature)) ||
+			info.Actor == nil || (*info.Actor != role && *info.Actor != model.UseCaseActorTypeCEM) {
+			continue
+		}
+		if slices.ContainsFunc(info.UseCaseSupport, func(support model.UseCaseSupportType) bool {
+			return support.UseCaseName != nil && *support.UseCaseName == cevc &&
+				support.UseCaseVersion != nil && *support.UseCaseVersion == "1.0.1" &&
+				support.UseCaseAvailable != nil && *support.UseCaseAvailable && slices.Contains(support.ScenarioSupport, scenario)
+		}) {
+			if actor != "" && actor != *info.Actor {
+				return ""
+			}
+			actor = *info.Actor
+		}
+	}
+	return actor
 }
 
 func dispatchEVAs(target setting, msg *spineapi.Message, actor, operation, scenario string, args []semreg.TypedField) model.ErrorType {

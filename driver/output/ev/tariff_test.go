@@ -38,10 +38,12 @@ func TestTariffWriteConvertsPerEnergyIncentives(t *testing.T) {
 			}
 			feature := &tariffFeature{
 				FeatureLocalInterface: spine.NewFeatureLocal(vehicle.NextFeatureId(), vehicle, model.FeatureTypeTypeIncentiveTable, model.RoleTypeServer),
+				entity:                vehicle,
 				descriptions:          map[tariffKey]incentiveRow{key: rule},
 				writable:              map[uint]bool{1: true},
 			}
 			feature.AddFunctionType(tariffValues, true, true)
+			vehicle.AddFeature(feature)
 			readback := &model.IncentiveTableDataType{}
 			if err := writeData(feature, tariffValues, readback); err != nil {
 				t.Fatal(err)
@@ -60,10 +62,10 @@ func TestTariffWriteConvertsPerEnergyIncentives(t *testing.T) {
 				}
 				return operations.Outcome{Reply: operations.ReplyACK}, nil
 			}
-			peer := spine.NewDeviceRemote(vehicle.Device(), "synthetic-tariff-peer", &readingPeer{})
-			actor := spine.NewEntityRemote(peer, model.EntityTypeTypeCEM, []model.AddressEntityType{1})
-			client := spine.NewFeatureRemote(1, actor, model.FeatureTypeTypeIncentiveTable, model.RoleTypeClient)
-			message := &spineapi.Message{EntityRemote: actor, FeatureRemote: client, Cmd: model.CmdType{
+			address, peer := bindCoordinationReplay(t, vehicle, feature, model.FeatureTypeTypeIncentiveTable, &readingPeer{})
+			announceCoordinationPeer(t, peer, coordinationAnnouncement(address, model.UseCaseActorTypeCEM, 3))
+			client := peer.FeatureByAddress(address)
+			message := &spineapi.Message{DeviceRemote: peer, EntityRemote: client.Entity(), FeatureRemote: client, Cmd: model.CmdType{
 				IncentiveTableData: &model.IncentiveTableDataType{IncentiveTable: []model.IncentiveTableType{{
 					Tariff: &model.TariffDataType{TariffId: ptr(model.TariffIdType(1))},
 					IncentiveSlot: []model.IncentiveTableIncentiveSlotType{{
