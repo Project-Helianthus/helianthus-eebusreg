@@ -543,21 +543,25 @@ func TestRoomChoicePublicationWithdrawsWithNativeMode(t *testing.T) {
 	fact := placedFact{operation: roomModeOperation, symbol: &semreg.Symbol{
 		Namespace: "thermal.room.mode_zone", Token: "thermal.room.mode_zone.auto", Known: true,
 	}}
-	mode := factValue(fact)
+	fact.fact = "thermal.room.mode_zone"
+	scope := heatingScope("instance.heating")
+	const path = "native.mode"
+	id := factCandidateID(scope, path)
 	sample := driver.Sample{Candidate: semreg.FactCandidate{
-		CandidateID: "candidate.mode", Value: mode,
+		CandidateID: id, Value: factValue(fact),
 	}}
-	sample.From.PathKey = "native.mode"
+	sample.From.PathKey = path
 	choice, ok := roomChoiceSample(fact, sample)
 	if !ok || choice.Candidate.Value == nil || len(choice.Candidate.Value.Symbols) != 1 ||
 		choice.Candidate.Value.Symbols[0].Token != "auto" || choice.Candidate.Key.FactID != roomModeSupported {
 		t.Fatalf("choice publication: %+v", choice)
 	}
-	sample.Candidate.Value = nil
-	sample.Candidate.Quality.Availability = semreg.AvailabilityWithdrawn
-	withdrawn, ok := roomChoiceSample(fact, sample)
-	if !ok || withdrawn.Candidate.Value != nil || withdrawn.Candidate.CandidateID != choice.Candidate.CandidateID ||
-		withdrawn.From.PathKey != choice.From.PathKey || withdrawn.Candidate.Quality.Availability != semreg.AvailabilityWithdrawn {
-		t.Fatalf("choice withdrawal: %+v", withdrawn)
+	withdrawn := fact
+	withdrawn.withdrawn = true
+	previous := &world{facts: map[string]placedFact{path: fact}}
+	current := &world{facts: map[string]placedFact{path: withdrawn}}
+	ids := current.factWithdrawals(scope, previous)
+	if len(ids) != 2 || ids[0] != id || ids[1] != choice.Candidate.CandidateID {
+		t.Fatalf("mode and its derived choice withdrawals = %v", ids)
 	}
 }

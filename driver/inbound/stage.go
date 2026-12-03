@@ -53,6 +53,7 @@ func stage(ctx context.Context, session driver.Session, publisher *Publisher, cu
 			batch.RelationWithdrawals = withdrawals
 		}
 		attached.apply(batch)
+		batch.FactWithdrawals = append(batch.FactWithdrawals, current.factWithdrawals(scope, publisher.world)...)
 		if len(batch.ResourceUpserts) > 0 || len(batch.FactUpserts) > 0 || len(batch.BindingUpserts) > 0 || len(batch.RelationUpserts) > 0 {
 			source.SourceID = batch.SourceID
 			source.SourceEpochID = batch.SourceEpochID
@@ -182,6 +183,26 @@ func slotIDs(scope Scope, nodes map[string]placedNode) map[string]semreg.Resourc
 		}
 		ids[slot] = scope.nodeID(node)
 	}
+	return ids
+}
+
+// A withdrawal targets a fact from the previous successful publication.
+func (w *world) factWithdrawals(scope Scope, previous *world) []semreg.CandidateID {
+	var ids []semreg.CandidateID
+	for path, fact := range w.facts {
+		old, published := previous.facts[path]
+		if !fact.withdrawn || !published || !admittedSample(old) {
+			continue
+		}
+		id := factCandidateID(scope, path)
+		ids = append(ids, id)
+		if old.operation == roomModeOperation {
+			if _, ok := observedRoomChoice(factValue(old)); ok {
+				ids = append(ids, roomChoiceCandidateID(id))
+			}
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	return ids
 }
 

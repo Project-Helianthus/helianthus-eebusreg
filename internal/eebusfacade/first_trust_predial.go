@@ -997,7 +997,7 @@ func (coordinator *firstTrustCoordinator) removeRevokedOutgoingAttemptsLocked(
 func (coordinator *firstTrustCoordinator) cancelRevokedOutgoingAttemptsLocked(attemptIDs [][32]byte) {
 	for _, attemptID := range attemptIDs {
 		runtime, ok := coordinator.outgoingAttemptContexts[attemptID]
-		if !ok {
+		if !ok || runtime.settlement == "success" {
 			continue
 		}
 		delete(coordinator.outgoingAttemptContexts, attemptID)
