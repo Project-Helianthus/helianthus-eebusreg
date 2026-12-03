@@ -248,15 +248,16 @@ type remoteRetainedRemote struct {
 }
 
 type remoteUseCases struct {
-	mu      sync.Mutex
-	stopped bool
-	local   spineapi.DeviceLocalInterface
-	cem     spineapi.EntityLocalInterface
-	now     func() time.Time
-	revoked func(string) bool
-	session func(string) (uint64, bool)
-	clients []remoteUseCaseClient
-	remotes map[string]*remoteRetainedRemote
+	mu              sync.Mutex
+	stopped         bool
+	local           spineapi.DeviceLocalInterface
+	cem             spineapi.EntityLocalInterface
+	now             func() time.Time
+	revoked         func(string) bool
+	session         func(string) (uint64, bool)
+	deferredSession func(string) uint64
+	clients         []remoteUseCaseClient
+	remotes         map[string]*remoteRetainedRemote
 }
 
 func registerRemoteUseCases(
@@ -264,6 +265,7 @@ func registerRemoteUseCases(
 	now func() time.Time,
 	revoked func(string) bool,
 	session func(string) (uint64, bool),
+	deferredSession func(string) uint64,
 ) (*remoteUseCases, error) {
 	adder, ok := service.(runtimeUseCaseService)
 	if !ok || service == nil || isNilRawRuntimeValue(service.LocalDevice()) {
@@ -285,7 +287,7 @@ func registerRemoteUseCases(
 	batteryData := vabd.NewVABD(cem, callback)
 	photovoltaicData := vapd.NewVAPD(cem, callback)
 	useCases := &remoteUseCases{
-		local: local, cem: cem, now: now, revoked: revoked, session: session,
+		local: local, cem: cem, now: now, revoked: revoked, session: session, deferredSession: deferredSession,
 		remotes: make(map[string]*remoteRetainedRemote),
 		clients: []remoteUseCaseClient{
 			{client: grid, base: grid.UseCaseBase, stop: grid.Stop},
@@ -380,11 +382,21 @@ func (useCases *remoteUseCases) HandleEvent(payload spineapi.EventPayload) {
 		return
 	}
 	index, connected := useCases.session(ski)
-	if !connected || index == 0 {
+	if !connected {
+		if useCases.deferredSession == nil {
+			return
+		}
+		index = useCases.deferredSession(ski)
+	}
+	if index == 0 {
 		return
 	}
 	value := remoteRetainedValue{at: useCases.now(), source: source, session: index}
-	for _, entity := range useCases.record(ski, payload, value) {
+	entities := useCases.record(ski, payload, value)
+	if !connected {
+		return
+	}
+	for _, entity := range entities {
 		useCases.requestCharacteristics(entity)
 	}
 }
@@ -944,6 +956,7 @@ func (acquisition *runtimeAcquisition) registerUseCases() error {
 	}
 	useCases, err := registerRemoteUseCases(
 		acquisition.service, acquisition.dependencies.now, revoked, acquisition.handler.remoteMonitoringSession,
+		acquisition.handler.deferredMonitoringSession,
 	)
 	if err != nil {
 		return acquisition.closeRuntimeWithSPINE(fmt.Errorf("register eebus use cases: %w", err))

@@ -64,6 +64,10 @@ func (handler *runtimeServiceHandler) bindTrustAdminProjection(coordinator *firs
 	err := coordinator.bindTrustAdminProjection(decoded, func(projection trustAdminProjection) {
 		if publishErr := handler.publishTrustAdminProjection(projection); publishErr != nil {
 			handler.report(publishErr)
+			return
+		}
+		if handler.durablePairing != nil {
+			handler.durablePairing()
 		}
 	})
 	if err != nil {

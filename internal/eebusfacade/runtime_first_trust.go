@@ -51,13 +51,18 @@ type runtimeServiceReader struct {
 
 	observation *runtimeServiceHandler
 	firstTrust  *firstTrustFacade
+	handoff     firstTrustLivenessHandoff
 }
 
 var _ eebusapi.ServiceReaderInterface = (*runtimeServiceReader)(nil)
 var _ pairingCandidateLegacyReader = (*runtimeServiceReader)(nil)
 
 func newRuntimeServiceReader(observation *runtimeServiceHandler) *runtimeServiceReader {
-	return &runtimeServiceReader{observation: observation}
+	reader := &runtimeServiceReader{observation: observation}
+	if observation != nil {
+		observation.durablePairing = reader.publishDeferredSHIPConnection
+	}
+	return reader
 }
 
 func (reader *runtimeServiceReader) attachFirstTrust(facade *firstTrustFacade) error {
@@ -94,15 +99,17 @@ func (reader *runtimeServiceReader) trustFacade() *firstTrustFacade {
 }
 
 func (reader *runtimeServiceReader) RemoteSKIConnected(service eebusapi.ServiceInterface, ski string) {
+	deferred := reader.deferCandidateConnection(service, ski)
 	if facade := reader.trustFacade(); facade != nil {
 		facade.RemoteSKIConnected(service, ski)
 	}
-	if reader.observation != nil {
+	if reader.observation != nil && !deferred {
 		reader.observation.RemoteSKIConnected(service, ski)
 	}
 }
 
 func (reader *runtimeServiceReader) RemoteSKIDisconnected(service eebusapi.ServiceInterface, ski string) {
+	reader.clearDeferredSHIPConnection(ski)
 	if reader.observation != nil {
 		reader.observation.RemoteSKIDisconnected(service, ski)
 	}
@@ -127,6 +134,7 @@ func (reader *runtimeServiceReader) VisiblePairingCandidatesUpdated(service eebu
 }
 
 func (reader *runtimeServiceReader) ServiceShipIDUpdate(ski string, shipID string) {
+	reader.rememberDeferredSHIPID(ski, shipID)
 	if reader.observation != nil {
 		reader.observation.ServiceShipIDUpdate(ski, shipID)
 	}
