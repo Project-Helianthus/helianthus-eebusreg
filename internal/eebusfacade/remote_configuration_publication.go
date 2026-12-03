@@ -99,14 +99,14 @@ func (useCases *remoteUseCases) publishConfiguration(ski string, payload spineap
 }
 
 func (handler *runtimeServiceHandler) publishQualifiedConfiguration(useCases *remoteUseCases, ski string) {
-	handler.mu.Lock()
-	observation := handler.observations[ski]
-	handler.mu.Unlock()
-	if !observation.Paired || observation.SessionState != "connected" || observation.SessionIndex == 0 {
+	for _, observation := range handler.remoteMonitoringObservations() {
+		if observation.RemoteSKI != ski || !observation.Paired || observation.SessionState != "connected" || observation.SessionIndex == 0 {
+			continue
+		}
+		handler.notifySource(RemoteSourceNotice{
+			Kind: RemoteSourceQualifiedConfiguration, SKI: ski, Generation: observation.SessionIndex,
+			Configuration: useCases.qualifiedConfiguration(observation),
+		})
 		return
 	}
-	handler.notifySource(RemoteSourceNotice{
-		Kind: RemoteSourceQualifiedConfiguration, SKI: ski, Generation: observation.SessionIndex,
-		Configuration: useCases.qualifiedConfiguration(observation),
-	})
 }

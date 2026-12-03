@@ -907,10 +907,15 @@ func (useCases *remoteUseCases) snapshot(observations []runtimeGraphObservation)
 
 func (handler *runtimeServiceHandler) remoteMonitoringObservations() []runtimeGraphObservation {
 	handler.mu.Lock()
-	defer handler.mu.Unlock()
+	capture := handler.projectionCapture
+	remotes := append([]string(nil), handler.projectionRemotes...)
 	out := make([]runtimeGraphObservation, 0, len(handler.observations))
 	for _, observation := range handler.observations {
 		out = append(out, observation)
+	}
+	handler.mu.Unlock()
+	if capture != nil {
+		applyTrustAdminProjection(out, remotes, capture())
 	}
 	return out
 }

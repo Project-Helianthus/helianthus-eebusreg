@@ -14,7 +14,14 @@ func TestManagedGridConfigurationArrivesThroughAddressedSpine(t *testing.T) {
 	notices := make(chan RemoteSourceNotice, 4)
 	handler := &runtimeServiceHandler{
 		observations: map[string]runtimeGraphObservation{
-			ski: {RemoteSKI: ski, SessionState: "connected", SessionIndex: 1, Paired: true},
+			ski: {RemoteSKI: ski, SessionState: "connected", SessionIndex: 1},
+		},
+		projectionRemotes: []string{ski},
+		projectionCapture: func() trustAdminProjection {
+			return trustAdminProjection{
+				contract: trustAdminProjectionContract, revision: 1,
+				remotes: []trustAdminRemoteProjection{{configuredIndex: 0, state: "paired", paired: true}},
+			}
 		},
 		remoteSource: func(notice RemoteSourceNotice) { notices <- notice },
 	}
