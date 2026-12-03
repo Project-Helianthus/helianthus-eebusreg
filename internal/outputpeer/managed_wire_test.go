@@ -168,9 +168,13 @@ type managedDiagnosisFixture struct {
 	first, second managedDiagnosisVehicle
 }
 
+// Bound each handshake, publication, and cut capture independently. This
+// fixture runs many separate SemReg commits in one connection lifecycle.
+const managedDiagnosisOperationTimeout = 45 * time.Second
+
 func newManagedDiagnosisFixture(t *testing.T) *managedDiagnosisFixture {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	keys := make(map[semreg.ResourceID][]semreg.FactKey)
 	for vehicle, roles := range map[semreg.ResourceID][]string{
@@ -219,8 +223,10 @@ func (f *managedDiagnosisFixture) serve(t *testing.T, publisher *Publisher, reso
 	options := wirePeerOptions{
 		Owner: string(resource), Peers: peers,
 		Observe: func(event Observation) {
+			ctx, cancel := context.WithTimeout(f.ctx, managedDiagnosisOperationTimeout)
+			defer cancel()
 			publisher.mu.Lock()
-			err := publisher.publish(f.ctx, resource, event)
+			err := publisher.publish(ctx, resource, event)
 			publisher.mu.Unlock()
 			f.events <- managedDiagnosisEvent{resource, event, err}
 		},
@@ -236,6 +242,8 @@ func (f *managedDiagnosisFixture) serve(t *testing.T, publisher *Publisher, reso
 
 func (f *managedDiagnosisFixture) expect(t *testing.T, vehicle semreg.ResourceID, roles ...string) {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(f.ctx, managedDiagnosisOperationTimeout)
+	defer cancel()
 	for range roles {
 		select {
 		case received := <-f.events:
@@ -247,8 +255,8 @@ func (f *managedDiagnosisFixture) expect(t *testing.T, vehicle semreg.ResourceID
 				t.Fatalf("unexpected diagnosis of %s/%s (ended %t), want %s and remaining roles %v", received.resource, received.event.Role, received.event.Ended, vehicle, roles)
 			}
 			roles = slices.Delete(roles, index, index+1)
-		case <-f.ctx.Done():
-			t.Fatalf("no diagnosis of %s roles %v: %v", vehicle, roles, f.ctx.Err())
+		case <-ctx.Done():
+			t.Fatalf("no diagnosis of %s roles %v: %v", vehicle, roles, ctx.Err())
 		}
 	}
 }
@@ -260,6 +268,8 @@ func (f *managedDiagnosisFixture) expectCombined(t *testing.T) {
 
 func (f *managedDiagnosisFixture) expectDisconnect(t *testing.T, old spineapi.DeviceRemoteInterface) {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(f.ctx, managedDiagnosisOperationTimeout)
+	defer cancel()
 	for _, role := range []string{cemRole, guardRole, brokerRole} {
 		select {
 		case received := <-f.events:
@@ -269,8 +279,8 @@ func (f *managedDiagnosisFixture) expectDisconnect(t *testing.T, old spineapi.De
 			if received.resource != managedVehicleB || received.event.Role != role || received.event.Connection != old || !received.event.Ended {
 				t.Fatalf("expected predecessor disconnect for %s, got %+v", role, received)
 			}
-		case <-f.ctx.Done():
-			t.Fatal("no predecessor disconnect:", f.ctx.Err())
+		case <-ctx.Done():
+			t.Fatal("no predecessor disconnect:", ctx.Err())
 		}
 	}
 }
@@ -298,6 +308,8 @@ func announceCombinedDiagnosis(t *testing.T, p *managedWireDiagnosisPeer) {
 
 func (p *managedWireDiagnosisPeer) subscription(t *testing.T) {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(p.ctx, managedDiagnosisOperationTimeout)
+	defer cancel()
 	select {
 	case address := <-p.sender.subscriptions:
 		if !reflect.DeepEqual(&address, p.server.Address()) {
@@ -306,21 +318,23 @@ func (p *managedWireDiagnosisPeer) subscription(t *testing.T) {
 		if p.device.BindingManager().HasLocalFeatureRemoteBinding(p.client, p.server.Address()) {
 			t.Fatal("diagnosis acquired a write binding")
 		}
-	case <-p.ctx.Done():
-		t.Fatal("no diagnosis subscription:", p.ctx.Err())
+	case <-ctx.Done():
+		t.Fatal("no diagnosis subscription:", ctx.Err())
 	}
 }
 
 func (p *managedWireDiagnosisPeer) reply(t *testing.T, function model.FunctionType, cmd model.CmdType) {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(p.ctx, managedDiagnosisOperationTimeout)
+	defer cancel()
 	select {
 	case read := <-p.sender.reads:
 		if read.function != function || !reflect.DeepEqual(&read.source, p.client) || !reflect.DeepEqual(&read.destination, p.server.Address()) {
 			t.Fatalf("read for %s from %v to %v, want %s from %v to %v", read.function, read.source, read.destination, function, p.client, p.server.Address())
 		}
 		p.send(t, model.CmdClassifierTypeReply, &read.counter, cmd)
-	case <-p.ctx.Done():
-		t.Fatal("no diagnosis read for", function, p.ctx.Err())
+	case <-ctx.Done():
+		t.Fatal("no diagnosis read for", function, ctx.Err())
 	}
 }
 
@@ -428,7 +442,9 @@ func (f *managedDiagnosisFixture) assertCut(t *testing.T, want ...diagnosisWant)
 
 func (f *managedDiagnosisFixture) facts(t *testing.T) []semreg.FactCandidate {
 	t.Helper()
-	cut, err := f.session.SemanticInput().Capture(f.ctx, semdriver.Filter{})
+	ctx, cancel := context.WithTimeout(f.ctx, managedDiagnosisOperationTimeout)
+	defer cancel()
+	cut, err := f.session.SemanticInput().Capture(ctx, semdriver.Filter{})
 	if err != nil {
 		t.Fatal(err)
 	}
