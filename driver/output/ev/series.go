@@ -322,6 +322,9 @@ func (f *seriesFeature) write(msg *spineapi.Message) model.ErrorType {
 		return rejected("vehicle maximum-power curve write")
 	}
 	if msg.FilterDelete != nil {
+		if msg.FilterPartial != nil {
+			return f.writeCompoundCurve(msg)
+		}
 		return f.deleteCurve(msg)
 	}
 	if len(msg.Cmd.TimeSeriesListData.TimeSeriesData) != 1 ||
@@ -335,7 +338,7 @@ func (f *seriesFeature) write(msg *spineapi.Message) model.ErrorType {
 	}
 	committed := f.committedSeries(*row.TimeSeriesId)
 	if len(row.TimeSeriesSlot) != 0 && row.TimeSeriesSlot[0].TimePeriod != nil {
-		return f.writeCurvePeriods(msg, row, committed)
+		return f.writeCurvePeriods(msg, row, committed, nil)
 	}
 	slot, ok := curveWriteSlot(row.TimeSeriesSlot, committed.TimeSeriesSlot)
 	if !ok {

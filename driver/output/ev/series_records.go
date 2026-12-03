@@ -9,7 +9,7 @@ import (
 	"github.com/Project-Helianthus/helianthus-spine-go/model"
 )
 
-func (f *seriesFeature) writeCurvePeriods(msg *spineapi.Message, row, committed model.TimeSeriesDataType) model.ErrorType {
+func (f *seriesFeature) writeCurvePeriods(msg *spineapi.Message, row, committed model.TimeSeriesDataType, removed *model.TimeSeriesSlotIdType) model.ErrorType {
 	if !reflect.DeepEqual(row, model.TimeSeriesDataType{
 		TimeSeriesId: row.TimeSeriesId, TimePeriod: row.TimePeriod, TimeSeriesSlot: row.TimeSeriesSlot,
 	}) || row.TimePeriod.EndTime == nil {
@@ -27,7 +27,11 @@ func (f *seriesFeature) writeCurvePeriods(msg *spineapi.Message, row, committed 
 	// Relative positions describe the complete span. Keeping an unlisted
 	// committed slot would add a duration outside that span.
 	for _, current := range committed.TimeSeriesSlot {
-		if _, retained := covered[curveSlotID(current)]; !retained {
+		currentID := curveSlotID(current)
+		if removed != nil && currentID == *removed {
+			continue
+		}
+		if _, retained := covered[currentID]; !retained {
 			return rejected("vehicle maximum-power curve period omission")
 		}
 	}
@@ -39,6 +43,10 @@ func (f *seriesFeature) writeCurvePeriods(msg *spineapi.Message, row, committed 
 		coordinationField("key.series", unsignedValue(uint(*row.TimeSeriesId))),
 		coordinationField("curve.records", semreg.Value{Kind: semreg.ValueRecords, Records: &records}),
 		coordinationField("curve.slots_present", semreg.Value{Kind: semreg.ValueBoolean, Boolean: ptr(true)}),
+	}
+	if removed != nil {
+		selectors := []semreg.FieldRecord{{coordinationField("key.series_slot", unsignedValue(uint(*removed)))}}
+		args = append(args, coordinationField("curve.removed_slots", semreg.Value{Kind: semreg.ValueRecords, Records: &selectors}))
 	}
 	return f.dispatchCurve(msg, args)
 }
@@ -112,8 +120,9 @@ func publishedCurveRecords(records []semreg.FieldRecord, period *model.TimePerio
 			continue
 		}
 		slotID := model.TimeSeriesSlotIdType(slot)
-		present := seriesValue(facts, id, slotID, "curve.slot_present").Boolean
-		if present != nil && !*present {
+		recordPresence := get("curve.slot_present").Boolean
+		scopedPresence := seriesValue(facts, id, slotID, "curve.slot_present").Boolean
+		if (recordPresence != nil && !*recordPresence) || (scopedPresence != nil && !*scopedPresence) {
 			continue
 		}
 		maximum := scaled(get("curve.maximum_power"), quantityRow{"unit.watt", identity})
