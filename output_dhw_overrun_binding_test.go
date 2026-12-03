@@ -10,11 +10,17 @@ import (
 )
 
 func TestOutputBindingServesIndependentDHWOverrunObservations(t *testing.T) {
+	stale := dhwOverrunMonitoringCut("lost", "running", "3", "103")
+	for _, fact := range stale.Facts {
+		if fact.Subject == "dhw-a" && fact.Definition.ID == "thermal.dhw.one_time_overrun" {
+			fact.Candidates[0].Quality.Freshness = semreg.FreshnessStale
+		}
+	}
 	input := &vehicleCutInput{
 		pages: map[semreg.Digest]graph.LensResult{
 			"bare":     dhwOverrunMonitoringCut("bare", "running", "1", "100"),
 			"complete": dhwOverrunMonitoringCut("complete", "finished", "2", "102"),
-			"lost":     dhwOverrunMonitoringCut("lost", "", "", ""),
+			"lost":     stale,
 		},
 		next: make(chan semdriver.SemanticCut), resume: make(chan struct{}),
 	}

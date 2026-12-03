@@ -6,7 +6,7 @@ func TestDHWOverrunOnlyNotifiesForNewContinuousSourceObservation(t *testing.T) {
 	apply := func(entity *boundEntity, token string, observation *DHWOverrunObservation) bool {
 		return entity.observeDHWOverrun(LensResult{Family: "dhw", Facts: []LensFact{{
 			Element: dhwOverrunElement, Value: LensValue{Kind: "symbol", Symbol: dhwOverrunElement + "." + token},
-			DHWOverrun: observation, Quality: LensQuality{Assertion: "observed"},
+			DHWOverrun: observation, Quality: LensQuality{Assertion: "observed", Freshness: "fresh"},
 		}}})
 	}
 	previous := DHWOverrunObservation{
@@ -48,7 +48,7 @@ func TestDHWOverrunOnlyNotifiesForNewContinuousSourceObservation(t *testing.T) {
 	var ambiguous boundEntity
 	apply(&ambiguous, "running", &previous)
 	fact := LensFact{Element: dhwOverrunElement, Value: LensValue{Kind: "symbol", Symbol: dhwOverrunElement + ".running"},
-		Quality: LensQuality{Assertion: "observed"}, DHWOverrun: &previous}
+		Quality: LensQuality{Assertion: "observed", Freshness: "fresh"}, DHWOverrun: &previous}
 	ambiguous.observeDHWOverrun(LensResult{Family: "dhw", Facts: []LensFact{fact, fact}})
 	if apply(&ambiguous, "finished", &next) {
 		t.Fatal("ambiguous evidence preserved the predecessor's completion authority")

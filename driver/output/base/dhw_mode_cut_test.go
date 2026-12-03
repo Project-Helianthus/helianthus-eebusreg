@@ -101,8 +101,8 @@ func TestDHWOverrunCutAdmitsOnlyFreshCompletionLineageOnTheCircuit(t *testing.T)
 	candidate.Quality.Freshness = semreg.FreshnessStale
 	stale := prepare(observed)
 	row, _ = resultByID(stale.results, "dhw")
-	if len(row.Facts) != 1 || row.Facts[0].DHWOverrun != nil {
-		t.Fatalf("stale completion can notify: %+v", row)
+	if len(row.Facts) != 0 || !slices.Contains(row.MissingElements, element) {
+		t.Fatalf("stale overrun can still be served: %+v", row)
 	}
 	observed.Key.Dimensions[0].Value = textValue("wrong-circuit")
 	wrong := prepare(observed)

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"strconv"
 	"strings"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
@@ -309,6 +308,14 @@ func convertDraft(item draft, parent string, cited, enabled bool) eebusruntime.L
 			continue
 		}
 		value := *candidate.Value
+		quality := candidate.Quality
+		if element == "thermal.dhw.one_time_overrun" {
+			quality.Freshness = effectiveFreshness(fact, candidate)
+			if quality.Assertion != semreg.AssertionObserved || quality.Freshness != semreg.FreshnessFresh {
+				missing = append(missing, element)
+				continue
+			}
+		}
 		if element != "" {
 			promoted[element] = struct{}{}
 		}
@@ -323,8 +330,8 @@ func convertDraft(item draft, parent string, cited, enabled bool) eebusruntime.L
 			Connector:  dimensionText(fact.Key, dimensionConnector),
 			Value:      lensValue(element, value),
 			Unit:       quantityUnit(value),
-			Quality:    lensQuality(candidate.Quality),
-			DHWOverrun: overrunObservation(element, fact, candidate),
+			Quality:    lensQuality(quality),
+			DHWOverrun: overrunObservation(element, candidate),
 		})
 	}
 	for _, element := range missing {
@@ -657,30 +664,6 @@ func promotedValue(fact graph.LensFact) (semreg.Value, semreg.Quality, bool) {
 		return semreg.Value{}, semreg.Quality{}, false
 	}
 	return *candidate.Value, candidate.Quality, true
-}
-
-func overrunObservation(element string, fact graph.LensFact, candidate *semreg.FactCandidate) *eebusruntime.DHWOverrunObservation {
-	if element != "thermal.dhw.one_time_overrun" || candidate.Quality.Assertion != semreg.AssertionObserved ||
-		candidate.BindingID == nil || candidate.SourceEpochID == nil || candidate.DriverGeneration == nil {
-		return nil
-	}
-	freshness := candidate.Quality.Freshness
-	if evaluation, ok := evaluationFor(fact.Evaluation, candidate.CandidateID); ok {
-		freshness = evaluation.Freshness
-	}
-	if freshness != semreg.FreshnessFresh {
-		return nil
-	}
-	receipt := candidate.Times.ReceiptMonotonic
-	tick, err := strconv.ParseUint(string(receipt.Nanoseconds), 10, 64)
-	if err != nil || receipt.ClockEpochID == "" {
-		return nil
-	}
-	return &eebusruntime.DHWOverrunObservation{
-		Binding: string(*candidate.BindingID), Epoch: string(*candidate.SourceEpochID),
-		Generation: string(*candidate.DriverGeneration), Candidate: string(candidate.CandidateID),
-		Revision: string(candidate.Revision), ClockEpoch: string(receipt.ClockEpochID), ReceiptNS: tick,
-	}
 }
 
 func promotedCandidate(fact graph.LensFact) *semreg.FactCandidate {
