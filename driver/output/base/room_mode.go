@@ -2,6 +2,7 @@ package base
 
 import (
 	"slices"
+	"strings"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
@@ -89,7 +90,8 @@ func admittedRoomModes(routes []semdriver.SettingRoute, resources map[string]ope
 func declaredRoomModes(choices []semreg.Symbol, element string, modes []string) bool {
 	for _, mode := range modes {
 		if !slices.ContainsFunc(choices, func(choice semreg.Symbol) bool {
-			return choice.Known && string(choice.Namespace) == element+"_supported" && choice.Token == mode
+			return choice.Known && string(choice.Namespace) == element+"_supported" &&
+				strings.TrimPrefix(choice.Token, string(choice.Namespace)+".") == mode
 		}) {
 			return false
 		}
@@ -108,7 +110,7 @@ func currentRoomModes(facts []eebusruntime.LensFact, element string) []string {
 		switch item.Element {
 		case element:
 			if item.Quality.Assertion == "observed" && item.Value.Kind == "symbol" {
-				current = item.Value.Symbol
+				current = strings.TrimPrefix(item.Value.Symbol, element+".")
 				observed++
 			}
 		case element + "_supported":
@@ -123,7 +125,9 @@ func currentRoomModes(facts []eebusruntime.LensFact, element string) []string {
 	}
 	var modes []string
 	for _, mode := range []string{"auto", "on", "off", "eco"} {
-		if slices.Contains(choices, mode) {
+		if slices.ContainsFunc(choices, func(choice string) bool {
+			return strings.TrimPrefix(choice, element+"_supported.") == mode
+		}) {
 			modes = append(modes, mode)
 		}
 	}

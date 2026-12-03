@@ -42,7 +42,7 @@ func heatingRows() []heatingRow {
 	return []heatingRow{
 		{Entity: "DHWCircuit", Field: "dhw_temperature", Subject: "self", Fact: "thermal.measurement.dhw_temperature", Kelvin: true, Affine: celsius},
 		{Entity: "DHWCircuit", Field: "dhw_temperature_setpoint", Subject: "self", Fact: "thermal.setpoint.dhw_temperature_setpoint", Kelvin: true, Affine: celsius, Operation: "thermal.operation.set_dhw_temperature"},
-		{Entity: "DHWCircuit", Field: "dhw_mode", Subject: "self", Fact: "thermal.mode.dhw", Symbols: dhwMode, Operation: "thermal.operation.set_dhw_mode"},
+		{Entity: "DHWCircuit", Field: "dhw_mode", Subject: "self", Fact: "thermal.mode.dhw", Symbols: dhwMode},
 		{Entity: "TemperatureSensor", Field: "outdoor_air_temperature", Subject: "system", Fact: "thermal.measurement.outdoor_air_temperature", Kelvin: true, Affine: celsius},
 		{Entity: "", Field: "one_time_dhw", Subject: "system", Fact: "thermal.overrun.one_time_dhw", Symbols: overrun, Operation: "thermal.operation.set_overrun_one_time_dhw"},
 		{Entity: "HeatingZone", Field: "air_temperature", Subject: "self", Fact: "thermal.measurement.air_temperature", Kelvin: true, Affine: celsius},

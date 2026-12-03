@@ -208,6 +208,14 @@ func (w *world) stageFacts(tx driver.PublicationTransaction, scope Scope) error 
 		if err := tx.StageSample(sample); err != nil {
 			return err
 		}
+		if choices, ok := roomChoiceSample(fact, sample); ok {
+			if err := tx.DeclareSource(choices.From); err != nil {
+				return err
+			}
+			if err := tx.StageSample(choices); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
