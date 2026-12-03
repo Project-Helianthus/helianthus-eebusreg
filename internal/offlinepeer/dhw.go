@@ -13,6 +13,20 @@ import (
 // SubscribeDHWOverrun registers a native HVAC client for one addressed circuit.
 func SubscribeDHWOverrun(t *testing.T, local spineapi.DeviceLocalInterface, entity []uint, feature uint) func() []string {
 	t.Helper()
+	server := addressedHVAC(t, local, entity, feature)
+	wire := newHVACPeer(t, local)
+	manager := local.SubscriptionManager()
+	if err := manager.AddSubscription(wire.remote, model.SubscriptionManagementRequestCallType{
+		ClientAddress: wire.client, ServerAddress: server.Address(), ServerFeatureType: util.Ptr(server.Type()),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { manager.RemoveSubscriptionsForDevice(wire.remote) })
+	return func() []string { return dhwOverrunNotifications(t, wire.replies) }
+}
+
+func addressedHVAC(t *testing.T, local spineapi.DeviceLocalInterface, entity []uint, feature uint) spineapi.FeatureLocalInterface {
+	t.Helper()
 	address := make([]model.AddressEntityType, len(entity))
 	for i, part := range entity {
 		address[i] = model.AddressEntityType(part)
@@ -21,6 +35,17 @@ func SubscribeDHWOverrun(t *testing.T, local spineapi.DeviceLocalInterface, enti
 	if server == nil || server.Type() != model.FeatureTypeTypeHvac {
 		t.Fatal("addressed HVAC feature not found")
 	}
+	return server
+}
+
+type hvacPeer struct {
+	remote  spineapi.DeviceRemoteInterface
+	client  *model.FeatureAddressType
+	replies wireSink
+}
+
+func newHVACPeer(t *testing.T, local spineapi.DeviceLocalInterface) hvacPeer {
+	t.Helper()
 	replies := make(wireSink, 64)
 	remote := spine.NewDeviceRemote(local, "0203040506070809010111213141516171819202", spine.NewSender(replies))
 	device := model.AddressDeviceType("offline-hvac-monitor")
@@ -42,17 +67,13 @@ func SubscribeDHWOverrun(t *testing.T, local spineapi.DeviceLocalInterface, enti
 			},
 		}},
 	}
-	if _, err := remote.AddEntityAndFeatures(true, discovery); err != nil {
-		t.Fatal(err)
+	entities, err := remote.AddEntityAndFeatures(true, discovery)
+	if err != nil || len(entities) != 1 {
+		t.Fatalf("discover offline HVAC client: %v", err)
 	}
-	manager := local.SubscriptionManager()
-	if err := manager.AddSubscription(remote, model.SubscriptionManagementRequestCallType{
-		ClientAddress: client, ServerAddress: server.Address(), ServerFeatureType: util.Ptr(server.Type()),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { manager.RemoveSubscriptionsForDevice(remote) })
-	return func() []string { return dhwOverrunNotifications(t, replies) }
+	remote.UpdateDevice(discovery.DeviceInformation.Description)
+	entities[0].UpdateDeviceAddress(*remote.Address())
+	return hvacPeer{remote: remote, client: client, replies: replies}
 }
 
 func dhwOverrunNotifications(t *testing.T, replies wireSink) []string {

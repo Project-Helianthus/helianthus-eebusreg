@@ -317,8 +317,11 @@ func convertDraft(item draft, parent string, cited, enabled bool) (eebusruntime.
 		}
 		value := *candidate.Value
 		quality := candidate.Quality
-		if element == "thermal.dhw.one_time_overrun" {
+		switch element {
+		case "thermal.room.mode_zone", "thermal.room.mode_zone_supported", "thermal.dhw.one_time_overrun":
 			quality.Freshness = effectiveFreshness(fact, candidate)
+		}
+		if element == "thermal.dhw.one_time_overrun" {
 			if quality.Assertion != semreg.AssertionObserved || quality.Freshness != semreg.FreshnessFresh {
 				missing = append(missing, element)
 				continue

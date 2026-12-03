@@ -1,3 +1,4 @@
 func Serve
+func ServeRoomHeatingModes
 func ServeSystemFunctionModes
 func ServeTemperature

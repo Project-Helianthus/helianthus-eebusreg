@@ -19,6 +19,15 @@ type monitoredSystemFunctions struct {
 
 // ServeSystemFunctionModes exposes qualified read-only HVAC mode monitoring on a room or DHW circuit.
 func ServeSystemFunctionModes(surface any, address string, facts []fact, notifyCompletion bool) ([]string, error) {
+	return serveSystemFunctionModes(surface, address, facts, nil, notifyCompletion)
+}
+
+// ServeRoomHeatingModes publishes observed room modes and the current heating mode route.
+func ServeRoomHeatingModes(surface any, address string, facts []fact, write roomHeatingModeWrite) ([]string, error) {
+	return serveSystemFunctionModes(surface, address, facts, write, false)
+}
+
+func serveSystemFunctionModes(surface any, address string, facts []fact, write roomHeatingModeWrite, notifyCompletion bool) ([]string, error) {
 	node, ok := surface.(*eebusfacade.OutputNode)
 	if !ok || node == nil {
 		return nil, errors.New("existing output node is unavailable")
@@ -34,7 +43,9 @@ func ServeSystemFunctionModes(surface any, address string, facts []fact, notifyC
 	var losses []string
 	var data monitoredSystemFunctions
 	var announcements []eebusfacade.OutputUseCase
+	var withdrawals []model.UseCaseNameType
 	overrun := monitoredDHWOverrun(selected[dhwOverrunElement])
+	var heatingRoute *roomHeatingModeRoute
 	for _, row := range systems {
 		if row.entity != entity.EntityType() {
 			continue
@@ -49,13 +60,18 @@ func ServeSystemFunctionModes(surface any, address string, facts []fact, notifyC
 		losses = append(losses, gaps...)
 		if len(gaps) != 0 {
 			if available {
-				if err := node.WithdrawUseCase(address, actor, row.monitoringUseCase); err != nil {
-					return losses, err
-				}
+				withdrawals = append(withdrawals, row.monitoringUseCase)
 			}
 			continue
 		}
 		data.add(row, modes, current)
+		if write != nil && row.monitoringUseCase == model.UseCaseNameTypeMonitoringOfRoomHeatingSystemFunction {
+			allowed := make(map[model.HvacOperationModeIdType]model.HvacOperationModeTypeType, len(modes))
+			for _, mode := range modes {
+				allowed[*mode.OperationModeId] = *mode.OperationModeType
+			}
+			heatingRoute = &roomHeatingModeRoute{row: row, modes: allowed, write: write}
+		}
 		wanted := []model.UseCaseScenarioSupportType{1}
 		if row.entity == dhw && overrun != "" {
 			wanted = append(wanted, 2)
@@ -69,15 +85,41 @@ func ServeSystemFunctionModes(surface any, address string, facts []fact, notifyC
 			})
 		}
 	}
-	if len(data.current.HvacSystemFunctionData) == 0 {
-		return losses, nil
+	feature := serverFeature(entity, model.FeatureTypeTypeHvac)
+	if feature == nil && entity.EntityType() == room && len(data.current.HvacSystemFunctionData) != 0 {
+		newFeature, err := newRoomHeatingModeFeature(entity)
+		if err != nil {
+			return losses, err
+		}
+		feature = newFeature
 	}
-	if serverFeature(entity, model.FeatureTypeTypeHvac) == nil {
+	roomFeature, _ := feature.(*roomHeatingModeFeature)
+	if roomFeature != nil {
+		roomFeature.route.Store(nil)
+	} else {
+		heatingRoute = nil
+	}
+	if len(data.current.HvacSystemFunctionData) == 0 {
+		if roomFeature != nil {
+			if err := retainReadOnlySystemFunctionModes(roomFeature); err != nil {
+				return losses, err
+			}
+		}
+		return losses, withdrawModeUseCases(node, address, actor, withdrawals, entity.EntityType() == room)
+	}
+	if feature == nil {
 		if err := node.AddServerFeature(address, "hvac"); err != nil {
 			return losses, err
 		}
+		feature = serverFeature(entity, model.FeatureTypeTypeHvac)
 	}
-	feature := serverFeature(entity, model.FeatureTypeTypeHvac)
+	if heatingRoute != nil {
+		for i, current := range data.current.HvacSystemFunctionData {
+			if *current.SystemFunctionId == heatingRoute.row.id {
+				data.current.HvacSystemFunctionData[i].IsOperationModeIdChangeable = ptr(true)
+			}
+		}
+	}
 	if err := data.publish(feature); err != nil {
 		return losses, err
 	}
@@ -92,7 +134,45 @@ func ServeSystemFunctionModes(surface any, address string, facts []fact, notifyC
 			return losses, err
 		}
 	}
+	if err := withdrawModeUseCases(node, address, actor, withdrawals, entity.EntityType() == room && heatingRoute == nil); err != nil {
+		return losses, err
+	}
+	if heatingRoute != nil {
+		roomFeature.route.Store(heatingRoute)
+		if err := publishRoomHeatingModeUseCase(node, address, true); err != nil {
+			roomFeature.route.Store(nil)
+			return losses, err
+		}
+	}
 	return losses, nil
+}
+
+func withdrawModeUseCases(node *eebusfacade.OutputNode, address string, actor model.UseCaseActorType, withdrawals []model.UseCaseNameType, withdrawHeating bool) error {
+	for _, name := range withdrawals {
+		if err := node.WithdrawUseCase(address, actor, name); err != nil {
+			return err
+		}
+	}
+	if withdrawHeating {
+		return publishRoomHeatingModeUseCase(node, address, false)
+	}
+	return nil
+}
+
+func retainReadOnlySystemFunctionModes(feature spineapi.FeatureLocalInterface) error {
+	function := model.FunctionTypeHvacSystemFunctionListData
+	current, ok := feature.DataCopy(function).(*model.HvacSystemFunctionListDataType)
+	if !ok || current == nil {
+		return nil
+	}
+	for i := range current.HvacSystemFunctionData {
+		row := &current.HvacSystemFunctionData[i]
+		if row.IsOperationModeIdChangeable != nil && *row.IsOperationModeIdChangeable {
+			row.IsOperationModeIdChangeable = ptr(false)
+			return writeData(feature, function, current)
+		}
+	}
+	return nil
 }
 
 func monitoredModes(row systemRow, supportedElement string, current, supported semreg.Value) ([]model.HvacOperationModeDescriptionDataType, *model.HvacOperationModeIdType, []string) {

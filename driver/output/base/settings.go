@@ -12,9 +12,10 @@ import (
 )
 
 type settingCut struct {
-	byResource     map[string]operations.Capture
-	heatPumpLimits map[string]int
-	overruns       map[string]*eebusfacade.DHWOverrunObservation
+	byResource       map[string]operations.Capture
+	heatPumpLimits   map[string]int
+	overruns         map[string]*eebusfacade.DHWOverrunObservation
+	roomHeatingModes map[string][]string
 }
 
 type settingWrite = func(context.Context, semreg.DefinitionRef, []semreg.TypedField, operations.Budget, string, string) (operations.Outcome, error)
@@ -56,8 +57,8 @@ func newOutputSession(port semdriver.ScopedOperations) *outputSession {
 	return &outputSession{port: port, relay: operations.NewRelay()}
 }
 
-func (s *outputSession) retain(cut semdriver.SemanticCut, assets map[string]string, overruns map[string]*eebusfacade.DHWOverrunObservation) {
-	current := &settingCut{overruns: overruns}
+func (s *outputSession) retain(cut semdriver.SemanticCut, prepared preparedCut) {
+	current := &settingCut{overruns: prepared.overruns}
 	if s.port == nil {
 		s.current.Store(current)
 		return
@@ -82,7 +83,7 @@ func (s *outputSession) retain(cut semdriver.SemanticCut, assets map[string]stri
 		}
 		for _, resource := range snapshot.Resources {
 			id := string(resource.ResourceID)
-			if assets[id] != asset || resource.State != semreg.ResourceCurrent {
+			if prepared.assets[id] != asset || resource.State != semreg.ResourceCurrent {
 				continue
 			}
 			current.byResource[id] = operations.Capture{
@@ -94,6 +95,7 @@ func (s *outputSession) retain(cut semdriver.SemanticCut, assets map[string]stri
 		}
 	}
 	current.heatPumpLimits = heatPumpLimitRoutes(cut.SettingRoutes, current.byResource)
+	current.roomHeatingModes = admittedRoomHeatingModes(cut.SettingRoutes, current.byResource, prepared.results)
 	s.current.Store(current)
 }
 
