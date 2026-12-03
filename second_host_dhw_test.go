@@ -207,9 +207,12 @@ func TestSecondHostDHWLoadingActionsRequireTheirExactCircuitRoutes(t *testing.T)
 	owners := eebusruntime.NewSecondHostDHWLoadingOwners(t)
 	factory, startup := startSecondHostDHW(t, ctx, owners)
 	wire := factory.runtime.GridGuard(t)
-	for _, name := range []string{"circuit-a", "circuit-b"} {
+	circuits := []string{"circuit-a", "circuit-b"}
+	for _, name := range circuits {
+		waitSecondHostDHWSystemFunction(t, ctx, factory.runtime, startup.binding, "resource:"+name, 2)
+	}
+	for _, name := range circuits {
 		resource := "resource:" + name
-		waitSecondHostDHWSystemFunction(t, ctx, factory.runtime, startup.binding, resource, 2)
 		native := secondHostNativeEntity(t, wire, startup.binding, resource)
 		expiry := make(chan time.Time, 6)
 		write := native.OverrunWrite(t, func(deadline time.Time) { expiry <- deadline })
