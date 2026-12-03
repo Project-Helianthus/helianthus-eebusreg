@@ -3,6 +3,7 @@ package offlinepeer
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 
@@ -78,4 +79,10 @@ func (e Entity) SetpointWrite(t *testing.T, observeDeadline func(time.Time)) fun
 		entity[i] = uint(part)
 	}
 	return RoomSetpointClient(t, e.native.Device(), entity, uint(*address.Feature), observeDeadline)
+}
+
+// HasDHWTemperatureConfiguration reports the addressed use case's native setpoint scenario.
+func (r *Runtime) HasDHWTemperatureConfiguration(address string) bool {
+	scenarios, found := r.node.UseCaseScenarios(address, model.UseCaseActorTypeDHWCircuit, model.UseCaseNameTypeConfigurationOfDhwTemperature)
+	return found && slices.Contains(scenarios, 1)
 }

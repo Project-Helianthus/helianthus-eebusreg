@@ -64,12 +64,12 @@ func TestSecondHostDHWRoutesExactTemperatureSetting(t *testing.T) {
 	circuits := []string{"circuit-a", "circuit-b"}
 	for _, name := range circuits {
 		resource := "resource:" + name
-		waitSecondHostEntity(t, ctx, startup.binding, resource)
+		waitSecondHostDHWTemperature(t, ctx, factory.runtime, startup.binding, resource)
 		native := secondHostNativeEntity(t, wire, startup.binding, resource)
 		expiry := make(chan time.Time, 1)
 		write := native.SetpointWrite(t, func(deadline time.Time) { expiry <- deadline })
 		if result := write(ctx, 2, 52, true); result != offlinepeer.Accepted {
-			t.Fatalf("native write for %s returned %d", name, result)
+			t.Fatalf("native write for %s returned %d (approval observed: %t, owner calls: %d)", name, result, len(expiry) > 0, len(owners.PeerDispatches(semdriver.InstanceKey(name))))
 		}
 		dispatches := owners.PeerDispatches(semdriver.InstanceKey(name))
 		if len(dispatches) != 1 {
@@ -101,6 +101,23 @@ func TestSecondHostDHWRoutesExactTemperatureSetting(t *testing.T) {
 	for _, name := range circuits {
 		if dispatches := owners.PeerDispatches(semdriver.InstanceKey(name)); len(dispatches) != 1 {
 			t.Fatalf("peer writes did not remain isolated to the selected circuit %s: %v", name, dispatches)
+		}
+	}
+}
+
+func waitSecondHostDHWTemperature(t *testing.T, ctx context.Context, runtime *offlinepeer.Runtime, binding *eebusruntime.OutputBinding, resource string) {
+	t.Helper()
+	poll := time.NewTicker(5 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		address := binding.EntityAddress(resource)
+		if address != "" && runtime.HasDHWTemperatureConfiguration(address) {
+			return
+		}
+		select {
+		case <-poll.C:
+		case <-ctx.Done():
+			t.Fatalf("ordinary host did not announce the addressed DHW temperature configuration for %s: %v", resource, ctx.Err())
 		}
 	}
 }
