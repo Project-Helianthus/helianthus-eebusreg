@@ -265,7 +265,7 @@ func (b *OutputBinding) applyVehicle(result LensResult, original *LensResult) er
 
 func (b *OutputBinding) serveVehicle(resource string, facts []vehicleLeafFact, targets vehicleTargets, missing []string) error {
 	entity := b.byResource[resource]
-	if publisher := b.diagnosis; publisher != nil {
+	if publisher := b.retainedSession().diagnosis; publisher != nil {
 		targets.Observe = func(observation outputpeer.Observation) {
 			publisher.Observe(semreg.ResourceID(resource), observation)
 		}
@@ -336,7 +336,7 @@ type outputSessionFeed = struct {
 type vehicleFeed = func(*LensResult) ([]vehicleLeafFact, map[string]string, string, bool, outputSettingFeed)
 
 func (b *OutputBinding) vehicleFeed() vehicleFeed {
-	switch feed := b.operations.(type) {
+	switch feed := b.retainedSession().operations.(type) {
 	case interface {
 		VehicleFor(*LensResult) ([]vehicleLeafFact, map[string]string, string, bool, outputSettingFeed)
 	}:

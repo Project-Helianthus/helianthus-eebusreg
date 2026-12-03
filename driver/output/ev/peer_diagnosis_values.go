@@ -26,9 +26,13 @@ func vehiclePeerValues(data any, limit time.Duration, partial, deleted bool) (pr
 			} else {
 				absent = append(absent, "timestamp")
 			}
+		} else if !partial {
+			absent = append(absent, "timestamp")
 		}
 		if counter := native.HeartbeatCounter; counter != nil {
 			present = append(present, peerDiagnosisValue{"counter", peerDiagnosisQuantity(strconv.FormatUint(*counter, 10), 0, "unit.one")})
+		} else if !partial {
+			absent = append(absent, "counter")
 		}
 		if native.HeartbeatTimeout != nil {
 			if timeout, ok := peerDiagnosisTimeout(*native.HeartbeatTimeout, limit); ok {
@@ -36,6 +40,8 @@ func vehiclePeerValues(data any, limit time.Duration, partial, deleted bool) (pr
 			} else {
 				absent = append(absent, "timeout")
 			}
+		} else if !partial {
+			absent = append(absent, "timeout")
 		}
 		return present, absent
 	case *spine.DeviceDiagnosisStateDataType:
@@ -56,6 +62,8 @@ func vehiclePeerValues(data any, limit time.Duration, partial, deleted bool) (pr
 			} else {
 				absent = append(absent, "operating_state")
 			}
+		} else if !partial {
+			absent = append(absent, "operating_state")
 		}
 		if code := native.LastErrorCode; code != nil {
 			text := string(*code)

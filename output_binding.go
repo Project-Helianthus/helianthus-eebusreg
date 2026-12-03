@@ -117,7 +117,18 @@ type OutputBinding struct {
 	runtime    Runtime
 	operations interface{}
 	fallbacks  []OutputPowerLimitFallback
+}
+
+type retainedBindingSession struct {
+	operations interface{}
 	diagnosis  vehiclePeerObservations
+}
+
+func (b *OutputBinding) retainedSession() retainedBindingSession {
+	if session, ok := b.operations.(retainedBindingSession); ok {
+		return session
+	}
+	return retainedBindingSession{operations: b.operations}
 }
 
 type vehiclePeerObservations interface {
@@ -395,13 +406,16 @@ func (b *OutputBinding) RetainSession(operations interface{}, fallbacks []Output
 	}
 	outputBindingGate.Lock()
 	defer outputBindingGate.Unlock()
+	retained := b.retainedSession()
 	if session, ok := operations.(semdriver.Session); ok {
 		operations = session.ScopedOperations()
+		retained.diagnosis = nil
 		if observing, ok := session.(semdriver.ObservationSession); ok {
-			b.diagnosis = outputpeer.NewPublisher(observing)
+			retained.diagnosis = outputpeer.NewPublisher(observing)
 		}
 	}
-	b.operations = operations
+	retained.operations = operations
+	b.operations = retained
 	b.fallbacks = append([]OutputPowerLimitFallback(nil), fallbacks...)
 }
 
@@ -468,7 +482,7 @@ func (b *OutputBinding) RetainedOperations() interface{} {
 		port, _, _ := feed("")
 		return port
 	}
-	return b.operations
+	return b.retainedSession().operations
 }
 
 // PowerLimitFallbacks returns a copy of the power-limit fallbacks retained for this binding.

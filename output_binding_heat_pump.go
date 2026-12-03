@@ -29,7 +29,7 @@ func (b *OutputBinding) serveHeatPump(resource string, overlapping bool) error {
 			PeerWrite      func(semreg.Snapshot, string, semreg.DefinitionRef, []semreg.TypedField, string, string) (bool, string)
 			PeerLimitWrite func(semreg.DefinitionRef, []semreg.TypedField, string, string, time.Time) bool
 		}{Resource: resource}
-		if feed, ok := b.operations.(heatPumpLimitFeed); ok && !overlapping {
+		if feed, ok := b.retainedSession().operations.(heatPumpLimitFeed); ok && !overlapping {
 			capture, write := feed.HeatPumpLimitFor(resource)
 			owner.Snapshot = capture.Snapshot
 			if write != nil {

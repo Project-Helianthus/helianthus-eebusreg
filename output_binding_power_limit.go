@@ -34,7 +34,7 @@ type outputPowerLimitOwnerFeed interface {
 }
 
 func (b *OutputBinding) settingFeed() outputSettingFeed {
-	switch feed := b.operations.(type) {
+	switch feed := b.retainedSession().operations.(type) {
 	case outputSettingFeed:
 		return feed
 	case outputSessionFeed:
@@ -73,7 +73,7 @@ type boundPowerLimit struct {
 }
 
 func (b *OutputBinding) serveBoundPowerLimit(result LensResult, kind eebusfacade.PowerLimitKind) (bool, string, bool) {
-	feed, managed := b.operations.(outputPowerLimitFeed)
+	feed, managed := b.retainedSession().operations.(outputPowerLimitFeed)
 	node, real := b.node.(*eebusfacade.OutputNode)
 	if !managed || !real {
 		return false, "", false
@@ -95,7 +95,7 @@ func (b *OutputBinding) serveBoundPowerLimit(result LensResult, kind eebusfacade
 	var parent context.Context
 	var ownerKey string
 	var owner powerLimitOwnerWrite
-	if feed, ok := b.operations.(outputPowerLimitOwnerFeed); ok {
+	if feed, ok := b.retainedSession().operations.(outputPowerLimitOwnerFeed); ok {
 		parent, ownerKey, owner = feed.PowerLimitOwnerFor(result.ResourceID, use)
 	}
 	var machine *powerLimitMachine

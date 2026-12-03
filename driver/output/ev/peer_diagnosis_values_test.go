@@ -27,6 +27,19 @@ func TestVehiclePeerDiagnosisUsesOnlyExpressibleNativeValues(t *testing.T) {
 	}) {
 		t.Fatalf("qualified absolute heartbeat lost fields: %+v", values)
 	}
+	incomplete := &model.DeviceDiagnosisHeartbeatDataType{HeartbeatCounter: &counter}
+	_, absent = vehiclePeerValues(incomplete, 60*time.Second, false, false)
+	if !slices.Equal(absent, []string{"timestamp", "timeout"}) {
+		t.Fatalf("full heartbeat retained omitted fields: %v", absent)
+	}
+	_, absent = vehiclePeerValues(incomplete, 60*time.Second, true, false)
+	if len(absent) != 0 {
+		t.Fatalf("partial heartbeat withdrew omitted fields: %v", absent)
+	}
+	_, absent = vehiclePeerValues(&model.DeviceDiagnosisStateDataType{}, 0, false, false)
+	if !slices.Equal(absent, []string{"operating_state", "last_error_code"}) {
+		t.Fatalf("full diagnosis retained omitted fields: %v", absent)
+	}
 	state := &model.DeviceDiagnosisStateDataType{OperatingState: ptr(model.DeviceDiagnosisOperatingStateTypeFailure)}
 	values, absent = vehiclePeerValues(state, 0, true, false)
 	if len(values) != 1 || len(absent) != 0 {
