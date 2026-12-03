@@ -11,6 +11,9 @@ import (
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/outputpeer"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 )
 
 const (
@@ -114,6 +117,23 @@ type OutputBinding struct {
 	runtime    Runtime
 	operations interface{}
 	fallbacks  []OutputPowerLimitFallback
+}
+
+type retainedBindingSession struct {
+	operations interface{}
+	diagnosis  vehiclePeerObservations
+}
+
+func (b *OutputBinding) retainedSession() retainedBindingSession {
+	if session, ok := b.operations.(retainedBindingSession); ok {
+		return session
+	}
+	return retainedBindingSession{operations: b.operations}
+}
+
+type vehiclePeerObservations interface {
+	Observe(semreg.ResourceID, outputpeer.Observation)
+	Current(semreg.ResourceID, string, any, string, ...string) bool
 }
 
 type boundEntity struct {
@@ -386,7 +406,16 @@ func (b *OutputBinding) RetainSession(operations interface{}, fallbacks []Output
 	}
 	outputBindingGate.Lock()
 	defer outputBindingGate.Unlock()
-	b.operations = operations
+	retained := b.retainedSession()
+	if session, ok := operations.(semdriver.Session); ok {
+		operations = session.ScopedOperations()
+		retained.diagnosis = nil
+		if observing, ok := session.(semdriver.ObservationSession); ok {
+			retained.diagnosis = outputpeer.NewPublisher(observing)
+		}
+	}
+	retained.operations = operations
+	b.operations = retained
 	b.fallbacks = append([]OutputPowerLimitFallback(nil), fallbacks...)
 }
 
@@ -453,7 +482,7 @@ func (b *OutputBinding) RetainedOperations() interface{} {
 		port, _, _ := feed("")
 		return port
 	}
-	return b.operations
+	return b.retainedSession().operations
 }
 
 // PowerLimitFallbacks returns a copy of the power-limit fallbacks retained for this binding.

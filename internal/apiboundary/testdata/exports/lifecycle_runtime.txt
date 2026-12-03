@@ -63,6 +63,7 @@ type OpaqueObservationV1
 type OpaqueScalarV1
 type OpaqueValueV1
 type OutputPowerLimitFallback
+type OutputVehiclePeer
 type PairingObservationV1
 type PairingPolicy
 type PowerLimitDirection

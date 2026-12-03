@@ -304,6 +304,7 @@ func (n *OutputNode) stopHeartbeats() {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	n.stopVehiclePeerWatchesLocked()
 	for _, entity := range n.byLetter {
 		n.stopHeartbeatLocked(entity)
 	}

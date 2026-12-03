@@ -200,7 +200,7 @@ func (instance *peerInstance) startOutput() error {
 	if err != nil {
 		return instance.abortStart(err)
 	}
-	binding.RetainSession(session.ScopedOperations(), fallbacks)
+	binding.RetainSession(session, fallbacks)
 	output := base.New(binding, enabled, fallbacks)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -350,6 +350,10 @@ func detachRuntimeConfig(config eebusruntime.Config) eebusruntime.Config {
 	if config.OutputPowerLimitFallbacks != nil {
 		config.OutputPowerLimitFallbacks = append([]eebusruntime.OutputPowerLimitFallback(nil), config.OutputPowerLimitFallbacks...)
 	}
+	config.OutputVehiclePeers = append([]eebusruntime.OutputVehiclePeer(nil), config.OutputVehiclePeers...)
+	for index := range config.OutputVehiclePeers {
+		config.OutputVehiclePeers[index].RemoteEntity = append([]uint(nil), config.OutputVehiclePeers[index].RemoteEntity...)
+	}
 	return config
 }
 
@@ -361,6 +365,7 @@ var runtimeOptionKeys = map[string]struct{}{
 	"Remotes":                   {},
 	"MutationLabProfiles":       {},
 	"OutputPowerLimitFallbacks": {},
+	"OutputVehiclePeers":        {},
 	"DiscoveryEnabled":          {},
 }
 

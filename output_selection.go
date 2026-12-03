@@ -9,6 +9,7 @@ import (
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/ev"
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/outputpeer"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 )
 
@@ -264,6 +265,21 @@ func (b *OutputBinding) applyVehicle(result LensResult, original *LensResult) er
 
 func (b *OutputBinding) serveVehicle(resource string, facts []vehicleLeafFact, targets vehicleTargets, missing []string) error {
 	entity := b.byResource[resource]
+	if publisher := b.retainedSession().diagnosis; publisher != nil {
+		targets.Observe = func(observation outputpeer.Observation) {
+			publisher.Observe(semreg.ResourceID(resource), observation)
+		}
+		targets.PeerCurrent = func(role string, connection any, route string, fields ...string) bool {
+			return publisher.Current(semreg.ResourceID(resource), role, connection, route, fields...)
+		}
+	}
+	if runtime, ok := b.runtime.(*runtimeImplementation); ok {
+		for _, peer := range runtime.config.OutputVehiclePeers {
+			if string(peer.Vehicle) == resource {
+				targets.Peers = append(targets.Peers, vehiclePeerSelector{Role: peer.Role, RemoteSKI: peer.RemoteSKI, RemoteEntity: peer.RemoteEntity})
+			}
+		}
+	}
 	loss, err := ev.Serve(b.node, entity.address, b.byResource[entity.parent].address, facts, targets)
 	loss = append(loss, missing...)
 	slices.Sort(loss)
@@ -320,7 +336,7 @@ type outputSessionFeed = struct {
 type vehicleFeed = func(*LensResult) ([]vehicleLeafFact, map[string]string, string, bool, outputSettingFeed)
 
 func (b *OutputBinding) vehicleFeed() vehicleFeed {
-	switch feed := b.operations.(type) {
+	switch feed := b.retainedSession().operations.(type) {
 	case interface {
 		VehicleFor(*LensResult) ([]vehicleLeafFact, map[string]string, string, bool, outputSettingFeed)
 	}:
@@ -337,11 +353,20 @@ type vehicleSetting = struct {
 	Write   settingWrite
 }
 
+type vehiclePeerSelector = struct {
+	Role         string
+	RemoteSKI    string
+	RemoteEntity []uint
+}
+
 type vehicleTargets = struct {
-	Owner    string
-	Phases   map[string]string
-	Settings map[string]vehicleSetting
-	Partial  bool
+	Owner       string
+	Phases      map[string]string
+	Settings    map[string]vehicleSetting
+	Partial     bool
+	Peers       []vehiclePeerSelector
+	Observe     func(outputpeer.Observation)
+	PeerCurrent func(string, any, string, ...string) bool
 }
 
 type vehicleLeafFact = struct {
