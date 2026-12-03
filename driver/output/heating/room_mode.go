@@ -26,8 +26,9 @@ type roomModeRoutes map[model.HvacSystemFunctionIdType]roomModeRoute
 
 type roomModeFeature struct {
 	*spine.FeatureLocal
-	routes                  atomic.Pointer[roomModeRoutes]
-	heatingSetpointRelation atomic.Bool
+	routes           atomic.Pointer[roomModeRoutes]
+	setpointRelation atomic.Bool
+	setpointIDs      map[roomSetpointIdentity]model.SetpointIdType
 }
 
 const roomModeFunction = model.FunctionTypeHvacSystemFunctionListData
@@ -54,7 +55,7 @@ func newRoomModeFeature(entity spineapi.EntityLocalInterface) (*roomModeFeature,
 func (feature *roomModeFeature) Operations() map[model.FunctionType]spineapi.OperationsInterface {
 	operations := feature.FeatureLocal.Operations()
 	writable := feature.routes.Load() != nil
-	relation := feature.heatingSetpointRelation.Load()
+	relation := feature.setpointRelation.Load()
 	if !writable || !relation {
 		operations = maps.Clone(operations)
 		if !writable {

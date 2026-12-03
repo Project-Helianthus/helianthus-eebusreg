@@ -44,6 +44,7 @@ var peerWriters = map[semreg.DefinitionID]peerWriter{
 	"storage.operation.set_discharge_limit":            {packStorage, "COB-023", "storage.capability.set_discharge_limit"},
 	"thermal.room.operation_set_temperature":           {packThermal, "CRHT-sc1", "thermal.room.capability_set_temperature"},
 	"thermal.room.operation_set_heating_setpoint":      {packThermal, "CRHT-sc1", "thermal.room.capability_set_heating_setpoint"},
+	"thermal.room.operation_set_cooling_setpoint":      {packThermal, "CRCT-sc1", "thermal.room.capability_set_cooling_setpoint"},
 	"thermal.room.operation_set_occupied_cooling":      {packThermal, "CRCT-sc1", "thermal.room.capability_set_occupied_cooling"},
 	"thermal.room.operation_set_zone_mode":             {packThermal, "CRHSF-sc1", "thermal.room.capability_set_zone_mode"},
 	"thermal.room.operation_set_zone_cooling_mode":     {packThermal, "CRCSF-sc1", "thermal.room.capability_set_zone_cooling_mode"},
@@ -76,10 +77,11 @@ func peerCapability(operation semreg.DefinitionRef, arguments []semreg.TypedFiel
 		return "", unknownOutcome(reasonPeerScenario), true
 	}
 	actor := actorAndScenario[0]
-	addressedHeating := operation.ID == "thermal.room.operation_set_heating_setpoint"
+	addressedSetpoint := operation.ID == "thermal.room.operation_set_heating_setpoint" ||
+		operation.ID == "thermal.room.operation_set_cooling_setpoint"
 	if actor == "" || (writer.pack == packStorage && actor != "CEM") ||
 		(writer.pack == packEnergy && actor != "EnergyGuard") ||
-		(addressedHeating && actor != "ConfigurationAppliance") {
+		(addressedSetpoint && actor != "ConfigurationAppliance") {
 		return "", unknownOutcome(reasonPeerActor), true
 	}
 	switch writer.scenario {

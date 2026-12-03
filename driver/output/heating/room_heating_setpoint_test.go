@@ -19,19 +19,19 @@ func TestRoomHeatingSetpointRecordsKeepSharedModeMembership(t *testing.T) {
 			Number: semreg.Decimal{Coefficient: id}, Unit: "unit.one",
 		}}
 	}
-	both := eebusfacade.RoomHeatingSetpoint{
+	both := eebusfacade.RoomSetpoint{
 		Selector: selector("2"), Value: temperature("29415", -2),
 		Minimum: temperature("28315", -2), Maximum: temperature("30315", -2),
 		Step: temperature("5", -1), Modes: []string{"auto", "eco", "on"},
 	}
-	automatic := eebusfacade.RoomHeatingSetpoint{
+	automatic := eebusfacade.RoomSetpoint{
 		Selector: selector("1"), Value: temperature("29315", -2),
 		Minimum: temperature("28315", -2), Maximum: temperature("30315", -2),
 		Modes: []string{"auto"},
 	}
 	supported := []string{"auto", "on", "off", "eco"}
-	records := []eebusfacade.RoomHeatingSetpoint{both, automatic}
-	result, ok := prepareRoomHeatingSetpoints(row, records, supported)
+	records := []eebusfacade.RoomSetpoint{both, automatic}
+	result, ok := prepareRoomSetpoints(row, records, supported, nil, "heating")
 	if !ok {
 		t.Fatal("two explicit records with a shared setpoint were not recognized")
 	}
@@ -55,7 +55,7 @@ func TestRoomHeatingSetpointRecordsKeepSharedModeMembership(t *testing.T) {
 		t.Fatalf("incorrect mode associations: %+v", relations)
 	}
 	records[1].Modes = []string{"auto", "on"}
-	if _, ok := prepareRoomHeatingSetpoints(row, records, supported); ok {
+	if _, ok := prepareRoomSetpoints(row, records, supported, nil, "heating"); ok {
 		t.Fatal("on mode associated with two setpoints was advertised")
 	}
 }

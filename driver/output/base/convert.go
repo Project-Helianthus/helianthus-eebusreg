@@ -167,7 +167,7 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 			prepared.vehicles[item.id] = vehicle
 		}
 		prepared.retainOverrun(item.id, overrun)
-		prepared.retainRoomHeating(item)
+		prepared.retainRoomSetpoints(item)
 		if !observationsComplete && !cited && retainsObservationHierarchy(result, grouping) {
 			prepared.seen[item.id] = struct{}{}
 			if !hasRetainedHierarchyObservation(result) {
@@ -837,7 +837,7 @@ func factIdentity(fact graph.LensFact) string {
 func dimensionsText(key semreg.FactKey) string {
 	text := ""
 	for _, dimension := range key.Dimensions {
-		if dimension.ID == roomHeatingDimension {
+		if dimension.ID == roomHeatingDimension || dimension.ID == roomCoolingDimension {
 			raw, _ := semreg.CanonicalJSON(dimension.Value)
 			text += string(dimension.ID) + "=" + string(raw) + ";"
 			continue
