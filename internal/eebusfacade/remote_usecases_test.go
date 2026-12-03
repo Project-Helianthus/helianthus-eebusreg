@@ -149,10 +149,7 @@ func (rig *useCaseRig) useCaseEvent(data *spinemodel.NodeManagementUseCaseDataTy
 }
 
 func (rig *useCaseRig) dataEvent(function spinemodel.FunctionType, data any, classifier spinemodel.CmdClassifierType) spineapi.EventPayload {
-	return spineapi.EventPayload{
-		Ski: rig.ski, EventType: spineapi.EventTypeDataChange, ChangeType: spineapi.ElementChangeUpdate,
-		Device: rig.peer, Entity: rig.entity, Function: function, CmdClassifier: &classifier, Data: data,
-	}
+	return addressedUseCaseEvent(rig.ski, rig.peer, rig.entity, function, data, classifier)
 }
 
 func (rig *useCaseRig) publishDirect(t *testing.T, payload spineapi.EventPayload) {
@@ -500,11 +497,11 @@ func TestRemoteUseCasesNotifiedAccessorStaysUnavailableForReplyOnlyValue(t *test
 	scope := spinemodel.ScopeTypeTypeACPowerTotal
 	commodity := spinemodel.CommodityTypeTypeElectricity
 	reply := func(function spinemodel.FunctionType, payload any) {
-		useCases.HandleEvent(spineapi.EventPayload{
-			Ski: fixture.remoteSKI, EventType: spineapi.EventTypeDataChange, ChangeType: spineapi.ElementChangeUpdate,
-			Device: fixture.remote, Entity: fixture.entity, Feature: fixture.feature(11), Function: function,
-			CmdClassifier: &classifierReply, Data: payload,
-		})
+		event := addressedUseCaseEvent(fixture.remoteSKI, fixture.remote, fixture.entity, function, payload, classifierReply)
+		if event.Feature == nil {
+			event.Feature = fixture.feature(11)
+		}
+		useCases.HandleEvent(event)
 	}
 	reply(spinemodel.FunctionTypeMeasurementDescriptionListData, &spinemodel.MeasurementDescriptionListDataType{
 		MeasurementDescriptionData: []spinemodel.MeasurementDescriptionDataType{{
@@ -784,6 +781,7 @@ func newChargingRig(t *testing.T, name, ski string, evseScenarios, evccScenarios
 		PossibleOperations: &spinemodel.PossibleOperationsType{Read: &spinemodel.PossibleOperationsReadType{}},
 	}})
 	charging.ev.AddFeature(charging.ec)
+	charging.ev.AddFeature(spine.NewFeatureRemote(9, charging.ev, spinemodel.FeatureTypeTypeDeviceConfiguration, spinemodel.RoleTypeServer))
 	diagnosis := spine.NewFeatureRemote(8, charging.evse, spinemodel.FeatureTypeTypeDeviceDiagnosis, spinemodel.RoleTypeServer)
 	charging.evse.AddFeature(diagnosis)
 	data := &spinemodel.NodeManagementUseCaseDataType{}
@@ -809,9 +807,7 @@ func newChargingRig(t *testing.T, name, ski string, evseScenarios, evccScenarios
 
 func (rig *chargingRig) feed(t *testing.T, entity spineapi.EntityRemoteInterface, function spinemodel.FunctionType, data any, classifier spinemodel.CmdClassifierType) {
 	t.Helper()
-	payload := rig.dataEvent(function, data, classifier)
-	payload.Entity = entity
-	rig.publishDirect(t, payload)
+	rig.publishDirect(t, addressedUseCaseEvent(rig.ski, rig.peer, entity, function, data, classifier))
 }
 
 func (rig *chargingRig) entities() map[string]RemoteMonitoringEntity {
