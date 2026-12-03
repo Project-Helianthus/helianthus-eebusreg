@@ -38,9 +38,11 @@ func (factory *monitoredPeerFactory) Plan(config semdriver.Config) ([]semdriver.
 }
 
 func (factory *monitoredPeerFactory) Construct(_ context.Context, plan semdriver.InstancePlan) (semdriver.Instance, error) {
-	factory.instance = &peerInstance{
-		key: plan.Instance, config: eebusruntime.Config{Enabled: true}, runtime: factory.runtime,
-		admin: &pairingAdmin{},
+	if factory.instance == nil {
+		factory.instance = &peerInstance{
+			key: plan.Instance, config: eebusruntime.Config{Enabled: true}, runtime: factory.runtime,
+			admin: &pairingAdmin{},
+		}
 	}
 	return factory.instance, nil
 }
@@ -91,6 +93,14 @@ func testManagedPeerPublishesQualifiedConfiguration(t *testing.T, entityType, ra
 	}
 	runtime := &startupMonitoringRuntime{source: source}
 	factory := &monitoredPeerFactory{Factory: NewFactory(), runtime: runtime}
+	retry, err := factory.Construct(ctx, semdriver.InstancePlan{Instance: "registered-peer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := retry.Start(ctx, &pairingSession{}); err == nil {
+		t.Fatal("startup without the pairing namespace unexpectedly succeeded")
+	}
+	retiredCallback := runtime.sourceNotice
 	site, err := host.Open(ctx, host.Config{
 		InstallationKey: "installation.monitor", BridgeID: "bridge.monitor", StateDir: t.TempDir(),
 		Instances: []host.InstanceConfig{{Kind: Kind, Instance: "registered-peer", Enabled: true}},
@@ -128,6 +138,10 @@ func testManagedPeerPublishesQualifiedConfiguration(t *testing.T, entityType, ra
 	if magnitude.Coefficient != "123456789012345678" || magnitude.Exponent10 != -18 ||
 		factor.Times.SourceAt == nil || factor.Times.SourceAt.UnixNanoseconds != semreg.Int64(fmt.Sprint(at.UnixNano())) {
 		t.Fatalf("ratio or original source time changed: %+v, %+v", magnitude, factor.Times.SourceAt)
+	}
+	retiredCallback(eebusfacade.RemoteSourceNotice{Kind: eebusfacade.RemoteSourceGenerationStopped, SKI: ski, Generation: 1})
+	if current := monitoringFactor(t, ctx, site); current.Quality.Freshness == semreg.FreshnessStale {
+		t.Fatal("an aborted attempt retired the current publication")
 	}
 	runtime.sourceNotice(eebusfacade.RemoteSourceNotice{Kind: eebusfacade.RemoteSourceGenerationStopped, SKI: ski, Generation: 1})
 	source.Configuration[0].Coefficient = 25

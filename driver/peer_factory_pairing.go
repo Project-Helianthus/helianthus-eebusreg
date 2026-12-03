@@ -78,19 +78,19 @@ type pairingCallResult struct {
 	Code          string `json:"code,omitempty"`
 }
 
-func (instance *peerInstance) transportContext(ctx context.Context) context.Context {
+func (instance *peerInstance) transportContext(ctx context.Context, monitoring *peerMonitoring) context.Context {
 	ctx = eebusfacade.WithRemoteTransport(ctx, func(notice eebusfacade.RemoteTransportNotice) {
 		instance.onTransport(notice.Kind, notice.SKI)
 	})
 	return eebusfacade.WithRemoteSource(ctx, func(notice eebusfacade.RemoteSourceNotice) {
+		if err := monitoring.source(notice); err != nil {
+			slog.Error("eeBUS monitoring publication failed")
+		}
 		instance.onSource(notice)
 	})
 }
 
 func (instance *peerInstance) onSource(notice eebusfacade.RemoteSourceNotice) {
-	if err := instance.monitoring.source(notice); err != nil {
-		slog.Error("eeBUS monitoring publication failed")
-	}
 	switch notice.Kind {
 	case eebusfacade.RemoteSourceValue:
 		if notice.Generation == 0 || notice.Value == "" || notice.Value == "null" {
@@ -354,7 +354,10 @@ func (instance *peerInstance) untrustRemote(ctx context.Context, raw []byte) ([]
 	})
 	if failure == nil {
 		instance.withdrawRemote(args.SKI)
-		if err := instance.monitoring.revoke(ctx, args.SKI); err != nil {
+		instance.mu.Lock()
+		monitoring := instance.monitoring
+		instance.mu.Unlock()
+		if err := monitoring.revoke(ctx, args.SKI); err != nil {
 			slog.Error("eeBUS monitoring withdrawal failed")
 		}
 	}

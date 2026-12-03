@@ -57,6 +57,9 @@ func (monitoring *peerMonitoring) start(session semdriver.Session) error {
 }
 
 func (monitoring *peerMonitoring) close() {
+	if monitoring == nil {
+		return
+	}
 	monitoring.mu.Lock()
 	defer monitoring.mu.Unlock()
 	monitoring.session = nil
@@ -67,7 +70,7 @@ func (monitoring *peerMonitoring) close() {
 }
 
 func (monitoring *peerMonitoring) source(notice eebusfacade.RemoteSourceNotice) error {
-	if notice.Kind != eebusfacade.RemoteSourceQualifiedConfiguration && notice.Kind != eebusfacade.RemoteSourceGenerationStopped {
+	if monitoring == nil || (notice.Kind != eebusfacade.RemoteSourceQualifiedConfiguration && notice.Kind != eebusfacade.RemoteSourceGenerationStopped) {
 		return nil
 	}
 	monitoring.mu.Lock()
@@ -112,6 +115,9 @@ func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice) e
 }
 
 func (monitoring *peerMonitoring) revoke(ctx context.Context, ski string) error {
+	if monitoring == nil {
+		return nil
+	}
 	monitoring.mu.Lock()
 	defer monitoring.mu.Unlock()
 	if monitoring.session == nil {
