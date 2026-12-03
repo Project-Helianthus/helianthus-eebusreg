@@ -160,10 +160,15 @@ func TestOutputVehicleParentAdmissionLoss(t *testing.T) {
 
 func newVehicleReader(t *testing.T, service *eebusservicebridge.Service) *vehicleReader {
 	t.Helper()
+	return newVehicleReaderAt(t, service, "synthetic-peer")
+}
+
+func newVehicleReaderAt(t *testing.T, service *eebusservicebridge.Service, name string) *vehicleReader {
+	t.Helper()
 	device := service.LocalDevice()
-	peer := &vehicleReader{}
-	peer.receiver = device.SetupRemoteDevice("synthetic-peer", nil)
-	remote := device.RemoteDeviceForSki("synthetic-peer")
+	peer := &vehicleReader{name: name}
+	peer.receiver = device.SetupRemoteDevice(name, nil)
+	remote := device.RemoteDeviceForSki(name)
 	peer.receive = func(request []byte) error {
 		_, err := remote.HandleSpineMesssage(request)
 		return err
@@ -171,7 +176,7 @@ func newVehicleReader(t *testing.T, service *eebusservicebridge.Service) *vehicl
 	peer.results = make(chan error, 4)
 	peer.remote = remote
 	installVehicleSender(peer, remote, remote.Sender())
-	t.Cleanup(func() { device.RemoveRemoteDeviceConnection("synthetic-peer") })
+	t.Cleanup(func() { device.RemoveRemoteDeviceConnection(name) })
 	return peer
 }
 
@@ -585,6 +590,7 @@ func vehicleNodeManagement() vehicleWireAddress {
 }
 
 type vehicleReader struct {
+	name       string
 	receiver   interface{ HandleShipPayloadMessage([]byte) }
 	receive    func([]byte) error
 	counter    uint64

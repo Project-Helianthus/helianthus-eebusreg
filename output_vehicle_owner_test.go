@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusservicebridge"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
@@ -34,14 +35,14 @@ func (p *vehicleReader) installSettingClient(t *testing.T, actor string, kinds [
 	var addresses []vehicleWireAddress
 	var features []map[string]any
 	for index, kind := range kinds {
-		address := vehicleWireAddress{Device: "synthetic-peer", Entity: []uint{1}, Feature: uint(index + 1)}
+		address := vehicleWireAddress{Device: p.name, Entity: []uint{1}, Feature: uint(index + 1)}
 		addresses = append(addresses, address)
 		features = append(features, map[string]any{"description": map[string]any{
 			"featureAddress": address, "featureType": kind, "role": "client",
 		}})
 	}
 	data, err := json.Marshal(map[string]any{
-		"deviceInformation": map[string]any{"description": map[string]any{"deviceAddress": map[string]any{"device": "synthetic-peer"}}},
+		"deviceInformation": map[string]any{"description": map[string]any{"deviceAddress": map[string]any{"device": p.name}}},
 		"entityInformation": []any{map[string]any{"description": map[string]any{
 			"entityAddress": map[string]any{"entity": []uint{1}}, "entityType": actor,
 		}}},
@@ -224,6 +225,7 @@ func TestOutputVehicleOrdinarySessionOwners(t *testing.T) {
 		}, true)
 	}
 
+	assertDedicatedGuardSession(t, service, servers["LoadControl"], owner, fixture.Writes)
 	checkVehicleReads(t, peer, servers, fixture.InitialReads)
 	tariffServer := servers["IncentiveTable"]
 	before := readVehicleTariffs(t, peer, tariffServer)
@@ -413,6 +415,54 @@ func checkVehicleReads(t *testing.T, peer *vehicleReader, servers map[string]veh
 			t.Fatalf("%s path %s: got %+v, want %+v", read.Function, read.Path, got, read.Value)
 		}
 	}
+}
+
+func assertDedicatedGuardSession(t *testing.T, service *eebusservicebridge.Service, server vehicleWireAddress, owner *vehicleOwnerRecorder, writes []vehicleTestWrite) {
+	t.Helper()
+	allocated := slices.IndexFunc(writes, func(write vehicleTestWrite) bool {
+		return write.Accept && write.Operation == "set_allocated_current_phase"
+	})
+	if allocated < 0 {
+		t.Fatal("addressed allocated-current fixture is missing")
+	}
+	guard := newVehicleReaderAt(t, service, "synthetic-guard")
+	source := guard.installSettingClient(t, "CEM", []string{"LoadControl"})[0]
+	write := writes[allocated]
+	guard.sendSetting(t, source, server, "write", write.Function, write.Payload, false, write.Filter)
+	management := vehicleNodeManagement()
+	management.Device = source.Device
+	announcement := guard.settingRequest(t, management, vehicleNodeManagement(), "notify", "nodeManagementUseCaseData", map[string]any{
+		"useCaseInformation": []any{map[string]any{
+			"actor": "EnergyGuard", "address": vehicleWireAddress{Entity: source.Entity, Feature: source.Feature}, "useCaseSupport": []any{map[string]any{
+				"useCaseName": "overloadProtectionByEvChargingCurrentCurtailment", "useCaseVersion": "1.0.1",
+				"useCaseAvailable": true, "scenarioSupport": []uint{1},
+			}},
+		}},
+	})
+	if err := guard.receive(announcement); err != nil {
+		t.Fatalf("guard use-case advertisement: %v", err)
+	}
+	discovered, err := json.Marshal(reflect.ValueOf(guard.remote).MethodByName("UseCases").Call(nil)[0].Interface())
+	if err != nil || !strings.Contains(string(discovered), "EnergyGuard") {
+		t.Fatalf("guard use-case advertisement was not stored: %s (%v)", discovered, err)
+	}
+	guard.sendSetting(t, management, vehicleNodeManagement(), "call", "nodeManagementBindingRequestCall", map[string]any{
+		"bindingRequest": map[string]any{"clientAddress": source, "serverAddress": server, "serverFeatureType": "LoadControl"},
+	}, true)
+	guard.sendSetting(t, source, server, "write", write.Function, write.Payload, true, write.Filter)
+	select {
+	case request := <-owner.requests:
+		if request.Operation != vehicleDefinition("operation."+write.Operation) ||
+			request.CapabilityInstanceID != semreg.CapabilityInstanceID(write.Resource+"-"+write.Operation) ||
+			!reflect.DeepEqual(request.Arguments, write.Arguments) {
+			t.Fatalf("Energy Guard routed the wrong operation or target: %+v", request)
+		}
+	default:
+		t.Fatal("the independently bound Energy Guard did not reach the owner")
+	}
+	guard.sendSetting(t, management, vehicleNodeManagement(), "call", "nodeManagementBindingDeleteCall", map[string]any{
+		"bindingDelete": map[string]any{"clientAddress": source, "serverAddress": server},
+	}, true)
 }
 
 func vehicleOwnerSnapshots() ([]semreg.Snapshot, []semreg.Snapshot) {

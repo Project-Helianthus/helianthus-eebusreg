@@ -193,6 +193,10 @@ func (f *phaseLimitFeature) write(msg *spineapi.Message) model.ErrorType {
 	if !ok {
 		return rejected("phase current capability instance")
 	}
+	actor, permitted := f.phaseWriter(msg.FeatureRemote, route.row)
+	if !permitted {
+		return rejected("phase current scenario owner")
+	}
 	args := []semreg.TypedField{{ID: semreg.DefinitionID(route.row.field + "_active"), Value: semreg.Value{Kind: semreg.ValueBoolean, Boolean: item.IsLimitActive}}}
 	if *item.IsLimitActive || item.Value != nil {
 		value := wireQuantity(item.Value, "unit.ampere")
@@ -211,7 +215,7 @@ func (f *phaseLimitFeature) write(msg *spineapi.Message) model.ErrorType {
 	if index < 0 {
 		return rejected("phase current limit ID")
 	}
-	outcome := dispatchEV(route.target, msg, route.row.operation, route.row.scenario, args)
+	outcome := dispatchEVAs(route.target, msg, actor, route.row.operation, route.row.scenario, args)
 	if outcome.ErrorNumber != model.ErrorNumberTypeNoError {
 		return outcome
 	}
@@ -227,11 +231,15 @@ func boundEVPeer(entity spineapi.EntityLocalInterface, feature spineapi.FeatureL
 }
 
 func dispatchEV(target setting, msg *spineapi.Message, operation, scenario string, args []semreg.TypedField) model.ErrorType {
+	return dispatchEVAs(target, msg, string(msg.EntityRemote.EntityType()), operation, scenario, args)
+}
+
+func dispatchEVAs(target setting, msg *spineapi.Message, actor, operation, scenario string, args []semreg.TypedField) model.ErrorType {
 	if target.Write == nil {
 		return rejected(operation + ": capability instance")
 	}
 	outcome, err := target.Write(context.Background(), evDefinition("evse.operation."+operation), args,
-		operations.Budget{Timeout: msg.FeatureRemote.MaxResponseDelayDuration(), Absolute: msg.WriteApprovalDeadline}, string(msg.EntityRemote.EntityType()), scenario)
+		operations.Budget{Timeout: msg.FeatureRemote.MaxResponseDelayDuration(), Absolute: msg.WriteApprovalDeadline}, actor, scenario)
 	if err != nil || outcome.Reply != operations.ReplyACK {
 		return rejected(operation + ": " + outcome.Reason)
 	}
