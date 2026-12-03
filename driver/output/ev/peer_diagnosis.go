@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	model "github.com/Project-Helianthus/helianthus-spine-go/model"
@@ -28,11 +29,6 @@ type peerDiagnosisObservation = struct {
 	Absent     []string
 	Partial    bool
 	Ended      bool
-}
-
-type diagnosisClient struct {
-	*spine.FeatureLocal
-	initialized map[spineapi.FeatureRemoteInterface]map[model.FunctionType]bool
 }
 
 type diagnosisRow struct {
@@ -57,7 +53,7 @@ func servePeerDiagnosis(entity spineapi.EntityLocalInterface, facts []fact, read
 	}
 	local := entity.FeatureOfTypeAndRole(model.FeatureTypeTypeDeviceDiagnosis, model.RoleTypeClient)
 	if local == nil {
-		local = &diagnosisClient{FeatureLocal: spine.NewFeatureLocal(entity.NextFeatureId(), entity, model.FeatureTypeTypeDeviceDiagnosis, model.RoleTypeClient)}
+		local = spine.NewFeatureLocal(entity.NextFeatureId(), entity, model.FeatureTypeTypeDeviceDiagnosis, model.RoleTypeClient)
 		entity.AddFeature(local)
 	}
 	for _, row := range peerDiagnoses {
@@ -88,58 +84,31 @@ func servePeerDiagnosis(entity spineapi.EntityLocalInterface, facts []fact, read
 	}
 }
 
-func refreshPeerDiagnosis(vehicle spineapi.EntityLocalInterface, peers []diagnosisPeerSelector) {
-	client, ok := vehicle.FeatureOfTypeAndRole(model.FeatureTypeTypeDeviceDiagnosis, model.RoleTypeClient).(*diagnosisClient)
-	if !ok {
+func refreshPeerDiagnosis(vehicle spineapi.EntityLocalInterface, peers []diagnosisPeerSelector, reads *eebusfacade.VehiclePeerReads) {
+	local := vehicle.FeatureOfTypeAndRole(model.FeatureTypeTypeDeviceDiagnosis, model.RoleTypeClient)
+	if local == nil {
 		return
 	}
-	current := make(map[spineapi.FeatureRemoteInterface]map[model.FunctionType]bool)
+	var routes []eebusfacade.VehiclePeerReadRoute
 	for _, row := range peerDiagnoses {
 		remote := diagnosisPeer(vehicle.Device(), row, peers)
-		if remote != nil && current[remote] == nil {
-			current[remote] = client.initialize(remote, peers)
-		}
-	}
-	client.initialized = current
-}
-
-func (client *diagnosisClient) initialize(remote spineapi.FeatureRemoteInterface, peers []diagnosisPeerSelector) map[model.FunctionType]bool {
-	initialized := make(map[model.FunctionType]bool)
-	created, err := client.EnsureRemoteSubscription(remote)
-	if err != nil {
-		return initialized
-	}
-	previous := client.initialized[remote]
-	if created {
-		previous = nil
-	}
-	heartbeat, state := false, false
-	for _, row := range peerDiagnoses {
-		if diagnosisPeer(client.Device(), row, peers) != remote {
+		if remote == nil {
 			continue
+		}
+		index := slices.IndexFunc(routes, func(route eebusfacade.VehiclePeerReadRoute) bool { return route.Remote == remote })
+		if index < 0 {
+			index = len(routes)
+			routes = append(routes, eebusfacade.VehiclePeerReadRoute{Remote: remote})
 		}
 		support := diagnosisScenarios(remote.Device(), row, remote.Address().Entity)
-		heartbeat = heartbeat || slices.Contains(support, row.heartbeat)
-		state = state || slices.Contains(support, row.state)
-	}
-	for _, read := range []struct {
-		function model.FunctionType
-		admitted bool
-	}{
-		{model.FunctionTypeDeviceDiagnosisHeartbeatData, heartbeat},
-		{model.FunctionTypeDeviceDiagnosisStateData, state},
-	} {
-		if ops := remote.Operations()[read.function]; !read.admitted || ops == nil || !ops.Read() {
-			continue
+		if slices.Contains(support, row.heartbeat) {
+			routes[index].Heartbeat = true
 		}
-		if previous[read.function] {
-			initialized[read.function] = true
-			continue
+		if slices.Contains(support, row.state) {
+			routes[index].State = true
 		}
-		_, readErr := client.RequestRemoteData(read.function, nil, nil, remote)
-		initialized[read.function] = readErr == nil
 	}
-	return initialized
+	reads.Refresh(local, routes)
 }
 
 func diagnosisFacts(facts []fact, role string) map[string]semreg.Value {
@@ -237,8 +206,8 @@ func vehicleDiagnosisObserver(peers []diagnosisPeerSelector, observe func(peerDi
 			}
 			return
 		}
-		client, ok := vehicle.FeatureOfTypeAndRole(model.FeatureTypeTypeDeviceDiagnosis, model.RoleTypeClient).(*diagnosisClient)
-		if !ok || (event.LocalFeature != client && event.LocalFeature != client.FeatureLocal) || event.Feature.Device() != event.Device ||
+		client := vehicle.FeatureOfTypeAndRole(model.FeatureTypeTypeDeviceDiagnosis, model.RoleTypeClient)
+		if client == nil || event.LocalFeature != client || event.Feature.Device() != event.Device ||
 			event.Feature.Address() == nil || event.Feature.Address().Feature == nil {
 			return
 		}

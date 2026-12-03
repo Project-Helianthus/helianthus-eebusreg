@@ -89,8 +89,8 @@ func Serve(surface any, address, parent string, facts []fact, settings ...routes
 	for _, peer := range owner.Peers {
 		peerSKIs = append(peerSKIs, peer.RemoteSKI)
 	}
-	node.WatchVehiclePeerTopology(address, peerSKIs, func(vehicle spineapi.EntityLocalInterface) {
-		refreshPeerDiagnosis(vehicle, owner.Peers)
+	node.WatchVehiclePeerTopology(address, peerSKIs, func(vehicle spineapi.EntityLocalInterface, reads *eebusfacade.VehiclePeerReads) {
+		refreshPeerDiagnosis(vehicle, owner.Peers, reads)
 	}, vehicleDiagnosisObserver(owner.Peers, owner.Observe))
 	discoveryLosses, err := publishUseCases(node, address, ready)
 	losses = append(losses, discoveryLosses...)
