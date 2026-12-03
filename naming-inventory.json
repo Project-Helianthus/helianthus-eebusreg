@@ -271,6 +271,8 @@
     "raw_snapshot_value_v1.go",
     "redacted_snapshot_v1.go",
     "runtime.go",
+    "runtime_start.go",
+    "runtime_start_test.go",
     "runtime_configuration_contract_test.go",
     "runtime_contract_test.go",
     "runtime_lifecycle_test.go",
