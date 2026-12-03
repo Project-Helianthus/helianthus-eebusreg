@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 
@@ -48,6 +49,10 @@ func (f *Factory) Descriptor() semdriver.Descriptor {
 // It does not dial or open the runtime. An unrecognized configuration is left
 // unplanned and is not an error.
 func (f *Factory) Plan(config semdriver.Config) ([]semdriver.InstancePlan, error) {
+	return f.plan(config, resolveEEBusInterfaceAddresses)
+}
+
+func (f *Factory) plan(config semdriver.Config, resolve eebusInterfaceAddressResolver) ([]semdriver.InstancePlan, error) {
 	key := semdriver.InstanceKey(config.Instance)
 	if err := key.Validate(); err != nil {
 		return nil, err
@@ -55,12 +60,16 @@ func (f *Factory) Plan(config semdriver.Config) ([]semdriver.InstancePlan, error
 	if !runtimeOptionsRecognized(config.Options) {
 		return nil, nil
 	}
-	decoded, err := decodeRuntimeConfig(config.Options)
+	options, err := decodeRuntimeConfig(config.Options)
 	if err != nil {
 		return nil, err
 	}
-	if config.Enabled != decoded.Enabled {
+	if config.Enabled != options.Enabled {
 		return nil, errors.New("instance enabled flag does not match runtime configuration")
+	}
+	decoded, err := options.resolve(resolve)
+	if err != nil {
+		return nil, err
 	}
 	if _, err := eebusruntime.New(decoded); err != nil {
 		return nil, err
@@ -323,23 +332,21 @@ func runtimeOptionsRecognized(raw json.RawMessage) bool {
 	return false
 }
 
-func decodeRuntimeConfig(raw json.RawMessage) (eebusruntime.Config, error) {
+func decodeRuntimeConfig(raw json.RawMessage) (peerRuntimeOptions, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
-	var config eebusruntime.Config
+	var config peerRuntimeOptions
 	if err := decoder.Decode(&config); err != nil {
-		return eebusruntime.Config{}, errors.New("runtime configuration is invalid")
+		return peerRuntimeOptions{}, errors.New("runtime configuration is invalid")
 	}
 	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return eebusruntime.Config{}, errors.New("runtime configuration is invalid")
+		return peerRuntimeOptions{}, errors.New("runtime configuration is invalid")
 	}
 	return config, nil
 }
 
 func detachRuntimeConfig(config eebusruntime.Config) eebusruntime.Config {
-	if config.Remotes != nil {
-		config.Remotes = append([]eebusruntime.Remote(nil), config.Remotes...)
-	}
+	config.Remotes = slices.Clone(config.Remotes)
 	if config.MutationLabProfiles != nil {
 		profiles := make([]eebusraw.MutationLabProfileV1, len(config.MutationLabProfiles))
 		for index, profile := range config.MutationLabProfiles {
@@ -367,6 +374,13 @@ var runtimeOptionKeys = map[string]struct{}{
 	"OutputPowerLimitFallbacks": {},
 	"OutputVehiclePeers":        {},
 	"DiscoveryEnabled":          {},
+	"interfaces":                {},
+	"subnets":                   {},
+	"listen_port":               {},
+	"certificate_path":          {},
+	"private_key_path":          {},
+	"trust_store_path":          {},
+	"remote_ski_allowlist":      {},
 }
 
 func pairingMemberKey(namespace semdriver.NamespaceID, instance semdriver.InstanceKey, node semdriver.NodeID, local string) semdriver.MemberKey {

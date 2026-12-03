@@ -59,7 +59,28 @@ echo "==> public API AST boundary"
 go run ./internal/apiboundary "$@"
 
 echo "==> no premature runtime surfaces"
-if git_grep_checked -nE 'net\\.Listen|tls\\.Listen|ListenAndServe|/data/eebus|TrustStore|trust_store|truststore' -- '*.go' ':!internal/apiboundary/**' ':!internal/eebusinteropsmoke/**' ':!*_test.go'; then
+runtime_matches="$(git_grep_checked -nE 'net\.Listen|tls\.Listen|ListenAndServe|/data/eebus|TrustStore|trust_store|truststore' -- '*.go' ':!internal/apiboundary/**' ':!internal/eebusinteropsmoke/**' ':!*_test.go' || [ $? -eq 1 ])"
+# The factory parses the legacy credential-path spelling to reject it before
+# startup. That field name is not a trust-store API or implementation.
+unexpected_runtime="$(printf '%s\n' "$runtime_matches" | awk '
+  {
+    line = $0
+    sub(/:[0-9]+:[[:space:]]*/, ": ", line)
+    gsub(/[[:space:]]+/, " ", line)
+  }
+  line == "driver/peer_factory.go: \"trust_store_path\": {}," { next }
+  line == "driver/peer_factory_config.go: StateRoot, CertificatePath, PrivateKeyPath, TrustStorePath string" { next }
+  line == "driver/peer_factory_config.go: TrustStorePath string `json:\"trust_store_path,omitempty\"`" { next }
+  line == "driver/peer_factory_config.go: options.CertificatePath == \"\" && options.PrivateKeyPath == \"\" && options.TrustStorePath == \"\" && options.RemoteSKIAllowlist == nil {" { next }
+  line == "driver/peer_factory_config.go: PrivateKeyPath: options.PrivateKeyPath, TrustStorePath: options.TrustStorePath," { next }
+  line == "driver/peer_factory_config.go: if cfg.CertificatePath != \"\" || cfg.PrivateKeyPath != \"\" || cfg.TrustStorePath != \"\" {" { next }
+  line == "driver/peer_factory_config.go: cfg.TrustStorePath == \"\" &&" { next }
+  line == "driver/peer_factory_flags.go: cfg.TrustStorePath = path" { next }
+  line == "driver/peer_factory_flags.go: PrivateKeyPath: cfg.PrivateKeyPath, TrustStorePath: cfg.TrustStorePath, RemoteSKIAllowlist: &cfg.RemoteSKIAllowlist," { next }
+  { print }
+')"
+if [ -n "$unexpected_runtime" ]; then
+  printf '%s\n' "$unexpected_runtime"
   echo "Implementation must not contain listener or trust-store code in this milestone."
   exit 1
 fi

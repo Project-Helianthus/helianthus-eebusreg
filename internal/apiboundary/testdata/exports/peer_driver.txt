@@ -1,4 +1,5 @@
 const Kind
+func Factory.BindFlags
 func Factory.Construct
 func Factory.Descriptor
 func Factory.Plan

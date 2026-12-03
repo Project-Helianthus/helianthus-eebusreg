@@ -1,0 +1,169 @@
+package driver
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"net/netip"
+	"sort"
+	"strconv"
+	"strings"
+
+	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
+)
+
+// BindFlags registers the native eeBUS flags on the caller's flag set.
+// The returned function reads the per-invocation options after parsing.
+func (f *Factory) BindFlags(fs *flag.FlagSet) func() (enabled bool, options semdriver.Config) {
+	cfg := peerBindConfig{
+		PairingWindowMode: eebusruntime.PairingPolicyClosed,
+		Interfaces:        []string{}, Subnets: []string{}, RemoteSKIAllowlist: []string{},
+	}
+	fs.BoolVar(&cfg.Enabled, "eebus-enabled", cfg.Enabled, "enable the eeBUS runtime")
+	fs.Func("eebus-listen-port", "eeBUS SHIP listen port (0 remains unconfigured)", func(value string) error {
+		parsed, err := strconv.ParseUint(strings.TrimSpace(value), 10, 16)
+		if err != nil {
+			return fmt.Errorf("invalid eebus-listen-port %q", value)
+		}
+		cfg.ListenPort = uint16(parsed)
+		return nil
+	})
+	fs.Func("eebus-interfaces", "comma-separated explicit eeBUS network interfaces", func(value string) error {
+		cfg.Interfaces = normalizeEEBusInterfaces(value)
+		return nil
+	})
+	fs.Func("eebus-subnets", "comma-separated explicit eeBUS network prefixes", func(value string) error {
+		subnets, err := normalizeEEBusSubnets(value)
+		if err != nil {
+			return err
+		}
+		cfg.Subnets = subnets
+		return nil
+	})
+	fs.Func("eebus-state-root", "eeBUS runtime state root", func(value string) error {
+		path, err := normalizeEEBusPath("eebus-state-root", value)
+		if err != nil {
+			return err
+		}
+		cfg.StateRoot = path
+		return nil
+	})
+	fs.BoolVar(&cfg.DiscoveryEnabled, "eebus-discovery-enabled", cfg.DiscoveryEnabled, "enable eeBUS discovery")
+	fs.Func("eebus-certificate-path", "eeBUS certificate file path", func(value string) error {
+		path, err := normalizeEEBusPath("eebus-certificate-path", value)
+		if err != nil {
+			return err
+		}
+		cfg.CertificatePath = path
+		return nil
+	})
+	fs.Func("eebus-private-key-path", "eeBUS private-key file path", func(value string) error {
+		path, err := normalizeEEBusPath("eebus-private-key-path", value)
+		if err != nil {
+			return err
+		}
+		cfg.PrivateKeyPath = path
+		return nil
+	})
+	fs.Func("eebus-trust-store-path", "eeBUS trust-store file path", func(value string) error {
+		path, err := normalizeEEBusPath("eebus-trust-store-path", value)
+		if err != nil {
+			return err
+		}
+		cfg.TrustStorePath = path
+		return nil
+	})
+	fs.Func("eebus-remote-ski-allowlist", "comma-separated remote eeBUS SKI allowlist", func(value string) error {
+		allowlist, err := normalizeEEBusRemoteSKIAllowlist(value)
+		if err != nil {
+			return err
+		}
+		cfg.RemoteSKIAllowlist = allowlist
+		return nil
+	})
+	fs.Func("eebus-pairing-window-mode", "eeBUS pairing-window mode (closed only)", func(value string) error {
+		mode := eebusruntime.PairingPolicy(strings.ToLower(strings.TrimSpace(value)))
+		if mode != eebusruntime.PairingPolicyClosed {
+			return fmt.Errorf("invalid eebus-pairing-window-mode %q", value)
+		}
+		cfg.PairingWindowMode = mode
+		return nil
+	})
+	return func() (bool, semdriver.Config) {
+		options := peerRuntimeOptions{
+			Config: eebusruntime.Config{
+				Enabled: cfg.Enabled, StateRoot: cfg.StateRoot, DiscoveryEnabled: cfg.DiscoveryEnabled, PairingPolicy: cfg.PairingWindowMode,
+			},
+			Interfaces: &cfg.Interfaces, Subnets: &cfg.Subnets, ListenPort: &cfg.ListenPort, CertificatePath: cfg.CertificatePath,
+			PrivateKeyPath: cfg.PrivateKeyPath, TrustStorePath: cfg.TrustStorePath, RemoteSKIAllowlist: &cfg.RemoteSKIAllowlist,
+		}
+		raw, _ := json.Marshal(options)
+		return cfg.Enabled, semdriver.Config{Enabled: cfg.Enabled, Options: raw}
+	}
+}
+
+func normalizeEEBusInterfaces(value string) []string {
+	return normalizeEEBusList(value, false)
+}
+
+func normalizeEEBusSubnets(value string) ([]string, error) {
+	items := normalizeEEBusList(value, false)
+	seen := make(map[string]struct{}, len(items))
+	normalized := make([]string, 0, len(items))
+	for _, item := range items {
+		prefix, err := netip.ParsePrefix(item)
+		if err != nil {
+			return nil, fmt.Errorf("invalid eebus-subnets prefix %q", item)
+		}
+		canonical := prefix.Masked().String()
+		if _, ok := seen[canonical]; ok {
+			continue
+		}
+		seen[canonical] = struct{}{}
+		normalized = append(normalized, canonical)
+	}
+	sort.Strings(normalized)
+	return normalized, nil
+}
+
+func normalizeEEBusRemoteSKIAllowlist(value string) ([]string, error) {
+	items := normalizeEEBusList(value, true)
+	for _, item := range items {
+		decoded, err := hex.DecodeString(item)
+		if err != nil || len(decoded) != 20 {
+			return nil, fmt.Errorf("invalid eebus-remote-ski-allowlist entry %q", item)
+		}
+	}
+	sort.Strings(items)
+	return items, nil
+}
+
+func normalizeEEBusPath(flagName, value string) (string, error) {
+	if strings.ContainsRune(value, '\x00') {
+		return "", fmt.Errorf("invalid %s: path contains NUL", flagName)
+	}
+	return strings.TrimSpace(value), nil
+}
+
+func normalizeEEBusList(value string, lowercase bool) []string {
+	parts := strings.Split(value, ",")
+	seen := make(map[string]struct{}, len(parts))
+	normalized := make([]string, 0, len(parts))
+	for _, part := range parts {
+		item := strings.TrimSpace(part)
+		if lowercase {
+			item = strings.ToLower(item)
+		}
+		if item == "" {
+			continue
+		}
+		if _, ok := seen[item]; ok {
+			continue
+		}
+		seen[item] = struct{}{}
+		normalized = append(normalized, item)
+	}
+	return normalized
+}

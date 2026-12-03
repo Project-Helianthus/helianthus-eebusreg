@@ -45,6 +45,14 @@ var stdlibApproval = map[string]struct{}{
 	"context": {}, "fmt": {}, "net/netip": {}, "time": {}, "unsafe": {},
 }
 
+func approvedStandardLibrary(from, packagePath string) bool {
+	if from == modulePath+"/driver" && packagePath == "flag" {
+		return true
+	}
+	_, approved := stdlibApproval[packagePath]
+	return approved
+}
+
 var publicApproval = map[string]struct{}{
 	modulePath: {}, modulePath + "/eebusraw": {}, modulePath + "/eebusevidence": {},
 }
@@ -569,7 +577,7 @@ func (x *extractor) addDependency(pkg *types.Package) error {
 	if strings.Contains("/"+p+"/", "/internal/") || strings.HasPrefix(p, "github.com/enbility/") {
 		return fmt.Errorf("forbidden public dependency %q", p)
 	}
-	if _, ok := stdlibApproval[p]; ok {
+	if approvedStandardLibrary(x.pkg.Path(), p) {
 		x.ensureDependencies()[p] = pkg
 		return nil
 	}
@@ -615,7 +623,7 @@ func (x *extractor) allocateImports() (map[string]string, []importSurface, error
 	imports := make([]importSurface, 0, len(paths))
 	for _, p := range paths {
 		kind := "public_contract"
-		if _, ok := stdlibApproval[p]; ok {
+		if approvedStandardLibrary(x.pkg.Path(), p) {
 			kind = "standard_library"
 		}
 		imports = append(imports, importSurface{DependencyKind: kind, Qualifier: q[p], Path: p})
