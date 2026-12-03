@@ -31,11 +31,13 @@ type setting = struct {
 }
 
 type routes = struct {
-	Owner    string
-	Phases   map[string]string
-	Settings map[string]setting
-	Partial  bool
-	Peers    []diagnosisPeerSelector
+	Owner       string
+	Phases      map[string]string
+	Settings    map[string]setting
+	Partial     bool
+	Peers       []diagnosisPeerSelector
+	Observe     func(peerDiagnosisObservation)
+	PeerCurrent func(string, any, string, ...string) bool
 }
 
 type factKey struct {
@@ -89,7 +91,7 @@ func Serve(surface any, address, parent string, facts []fact, settings ...routes
 	}
 	node.WatchVehiclePeerTopology(address, peerSKIs, func(vehicle spineapi.EntityLocalInterface) {
 		refreshPeerDiagnosis(vehicle, owner.Peers)
-	})
+	}, vehicleDiagnosisObserver(owner.Peers, owner.Observe))
 	discoveryLosses, err := publishUseCases(node, address, ready)
 	losses = append(losses, discoveryLosses...)
 	slices.Sort(losses)
@@ -153,7 +155,7 @@ func publishVehicleFacts(node *eebusfacade.OutputNode, address, parent string, f
 	if err := publishTariff(vehicle, facts, owner, ready); err != nil {
 		return losses, err
 	}
-	servePeerDiagnosis(vehicle, facts, ready, owner.Peers)
+	servePeerDiagnosis(vehicle, facts, ready, owner.Peers, owner.PeerCurrent)
 	return losses, nil
 }
 

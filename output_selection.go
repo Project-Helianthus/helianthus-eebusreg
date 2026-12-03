@@ -9,6 +9,7 @@ import (
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/ev"
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/outputpeer"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 )
 
@@ -264,6 +265,14 @@ func (b *OutputBinding) applyVehicle(result LensResult, original *LensResult) er
 
 func (b *OutputBinding) serveVehicle(resource string, facts []vehicleLeafFact, targets vehicleTargets, missing []string) error {
 	entity := b.byResource[resource]
+	if publisher := b.diagnosis; publisher != nil {
+		targets.Observe = func(observation outputpeer.Observation) {
+			publisher.Observe(semreg.ResourceID(resource), observation)
+		}
+		targets.PeerCurrent = func(role string, connection any, route string, fields ...string) bool {
+			return publisher.Current(semreg.ResourceID(resource), role, connection, route, fields...)
+		}
+	}
 	if runtime, ok := b.runtime.(*runtimeImplementation); ok {
 		for _, peer := range runtime.config.OutputVehiclePeers {
 			if string(peer.Vehicle) == resource {
@@ -351,11 +360,13 @@ type vehiclePeerSelector = struct {
 }
 
 type vehicleTargets = struct {
-	Owner    string
-	Phases   map[string]string
-	Settings map[string]vehicleSetting
-	Partial  bool
-	Peers    []vehiclePeerSelector
+	Owner       string
+	Phases      map[string]string
+	Settings    map[string]vehicleSetting
+	Partial     bool
+	Peers       []vehiclePeerSelector
+	Observe     func(outputpeer.Observation)
+	PeerCurrent func(string, any, string, ...string) bool
 }
 
 type vehicleLeafFact = struct {

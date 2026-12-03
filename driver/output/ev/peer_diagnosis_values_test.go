@@ -1,0 +1,39 @@
+package ev
+
+import (
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/Project-Helianthus/helianthus-spine-go/model"
+)
+
+func TestVehiclePeerDiagnosisUsesOnlyExpressibleNativeValues(t *testing.T) {
+	relative := model.AbsoluteOrRelativeTimeType("PT1S")
+	timeout := model.DurationType("PT5S")
+	counter := uint64(0)
+	heartbeat := &model.DeviceDiagnosisHeartbeatDataType{
+		Timestamp: &relative, HeartbeatCounter: &counter, HeartbeatTimeout: &timeout,
+	}
+	values, absent := vehiclePeerValues(heartbeat, 4*time.Second, false, false)
+	if len(absent) != 0 || len(values) != 1 || values[0].Field != "counter" || values[0].Value.Quantity.Number.Coefficient != "0" {
+		t.Fatalf("unexpressible or out-of-scenario heartbeat fields promoted: %+v, %v", values, absent)
+	}
+	absolute := model.AbsoluteOrRelativeTimeType("2026-01-02T03:04:05Z")
+	heartbeat.Timestamp = &absolute
+	values, _ = vehiclePeerValues(heartbeat, 60*time.Second, false, false)
+	if len(values) != 3 || !slices.ContainsFunc(values, func(field peerDiagnosisValue) bool {
+		return field.Field == "timeout" && field.Value.Quantity.Number.Coefficient == "5"
+	}) {
+		t.Fatalf("qualified absolute heartbeat lost fields: %+v", values)
+	}
+	state := &model.DeviceDiagnosisStateDataType{OperatingState: ptr(model.DeviceDiagnosisOperatingStateTypeFailure)}
+	values, absent = vehiclePeerValues(state, 0, true, false)
+	if len(values) != 1 || len(absent) != 0 {
+		t.Fatalf("partial omission erased an error code: %+v, %v", values, absent)
+	}
+	_, absent = vehiclePeerValues(state, 0, false, false)
+	if !slices.Equal(absent, []string{"last_error_code"}) {
+		t.Fatalf("full omission did not withdraw a former error code: %v", absent)
+	}
+}

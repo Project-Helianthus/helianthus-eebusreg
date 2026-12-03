@@ -27,7 +27,7 @@ func TestVehiclePeerTopologyIgnoresUnassignedAndReplacedConnections(t *testing.T
 	calls := map[string]int{}
 	for address, ski := range map[string]string{"b": "first", "c": "second"} {
 		node.WatchVehiclePeerTopology(address, []string{ski},
-			func(spineapi.EntityLocalInterface) { calls[address]++ })
+			func(spineapi.EntityLocalInterface) { calls[address]++ }, nil)
 	}
 	handler := node.vehiclePeers
 	announce := func(ski string, remote spineapi.DeviceRemoteInterface) {

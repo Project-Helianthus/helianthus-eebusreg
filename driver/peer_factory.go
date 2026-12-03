@@ -200,7 +200,7 @@ func (instance *peerInstance) startOutput() error {
 	if err != nil {
 		return instance.abortStart(err)
 	}
-	binding.RetainSession(session.ScopedOperations(), fallbacks)
+	binding.RetainSession(session, fallbacks)
 	output := base.New(binding, enabled, fallbacks)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})

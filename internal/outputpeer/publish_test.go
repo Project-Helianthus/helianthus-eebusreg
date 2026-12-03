@@ -1,0 +1,199 @@
+package outputpeer
+
+import (
+	"context"
+	"maps"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/host"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/runtime"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/runtime/life"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
+)
+
+func TestVehiclePeerDiagnosisPublishesThroughManagedHost(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	const first semreg.ResourceID = "resource:vehicle:first"
+	const second semreg.ResourceID = "resource:vehicle:second"
+	owner := peerFixtureFactory{kind: "fixture.vehicle", start: func(ctx context.Context, session semdriver.Session) error {
+		return publishFixtureVehicles(ctx, session, first, second)
+	}}
+	sessions := make(chan semdriver.Session, 1)
+	observer := peerFixtureFactory{kind: "fixture.observer", start: func(_ context.Context, session semdriver.Session) error {
+		sessions <- session
+		return nil
+	}}
+
+	policy := semreg.FreshnessPolicy{PolicyID: "fresh.fixture", Version: "1.0.0", FreshForNS: "60000000000", RetainForNS: "120000000000", MaxWallUncertaintyNS: "1000000000"}
+	grant := runtime.ObservationGrant{
+		Owner: life.Ref{Driver: owner.kind, Instance: "vehicles"}, Observer: life.Ref{Driver: observer.kind, Instance: "peers"},
+		Resource: first, Priority: 10, Freshness: policy,
+	}
+	for _, name := range []string{"counter", "operating_state", "last_error_code"} {
+		grant.Keys = append(grant.Keys, peerDiagnosisFact(semreg.PublicationBatch{}, first, "cem", "", Value{Field: name}, semreg.EvidenceRef{}, policy, 1).Key)
+	}
+	secondGrant := grant
+	secondGrant.Resource = second
+	secondGrant.Keys = []semreg.FactKey{peerDiagnosisFact(semreg.PublicationBatch{}, second, "cem", "", Value{Field: "counter"}, semreg.EvidenceRef{}, policy, 1).Key}
+	site, err := host.Open(ctx, host.Config{
+		InstallationKey: "vehicle-peer-fixture", BridgeID: "bridge.vehicle", StateDir: t.TempDir(),
+		Instances:         []host.InstanceConfig{{Kind: owner.kind, Instance: "vehicles", Enabled: true}, {Kind: observer.kind, Instance: "peers", Enabled: true}},
+		ObservationGrants: []runtime.ObservationGrant{grant, secondGrant},
+	}, owner, observer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := site.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := site.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := site.WaitInitial(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var session semdriver.Session
+	select {
+	case session = <-sessions:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	publisher := NewPublisher(session.(semdriver.ObservationSession))
+	counterValue := func(value string) Value {
+		return Value{Field: "counter", Value: semreg.Value{Kind: semreg.ValueQuantity, Quantity: &semreg.Quantity{Number: semreg.Decimal{Coefficient: value}, Unit: "unit.one"}}}
+	}
+	event := Observation{Role: "cem", Route: "fixture-peer/1/5", Values: []Value{counterValue("23")}, Payload: []byte(`{"heartbeatCounter":23}`)}
+	event.Role = "energy_guard"
+	if err := publisher.publish(ctx, second, event); err == nil {
+		t.Fatal("second vehicle accepted an ungranted peer role")
+	}
+	event.Role = "cem"
+	event.Connection = "connection-first"
+	if err := publisher.publish(ctx, first, event); err != nil {
+		t.Fatal(err)
+	}
+	state := Value{Field: "operating_state", Value: semreg.Value{Kind: semreg.ValueSymbol, Symbol: &semreg.Symbol{Namespace: vehiclePeerElement + "operating_state", Token: "failure", Known: true}}}
+	code := "fixture"
+	event.Values = []Value{state, {Field: "last_error_code", Value: semreg.Value{Kind: semreg.ValueText, Text: &code}}}
+	event.Payload = []byte(`{"operatingState":"failure","lastErrorCode":"fixture"}`)
+	if err := publisher.publish(ctx, first, event); err != nil {
+		t.Fatal(err)
+	}
+	event.Values = []Value{state}
+	event.Payload = []byte(`{"operatingState":"failure"}`)
+	event.Partial = true
+	if err := publisher.publish(ctx, first, event); err != nil {
+		t.Fatal(err)
+	}
+	assertFixturePeerFacts(t, ctx, session, map[semreg.ResourceID]int{first: 3})
+	event.Partial = false
+	event.Absent = []string{"last_error_code"}
+	if err := publisher.publish(ctx, first, event); err != nil {
+		t.Fatal(err)
+	}
+	assertFixturePeerFacts(t, ctx, session, map[semreg.ResourceID]int{first: 2})
+	other := Observation{Role: "cem", Connection: "connection-second", Route: "fixture-peer/2/5", Values: []Value{counterValue("47")}, Payload: []byte(`{"heartbeatCounter":47}`)}
+	if err := publisher.publish(ctx, second, other); err != nil {
+		t.Fatal(err)
+	}
+	assertFixturePeerFacts(t, ctx, session, map[semreg.ResourceID]int{first: 2, second: 1})
+	successor := Observation{
+		Role: "cem", Connection: "successor-first", Route: "fixture-peer/1/5",
+		Values: []Value{counterValue("67")}, Payload: []byte(`{"heartbeatCounter":67}`),
+	}
+	if err := publisher.publish(ctx, first, successor); err != nil {
+		t.Fatal(err)
+	}
+	if err := publisher.publish(ctx, first, Observation{Role: "cem", Connection: "connection-first", Ended: true}); err != nil {
+		t.Fatal(err)
+	}
+	assertFixturePeerFacts(t, ctx, session, map[semreg.ResourceID]int{first: 1, second: 1})
+	if publisher.Current(first, "cem", "connection-first", successor.Route, "counter") ||
+		publisher.Current(first, "cem", successor.Connection, successor.Route, "operating_state") ||
+		!publisher.Current(first, "cem", successor.Connection, successor.Route, "counter") {
+		t.Fatal("successor qualified a predecessor field or lost its own field")
+	}
+	if err := publisher.publish(ctx, first, Observation{Role: "cem", Connection: "successor-first", Ended: true}); err != nil {
+		t.Fatal(err)
+	}
+	assertFixturePeerFacts(t, ctx, session, map[semreg.ResourceID]int{second: 1})
+}
+
+type peerFixtureFactory struct {
+	kind  semdriver.DriverKind
+	start func(context.Context, semdriver.Session) error
+}
+
+func (f peerFixtureFactory) Descriptor() semdriver.Descriptor {
+	return semdriver.Descriptor{Kinds: []semdriver.DriverKind{f.kind}}
+}
+func (f peerFixtureFactory) Plan(config semdriver.Config) ([]semdriver.InstancePlan, error) {
+	return []semdriver.InstancePlan{{Driver: f.kind, Instance: semdriver.InstanceKey(config.Instance)}}, nil
+}
+func (f peerFixtureFactory) Construct(context.Context, semdriver.InstancePlan) (semdriver.Instance, error) {
+	return f, nil
+}
+func (f peerFixtureFactory) Start(ctx context.Context, session semdriver.Session) error {
+	return f.start(ctx, session)
+}
+func (peerFixtureFactory) FenceWithdrawal() {}
+func (peerFixtureFactory) Stop(context.Context) semdriver.CloseReport {
+	return semdriver.CloseReport{Confirmed: true}
+}
+
+func publishFixtureVehicles(ctx context.Context, session semdriver.Session, ids ...semreg.ResourceID) error {
+	tx, err := session.Publisher().Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Abort(ctx) }()
+	proof, err := peerDiagnosisEvidence("synthetic vehicles")
+	if err != nil {
+		return err
+	}
+	batch := semreg.PublicationBatch{SourceUpserts: []semreg.SourceDescriptor{{
+		ProtocolID: "protocol.fixture", ProfileID: "profile.fixture", ProfileVersion: "1.0.0", State: semreg.SourceCurrent,
+		RegistryEvidence: proof, StartedAt: semreg.TimePoint{UnixNanoseconds: semreg.Int64(strconv.FormatInt(time.Now().UnixNano(), 10)), ClockID: "clock.utc", UncertaintyNS: "0"}, Revision: "1",
+	}}}
+	for _, id := range ids {
+		slot := string(id)
+		batch.ResourceUpserts = append(batch.ResourceUpserts, semreg.Resource{
+			ResourceID: id, Kind: "resource.vehicle", State: semreg.ResourceCurrent, Revision: "1",
+			Anchor: semreg.ResourceAnchor{Class: semreg.AnchorEquipment, Basis: semreg.AnchorOperatorSlot, Slot: &slot, Evidence: []semreg.EvidenceRef{proof}},
+			Origin: semreg.OriginRef{OriginID: semreg.OriginID("origin:" + slot), Kind: semreg.OriginOperator, Evidence: []semreg.EvidenceRef{proof}},
+		})
+	}
+	if err := tx.Stage(batch); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func assertFixturePeerFacts(t *testing.T, ctx context.Context, session semdriver.Session, want map[semreg.ResourceID]int) {
+	t.Helper()
+	cut, err := session.SemanticInput().Capture(ctx, semdriver.Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := make(map[semreg.ResourceID]int)
+	for _, snapshot := range cut.Snapshots {
+		for _, fact := range snapshot.Facts {
+			scope := fact.Key.Dimensions[1].Value.Text
+			if scope == nil {
+				t.Fatalf("unscoped peer fact: %+v", fact.Key)
+			}
+			count[semreg.ResourceID(*scope)]++
+		}
+	}
+	if !maps.Equal(count, want) {
+		t.Fatalf("got %v published peer fields, want %v", count, want)
+	}
+}

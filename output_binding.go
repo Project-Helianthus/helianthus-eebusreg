@@ -11,6 +11,9 @@ import (
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/outputpeer"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 )
 
 const (
@@ -114,6 +117,12 @@ type OutputBinding struct {
 	runtime    Runtime
 	operations interface{}
 	fallbacks  []OutputPowerLimitFallback
+	diagnosis  vehiclePeerObservations
+}
+
+type vehiclePeerObservations interface {
+	Observe(semreg.ResourceID, outputpeer.Observation)
+	Current(semreg.ResourceID, string, any, string, ...string) bool
 }
 
 type boundEntity struct {
@@ -386,6 +395,12 @@ func (b *OutputBinding) RetainSession(operations interface{}, fallbacks []Output
 	}
 	outputBindingGate.Lock()
 	defer outputBindingGate.Unlock()
+	if session, ok := operations.(semdriver.Session); ok {
+		operations = session.ScopedOperations()
+		if observing, ok := session.(semdriver.ObservationSession); ok {
+			b.diagnosis = outputpeer.NewPublisher(observing)
+		}
+	}
 	b.operations = operations
 	b.fallbacks = append([]OutputPowerLimitFallback(nil), fallbacks...)
 }
