@@ -14,3 +14,11 @@ func TestScaledObservationRetainsCatalogPrecision(t *testing.T) {
 		t.Fatal("ratio needing 19 decimal places exceeded the catalog representation")
 	}
 }
+
+func TestObservationRefusesNonrepresentableDecimalPrecision(t *testing.T) {
+	for _, text := range []string{"1e-100000", "1/524288", "1/19073486328125"} {
+		if _, err := parseDecimal(text); err == nil || err.Error() != "inbound: temperature exponent is out of range" {
+			t.Errorf("parseDecimal(%q) error = %v, want the decimal precision rejection", text, err)
+		}
+	}
+}
