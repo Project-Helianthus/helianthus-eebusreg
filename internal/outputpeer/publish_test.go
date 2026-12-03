@@ -34,7 +34,7 @@ func TestVehiclePeerDiagnosisPublishesThroughManagedHost(t *testing.T) {
 		Owner: life.Ref{Driver: owner.kind, Instance: "vehicles"}, Observer: life.Ref{Driver: observer.kind, Instance: "peers"},
 		Resource: first, Priority: 10, Freshness: policy,
 	}
-	for _, name := range []string{"counter", "operating_state", "last_error_code"} {
+	for _, name := range []string{"counter", "operating_state", "last_error_code", "timestamp", "timeout"} {
 		grant.Keys = append(grant.Keys, peerDiagnosisFact(semreg.PublicationBatch{}, first, "cem", "", Value{Field: name}, semreg.EvidenceRef{}, policy, 1).Key)
 	}
 	secondGrant := grant
@@ -125,6 +125,41 @@ func TestVehiclePeerDiagnosisPublishesThroughManagedHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertFixturePeerFacts(t, ctx, session, map[semreg.ResourceID]int{second: 1})
+	renewed := successor
+	renewed.Connection = "connection-renewed"
+	renewed.Route = "fixture-peer/1/9"
+	if err := publisher.publish(ctx, first, renewed); err != nil {
+		t.Fatal(err)
+	}
+	renewed.Route = successor.Route
+	if err := publisher.publish(ctx, first, renewed); err != nil {
+		t.Fatal(err)
+	}
+	renewed.Values = []Value{{Field: "last_error_code", Value: semreg.Value{Kind: semreg.ValueText, Text: &code}}}
+	renewed.Payload = []byte(`{"lastErrorCode":"fixture"}`)
+	if err := publisher.publish(ctx, first, renewed); err != nil {
+		t.Fatal(err)
+	}
+	assertFixturePeerFacts(t, ctx, session, map[semreg.ResourceID]int{first: 2, second: 1})
+	renewed.Values = []Value{
+		{Field: "timestamp", Value: semreg.Value{Kind: semreg.ValueTime, Time: &semreg.TimePoint{ClockID: "clock.utc", UnixNanoseconds: "1767323045000000000", UncertaintyNS: "0"}}},
+		{Field: "timeout", Value: semreg.Value{Kind: semreg.ValueQuantity, Quantity: &semreg.Quantity{Number: semreg.Decimal{Coefficient: "4"}, Unit: "unit.second"}}},
+	}
+	renewed.Payload = []byte(`{"timestamp":"2026-01-02T03:04:05Z","heartbeatTimeout":"PT4S"}`)
+	if err := publisher.publish(ctx, first, renewed); err != nil {
+		t.Fatal(err)
+	}
+	assertFixturePeerFacts(t, ctx, session, map[semreg.ResourceID]int{first: 4, second: 1})
+	renewed.Values = []Value{counterValue("68")}
+	renewed.Absent = []string{"timestamp", "timeout"}
+	renewed.Payload = []byte(`{"timestamp":"PT1S","heartbeatTimeout":"PT5S","heartbeatCounter":68}`)
+	if err := publisher.publish(ctx, first, renewed); err != nil {
+		t.Fatal(err)
+	}
+	assertFixturePeerFacts(t, ctx, session, map[semreg.ResourceID]int{first: 2, second: 1})
+	if publisher.Current(first, "cem", renewed.Connection, renewed.Route, "timestamp", "counter", "timeout") {
+		t.Fatal("unexpressible native values kept the previous qualified heartbeat")
+	}
 }
 
 type peerFixtureFactory struct {

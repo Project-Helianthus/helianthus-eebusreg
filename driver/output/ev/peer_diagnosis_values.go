@@ -20,32 +20,24 @@ func vehiclePeerValues(data any, limit time.Duration, partial, deleted bool) (pr
 	}
 	switch native := data.(type) {
 	case *spine.DeviceDiagnosisHeartbeatDataType:
-		var values []peerDiagnosisValue
-		if stamp := native.Timestamp; stamp != nil {
-			if parsed, err := time.Parse(time.RFC3339Nano, string(*stamp)); err == nil {
-				nanos := parsed.UnixNano()
-				if time.Unix(0, nanos).Equal(parsed) {
-					values = append(values, peerDiagnosisValue{"timestamp", semreg.Value{
-						Kind: semreg.ValueTime,
-						Time: &semreg.TimePoint{UnixNanoseconds: semreg.Int64(strconv.FormatInt(nanos, 10)), ClockID: "clock.utc", UncertaintyNS: "0"},
-					}})
-				}
+		if native.Timestamp != nil {
+			if stamp := peerDiagnosisTimestamp(*native.Timestamp); stamp != nil {
+				present = append(present, peerDiagnosisValue{"timestamp", semreg.Value{Kind: semreg.ValueTime, Time: stamp}})
+			} else {
+				absent = append(absent, "timestamp")
 			}
 		}
 		if counter := native.HeartbeatCounter; counter != nil {
-			values = append(values, peerDiagnosisValue{"counter", peerDiagnosisQuantity(strconv.FormatUint(*counter, 10), 0, "unit.one")})
+			present = append(present, peerDiagnosisValue{"counter", peerDiagnosisQuantity(strconv.FormatUint(*counter, 10), 0, "unit.one")})
 		}
-		if timeout := native.HeartbeatTimeout; timeout != nil && strings.HasPrefix(string(*timeout), "PT") {
-			if elapsed, err := timeout.GetTimeDuration(); err == nil && elapsed > 0 && elapsed <= limit {
-				coefficient, exponent := strconv.FormatInt(int64(elapsed), 10), -9
-				for exponent < 0 && strings.HasSuffix(coefficient, "0") {
-					coefficient = strings.TrimSuffix(coefficient, "0")
-					exponent++
-				}
-				values = append(values, peerDiagnosisValue{"timeout", peerDiagnosisQuantity(coefficient, exponent, "unit.second")})
+		if native.HeartbeatTimeout != nil {
+			if timeout, ok := peerDiagnosisTimeout(*native.HeartbeatTimeout, limit); ok {
+				present = append(present, peerDiagnosisValue{"timeout", timeout})
+			} else {
+				absent = append(absent, "timeout")
 			}
 		}
-		return values, nil
+		return present, absent
 	case *spine.DeviceDiagnosisStateDataType:
 		var values []peerDiagnosisValue
 		if state := native.OperatingState; state != nil {
@@ -61,19 +53,49 @@ func vehiclePeerValues(data any, limit time.Duration, partial, deleted bool) (pr
 					Kind:   semreg.ValueSymbol,
 					Symbol: &semreg.Symbol{Namespace: coordination + "peer.operating_state", Token: token, Known: true},
 				}})
+			} else {
+				absent = append(absent, "operating_state")
 			}
 		}
 		if code := native.LastErrorCode; code != nil {
 			text := string(*code)
-			return append(values, peerDiagnosisValue{"last_error_code", semreg.Value{Kind: semreg.ValueText, Text: &text}}), nil
+			return append(values, peerDiagnosisValue{"last_error_code", semreg.Value{Kind: semreg.ValueText, Text: &text}}), absent
 		}
 		if !partial {
-			return values, []string{"last_error_code"}
+			return values, append(absent, "last_error_code")
 		}
-		return values, nil
+		return values, absent
 	default:
 		return nil, nil
 	}
+}
+
+func peerDiagnosisTimestamp(raw spine.AbsoluteOrRelativeTimeType) *semreg.TimePoint {
+	parsed, err := time.Parse(time.RFC3339Nano, string(raw))
+	if err != nil {
+		return nil
+	}
+	nanos := parsed.UnixNano()
+	if !time.Unix(0, nanos).Equal(parsed) {
+		return nil
+	}
+	return &semreg.TimePoint{UnixNanoseconds: semreg.Int64(strconv.FormatInt(nanos, 10)), ClockID: "clock.utc", UncertaintyNS: "0"}
+}
+
+func peerDiagnosisTimeout(raw spine.DurationType, limit time.Duration) (semreg.Value, bool) {
+	if !strings.HasPrefix(string(raw), "PT") {
+		return semreg.Value{}, false
+	}
+	elapsed, err := raw.GetTimeDuration()
+	if err != nil || elapsed <= 0 || elapsed > limit {
+		return semreg.Value{}, false
+	}
+	coefficient, exponent := strconv.FormatInt(int64(elapsed), 10), -9
+	for exponent < 0 && strings.HasSuffix(coefficient, "0") {
+		coefficient = strings.TrimSuffix(coefficient, "0")
+		exponent++
+	}
+	return peerDiagnosisQuantity(coefficient, exponent, "unit.second"), true
 }
 
 func peerDiagnosisQuantity(coefficient string, exponent int, unit semreg.DefinitionID) semreg.Value {

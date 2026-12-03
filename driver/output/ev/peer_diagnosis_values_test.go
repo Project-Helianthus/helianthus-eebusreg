@@ -16,7 +16,7 @@ func TestVehiclePeerDiagnosisUsesOnlyExpressibleNativeValues(t *testing.T) {
 		Timestamp: &relative, HeartbeatCounter: &counter, HeartbeatTimeout: &timeout,
 	}
 	values, absent := vehiclePeerValues(heartbeat, 4*time.Second, false, false)
-	if len(absent) != 0 || len(values) != 1 || values[0].Field != "counter" || values[0].Value.Quantity.Number.Coefficient != "0" {
+	if !slices.Equal(absent, []string{"timestamp", "timeout"}) || len(values) != 1 || values[0].Field != "counter" || values[0].Value.Quantity.Number.Coefficient != "0" {
 		t.Fatalf("unexpressible or out-of-scenario heartbeat fields promoted: %+v, %v", values, absent)
 	}
 	absolute := model.AbsoluteOrRelativeTimeType("2026-01-02T03:04:05Z")
