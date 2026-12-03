@@ -3,6 +3,7 @@ package eebusfacade
 import (
 	"bytes"
 	"context"
+	"sync"
 	"time"
 )
 
@@ -25,12 +26,12 @@ func (coordinator *firstTrustCoordinator) revoke(ctx context.Context, request fi
 	if !found {
 		serializationKey = request.associationRef[:]
 	}
-	unlock := coordinator.lockOutgoingAttemptLane(serializationKey)
+	unlock := sync.OnceFunc(coordinator.lockOutgoingAttemptLane(serializationKey))
 	defer unlock()
-	return coordinator.revokeSerialized(ctx, request)
+	return coordinator.revokeSerialized(ctx, request, unlock)
 }
 
-func (coordinator *firstTrustCoordinator) revokeSerialized(ctx context.Context, request firstTrustRevocationRequest) string {
+func (coordinator *firstTrustCoordinator) revokeSerialized(ctx context.Context, request firstTrustRevocationRequest, releaseAttemptLane func()) string {
 	ctx = firstTrustContext(ctx)
 	if ctx.Err() != nil {
 		return "request_cancelled"
@@ -65,6 +66,7 @@ func (coordinator *firstTrustCoordinator) revokeSerialized(ctx context.Context, 
 			coordinator.finishIncompleteRevocation()
 			return "revocation_withdrawal_incomplete"
 		}
+		releaseAttemptLane()
 		return coordinator.finishRevocationWithdrawal(ctx, request, binding, subject)
 	}
 	if result, handled := coordinator.firstTrustOperationReplayLocked(request.operationID, "revocation", binding); handled {
@@ -133,13 +135,18 @@ func (coordinator *firstTrustCoordinator) revokeSerialized(ctx context.Context, 
 	switch publicationOutcome {
 	case "durable":
 		coordinator.controlView = cloneFirstTrustControlView(publication.target)
-		coordinator.cancelRevokedOutgoingAttemptsLocked(removedAttempts)
+		coordinator.cancelRevokedOutgoingAttemptsLocked(removedAttempts, true)
 		coordinator.phase = firstTrustPairingClosed
 		coordinator.recovery = "REVOKED"
 		coordinator.recoveryReasonCode = "REVOKED_ASSOCIATION"
 		coordinator.mu.Unlock()
+		releaseAttemptLane()
 		coordinator.notifyTrustAdminProjection()
-		return coordinator.finishRevocationWithdrawal(ctx, request, binding, subject)
+		outcome := coordinator.finishRevocationWithdrawal(ctx, request, binding, subject)
+		coordinator.mu.Lock()
+		coordinator.cancelRevokedOutgoingAttemptsLocked(removedAttempts, false)
+		coordinator.mu.Unlock()
+		return outcome
 	case "unknown":
 		coordinator.recoveryOperation = nil
 		coordinator.phase = firstTrustDisabled

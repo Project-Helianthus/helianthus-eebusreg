@@ -32,9 +32,11 @@ func roomChoiceSample(fact placedFact, sample driver.Sample) (driver.Sample, boo
 	sample.From.For.Key.FactID = choice.ID
 	sample.From.PathKey += "/supported-choice"
 	sample.Candidate.Key = sample.From.For.Key
-	sample.Candidate.CandidateID += ".supported-choice"
-	if sample.Candidate.Value != nil {
-		sample.Candidate.Value = &choice.Value
-	}
+	sample.Candidate.CandidateID = roomChoiceCandidateID(sample.Candidate.CandidateID)
+	sample.Candidate.Value = &choice.Value
 	return sample, true
+}
+
+func roomChoiceCandidateID(id semreg.CandidateID) semreg.CandidateID {
+	return id + ".supported-choice"
 }

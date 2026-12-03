@@ -1318,20 +1318,6 @@ func (coordinator *firstTrustCoordinator) operatorAdminV1RetryResolutionLocked(
 	}
 }
 
-func (bridge *operatorAdminV1Bridge) newOperationID(highWater uint64) ([32]byte, bool) {
-	if len(bridge.operationIDs) >= operatorAdminV1BridgeMaximumReferences {
-		return [32]byte{}, false
-	}
-	for attempt := 0; attempt < operatorAdminV1BridgeReferenceAttempts; attempt++ {
-		operationID, ok := firstTrustReadOrdinal(bridge.random)
-		if _, collision := bridge.operationIDs[operationID]; ok && !collision && firstTrustOperationOrdinal(operationID) > highWater {
-			bridge.operationIDs[operationID] = struct{}{}
-			return operationID, true
-		}
-	}
-	return [32]byte{}, false
-}
-
 func mapOperatorAdminV1CoordinatorOutcome(outcome string) string {
 	switch outcome {
 	case "open_empty", "candidate_selected", "connection_started", "trusted", "transient_trusted", "cancelled", "retry_requested", "revoked":

@@ -140,18 +140,14 @@ func sampleOf(scope Scope, fact placedFact, source driver.Source, subject semreg
 		sourced := timePoint(fact.observed)
 		sourceAt = &sourced
 	}
-	value := factValue(fact)
-	if fact.availability == semreg.AvailabilityWithdrawn {
-		value = nil
-	}
 	policy := fact.policy
 	if policy == "" {
 		policy = "policy.heating"
 	}
 	candidate := semreg.FactCandidate{
-		CandidateID: semreg.CandidateID(opaqueID("candidate.", scope.Installation, scope.Instance, fact.path)),
+		CandidateID: factCandidateID(scope, fact.path),
 		Key:         factKey(fact.fact, subject),
-		Value:       value,
+		Value:       factValue(fact),
 		Quality: semreg.Quality{
 			Assertion: semreg.AssertionObserved, Qualification: semreg.QualificationQualified, Promotion: semreg.PromotionPromoted,
 			Validity: semreg.ValidityGood, Availability: fact.availability, Freshness: fact.freshness,
@@ -177,8 +173,12 @@ func sourceIDOf(scope Scope, device string) semreg.SourceID {
 	return source
 }
 
+func factCandidateID(scope Scope, path string) semreg.CandidateID {
+	return semreg.CandidateID(opaqueID("candidate.", scope.Installation, scope.Instance, path))
+}
+
 func admittedSample(fact placedFact) bool {
-	if fact.symbol != nil && !fact.symbol.Known {
+	if fact.withdrawn || (fact.symbol != nil && !fact.symbol.Known) {
 		return false
 	}
 	return catalogFact(fact.fact)
