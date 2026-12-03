@@ -15,11 +15,12 @@ type roomModeKey struct {
 }
 
 var roomModeSettings = map[string]struct {
-	operation  semreg.DefinitionID
-	capability semreg.DefinitionID
+	family, dimension     string
+	operation, capability semreg.DefinitionID
 }{
-	"thermal.room.mode_zone":         {"thermal.room.operation_set_zone_mode", "thermal.room.capability_set_zone_mode"},
-	"thermal.room.mode_zone_cooling": {"thermal.room.operation_set_zone_cooling_mode", "thermal.room.capability_set_zone_cooling_mode"},
+	"thermal.room.mode_zone":         {"room", "thermal.dimension.room", "thermal.room.operation_set_zone_mode", "thermal.room.capability_set_zone_mode"},
+	"thermal.room.mode_zone_cooling": {"room", "thermal.dimension.room", "thermal.room.operation_set_zone_cooling_mode", "thermal.room.capability_set_zone_cooling_mode"},
+	"thermal.mode.dhw":               {"dhw", "thermal.dimension.dhw", "thermal.operation.set_dhw_mode", "thermal.capability.set_dhw_mode"},
 }
 
 func roomModeRoutes(routes []semdriver.SettingRoute, resources map[string]operations.Capture) map[roomModeKey]int {
@@ -32,7 +33,7 @@ func roomModeRoutes(routes []semdriver.SettingRoute, resources map[string]operat
 		key := route.For.Key
 		setting, known := roomModeSettings[string(key.FactID)]
 		if !ok || !known || key.PackID != pack.ID || key.PackVersion != pack.Version ||
-			dimensionText(key, "thermal.dimension.room") != resource ||
+			dimensionText(key, setting.dimension) != resource ||
 			route.Operation != (semreg.DefinitionRef{Pack: pack, ID: setting.operation, Version: version}) {
 			continue
 		}
@@ -48,10 +49,13 @@ func admittedRoomModes(routes []semdriver.SettingRoute, resources map[string]ope
 	counts := roomModeRoutes(routes, resources)
 	admitted := map[roomModeKey][]string{}
 	for _, result := range results {
-		if result.Family != "room" || !result.RuntimeEnabled || !result.LensAdmitted || result.Overlapping {
+		if !result.RuntimeEnabled || !result.LensAdmitted || result.Overlapping {
 			continue
 		}
-		for element := range roomModeSettings {
+		for element, setting := range roomModeSettings {
+			if setting.family != result.Family {
+				continue
+			}
 			key := roomModeKey{result.ResourceID, element}
 			if counts[key] == 1 {
 				if modes := currentRoomModes(result.Facts, element); len(modes) >= 2 {
@@ -113,7 +117,7 @@ func (s retainedOutputSession) RoomModeFor(resource, element string) func(semreg
 	return func(ref semreg.DefinitionRef, args []semreg.TypedField, budget operations.Budget, actor, scenario string) (operations.Outcome, error) {
 		if len(args) != 1 || args[0].ID != semreg.DefinitionID(element) || args[0].Value.Symbol == nil ||
 			!slices.Contains(current.roomModes[key], args[0].Value.Symbol.Token) {
-			return operations.Outcome{Reply: operations.ReplyNACK, Reason: "room mode unsupported"}, nil
+			return operations.Outcome{Reply: operations.ReplyNACK, Reason: "operation mode unsupported"}, nil
 		}
 		return write(s.ctx, ref, args, budget, actor, scenario)
 	}
