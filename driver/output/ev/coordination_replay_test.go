@@ -58,13 +58,15 @@ func TestAddressedUnnumberedTariffWrite(t *testing.T) {
 	client, remote := bindCoordinationReplay(t, entity, feature, kind, wire)
 
 	type ownerCall struct {
-		id     semreg.DefinitionID
-		args   []semreg.TypedField
-		budget operations.Budget
+		id       semreg.DefinitionID
+		args     []semreg.TypedField
+		budget   operations.Budget
+		actor    string
+		scenario string
 	}
 	calls := make(chan ownerCall, 2)
-	feature.owner.Write = func(_ context.Context, definition semreg.DefinitionRef, args []semreg.TypedField, budget operations.Budget, _, _ string) (operations.Outcome, error) {
-		calls <- ownerCall{definition.ID, args, budget}
+	feature.owner.Write = func(_ context.Context, definition semreg.DefinitionRef, args []semreg.TypedField, budget operations.Budget, actor, scenario string) (operations.Outcome, error) {
+		calls <- ownerCall{definition.ID, args, budget, actor, scenario}
 		if err := coordinationtest.ValidateVehicleEffects(definition, args); err != nil {
 			return operations.Outcome{}, err
 		}
@@ -83,12 +85,15 @@ func TestAddressedUnnumberedTariffWrite(t *testing.T) {
 		}},
 	}
 	cmd := model.CmdType{IncentiveTableData: &model.IncentiveTableDataType{IncentiveTable: []model.IncentiveTableType{table}}}
+	assertRefusedCoordinationAnnouncements(t, remote, wire, client, feature, cmd, model.UseCaseActorTypeEnergyBroker, model.UseCaseActorTypeEnergyGuard, 3, calls)
+	announceCoordinationPeer(t, remote, coordinationAnnouncement(client, model.UseCaseActorTypeEnergyBroker, 3))
 	if code := replayCoordinationWrite(t, remote, wire, client, feature, 1, cmd); code != model.ErrorNumberTypeNoError {
 		t.Fatalf("grouped tariff wire result = %d", code)
 	}
 	select {
 	case call := <-calls:
-		if call.id != "evse.operation."+incentiveOperation || call.budget.Absolute.IsZero() || len(call.args) != 3 ||
+		if call.id != "evse.operation."+incentiveOperation || call.actor != "EnergyBroker" || call.scenario != "CEVC-sc3" ||
+			call.budget.Absolute.IsZero() || len(call.args) != 3 ||
 			call.args[1].Value.Records == nil || len(*call.args[1].Value.Records) != 2 {
 			t.Fatalf("unexpected owner call: %+v", call)
 		}
@@ -109,7 +114,7 @@ func TestAddressedUnnumberedTariffWrite(t *testing.T) {
 	}
 }
 
-func bindCoordinationReplay(t *testing.T, entity spineapi.EntityLocalInterface, feature spineapi.FeatureLocalInterface, kind model.FeatureTypeType, wire *coordinationWire) (*model.FeatureAddressType, *spine.DeviceRemote) {
+func bindCoordinationReplay(t *testing.T, entity spineapi.EntityLocalInterface, feature spineapi.FeatureLocalInterface, kind model.FeatureTypeType, wire spineapi.SenderInterface) (*model.FeatureAddressType, *spine.DeviceRemote) {
 	t.Helper()
 	remote := spine.NewDeviceRemote(entity.Device(), "synthetic-coordination-peer", wire)
 	remote.UpdateDevice(&model.NetworkManagementDeviceDescriptionDataType{
@@ -125,6 +130,75 @@ func bindCoordinationReplay(t *testing.T, entity spineapi.EntityLocalInterface, 
 		t.Fatal(err)
 	}
 	return client.Address(), remote
+}
+
+func coordinationAnnouncement(address *model.FeatureAddressType, actor model.UseCaseActorType, scenario model.UseCaseScenarioSupportType) model.UseCaseInformationDataType {
+	return model.UseCaseInformationDataType{Address: address, Actor: &actor, UseCaseSupport: []model.UseCaseSupportType{diagnosisSupport(cevc, scenario)}}
+}
+
+func announceCoordinationPeer(t *testing.T, remote spineapi.DeviceRemoteInterface, announcements ...model.UseCaseInformationDataType) {
+	t.Helper()
+	manager := remote.Entity([]model.AddressEntityType{0}).FeatureOfTypeAndRole(model.FeatureTypeTypeNodeManagement, model.RoleTypeSpecial)
+	if _, err := manager.UpdateData(true, model.FunctionTypeNodeManagementUseCaseData,
+		&model.NodeManagementUseCaseDataType{UseCaseInformation: announcements}, nil, nil); err != nil {
+		t.Fatal(err.String())
+	}
+}
+
+func assertRefusedCoordinationAnnouncements[T any](t *testing.T, remote *spine.DeviceRemote, wire *coordinationWire, client *model.FeatureAddressType,
+	server spineapi.FeatureLocalInterface, command model.CmdType, actor, wrongActor model.UseCaseActorType, scenario model.UseCaseScenarioSupportType, calls <-chan T,
+) {
+	t.Helper()
+	if code := replayCoordinationWrite(t, remote, wire, client, server, 20, command); code != model.ErrorNumberTypeCommandRejected || len(calls) != 0 {
+		t.Fatalf("unannounced writer reached owner or returned %d", code)
+	}
+	for i, test := range []struct {
+		name   string
+		change func(*model.UseCaseInformationDataType)
+	}{
+		{"actor", func(a *model.UseCaseInformationDataType) { a.Actor = &wrongActor }},
+		{"device", func(a *model.UseCaseInformationDataType) {
+			a.Address.Device = ptr(model.AddressDeviceType("other-peer"))
+		}},
+		{"entity", func(a *model.UseCaseInformationDataType) { a.Address.Entity = []model.AddressEntityType{2} }},
+		{"feature", func(a *model.UseCaseInformationDataType) { a.Address.Feature = ptr(model.AddressFeatureType(2)) }},
+		{"use case", func(a *model.UseCaseInformationDataType) { a.UseCaseSupport[0].UseCaseName = ptr(opev) }},
+		{"version", func(a *model.UseCaseInformationDataType) {
+			a.UseCaseSupport[0].UseCaseVersion = ptr(model.SpecificationVersionType("1.0.0"))
+		}},
+		{"availability", func(a *model.UseCaseInformationDataType) { a.UseCaseSupport[0].UseCaseAvailable = ptr(false) }},
+		{"scenario", func(a *model.UseCaseInformationDataType) {
+			a.UseCaseSupport[0].ScenarioSupport = []model.UseCaseScenarioSupportType{4}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			address := *client
+			announcement := coordinationAnnouncement(&address, actor, scenario)
+			test.change(&announcement)
+			announceCoordinationPeer(t, remote, announcement)
+			if code := replayCoordinationWrite(t, remote, wire, client, server, model.MsgCounterType(21+i), command); code != model.ErrorNumberTypeCommandRejected || len(calls) != 0 {
+				t.Fatalf("mismatched announcement reached owner or returned %d", code)
+			}
+		})
+	}
+	announceCoordinationPeer(t, remote, coordinationAnnouncement(client, actor, scenario),
+		coordinationAnnouncement(client, model.UseCaseActorTypeCEM, scenario))
+	if code := replayCoordinationWrite(t, remote, wire, client, server, 29, command); code != model.ErrorNumberTypeCommandRejected || len(calls) != 0 {
+		t.Fatalf("conflicting roles reached owner or returned %d", code)
+	}
+	t.Run("different connection with the same address", func(t *testing.T) {
+		other := spine.NewDeviceRemote(server.Device(), remote.Ski(), wire)
+		other.UpdateDevice(&model.NetworkManagementDeviceDescriptionDataType{
+			DeviceAddress: &model.DeviceAddressType{Device: client.Device},
+		})
+		entity := spine.NewEntityRemote(other, model.EntityTypeTypeCEM, client.Entity)
+		entity.AddFeature(spine.NewFeatureRemote(uint(*client.Feature), entity, server.Type(), model.RoleTypeClient))
+		other.AddEntity(entity)
+		announceCoordinationPeer(t, other, coordinationAnnouncement(client, actor, scenario))
+		if code := replayCoordinationWrite(t, other, wire, client, server, 30, command); code != model.ErrorNumberTypeCommandRejected || len(calls) != 0 {
+			t.Fatalf("connection without the binding reached owner or returned %d", code)
+		}
+	})
 }
 
 func replayCoordinationWrite(t *testing.T, remote *spine.DeviceRemote, wire *coordinationWire, client *model.FeatureAddressType, feature spineapi.FeatureLocalInterface, counter model.MsgCounterType, command model.CmdType) model.ErrorNumberType {
@@ -182,9 +256,9 @@ func TestAddressedCurveGroupAndScopedDelete(t *testing.T) {
 	wire := &coordinationWire{results: make(chan coordinationResult, 8)}
 	client, remote := bindCoordinationReplay(t, entity, feature, kind, wire)
 	calls := make(chan map[semreg.DefinitionID]semreg.Value, 3)
-	feature.target.Write = func(_ context.Context, definition semreg.DefinitionRef, args []semreg.TypedField, budget operations.Budget, _, _ string) (operations.Outcome, error) {
+	feature.target.Write = func(_ context.Context, definition semreg.DefinitionRef, args []semreg.TypedField, budget operations.Budget, actor, scenario string) (operations.Outcome, error) {
 		fields := make(map[semreg.DefinitionID]semreg.Value, len(args))
-		if definition.ID == "evse.operation."+curveOperation && !budget.Absolute.IsZero() {
+		if definition.ID == "evse.operation."+curveOperation && !budget.Absolute.IsZero() && actor == "EnergyGuard" && scenario == "CEVC-sc2" {
 			for _, field := range args {
 				fields[field.ID] = field.Value
 			}
@@ -204,6 +278,13 @@ func TestAddressedCurveGroupAndScopedDelete(t *testing.T) {
 		},
 	}
 	command := model.CmdType{TimeSeriesListData: &model.TimeSeriesListDataType{TimeSeriesData: []model.TimeSeriesDataType{series}}}
+	assertRefusedCoordinationAnnouncements(t, remote, wire, client, feature, command, model.UseCaseActorTypeEnergyGuard, model.UseCaseActorTypeEnergyBroker, 2, calls)
+	address := *client
+	address.Feature = nil
+	announceCoordinationPeer(t, remote, coordinationAnnouncement(&address, model.UseCaseActorTypeEnergyGuard, 2))
+	clientEntity := remote.Entity(client.Entity)
+	clientEntity.RemoveAllFeatures()
+	clientEntity.AddFeature(spine.NewFeatureRemote(uint(*client.Feature), clientEntity, kind, model.RoleTypeClient))
 	if code := replayCoordinationWrite(t, remote, wire, client, feature, 1, command); code != model.ErrorNumberTypeNoError {
 		t.Fatalf("group curve wire result = %d", code)
 	}

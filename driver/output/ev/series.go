@@ -405,7 +405,7 @@ func (f *seriesFeature) deleteCurve(msg *spineapi.Message) model.ErrorType {
 }
 
 func (f *seriesFeature) dispatchCurve(msg *spineapi.Message, args []semreg.TypedField) model.ErrorType {
-	outcome := dispatchEV(f.target, msg, curveOperation, "CEVC-sc2", args)
+	outcome := dispatchCEVC(f.target, f, msg, curveOperation, model.UseCaseActorTypeEnergyGuard, 2, args)
 	if outcome.ErrorNumber == model.ErrorNumberTypeNoError {
 		msg.Cmd.TimeSeriesListData = localData[*model.TimeSeriesListDataType](f, model.FunctionTypeTimeSeriesListData)
 		msg.FilterPartial, msg.FilterDelete = nil, nil

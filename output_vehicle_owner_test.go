@@ -232,6 +232,19 @@ func TestOutputVehicleOrdinarySessionOwners(t *testing.T) {
 			"bindingRequest": map[string]any{"clientAddress": sources[i], "serverAddress": destination, "serverFeatureType": kind},
 		}, true)
 	}
+	management := vehicleNodeManagement()
+	management.Device = peer.name
+	var announcements []any
+	for i, kind := range []string{"TimeSeries", "IncentiveTable"} {
+		announcements = append(announcements, map[string]any{
+			"actor": "CEM", "address": clients[kind], "useCaseSupport": []any{map[string]any{
+				"useCaseName": "coordinatedEvCharging", "useCaseVersion": "1.0.1",
+				"useCaseAvailable": true, "scenarioSupport": []int{i + 2},
+			}},
+		})
+	}
+	peer.receiver.HandleShipPayloadMessage(peer.settingRequest(t, management, vehicleNodeManagement(), "notify", "nodeManagementUseCaseData",
+		map[string]any{"useCaseInformation": announcements}))
 
 	assertDedicatedGuardSession(t, service, servers["LoadControl"], owner, fixture.Writes)
 	checkVehicleReads(t, peer, servers, fixture.InitialReads)
