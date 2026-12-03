@@ -58,21 +58,23 @@ type monitoringStartupWithoutRegistry struct {
 
 func (monitoringStartupWithoutRegistry) Native() semdriver.NativeRegistry { return nil }
 
-func monitoringFactor(t *testing.T, ctx context.Context, site *host.Site) semreg.FactCandidate {
+const monitoredFactorID = "infrastructure.limit.pv_curtailment_factor"
+
+func monitoringFacts(t *testing.T, ctx context.Context, site *host.Site) map[semreg.DefinitionID]semreg.FactCandidate {
 	t.Helper()
 	cut, err := site.Tree().SemanticInput(semdriver.Filter{}).Capture(ctx, semdriver.Filter{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	out := make(map[semreg.DefinitionID]semreg.FactCandidate)
 	for _, snapshot := range cut.Snapshots {
 		for _, fact := range snapshot.Facts {
-			if fact.Key.FactID == "infrastructure.limit.pv_curtailment_factor" && len(fact.Candidates) == 1 {
-				return fact.Candidates[0]
+			if len(fact.Candidates) == 1 {
+				out[fact.Key.FactID] = fact.Candidates[0]
 			}
 		}
 	}
-	t.Fatal("paired configuration did not reach the ordinary SemReg host")
-	return semreg.FactCandidate{}
+	return out
 }
 
 func TestManagedPeerPublishesQualifiedConfiguration(t *testing.T) {
@@ -91,7 +93,7 @@ func testManagedPeerPublishesQualifiedConfiguration(t *testing.T, entityType str
 	at := time.Now().UTC().Truncate(time.Second).Add(-time.Second + 123456789*time.Nanosecond)
 	ski := strings.Repeat("a", 40)
 	source := eebusfacade.RemoteSourceNotice{
-		Kind: eebusfacade.RemoteSourceQualifiedConfiguration, SKI: ski, Generation: 1,
+		Kind: eebusfacade.RemoteSourceQualifiedReadings, SKI: ski, Generation: 1,
 		Configuration: []eebusfacade.QualifiedConfigurationValue{{
 			Device: "test-grid-device", Entity: []uint64{3}, EntityType: entityType, Actor: "GridConnectionPoint", Feature: 5, Key: 3,
 			Field: "powerLimitationFactor", Unit: "%", Generation: 1, ObservedAt: at, Carrier: "reply",
@@ -110,6 +112,17 @@ func testManagedPeerPublishesQualifiedConfiguration(t *testing.T, entityType str
 	if err != nil {
 		t.Fatal(err)
 	}
+	source.AggregateEnergy = []eebusfacade.QualifiedAggregateEnergy{{
+		Device: "test-grid-device", Entity: []uint64{4}, EntityType: "PVSystem", Actor: "PVSystem",
+		Field: "yieldTotal", Unit: "Wh", ObservedAt: at, Carrier: "reply",
+		Direction: eebusfacade.AggregateDirection{Session: 1, PositiveDirection: "consume", Coefficient: -2,
+			MeasurementFeature: 7, MeasurementID: 4, ElectricalFeature: 8, ConnectionID: 2, ParameterID: 5},
+	}, {
+		Device: "test-grid-device", Entity: []uint64{5}, EntityType: "BatterySystem", Actor: "BatterySystem",
+		Field: "energyDischarged", Unit: "Wh", ObservedAt: at, Carrier: "reply",
+		Direction: eebusfacade.AggregateDirection{Session: 1, PositiveDirection: "consume", Coefficient: -3,
+			MeasurementFeature: 7, MeasurementID: 4, ElectricalFeature: 8, ConnectionID: 2, ParameterID: 5},
+	}}
 	runtime := &startupMonitoringRuntime{source: source}
 	// Keep the ordinary driver and host; replace only the native I/O fixture.
 	field := reflect.ValueOf(instance).Elem().FieldByName("runtime")
@@ -142,7 +155,8 @@ func testManagedPeerPublishesQualifiedConfiguration(t *testing.T, entityType str
 	if runtime.sourceNotice == nil {
 		t.Fatal("native source callback is not installed")
 	}
-	factor := monitoringFactor(t, ctx, site)
+	facts := monitoringFacts(t, ctx, site)
+	factor := facts[monitoredFactorID]
 	if factor.Value == nil || factor.Value.Quantity == nil {
 		t.Fatalf("managed observation has no quantity: %+v", factor)
 	}
@@ -151,14 +165,26 @@ func testManagedPeerPublishesQualifiedConfiguration(t *testing.T, entityType str
 		factor.Times.SourceAt == nil || factor.Times.SourceAt.UnixNanoseconds != semreg.Int64(fmt.Sprint(at.UnixNano())) {
 		t.Fatalf("ratio or original source time changed: %+v, %+v", magnitude, factor.Times.SourceAt)
 	}
+	assertManagedAggregateEnergy(t, facts, semreg.AvailabilityAvailable, semreg.FreshnessFresh)
+	source.AggregateEnergy[0].Direction.PositiveDirection = "produce"
+	runtime.sourceNotice(source)
+	facts = monitoringFacts(t, ctx, site)
+	yield := facts["pv.energy.generated"]
+	if yield.Quality.Availability != semreg.AvailabilityUnavailable || facts[monitoredFactorID].Quality.Availability != semreg.AvailabilityAvailable {
+		t.Fatalf("direction withdrawal did not isolate the aggregate: %+v", yield)
+	}
+	source.AggregateEnergy[0].Direction.PositiveDirection = "consume"
+	runtime.sourceNotice(source)
 	retiredCallback(eebusfacade.RemoteSourceNotice{Kind: eebusfacade.RemoteSourceGenerationStopped, SKI: ski, Generation: 1})
-	if current := monitoringFactor(t, ctx, site); current.Quality.Freshness == semreg.FreshnessStale {
+	if current := monitoringFacts(t, ctx, site)[monitoredFactorID]; current.Quality.Freshness == semreg.FreshnessStale {
 		t.Fatal("an aborted attempt retired the current publication")
 	}
 	runtime.sourceNotice(eebusfacade.RemoteSourceNotice{Kind: eebusfacade.RemoteSourceGenerationStopped, SKI: ski, Generation: 1})
 	source.Configuration[0].Coefficient = 25
 	runtime.sourceNotice(source)
-	stale := monitoringFactor(t, ctx, site)
+	facts = monitoringFacts(t, ctx, site)
+	assertManagedAggregateEnergy(t, facts, semreg.AvailabilityAvailable, semreg.FreshnessStale)
+	stale := facts[monitoredFactorID]
 	if stale.Value == nil || stale.Value.Quantity == nil || stale.Value.Quantity.Number != magnitude || stale.Quality.Freshness != semreg.FreshnessStale {
 		t.Fatalf("retired generation altered the retained observation: %+v", stale)
 	}
@@ -169,16 +195,34 @@ func testManagedPeerPublishesQualifiedConfiguration(t *testing.T, entityType str
 	source.Configuration[0].Scale = 0
 	runtime.sourceNotice(source)
 	runtime.sourceNotice(eebusfacade.RemoteSourceNotice{Kind: eebusfacade.RemoteSourceGenerationStopped, SKI: ski, Generation: 1})
-	successor := monitoringFactor(t, ctx, site)
+	successor := monitoringFacts(t, ctx, site)[monitoredFactorID]
 	if successor.Value == nil || successor.Value.Quantity == nil || successor.Value.Quantity.Number.Coefficient != "25" ||
 		successor.Quality.Freshness == semreg.FreshnessStale {
 		t.Fatalf("the old connection retirement affected the new connection: %+v", successor)
 	}
 	source.Configuration = nil
 	runtime.sourceNotice(source)
-	omitted := monitoringFactor(t, ctx, site)
+	omitted := monitoringFacts(t, ctx, site)[monitoredFactorID]
 	if omitted.Value == nil || omitted.Value.Quantity == nil || omitted.Value.Quantity.Number != successor.Value.Quantity.Number ||
 		omitted.Quality.Availability != semreg.AvailabilityUnavailable {
 		t.Fatalf("the observed omission did not hold the value as unavailable: %+v", omitted)
+	}
+}
+
+func assertManagedAggregateEnergy(t *testing.T, facts map[semreg.DefinitionID]semreg.FactCandidate, availability semreg.Availability, freshness semreg.Freshness) {
+	t.Helper()
+	for _, expected := range []struct {
+		id          semreg.DefinitionID
+		coefficient string
+	}{
+		{"pv.energy.generated", "72"},
+		{"storage.system.energy_discharged", "108"},
+	} {
+		fact := facts[expected.id]
+		if fact.Quality.Availability != availability || fact.Quality.Freshness != freshness ||
+			fact.Value == nil || fact.Value.Quantity == nil || fact.Value.Quantity.Unit != "unit.joule" ||
+			fact.Value.Quantity.Number.Coefficient != expected.coefficient || fact.Value.Quantity.Number.Exponent10 != 2 {
+			t.Fatalf("managed aggregate %s lost value or lifecycle: %+v", expected.id, fact)
+		}
 	}
 }

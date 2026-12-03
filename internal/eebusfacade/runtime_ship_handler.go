@@ -21,11 +21,11 @@ type runtimeDeviceProvider interface {
 }
 
 type runtimeServiceHandler struct {
-	mu                       sync.Mutex
-	publishMu                sync.Mutex
-	qualifiedConfigurationMu sync.Mutex
-	spineWG                  sync.WaitGroup
-	spineWork                sync.WaitGroup
+	mu                  sync.Mutex
+	publishMu           sync.Mutex
+	qualifiedReadingsMu sync.Mutex
+	spineWG             sync.WaitGroup
+	spineWork           sync.WaitGroup
 
 	runtimeID                    string
 	localSKI                     string

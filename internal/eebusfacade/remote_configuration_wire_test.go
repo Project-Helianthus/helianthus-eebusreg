@@ -32,7 +32,7 @@ func TestManagedGridConfigurationArrivesThroughAddressedSpine(t *testing.T) {
 		},
 		remoteSource: func(notice RemoteSourceNotice) { notices <- notice },
 	}
-	rig := newUseCaseRig(t, "wire", ski, 3, announceBoth(scenarioRange(1), nil), handler.publishQualifiedConfiguration)
+	rig := newUseCaseRig(t, "wire", ski, 3, announceBoth(scenarioRange(1), nil), handler.publishQualifiedReadings)
 	handler.remoteUseCases = rig.useCases
 	server := rig.entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeDeviceConfiguration, spinemodel.RoleTypeServer)
 	local := rig.local.EntityForType(spinemodel.EntityTypeTypeCEM).GetOrAddFeature(
@@ -111,7 +111,7 @@ func TestManagedGridConfigurationArrivesThroughAddressedSpine(t *testing.T) {
 	expect(spinemodel.CmdClassifierTypeReply, 6125)
 	expect(spinemodel.CmdClassifierTypeNotify, 6238)
 	paired.Store(false)
-	handler.reconcileQualifiedConfigurationTrust()
+	handler.reconcileQualifiedReadingsTrust()
 	select {
 	case notice := <-notices:
 		if notice.SKI != ski || notice.Generation != 1 || len(notice.Configuration) != 0 {
@@ -121,7 +121,7 @@ func TestManagedGridConfigurationArrivesThroughAddressedSpine(t *testing.T) {
 		t.Fatal("trust withdrawal did not reach the driver")
 	}
 	paired.Store(true)
-	handler.reconcileQualifiedConfigurationTrust()
+	handler.reconcileQualifiedReadingsTrust()
 	select {
 	case notice := <-notices:
 		if len(notice.Configuration) != 1 || notice.Configuration[0].Coefficient != 6238 {
