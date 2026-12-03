@@ -43,6 +43,7 @@ func serveSystemFunctionModes(surface any, address string, facts []fact, write r
 	var losses []string
 	var data monitoredSystemFunctions
 	var announcements []eebusfacade.OutputUseCase
+	var withdrawals []model.UseCaseNameType
 	overrun := monitoredDHWOverrun(selected[dhwOverrunElement])
 	var heatingRoute *roomHeatingModeRoute
 	for _, row := range systems {
@@ -59,9 +60,7 @@ func serveSystemFunctionModes(surface any, address string, facts []fact, write r
 		losses = append(losses, gaps...)
 		if len(gaps) != 0 {
 			if available {
-				if err := node.WithdrawUseCase(address, actor, row.monitoringUseCase); err != nil {
-					return losses, err
-				}
+				withdrawals = append(withdrawals, row.monitoringUseCase)
 			}
 			continue
 		}
@@ -100,13 +99,13 @@ func serveSystemFunctionModes(surface any, address string, facts []fact, write r
 	} else {
 		heatingRoute = nil
 	}
-	if entity.EntityType() == room && heatingRoute == nil {
-		if err := publishRoomHeatingModeUseCase(node, address, false); err != nil {
-			return losses, err
-		}
-	}
 	if len(data.current.HvacSystemFunctionData) == 0 {
-		return losses, nil
+		if roomFeature != nil {
+			if err := retainReadOnlySystemFunctionModes(roomFeature); err != nil {
+				return losses, err
+			}
+		}
+		return losses, withdrawModeUseCases(node, address, actor, withdrawals, entity.EntityType() == room)
 	}
 	if feature == nil {
 		if err := node.AddServerFeature(address, "hvac"); err != nil {
@@ -135,6 +134,9 @@ func serveSystemFunctionModes(surface any, address string, facts []fact, write r
 			return losses, err
 		}
 	}
+	if err := withdrawModeUseCases(node, address, actor, withdrawals, entity.EntityType() == room && heatingRoute == nil); err != nil {
+		return losses, err
+	}
 	if heatingRoute != nil {
 		roomFeature.route.Store(heatingRoute)
 		if err := publishRoomHeatingModeUseCase(node, address, true); err != nil {
@@ -143,6 +145,34 @@ func serveSystemFunctionModes(surface any, address string, facts []fact, write r
 		}
 	}
 	return losses, nil
+}
+
+func withdrawModeUseCases(node *eebusfacade.OutputNode, address string, actor model.UseCaseActorType, withdrawals []model.UseCaseNameType, withdrawHeating bool) error {
+	for _, name := range withdrawals {
+		if err := node.WithdrawUseCase(address, actor, name); err != nil {
+			return err
+		}
+	}
+	if withdrawHeating {
+		return publishRoomHeatingModeUseCase(node, address, false)
+	}
+	return nil
+}
+
+func retainReadOnlySystemFunctionModes(feature spineapi.FeatureLocalInterface) error {
+	function := model.FunctionTypeHvacSystemFunctionListData
+	current, ok := feature.DataCopy(function).(*model.HvacSystemFunctionListDataType)
+	if !ok || current == nil {
+		return nil
+	}
+	for i := range current.HvacSystemFunctionData {
+		row := &current.HvacSystemFunctionData[i]
+		if row.IsOperationModeIdChangeable != nil && *row.IsOperationModeIdChangeable {
+			row.IsOperationModeIdChangeable = ptr(false)
+			return writeData(feature, function, current)
+		}
+	}
+	return nil
 }
 
 func monitoredModes(row systemRow, supportedElement string, current, supported semreg.Value) ([]model.HvacOperationModeDescriptionDataType, *model.HvacOperationModeIdType, []string) {

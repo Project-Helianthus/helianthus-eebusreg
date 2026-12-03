@@ -98,3 +98,56 @@ func TestManagedRoomHeatingModeUsesExternalOwnerWithoutChangingObservations(t *t
 		t.Fatal("withdrawn route remained writable")
 	}
 }
+
+func TestRoomModeWithdrawalRetainsObservationAndReplacementFeature(t *testing.T) {
+	node := preparedNode(t)
+	apply := func(element string) {
+		t.Helper()
+		var facts []fact
+		if element != "" {
+			supported := element + "_supported"
+			facts = []fact{
+				{Element: element, Value: symbol(element, "off"), Assertion: semreg.AssertionObserved},
+				{Element: supported, Value: semreg.Value{Kind: semreg.ValueSymbols, Symbols: []semreg.Symbol{
+					{Namespace: semreg.DefinitionID(supported), Token: "off", Known: true},
+					{Namespace: semreg.DefinitionID(supported), Token: "on", Known: true},
+				}}, Assertion: semreg.AssertionObserved},
+			}
+		}
+		_, err := ServeRoomHeatingModes(node, "c", facts, func(semreg.DefinitionRef, []semreg.TypedField, operations.Budget, string, string) (operations.Outcome, error) {
+			return operations.Outcome{Reply: operations.ReplyACK}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const heating = "thermal.room.mode_zone"
+	const cooling = "thermal.room.mode_zone_cooling"
+	const function = model.FunctionTypeHvacSystemFunctionListData
+	readFeature := func() spineapi.FeatureLocalInterface {
+		return serverFeature(outputEntity(node, "c"), model.FeatureTypeTypeHvac)
+	}
+	apply(heating)
+	original := readFeature()
+	apply("")
+	retained := original.DataCopy(function).(*model.HvacSystemFunctionListDataType).HvacSystemFunctionData
+	if len(retained) != 1 || *retained[0].CurrentOperationModeId != 3 || *retained[0].IsOperationModeIdChangeable {
+		t.Fatalf("withdrawn mode was not retained read-only: %+v", retained)
+	}
+
+	apply(heating)
+	original = readFeature()
+	apply(cooling)
+	if feature := readFeature(); feature != original {
+		t.Fatal("cooling monitoring replaced the room HVAC feature")
+	}
+	coolingRows := original.DataCopy(function).(*model.HvacSystemFunctionListDataType).HvacSystemFunctionData
+	if len(coolingRows) != 1 || *coolingRows[0].SystemFunctionId != 2 || *coolingRows[0].IsOperationModeIdChangeable {
+		t.Fatalf("cooling monitoring yielded wrong function: %+v", coolingRows)
+	}
+	apply(heating)
+	if readFeature() != original || !node.HasUseCaseSupport("c", model.UseCaseActorTypeHVACRoom, model.UseCaseNameTypeConfigurationOfRoomHeatingSystemFunction) {
+		t.Fatal("heating configuration did not recover on the same HVAC feature")
+	}
+}
