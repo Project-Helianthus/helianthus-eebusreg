@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/eebusraw"
 	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	spinemodel "github.com/Project-Helianthus/helianthus-spine-go/model"
 )
@@ -65,6 +66,7 @@ type RemoteSourceNotice struct {
 	ObservedAt time.Time
 	Priority   int32
 	Path       string
+	Target     eebusraw.FeatureTargetV1
 }
 
 // RemoteSourceFunc receives qualified observations and stopped generations for one instance.
@@ -133,6 +135,7 @@ func (handler *runtimeServiceHandler) noteRemoteNotify(payload spineapi.EventPay
 	}
 	handler.notifySource(RemoteSourceNotice{
 		Kind: RemoteSourceValue, SKI: ski, Generation: after.generation, Value: after.value, ObservedAt: after.at,
+		Target: after.target,
 	})
 }
 
@@ -146,6 +149,7 @@ type remoteNotifyView struct {
 	generation uint64
 	value      string
 	at         time.Time
+	target     eebusraw.FeatureTargetV1
 }
 
 func (handler *runtimeServiceHandler) remoteNotify(ski string, feature spineapi.FeatureRemoteInterface, function spinemodel.FunctionType) (remoteNotifyView, bool) {
@@ -159,41 +163,32 @@ func (handler *runtimeServiceHandler) remoteNotify(ski string, feature spineapi.
 }
 
 func (bridge *rawFeatureRuntimeBridge) remoteNotifyView(ski string, feature spineapi.FeatureRemoteInterface, function spinemodel.FunctionType) (remoteNotifyView, bool) {
-	address, addressed := notifyFeatureAddress(feature)
-	if bridge == nil || ski == "" || function == "" || !addressed {
+	if bridge == nil || ski == "" || function == "" || isNilRawRuntimeValue(feature) {
 		return remoteNotifyView{}, false
 	}
 	bridge.mu.Lock()
 	defer bridge.mu.Unlock()
-	var found remoteNotifiedData
-	ok := false
-	for _, stored := range bridge.remoteSubscriptions.notified {
-		if stored.failure != nil || stored.entry == nil || stored.entry.lease == nil || stored.entry.lease.ski != ski {
-			continue
-		}
-		if stored.target.Function != string(function) || stored.target.FeatureAddress != address || stored.runtime.ConnectionGeneration == 0 {
-			continue
-		}
-		if !ok || stored.notifiedAt.After(found.notifiedAt) {
-			found = stored
-			ok = true
-		}
+	lease := bridge.leasesBySKI[ski]
+	if lease == nil || lease.retired || bridge.currentRuntimeEpoch() != lease.runtimeEpoch {
+		return remoteNotifyView{}, false
 	}
-	if !ok {
+	locator, complete := remoteNotifiedLocator(lease, feature)
+	if !complete || !sameRawRuntimeValue(lease.remote.FeatureByAddress(feature.Address()), feature) {
+		return remoteNotifyView{}, false
+	}
+	state := &bridge.remoteSubscriptions
+	found, ok := state.notified[rawFeatureLocatorKey(locator)+"\x00"+string(function)]
+	if !ok || found.failure != nil || found.entry == nil || found.entry.lease != lease ||
+		state.active[found.entry.key] != found.entry || found.runtime.ConnectionGeneration == 0 {
 		return remoteNotifyView{}, false
 	}
 	encoded, err := json.Marshal(found.value.Clone())
 	if err != nil || len(encoded) == 0 || string(encoded) == "null" {
 		return remoteNotifyView{}, false
 	}
-	return remoteNotifyView{generation: found.runtime.ConnectionGeneration, value: string(encoded), at: found.notifiedAt}, true
-}
-
-func notifyFeatureAddress(feature spineapi.FeatureRemoteInterface) (uint64, bool) {
-	if isNilRawRuntimeValue(feature) || feature.Address() == nil || feature.Address().Feature == nil {
-		return 0, false
-	}
-	return uint64(*feature.Address().Feature), true
+	return remoteNotifyView{
+		generation: found.runtime.ConnectionGeneration, value: string(encoded), at: found.notifiedAt, target: found.target.Clone(),
+	}, true
 }
 
 func (handler *runtimeServiceHandler) stoppedSourceNoticesLocked() []RemoteSourceNotice {
