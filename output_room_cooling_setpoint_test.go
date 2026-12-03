@@ -57,7 +57,7 @@ func testManagedMixedRoomSetpoints(t *testing.T, shared bool) {
 	if len(observed.SetpointData) != map[bool]int{true: 2, false: 4}[shared] {
 		t.Fatalf("Setpoint server records: %+v", observed)
 	}
-	write := offlinepeer.RoomHeatingSetpointClient(t, service.LocalDevice(), address.Entity, address.Feature, nil)
+	write := offlinepeer.RoomSetpointClient(t, service.LocalDevice(), address.Entity, address.Feature, nil)
 	if response := write(ctx, uint(coolingID), 22, true); response != offlinepeer.Accepted {
 		t.Fatalf("native Setpoint write: %d", response)
 	}
@@ -84,6 +84,14 @@ func testManagedMixedRoomSetpoints(t *testing.T, shared bool) {
 		t.Fatalf("cooling write after unrelated withdrawal: %d", response)
 	}
 	assertMixedRoomSetpointCall(t, ctx, owner.requests, "cooling")
+	if !shared {
+		if response := write(ctx, 2, 22, true); response == offlinepeer.Accepted {
+			t.Fatal("withdrawn heating identifier still accepts writes")
+		}
+		if len(owner.requests) != 0 {
+			t.Fatal("withdrawn heating identifier reached an owner")
+		}
+	}
 }
 
 func coolingSetpointForOn(t *testing.T, peer *vehicleReader, address vehicleWireAddress) offlinepeer.SetpointID {

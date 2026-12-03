@@ -20,8 +20,8 @@ type HVACSetpointRelationListData = model.HvacSystemFunctionSetpointRelationList
 // SetpointID is the wire identifier within one Setpoint feature.
 type SetpointID = model.SetpointIdType
 
-// RoomHeatingSetpointClient sends CRHT partial writes to one addressed Setpoint server.
-func RoomHeatingSetpointClient(t *testing.T, local spineapi.DeviceLocalInterface, entity []uint, feature uint, observeDeadline func(time.Time)) func(context.Context, uint, int64, bool) int {
+// RoomSetpointClient sends addressed partial writes to one addressed Setpoint server.
+func RoomSetpointClient(t *testing.T, local spineapi.DeviceLocalInterface, entity []uint, feature uint, observeDeadline func(time.Time)) func(context.Context, uint, int64, bool) int {
 	t.Helper()
 	wire := newThermalPeer(t, local, model.FeatureTypeTypeSetpoint)
 	address := make([]model.AddressEntityType, len(entity))

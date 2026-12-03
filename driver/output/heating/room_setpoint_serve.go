@@ -58,18 +58,39 @@ func ServeRoomSetpoints(surface any, address string, observation any) ([]string,
 	}
 	if len(names) != 0 {
 		if err := publishRoomSetpointData(hvac, feature, data); err != nil {
-			return nil, err
+			return nil, errors.Join(err, discardRoomSetpointData(node, address, hvac, feature))
 		}
-	} else if hvac != nil && hvac.setpointRelation.Swap(false) {
-		if err := writeData(hvac, roomSetpointRelation, &model.HvacSystemFunctionSetpointRelationListDataType{}); err != nil {
-			return nil, err
-		}
+		feature.route.Store(&roomSetpointRoute{targets: data.targets, write: cut.Write})
+	} else if err := clearRoomSetpointRelation(hvac); err != nil {
+		return nil, errors.Join(err, discardRoomSetpointData(node, address, hvac, feature))
 	}
 	losses, err := updateRoomSetpointUseCases(node, address, cut, names)
-	if len(names) != 0 && err == nil {
-		feature.route.Store(&roomSetpointRoute{targets: data.targets, write: cut.Write})
+	if err != nil {
+		err = errors.Join(err, discardRoomSetpointData(node, address, hvac, feature))
 	}
 	return losses, err
+}
+
+func clearRoomSetpointRelation(hvac *roomModeFeature) error {
+	if hvac == nil || !hvac.setpointRelation.Swap(false) {
+		return nil
+	}
+	return writeData(hvac, roomSetpointRelation, &model.HvacSystemFunctionSetpointRelationListDataType{})
+}
+
+func discardRoomSetpointData(node *eebusfacade.OutputNode, address string, hvac *roomModeFeature, feature *roomSetpointFeature) error {
+	var failures []error
+	if feature != nil {
+		feature.route.Store(nil)
+		failures = append(failures, publishSetpointLists(feature, roomSetpoints{}))
+	}
+	failures = append(failures, clearRoomSetpointRelation(hvac))
+	for _, row := range roomSetpointRows {
+		if node.HasUseCaseSupport(address, model.UseCaseActorTypeHVACRoom, row.name) {
+			failures = append(failures, node.WithdrawUseCase(address, model.UseCaseActorTypeHVACRoom, row.name))
+		}
+	}
+	return errors.Join(failures...)
 }
 
 func updateRoomSetpointUseCases(node *eebusfacade.OutputNode, address string, cut eebusfacade.RoomSetpointCut,
@@ -106,7 +127,7 @@ func updateRoomSetpointUseCases(node *eebusfacade.OutputNode, address string, cu
 	return losses, nil
 }
 
-func publishRoomSetpointData(hvac *roomModeFeature, setpoint *roomSetpointFeature, data roomSetpoints) error {
+func publishSetpointLists(setpoint *roomSetpointFeature, data roomSetpoints) error {
 	for _, entry := range []struct {
 		function model.FunctionType
 		value    any
@@ -118,6 +139,13 @@ func publishRoomSetpointData(hvac *roomModeFeature, setpoint *roomSetpointFeatur
 		if err := writeData(setpoint, entry.function, entry.value); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func publishRoomSetpointData(hvac *roomModeFeature, setpoint *roomSetpointFeature, data roomSetpoints) error {
+	if err := publishSetpointLists(setpoint, data); err != nil {
+		return err
 	}
 	if err := writeData(hvac, roomSetpointRelation, &data.relations); err != nil {
 		return err
@@ -178,7 +206,7 @@ func (feature *roomSetpointFeature) dispatchSetpointWrite(msg *spineapi.Message)
 		{ID: semreg.DefinitionID("thermal.room.setpoint_" + target.function + "_value"), Value: value},
 	}
 	outcome, err := route.write(thermalRef("thermal.room.operation_set_"+target.function+"_setpoint"), args,
-		operations.Budget{Absolute: deadline, Timeout: remaining}, string(model.UseCaseActorTypeConfigurationAppliance), roomSetpointRowsByFunction(target.function).scenario)
+		operations.Budget{Absolute: deadline, Timeout: remaining}, string(model.UseCaseActorTypeConfigurationAppliance), roomSetpointRowFor(target.function).scenario)
 	if err != nil || outcome.Reply != operations.ReplyACK {
 		return reject("room setpoint was not accepted")
 	}

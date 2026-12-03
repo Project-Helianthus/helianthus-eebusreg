@@ -38,7 +38,7 @@ func TestManagedRoomHeatingSetpointsUseTheAddressedOwnerAndRetainObservation(t *
 		}
 		address := peer.discovery(t).server(t, rooms[i], "Setpoint")
 		deadlines := make(chan time.Time, 3)
-		write := offlinepeer.RoomHeatingSetpointClient(t, service.LocalDevice(), address.Entity, address.Feature, func(deadline time.Time) {
+		write := offlinepeer.RoomSetpointClient(t, service.LocalDevice(), address.Entity, address.Feature, func(deadline time.Time) {
 			deadlines <- deadline
 		})
 		if result := write(ctx, 2, 22, true); result != offlinepeer.Accepted {

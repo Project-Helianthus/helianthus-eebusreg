@@ -26,7 +26,7 @@ var roomSetpointRows = [...]roomSetpointRow{
 	{"cooling", "CRCT-sc1", model.UseCaseNameTypeConfigurationOfRoomCoolingTemperature, model.UseCaseNameTypeMonitoringOfRoomCoolingSystemFunction},
 }
 
-func roomSetpointRowsByFunction(function string) roomSetpointRow {
+func roomSetpointRowFor(function string) roomSetpointRow {
 	for _, row := range roomSetpointRows {
 		if row.function == function {
 			return row
@@ -146,7 +146,7 @@ func (data *roomSetpoints) merge(segment roomSetpoints) bool {
 
 func sameObservedSetpoint(left, right eebusfacade.RoomSetpoint) bool {
 	return setpointIdentity(left) == setpointIdentity(right) &&
-		left.Route.SourceEpochID == right.Route.SourceEpochID && left.Route.DriverGeneration == right.Route.DriverGeneration &&
+		left.Route.ServiceInstance == right.Route.ServiceInstance && left.Route.SourceEpochID == right.Route.SourceEpochID && left.Route.DriverGeneration == right.Route.DriverGeneration &&
 		reflect.DeepEqual(left.Value, right.Value) && reflect.DeepEqual(left.Minimum, right.Minimum) &&
 		reflect.DeepEqual(left.Maximum, right.Maximum) && reflect.DeepEqual(left.Step, right.Step)
 }
