@@ -15,13 +15,14 @@ type vehiclePeerTopology struct {
 
 type vehiclePeerWatch struct {
 	peers   []string
-	refresh func(spineapi.EntityLocalInterface)
+	reads   *VehiclePeerReads
+	refresh func(spineapi.EntityLocalInterface, *VehiclePeerReads)
 	observe func(spineapi.EntityLocalInterface, spineapi.EventPayload)
 }
 
 // WatchVehiclePeerTopology retries discovery for the configured vehicle when its
 // authenticated peer becomes available on this output node.
-func (n *OutputNode) WatchVehiclePeerTopology(address string, peers []string, refresh func(spineapi.EntityLocalInterface), observe func(spineapi.EntityLocalInterface, spineapi.EventPayload)) {
+func (n *OutputNode) WatchVehiclePeerTopology(address string, peers []string, refresh func(spineapi.EntityLocalInterface, *VehiclePeerReads), observe func(spineapi.EntityLocalInterface, spineapi.EventPayload)) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	vehicle := n.byLetter[address]
@@ -33,8 +34,12 @@ func (n *OutputNode) WatchVehiclePeerTopology(address string, peers []string, re
 		n.vehiclePeers = &vehiclePeerTopology{node: n, watches: map[string]vehiclePeerWatch{}}
 		_ = spine.Events.Subscribe(n.vehiclePeers)
 	}
-	n.vehiclePeers.watches[address] = vehiclePeerWatch{peers: peers, refresh: refresh, observe: observe}
-	refresh(vehicle)
+	reads := n.vehiclePeers.watches[address].reads
+	if reads == nil {
+		reads = &VehiclePeerReads{}
+	}
+	n.vehiclePeers.watches[address] = vehiclePeerWatch{peers: peers, reads: reads, refresh: refresh, observe: observe}
+	refresh(vehicle, reads)
 }
 
 func (n *OutputNode) dropVehiclePeerWatchLocked(address string) {
@@ -73,7 +78,7 @@ func (watch *vehiclePeerTopology) HandleEvent(payload spineapi.EventPayload) {
 		}
 		vehicle := n.byLetter[address]
 		if discovery {
-			selection.refresh(vehicle)
+			selection.refresh(vehicle, selection.reads)
 		}
 		if selection.observe != nil && (disconnect || observation && payload.LocalFeature.Entity() == vehicle) {
 			selection.observe(vehicle, payload)

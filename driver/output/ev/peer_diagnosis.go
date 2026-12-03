@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	model "github.com/Project-Helianthus/helianthus-spine-go/model"
@@ -83,48 +84,31 @@ func servePeerDiagnosis(entity spineapi.EntityLocalInterface, facts []fact, read
 	}
 }
 
-func refreshPeerDiagnosis(vehicle spineapi.EntityLocalInterface, peers []diagnosisPeerSelector) {
+func refreshPeerDiagnosis(vehicle spineapi.EntityLocalInterface, peers []diagnosisPeerSelector, reads *eebusfacade.VehiclePeerReads) {
 	local := vehicle.FeatureOfTypeAndRole(model.FeatureTypeTypeDeviceDiagnosis, model.RoleTypeClient)
 	if local == nil {
 		return
 	}
+	var routes []eebusfacade.VehiclePeerReadRoute
 	for _, row := range peerDiagnoses {
 		remote := diagnosisPeer(vehicle.Device(), row, peers)
-		if remote != nil {
-			connectPeerDiagnosis(local, remote, peers)
-		}
-	}
-}
-
-func connectPeerDiagnosis(local spineapi.FeatureLocalInterface, remote spineapi.FeatureRemoteInterface, peers []diagnosisPeerSelector) {
-	client, ok := local.(spineapi.ConnectedSubscriptionClient)
-	if !ok {
-		return
-	}
-	created, err := client.EnsureRemoteSubscription(remote)
-	if err != nil || !created {
-		return
-	}
-	heartbeat, state := false, false
-	for _, row := range peerDiagnoses {
-		if diagnosisPeer(local.Device(), row, peers) != remote {
+		if remote == nil {
 			continue
 		}
+		index := slices.IndexFunc(routes, func(route eebusfacade.VehiclePeerReadRoute) bool { return route.Remote == remote })
+		if index < 0 {
+			index = len(routes)
+			routes = append(routes, eebusfacade.VehiclePeerReadRoute{Remote: remote})
+		}
 		support := diagnosisScenarios(remote.Device(), row, remote.Address().Entity)
-		heartbeat = heartbeat || slices.Contains(support, row.heartbeat)
-		state = state || slices.Contains(support, row.state)
-	}
-	for _, read := range []struct {
-		function model.FunctionType
-		admitted bool
-	}{
-		{model.FunctionTypeDeviceDiagnosisHeartbeatData, heartbeat},
-		{model.FunctionTypeDeviceDiagnosisStateData, state},
-	} {
-		if ops := remote.Operations()[read.function]; read.admitted && ops != nil && ops.Read() {
-			_, _ = local.RequestRemoteData(read.function, nil, nil, remote)
+		if slices.Contains(support, row.heartbeat) {
+			routes[index].Heartbeat = true
+		}
+		if slices.Contains(support, row.state) {
+			routes[index].State = true
 		}
 	}
+	reads.Refresh(local, routes)
 }
 
 func diagnosisFacts(facts []fact, role string) map[string]semreg.Value {

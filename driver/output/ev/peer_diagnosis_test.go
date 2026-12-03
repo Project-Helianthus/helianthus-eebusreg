@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	model "github.com/Project-Helianthus/helianthus-spine-go/model"
@@ -14,6 +15,7 @@ type diagnosisSender struct {
 	spineapi.SenderInterface
 	subscriptions []model.FeatureAddressType
 	reads         []model.FeatureAddressType
+	functions     []model.FunctionType
 }
 
 func (s *diagnosisSender) Subscribe(_ *model.FeatureAddressType, dest *model.FeatureAddressType, _ model.FeatureTypeType) (*model.MsgCounterType, error) {
@@ -21,12 +23,21 @@ func (s *diagnosisSender) Subscribe(_ *model.FeatureAddressType, dest *model.Fea
 	return ptr(model.MsgCounterType(1)), nil
 }
 
-func (s *diagnosisSender) Request(_ model.CmdClassifierType, _, dest *model.FeatureAddressType, _ bool, _ []model.CmdType) (*model.MsgCounterType, error) {
+func (s *diagnosisSender) Request(_ model.CmdClassifierType, _, dest *model.FeatureAddressType, _ bool, commands []model.CmdType) (*model.MsgCounterType, error) {
 	s.reads = append(s.reads, *dest)
+	for _, command := range commands {
+		switch {
+		case command.DeviceDiagnosisHeartbeatData != nil:
+			s.functions = append(s.functions, model.FunctionTypeDeviceDiagnosisHeartbeatData)
+		case command.DeviceDiagnosisStateData != nil:
+			s.functions = append(s.functions, model.FunctionTypeDeviceDiagnosisStateData)
+		}
+	}
 	return ptr(model.MsgCounterType(1)), nil
 }
 
 func TestVehiclePeerDiagnosisUsesDistinctRoles(t *testing.T) {
+	var reads eebusfacade.VehiclePeerReads
 	_, vehicle := preparedVehicle(t)
 	guard, guardSender := syntheticDiagnosticPeer(t, vehicle.Device(), "synthetic-guard", model.UseCaseActorTypeEnergyGuard, []model.UseCaseSupportType{
 		diagnosisSupport(opev, 2, 3), diagnosisSupport(cevc, 5, 7),
@@ -40,7 +51,7 @@ func TestVehiclePeerDiagnosisUsesDistinctRoles(t *testing.T) {
 	facts := append(diagnosisFixture("energy_guard", "4"), diagnosisFixture("energy_broker", "6")...)
 	ready := map[scenarioKey]bool{{opev, 1}: true, {oscev, 1}: true, {cevc, 2}: true}
 	servePeerDiagnosis(vehicle, facts, ready, syntheticDiagnosisAssociations())
-	refreshPeerDiagnosis(vehicle, syntheticDiagnosisAssociations())
+	refreshPeerDiagnosis(vehicle, syntheticDiagnosisAssociations(), &reads)
 	for _, row := range []struct {
 		address *model.FeatureAddressType
 		sender  *diagnosisSender
@@ -59,14 +70,14 @@ func TestVehiclePeerDiagnosisUsesDistinctRoles(t *testing.T) {
 	facts = append(diagnosisFixture("energy_guard", "5"), diagnosisFixture("energy_broker", "6")...)
 	ready = map[scenarioKey]bool{{opev, 1}: true, {oscev, 1}: true, {cevc, 2}: true}
 	servePeerDiagnosis(vehicle, facts, ready, syntheticDiagnosisAssociations())
-	refreshPeerDiagnosis(vehicle, syntheticDiagnosisAssociations())
+	refreshPeerDiagnosis(vehicle, syntheticDiagnosisAssociations(), &reads)
 	if ready[scenarioKey{opev, 2}] || !ready[scenarioKey{cevc, 5}] || !ready[scenarioKey{cevc, 6}] {
 		t.Fatalf("use-case heartbeat timeouts were conflated: %v", ready)
 	}
 	facts[0].Key.Dimensions[0].Value.Symbol.Namespace = "evse.dimension.vehicle"
 	ready = map[scenarioKey]bool{{opev, 1}: true, {oscev, 1}: true, {cevc, 2}: true}
 	servePeerDiagnosis(vehicle, facts, ready, syntheticDiagnosisAssociations())
-	refreshPeerDiagnosis(vehicle, syntheticDiagnosisAssociations())
+	refreshPeerDiagnosis(vehicle, syntheticDiagnosisAssociations(), &reads)
 	if ready[scenarioKey{opev, 2}] || ready[scenarioKey{cevc, 5}] || !ready[scenarioKey{cevc, 6}] {
 		t.Fatalf("wrong role namespace or timeout crossed scopes: %v", ready)
 	}
@@ -76,6 +87,7 @@ func TestVehiclePeerDiagnosisUsesDistinctRoles(t *testing.T) {
 }
 
 func TestVehiclePeerDiagnosisRequiresCodeOnlyForCoordinatedCharging(t *testing.T) {
+	var reads eebusfacade.VehiclePeerReads
 	_, vehicle := preparedVehicle(t)
 	syntheticDiagnosticPeer(t, vehicle.Device(), "synthetic-guard", model.UseCaseActorTypeEnergyGuard, []model.UseCaseSupportType{
 		diagnosisSupport(cevc, 5, 7),
@@ -98,7 +110,7 @@ func TestVehiclePeerDiagnosisRequiresCodeOnlyForCoordinatedCharging(t *testing.T
 	facts = append(facts, diagnosisFixture("cem", "4")...)
 	ready := map[scenarioKey]bool{{oscev, 1}: true, {cevc, 2}: true}
 	servePeerDiagnosis(vehicle, facts, ready, syntheticDiagnosisAssociations())
-	refreshPeerDiagnosis(vehicle, syntheticDiagnosisAssociations())
+	refreshPeerDiagnosis(vehicle, syntheticDiagnosisAssociations(), &reads)
 	if !ready[scenarioKey{oscev, 2}] || !ready[scenarioKey{oscev, 3}] ||
 		!ready[scenarioKey{cevc, 7}] || ready[scenarioKey{cevc, 8}] {
 		t.Fatalf("diagnosis presence crossed peer roles: %v", ready)
@@ -165,6 +177,7 @@ func syntheticDiagnosisAssociations() []diagnosisPeerSelector {
 }
 
 func TestVehicleDiagnosisUsesOnlyTheAssociatedPeer(t *testing.T) {
+	var firstReads, secondReads eebusfacade.VehiclePeerReads
 	node, first := preparedVehicle(t)
 	if err := node.AddEntity("EV", "c", "a"); err != nil {
 		t.Fatal(err)
@@ -177,22 +190,23 @@ func TestVehicleDiagnosisUsesOnlyTheAssociatedPeer(t *testing.T) {
 	firstRoute := []diagnosisPeerSelector{{Role: "energy_guard", RemoteSKI: "synthetic-guard", RemoteEntity: []uint{1}}}
 	secondRoute := []diagnosisPeerSelector{{Role: "energy_guard", RemoteSKI: "second-guard", RemoteEntity: []uint{1}}}
 	servePeerDiagnosis(first, nil, scenarios(), firstRoute)
-	refreshPeerDiagnosis(first, firstRoute)
+	refreshPeerDiagnosis(first, firstRoute, &firstReads)
 	servePeerDiagnosis(second, nil, scenarios(), secondRoute)
-	refreshPeerDiagnosis(second, secondRoute)
+	refreshPeerDiagnosis(second, secondRoute, &secondReads)
 	if len(guard.subscriptions) != 1 || len(guard.reads) != 2 {
 		t.Fatalf("available but unassociated peer contacted by second vehicle: %d subscriptions, %d reads", len(guard.subscriptions), len(guard.reads))
 	}
 	_, late := syntheticDiagnosticPeer(t, first.Device(), "second-guard",
 		model.UseCaseActorTypeEnergyGuard, support)
 	servePeerDiagnosis(second, nil, scenarios(), secondRoute)
-	refreshPeerDiagnosis(second, secondRoute)
+	refreshPeerDiagnosis(second, secondRoute, &secondReads)
 	if len(late.subscriptions) != 1 || len(late.reads) != 2 {
 		t.Fatalf("late associated peer: %d subscriptions, %d reads", len(late.subscriptions), len(late.reads))
 	}
 }
 
 func TestVehicleDiagnosisSharedCEMUsesOneSubscription(t *testing.T) {
+	var reads eebusfacade.VehiclePeerReads
 	_, vehicle := preparedVehicle(t)
 	_, sender := syntheticDiagnosticPeer(t, vehicle.Device(), "combined-cem", model.UseCaseActorTypeCEM,
 		[]model.UseCaseSupportType{diagnosisSupport(cevc, 5, 6, 8)})
@@ -203,7 +217,7 @@ func TestVehicleDiagnosisSharedCEMUsesOneSubscription(t *testing.T) {
 	facts := append(diagnosisFixture("energy_guard", "5"), diagnosisFixture("energy_broker", "6")...)
 	ready := map[scenarioKey]bool{}
 	servePeerDiagnosis(vehicle, facts, ready, peers)
-	refreshPeerDiagnosis(vehicle, peers)
+	refreshPeerDiagnosis(vehicle, peers, &reads)
 	if len(sender.subscriptions) != 1 || len(sender.reads) != 2 {
 		t.Fatalf("shared actor used %d subscriptions and %d reads", len(sender.subscriptions), len(sender.reads))
 	}
@@ -212,13 +226,53 @@ func TestVehicleDiagnosisSharedCEMUsesOneSubscription(t *testing.T) {
 	}
 }
 
+func TestVehicleDiagnosisReadsFunctionAnnouncedAfterSubscription(t *testing.T) {
+	var reads eebusfacade.VehiclePeerReads
+	_, vehicle := preparedVehicle(t)
+	const ski = "late-scenario-cem"
+	address, sender := syntheticDiagnosticPeer(t, vehicle.Device(), ski, model.UseCaseActorTypeCEM,
+		[]model.UseCaseSupportType{diagnosisSupport(oscev, 2)})
+	peers := []diagnosisPeerSelector{{Role: "cem", RemoteSKI: ski, RemoteEntity: []uint{1}}}
+	servePeerDiagnosis(vehicle, nil, map[scenarioKey]bool{}, peers)
+	refreshPeerDiagnosis(vehicle, peers, &reads)
+	if len(sender.subscriptions) != 1 || !reflect.DeepEqual(sender.functions, []model.FunctionType{model.FunctionTypeDeviceDiagnosisHeartbeatData}) {
+		t.Fatalf("initial heartbeat reads %v, subscriptions %v", sender.functions, sender.subscriptions)
+	}
+
+	remote := vehicle.Device().RemoteDeviceForSki(ski)
+	node := remote.Entity([]model.AddressEntityType{0}).FeatureOfTypeAndRole(model.FeatureTypeTypeNodeManagement, model.RoleTypeSpecial)
+	actor := model.UseCaseActorTypeCEM
+	if _, err := node.UpdateData(true, model.FunctionTypeNodeManagementUseCaseData, &model.NodeManagementUseCaseDataType{
+		UseCaseInformation: []model.UseCaseInformationDataType{{
+			Address: address, Actor: &actor, UseCaseSupport: []model.UseCaseSupportType{diagnosisSupport(oscev, 2, 3)},
+		}},
+	}, nil, nil); err != nil {
+		t.Fatal(err.String())
+	}
+	refreshPeerDiagnosis(vehicle, peers, &reads)
+	refreshPeerDiagnosis(vehicle, peers, &reads)
+	want := []model.FunctionType{model.FunctionTypeDeviceDiagnosisHeartbeatData, model.FunctionTypeDeviceDiagnosisStateData}
+	if len(sender.subscriptions) != 1 || !reflect.DeepEqual(sender.functions, want) {
+		t.Fatalf("discovery update reads %v, want %v on one subscription", sender.functions, want)
+	}
+
+	vehicle.Device().RemoveRemoteDevice(ski)
+	_, replacement := syntheticDiagnosticPeer(t, vehicle.Device(), ski, model.UseCaseActorTypeCEM,
+		[]model.UseCaseSupportType{diagnosisSupport(oscev, 2, 3)})
+	refreshPeerDiagnosis(vehicle, peers, &reads)
+	if len(replacement.subscriptions) != 1 || !reflect.DeepEqual(replacement.functions, want) {
+		t.Fatalf("replacement connection reads %v, want %v on one subscription", replacement.functions, want)
+	}
+}
+
 func TestVehicleDiagnosisRejectsWrongEntityOnTheSelectedConnection(t *testing.T) {
+	var reads eebusfacade.VehiclePeerReads
 	_, vehicle := preparedVehicle(t)
 	_, sender := syntheticDiagnosticPeer(t, vehicle.Device(), "configured-peer", model.UseCaseActorTypeEnergyGuard,
 		[]model.UseCaseSupportType{diagnosisSupport(cevc, 5, 7)})
 	peers := []diagnosisPeerSelector{{Role: "energy_guard", RemoteSKI: "configured-peer", RemoteEntity: []uint{2}}}
 	servePeerDiagnosis(vehicle, diagnosisFixture("energy_guard", "5"), map[scenarioKey]bool{}, peers)
-	refreshPeerDiagnosis(vehicle, peers)
+	refreshPeerDiagnosis(vehicle, peers, &reads)
 	if len(sender.subscriptions) != 0 || len(sender.reads) != 0 {
 		t.Fatalf("contacted another entity: %d subscriptions and %d reads", len(sender.subscriptions), len(sender.reads))
 	}
