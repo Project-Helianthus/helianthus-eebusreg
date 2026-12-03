@@ -112,7 +112,8 @@ func (b *OutputBinding) serveHeatingTemperature(result LensResult) error {
 		case "room":
 			modeLoss, modeErr = heating.ServeRoomModes(b.node, entity.address, facts, roomWrites)
 		case "dhw":
-			modeLoss, modeErr = heating.ServeDHWSystemFunction(b.node, entity.address, facts, roomWrites["thermal.mode.dhw"], notifyCompletion)
+			controls := b.dhwControls(result, roomWrites["thermal.mode.dhw"])
+			modeLoss, modeErr = heating.ServeDHWSystemFunction(b.node, entity.address, facts, controls, notifyCompletion)
 		}
 		if result.Family == "room" || result.Family == "dhw" {
 			setpointLoss, setpointErr := b.serveRoomSetpoints(result.ResourceID, entity.address)
@@ -212,6 +213,20 @@ func (b *OutputBinding) roomModeWrites(result LensResult) map[string]roomModeWri
 		}
 	}
 	return writes
+}
+
+func (b *OutputBinding) dhwControls(result LensResult, mode roomModeWrite) heating.DHWControls {
+	controls := heating.DHWControls{Mode: mode}
+	if result.Overlapping {
+		return controls
+	}
+	if feed, ok := b.retainedSession().operations.(interface {
+		DHWOverrunWriteFor(string, semreg.DefinitionID) roomModeWrite
+	}); ok {
+		controls.StartLoading = feed.DHWOverrunWriteFor(result.ResourceID, "thermal.dhw.operation_start_one_time_overrun")
+		controls.StopLoading = feed.DHWOverrunWriteFor(result.ResourceID, "thermal.dhw.operation_stop_one_time_overrun")
+	}
+	return controls
 }
 
 func hasCurrentRoomModes(facts []LensFact, element string) bool {

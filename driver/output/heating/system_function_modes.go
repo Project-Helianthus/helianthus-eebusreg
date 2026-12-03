@@ -19,20 +19,20 @@ type monitoredSystemFunctions struct {
 
 // ServeSystemFunctionModes exposes qualified read-only HVAC mode monitoring on a room or DHW circuit.
 func ServeSystemFunctionModes(surface any, address string, facts []fact, notifyCompletion bool) ([]string, error) {
-	return serveSystemFunctionModes(surface, address, facts, nil, notifyCompletion)
+	return serveSystemFunctionModes(surface, address, facts, nil, DHWControls{}, notifyCompletion)
 }
 
-// ServeDHWSystemFunction publishes observed DHW modes and the current mode write.
-func ServeDHWSystemFunction(surface any, address string, facts []fact, write roomModeWrite, notifyCompletion bool) ([]string, error) {
-	return serveSystemFunctionModes(surface, address, facts, map[string]roomModeWrite{"thermal.mode.dhw": write}, notifyCompletion)
+// ServeDHWSystemFunction publishes the circuit's observed modes and loading state, and its qualified configuration routes.
+func ServeDHWSystemFunction(surface any, address string, facts []fact, controls DHWControls, notifyCompletion bool) ([]string, error) {
+	return serveSystemFunctionModes(surface, address, facts, map[string]roomModeWrite{"thermal.mode.dhw": controls.Mode}, controls, notifyCompletion)
 }
 
 // ServeRoomModes publishes observed room modes and each current setting route.
 func ServeRoomModes(surface any, address string, facts []fact, writes map[string]roomModeWrite) ([]string, error) {
-	return serveSystemFunctionModes(surface, address, facts, writes, false)
+	return serveSystemFunctionModes(surface, address, facts, writes, DHWControls{}, false)
 }
 
-func serveSystemFunctionModes(surface any, address string, facts []fact, writes map[string]roomModeWrite, notifyCompletion bool) ([]string, error) {
+func serveSystemFunctionModes(surface any, address string, facts []fact, writes map[string]roomModeWrite, dhwControls DHWControls, notifyCompletion bool) ([]string, error) {
 	node, ok := surface.(*eebusfacade.OutputNode)
 	if !ok || node == nil {
 		return nil, errors.New("existing output node is unavailable")
@@ -58,7 +58,8 @@ func serveSystemFunctionModes(surface any, address string, facts []fact, writes 
 		supported := row.mode.element + "_supported"
 		currentValue, supportedValue := selected[row.mode.element].Value, selected[supported].Value
 		scenarios, available := node.UseCaseScenarios(address, actor, row.monitoringUseCase)
-		if !available && currentValue.Kind == "" && supportedValue.Kind == "" {
+		hasLoading := row.entity == dhw && overrun != "" && dhwControls.StartLoading != nil
+		if !available && currentValue.Kind == "" && supportedValue.Kind == "" && !hasLoading {
 			continue
 		}
 		modes, current, gaps := monitoredModes(row, supported, currentValue, supportedValue)
@@ -66,6 +67,9 @@ func serveSystemFunctionModes(surface any, address string, facts []fact, writes 
 		if len(gaps) != 0 {
 			if available {
 				withdrawals = append(withdrawals, row.monitoringUseCase)
+			}
+			if hasLoading {
+				data.addDHWLoading(row, overrun)
 			}
 			continue
 		}
@@ -101,10 +105,17 @@ func serveSystemFunctionModes(surface any, address string, facts []fact, writes 
 	roomFeature, _ := feature.(*roomModeFeature)
 	if roomFeature != nil {
 		roomFeature.routes.Store(nil)
+		roomFeature.overrunControl.Store(nil)
+		roomFeature.overrunPublished.Store(false)
 	} else {
 		clear(routes)
 	}
 	if len(data.current.HvacSystemFunctionData) == 0 {
+		if entity.EntityType() == dhw {
+			if err := publishDHWConfiguration(node, address, actor, nil); err != nil {
+				return losses, err
+			}
+		}
 		if roomFeature != nil {
 			if err := retainReadOnlySystemFunctionModes(roomFeature); err != nil {
 				return losses, err
@@ -126,9 +137,18 @@ func serveSystemFunctionModes(surface any, address string, facts []fact, writes 
 	if err := data.publish(feature); err != nil {
 		return losses, err
 	}
+	var dhwScenarios []model.UseCaseScenarioSupportType
+	var control *dhwOverrunControl
 	if entity.EntityType() == dhw {
 		id := *data.current.HvacSystemFunctionData[0].SystemFunctionId
-		if err := publishDHWOverrun(feature, id, overrun, notifyCompletion); err != nil {
+		dhwScenarios = dhwConfigurationScenarios(routes[id].write != nil, overrun, dhwControls)
+		if roomFeature == nil {
+			dhwScenarios = nil
+		}
+		if slices.Contains(dhwScenarios, 2) || slices.Contains(dhwScenarios, 3) {
+			control = &dhwOverrunControl{start: dhwControls.StartLoading, stop: dhwControls.StopLoading}
+		}
+		if err := publishDHWOverrun(feature, id, overrun, notifyCompletion, control != nil); err != nil {
 			return losses, err
 		}
 	}
@@ -137,13 +157,22 @@ func serveSystemFunctionModes(surface any, address string, facts []fact, writes 
 			return losses, err
 		}
 	}
+	if entity.EntityType() == dhw {
+		if err := publishDHWConfiguration(node, address, actor, dhwScenarios); err != nil {
+			return losses, err
+		}
+	}
 	if err := withdrawModeUseCases(node, address, actor, withdrawals, routes); err != nil {
 		return losses, err
+	}
+	if entity.EntityType() == dhw && roomFeature != nil {
+		roomFeature.overrunPublished.Store(overrun != "")
+		roomFeature.overrunControl.Store(control)
 	}
 	if len(routes) != 0 {
 		roomFeature.routes.Store(&routes)
 		for _, row := range systems {
-			if _, available := routes[row.id]; row.entity == entity.EntityType() && available {
+			if _, available := routes[row.id]; row.entity == room && entity.EntityType() == room && available {
 				if err := publishRoomModeUseCase(node, address, actor, roomModeUseCase(row), true); err != nil {
 					roomFeature.routes.Store(nil)
 					return losses, err
@@ -161,7 +190,7 @@ func withdrawModeUseCases(node *eebusfacade.OutputNode, address string, actor mo
 		}
 	}
 	for _, row := range systems {
-		if _, available := routes[row.id]; model.UseCaseActorType(row.entity) == actor && !available {
+		if _, available := routes[row.id]; row.entity == room && model.UseCaseActorType(row.entity) == actor && !available {
 			if err := publishRoomModeUseCase(node, address, actor, roomModeUseCase(row), false); err != nil {
 				return err
 			}
@@ -191,9 +220,6 @@ func retainReadOnlySystemFunctionModes(feature spineapi.FeatureLocalInterface) e
 }
 
 func roomModeUseCase(row systemRow) model.UseCaseNameType {
-	if row.entity == dhw {
-		return model.UseCaseNameTypeConfigurationOfDhwSystemFunction
-	}
 	if row.systemFunction == model.HvacSystemFunctionTypeTypeCooling {
 		return model.UseCaseNameTypeConfigurationOfRoomCoolingSystemFunction
 	}
@@ -241,6 +267,16 @@ func (data *monitoredSystemFunctions) add(row systemRow, modes []model.HvacOpera
 	})
 	data.current.HvacSystemFunctionData = append(data.current.HvacSystemFunctionData, model.HvacSystemFunctionDataType{
 		SystemFunctionId: &id, CurrentOperationModeId: current, IsOperationModeIdChangeable: ptr(false),
+	})
+}
+
+func (data *monitoredSystemFunctions) addDHWLoading(row systemRow, status model.HvacOverrunStatusType) {
+	id := row.id
+	data.descriptions.HvacSystemFunctionDescriptionData = append(data.descriptions.HvacSystemFunctionDescriptionData, model.HvacSystemFunctionDescriptionDataType{
+		SystemFunctionId: &id, SystemFunctionType: ptr(row.systemFunction),
+	})
+	data.current.HvacSystemFunctionData = append(data.current.HvacSystemFunctionData, model.HvacSystemFunctionDataType{
+		SystemFunctionId: &id, IsOverrunActive: ptr(overrunIsActive(status)),
 	})
 }
 

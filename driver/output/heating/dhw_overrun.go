@@ -32,7 +32,7 @@ func overrunIsActive(status model.HvacOverrunStatusType) bool {
 	return status == model.HvacOverrunStatusTypeActive || status == model.HvacOverrunStatusTypeRunning
 }
 
-func publishDHWOverrun(feature spineapi.FeatureLocalInterface, systemID model.HvacSystemFunctionIdType, status model.HvacOverrunStatusType, notifyCompletion bool) error {
+func publishDHWOverrun(feature spineapi.FeatureLocalInterface, systemID model.HvacSystemFunctionIdType, status model.HvacOverrunStatusType, notifyCompletion, changeable bool) error {
 	const descriptionFunction = model.FunctionTypeHvacOverrunDescriptionListData
 	const statusFunction = model.FunctionTypeHvacOverrunListData
 	if status == "" && !slices.Contains(feature.Functions(), statusFunction) {
@@ -43,7 +43,7 @@ func publishDHWOverrun(feature spineapi.FeatureLocalInterface, systemID model.Hv
 			writeData(feature, statusFunction, &model.HvacOverrunListDataType{}))
 	}
 
-	id := model.HvacOverrunIdType(1)
+	id := dhwOverrunID
 	if !slices.Contains(feature.Functions(), statusFunction) {
 		feature.AddFunctionType(descriptionFunction, true, false)
 		feature.AddFunctionType(statusFunction, true, false)
@@ -64,8 +64,9 @@ func publishDHWOverrun(feature spineapi.FeatureLocalInterface, systemID model.Hv
 	if status == model.HvacOverrunStatusTypeFinished {
 		status = model.HvacOverrunStatusTypeInactive
 	}
-	if !hasDHWOverrunStatus(feature, id, status) {
+	if !hasDHWOverrunStatus(feature, id, status, changeable) {
 		data := dhwOverrunStatus(id, status)
+		data.HvacOverrunData[0].IsOverrunStatusChangeable = ptr(changeable)
 		if status == model.HvacOverrunStatusTypeInactive {
 			if err := storeDHWOverrun(feature, data); err != nil {
 				return err
@@ -82,14 +83,15 @@ func publishDHWOverrun(feature spineapi.FeatureLocalInterface, systemID model.Hv
 	return nil
 }
 
-func hasDHWOverrunStatus(feature spineapi.FeatureLocalInterface, id model.HvacOverrunIdType, status model.HvacOverrunStatusType) bool {
+func hasDHWOverrunStatus(feature spineapi.FeatureLocalInterface, id model.HvacOverrunIdType, status model.HvacOverrunStatusType, changeable bool) bool {
 	existing, ok := feature.DataCopy(model.FunctionTypeHvacOverrunListData).(*model.HvacOverrunListDataType)
 	if !ok || existing == nil || len(existing.HvacOverrunData) != 1 {
 		return false
 	}
 	entry := existing.HvacOverrunData[0]
 	return entry.OverrunId != nil && *entry.OverrunId == id &&
-		entry.OverrunStatus != nil && *entry.OverrunStatus == status
+		entry.OverrunStatus != nil && *entry.OverrunStatus == status &&
+		entry.IsOverrunStatusChangeable != nil && *entry.IsOverrunStatusChangeable == changeable
 }
 
 func dhwOverrunStatus(id model.HvacOverrunIdType, status model.HvacOverrunStatusType) *model.HvacOverrunListDataType {

@@ -200,3 +200,69 @@ func startSecondHostDHW(t *testing.T, ctx context.Context, owners *eebusruntime.
 	close(ownersReady)
 	return factory, startup
 }
+
+func TestSecondHostDHWLoadingActionsRequireTheirExactCircuitRoutes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	owners := eebusruntime.NewSecondHostDHWLoadingOwners(t)
+	factory, startup := startSecondHostDHW(t, ctx, owners)
+	wire := factory.runtime.GridGuard(t)
+	for _, name := range []string{"circuit-a", "circuit-b"} {
+		resource := "resource:" + name
+		waitSecondHostEntity(t, ctx, startup.binding, resource)
+		native := secondHostNativeEntity(t, wire, startup.binding, resource)
+		expiry := make(chan time.Time, 6)
+		write := native.OverrunWrite(t, func(deadline time.Time) { expiry <- deadline })
+		if result := write(ctx, 1, "active"); result != offlinepeer.Accepted {
+			t.Fatalf("native start for %s returned %d", name, result)
+		}
+		assertDHWLoadingDispatch(t, owners, name, 0, "start", "active", "running", ctx, expiry)
+		result := write(ctx, 1, "inactive")
+		if name == "circuit-b" {
+			if result != offlinepeer.Accepted {
+				t.Fatalf("qualified native stop returned %d", result)
+			}
+			assertDHWLoadingDispatch(t, owners, name, 1, "stop", "inactive", "inactive", ctx, expiry)
+		} else if result == offlinepeer.Accepted {
+			t.Fatal("start-only circuit accepted stop")
+		}
+		if result := write(ctx, 1, "finished"); result == offlinepeer.Accepted {
+			t.Fatal("observed-only status accepted as command")
+		}
+		if result := write(ctx, 2, "active"); result == offlinepeer.Accepted {
+			t.Fatal("unknown overrun address accepted")
+		}
+	}
+	for name, want := range map[semdriver.InstanceKey]int{"circuit-a": 1, "circuit-b": 2} {
+		if got := len(owners.PeerDispatches(name)); got != want {
+			t.Fatalf("circuit %s received %d owner calls, want %d", name, got, want)
+		}
+	}
+}
+
+func assertDHWLoadingDispatch(t *testing.T, owners *eebusruntime.SecondHostPowerOwnerFactory, name string,
+	index int, action, command, readback string, ctx context.Context, expiry <-chan time.Time,
+) {
+	t.Helper()
+	var deadline time.Time
+	select {
+	case deadline = <-expiry:
+	case <-ctx.Done():
+		t.Fatalf("no native approval deadline for %s: %v", name, ctx.Err())
+	}
+	dispatches := owners.PeerDispatches(semdriver.InstanceKey(name))
+	if len(dispatches) != index+1 {
+		t.Fatalf("%s owner dispatches: %v", name, dispatches)
+	}
+	got := dispatches[index]
+	request, effect := got.Dispatch.Request, got.Dispatch.ExpectedEffect
+	if deadline.IsZero() || !got.Deadline.Equal(deadline) || request.Timeout <= 0 ||
+		request.Operation.ID != semreg.DefinitionID("thermal.dhw.operation_"+action+"_one_time_overrun") ||
+		len(request.Arguments) != 1 || request.Arguments[0].ID != "thermal.dhw.one_time_overrun" ||
+		request.Arguments[0].Value.Symbol == nil || request.Arguments[0].Value.Symbol.Token != command ||
+		effect.Expected.Symbol == nil || effect.Expected.Symbol.Token != readback ||
+		len(effect.Fact.Dimensions) != 1 || effect.Fact.Dimensions[0].Value.Text == nil ||
+		*effect.Fact.Dimensions[0].Value.Text != "resource:"+name {
+		t.Fatalf("wrong loading route, state or deadline for %s: %+v", name, got)
+	}
+}
