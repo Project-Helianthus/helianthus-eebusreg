@@ -59,7 +59,14 @@ echo "==> public API AST boundary"
 go run ./internal/apiboundary "$@"
 
 echo "==> no premature runtime surfaces"
-if git_grep_checked -nE 'net\\.Listen|tls\\.Listen|ListenAndServe|/data/eebus|TrustStore|trust_store|truststore' -- '*.go' ':!internal/apiboundary/**' ':!internal/eebusinteropsmoke/**' ':!*_test.go'; then
+runtime_matches="$(git_grep_checked -nE 'net\.Listen|tls\.Listen|ListenAndServe|/data/eebus|TrustStore|trust_store|truststore' -- '*.go' ':!internal/apiboundary/**' ':!internal/eebusinteropsmoke/**' ':!*_test.go' || [ $? -eq 1 ])"
+# The factory parses the legacy credential-path spelling to reject it before
+# startup. That field name is not a trust-store API or implementation.
+unexpected_runtime="$(printf '%s\n' "$runtime_matches" |
+  sed -E '/^driver\/peer_factory(_config|_flags)?\.go:[0-9]+:/ s/(^|[^[:alnum:]_])(TrustStorePath|trust_store_path)([^[:alnum:]_]|$)/\1\3/g' |
+  grep -E 'net\.Listen|tls\.Listen|ListenAndServe|/data/eebus|TrustStore|trust_store|truststore' || [ $? -eq 1 ])"
+if [ -n "$unexpected_runtime" ]; then
+  printf '%s\n' "$unexpected_runtime"
   echo "Implementation must not contain listener or trust-store code in this milestone."
   exit 1
 fi
