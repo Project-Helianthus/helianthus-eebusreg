@@ -3,6 +3,7 @@ package offlinepeer
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 
@@ -15,6 +16,12 @@ import (
 func RoomHeatingModeClient(t *testing.T, local spineapi.DeviceLocalInterface, entity []uint, feature uint) func(context.Context, uint, uint) int {
 	t.Helper()
 	return hvacModeClient(t, local, addressedHVAC(t, local, entity, feature))
+}
+
+// HasDHWSystemFunctionConfiguration reports the scenario on the addressed circuit.
+func (r *Runtime) HasDHWSystemFunctionConfiguration(address string, scenario uint) bool {
+	scenarios, available := r.node.UseCaseScenarios(address, model.UseCaseActorTypeDHWCircuit, model.UseCaseNameTypeConfigurationOfDhwSystemFunction)
+	return available && slices.Contains(scenarios, model.UseCaseScenarioSupportType(scenario))
 }
 
 // ModeWrite opens a wire client on the entity's exact HVAC server.

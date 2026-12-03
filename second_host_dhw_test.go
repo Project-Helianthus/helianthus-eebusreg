@@ -90,12 +90,12 @@ func TestSecondHostDHWRoutesExactMode(t *testing.T) {
 	wire := factory.runtime.GridGuard(t)
 	for _, name := range []string{"circuit-a", "circuit-b"} {
 		resource := "resource:" + name
-		waitSecondHostEntity(t, ctx, startup.binding, resource)
+		waitSecondHostDHWSystemFunction(t, ctx, factory.runtime, startup.binding, resource, 1)
 		native := secondHostNativeEntity(t, wire, startup.binding, resource)
 		expiry := make(chan time.Time, 3)
 		write := native.ModeWrite(t, func(deadline time.Time) { expiry <- deadline })
 		if result := write(ctx, 1, 1); result != offlinepeer.Accepted {
-			t.Fatalf("native mode write for %s returned %d", name, result)
+			t.Fatalf("native mode write for %s returned %d after %d approvals and %d owner calls", name, result, len(expiry), len(owners.PeerDispatches(semdriver.InstanceKey(name))))
 		}
 		dispatches := owners.PeerDispatches(semdriver.InstanceKey(name))
 		if len(dispatches) != 1 {
@@ -126,6 +126,25 @@ func TestSecondHostDHWRoutesExactMode(t *testing.T) {
 	for _, name := range []string{"circuit-a", "circuit-b"} {
 		if dispatches := owners.PeerDispatches(semdriver.InstanceKey(name)); len(dispatches) != 1 {
 			t.Fatalf("independent owner dispatches for %s: %v", name, dispatches)
+		}
+	}
+}
+
+func waitSecondHostDHWSystemFunction(t *testing.T, ctx context.Context, runtime *offlinepeer.Runtime,
+	binding *eebusruntime.OutputBinding, resource string, scenario uint,
+) {
+	t.Helper()
+	poll := time.NewTicker(5 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		address := binding.EntityAddress(resource)
+		if address != "" && runtime.HasDHWSystemFunctionConfiguration(address, scenario) {
+			return
+		}
+		select {
+		case <-poll.C:
+		case <-ctx.Done():
+			t.Fatalf("ordinary host did not announce DHW system-function scenario %d for %s: %v", scenario, resource, ctx.Err())
 		}
 	}
 }
