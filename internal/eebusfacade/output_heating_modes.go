@@ -5,9 +5,9 @@ import (
 	spinemodel "github.com/Project-Helianthus/helianthus-spine-go/model"
 )
 
-func attachDHWMonitoringFeature(entity spineapi.EntityLocalInterface) error {
+func attachHeatingMonitoringFeature(entity spineapi.EntityLocalInterface) error {
 	feature := entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeHvac, spinemodel.RoleTypeServer)
-	if feature == nil || entity.EntityType() != spinemodel.EntityTypeTypeDHWCircuit {
+	if feature == nil || (entity.EntityType() != spinemodel.EntityTypeTypeDHWCircuit && entity.EntityType() != spinemodel.EntityTypeTypeHvacRoom) {
 		return errOutputNode
 	}
 	for _, function := range []spinemodel.FunctionType{

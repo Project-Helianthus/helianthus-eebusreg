@@ -73,7 +73,7 @@ func TestOutputBindingServesQualifiedDHWModeReadOnly(t *testing.T) {
 	if len(relations.Relations) != 1 || relations.Relations[0].ID != 1 || !slices.Equal(relations.Relations[0].Modes, []uint{2, 3}) {
 		t.Fatalf("DHW native mode relations: %+v", relations)
 	}
-	writeDHWMode(t, peer, wire, 3)
+	writeReadOnlyHVACMode(t, peer, wire, 1, 3)
 	peer.read(t, wire, "hvacSystemFunctionListData", &response)
 	if len(response.Functions) != 1 || response.Functions[0].Mode != 2 {
 		t.Fatalf("peer write changed the read-only mode: %+v", response)
@@ -96,7 +96,7 @@ func TestOutputBindingServesQualifiedDHWModeReadOnly(t *testing.T) {
 
 }
 
-func writeDHWMode(t *testing.T, peer *vehicleReader, destination vehicleWireAddress, mode uint) {
+func writeReadOnlyHVACMode(t *testing.T, peer *vehicleReader, destination vehicleWireAddress, function, mode uint) {
 	t.Helper()
 	peer.counter++
 	source := vehicleNodeManagement()
@@ -109,7 +109,7 @@ func writeDHWMode(t *testing.T, peer *vehicleReader, destination vehicleWireAddr
 		"payload": map[string]any{"cmd": []map[string]any{{
 			"function": "hvacSystemFunctionListData",
 			"hvacSystemFunctionListData": map[string]any{"hvacSystemFunctionData": []map[string]uint{{
-				"systemFunctionId": 1, "currentOperationModeId": mode,
+				"systemFunctionId": function, "currentOperationModeId": mode,
 			}}},
 		}}},
 	}})
@@ -119,6 +119,6 @@ func writeDHWMode(t *testing.T, peer *vehicleReader, destination vehicleWireAddr
 	peer.reply, peer.err = nil, nil
 	peer.receiver.HandleShipPayloadMessage(request)
 	if peer.err == nil {
-		t.Fatal("DHW mode write did not return a native rejection")
+		t.Fatal("read-only HVAC mode write did not return a native rejection")
 	}
 }
