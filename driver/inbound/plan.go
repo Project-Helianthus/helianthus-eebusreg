@@ -80,7 +80,37 @@ func (w *world) ingestRemote(remote Remote) error {
 		return nil
 	}
 	w.identityMembers(system)
+	heating, grid := splitGridEntities(remote)
 	updated := map[string]struct{}{}
+	if err := w.ingestHeating(heating, updated); err != nil {
+		return err
+	}
+	for _, entity := range grid.Entities {
+		w.placeElectricalEntity(grid, entity)
+		if err := w.ingestElectricalEntity(grid, entity, updated); err != nil {
+			return err
+		}
+	}
+	w.noteConfigurationGaps(grid)
+	w.omitAbsent(remote.SKI, updated)
+	w.admitCommands(remote)
+	return nil
+}
+
+func splitGridEntities(remote Remote) (Remote, Remote) {
+	heating, grid := remote, remote
+	heating.Entities, grid.Entities = nil, nil
+	for _, entity := range remote.Entities {
+		if electricalEntityType(entity) == "GridConnectionPointOfPremises" {
+			grid.Entities = append(grid.Entities, entity)
+		} else {
+			heating.Entities = append(heating.Entities, entity)
+		}
+	}
+	return heating, grid
+}
+
+func (w *world) ingestHeating(remote Remote, updated map[string]struct{}) error {
 	for _, entity := range remote.Entities {
 		placed, ok := w.placeEntity(remote, entity)
 		if !ok {
@@ -102,8 +132,6 @@ func (w *world) ingestRemote(remote Remote) error {
 	}
 	w.noteUnresolved(remote.Device)
 	w.noteUnpublishableRelations(remote.Device)
-	w.omitAbsent(remote.SKI, updated)
-	w.admitCommands(remote)
 	return nil
 }
 
