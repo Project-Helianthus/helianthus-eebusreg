@@ -145,6 +145,34 @@ func TestGridDirectionalFeedIn(t *testing.T) {
 	}
 }
 
+func TestManagedGridFeedInRank(t *testing.T) {
+	for _, tc := range []struct {
+		name, entity, rank, path string
+		priority                 int32
+	}{
+		{"relayed CEM", "CEM", "", "rank/relayed/", PriorityRelayed},
+		{"direct meter", "GridConnectionPointOfPremises", "", "rank/producer/", PriorityProducer},
+		{"explicit", "CEM", "secondary", "rank/secondary/", PrioritySecondary},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			remote := gridRemote()
+			grid := &remote.Entities[0]
+			grid.Type, grid.Actor = tc.entity, "GridConnectionPoint"
+			feedIn := measure("energyFeedIn", "-2", "Wh", "")
+			feedIn.Rank = tc.rank
+			feedIn.EnergyDirection = "consume"
+			feedIn.Feature = "measurement/7/4"
+			feedIn.Generation = remote.Generation
+			grid.Readings[3] = feedIn
+			result, _ := publish(t, electricalScope("instance.grid_direction"), remote)
+			fact := requireFact(t, result, "resource.meter", "infrastructure.energy.export", "-2")
+			if fact.Priority != tc.priority || !strings.HasPrefix(fact.Path, tc.path) {
+				t.Fatalf("feed-in priority %d path %q, want %d and %q", fact.Priority, fact.Path, tc.priority, tc.path)
+			}
+		})
+	}
+}
+
 func TestGridRejectsSignedQuantities(t *testing.T) {
 	remote := Remote{
 		Device: "device.grid", SKI: "synthetic-ship-ski", Ready: true, Generation: 4,

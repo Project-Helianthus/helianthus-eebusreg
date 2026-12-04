@@ -3,6 +3,7 @@ package eebusfacade
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -10,7 +11,11 @@ import (
 	"time"
 
 	eebusapi "github.com/Project-Helianthus/helianthus-eebus-go/api"
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/inbound"
 	"github.com/Project-Helianthus/helianthus-eebusreg/eebusraw"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/host"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	spinemodel "github.com/Project-Helianthus/helianthus-spine-go/model"
 	"github.com/Project-Helianthus/helianthus-spine-go/spine"
@@ -1189,6 +1194,7 @@ func TestManagedGridFeedInRequiresCurrentAddressedDirection(t *testing.T) {
 			})
 		})
 	<-notices
+	rig.clock.set(time.Now())
 	measurement := spine.NewFeatureRemote(7, rig.entity, spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeServer)
 	electrical := spine.NewFeatureRemote(8, rig.entity, spinemodel.FeatureTypeTypeElectricalConnection, spinemodel.RoleTypeServer)
 	for feature, functions := range map[*spine.FeatureRemote][]spinemodel.FunctionType{
@@ -1284,8 +1290,129 @@ func TestManagedGridFeedInRequiresCurrentAddressedDirection(t *testing.T) {
 		got.Unit != "Wh" || got.Carrier != "reply" || got.Direction != want {
 		t.Fatalf("grid qualification lost native evidence: %+v", got)
 	}
+	site, grid := openGridFeedInSession(t, got, notice.SKI)
+	assertGridFeedInSession(t, site, semreg.AvailabilityAvailable)
 	notice = connection(2, spinemodel.EnergyDirectionTypeProduce)
 	if len(notice.AggregateEnergy) != 0 {
 		t.Fatal("grid feed-in qualified with the opposite direction")
 	}
+	if _, err := grid.publisher.Apply(context.Background(), grid.session, []inbound.Remote{{
+		SKI: notice.SKI, Device: got.Device, Generation: notice.Generation,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	assertGridFeedInSession(t, site, semreg.AvailabilityUnavailable)
+}
+
+const gridFeedInDriverKind = "synthetic-grid-feed-in"
+
+type gridFeedInFactory struct{ instance *gridFeedInInstance }
+
+func (f gridFeedInFactory) Descriptor() semdriver.Descriptor {
+	return semdriver.Descriptor{Kinds: []semdriver.DriverKind{gridFeedInDriverKind}}
+}
+
+func (f gridFeedInFactory) Plan(config semdriver.Config) ([]semdriver.InstancePlan, error) {
+	return []semdriver.InstancePlan{{Driver: gridFeedInDriverKind, Instance: semdriver.InstanceKey(config.Instance)}}, nil
+}
+
+func (f gridFeedInFactory) Construct(context.Context, semdriver.InstancePlan) (semdriver.Instance, error) {
+	return f.instance, nil
+}
+
+type gridFeedInInstance struct {
+	initial   inbound.Remote
+	publisher *inbound.Publisher
+	session   semdriver.Session
+}
+
+func (i *gridFeedInInstance) Start(ctx context.Context, session semdriver.Session) error {
+	i.session = session
+	scope := session.(semdriver.ResourceIdentitySession).ResourceIdentity().Scope()
+	var err error
+	i.publisher, err = inbound.New(inbound.Scope{Installation: scope.Installation, Instance: string(scope.Instance), Bridge: string(scope.Bridge)})
+	if err != nil {
+		return err
+	}
+	_, err = i.publisher.Apply(ctx, session, []inbound.Remote{i.initial})
+	return err
+}
+
+func (*gridFeedInInstance) FenceWithdrawal() {}
+func (*gridFeedInInstance) Stop(context.Context) semdriver.CloseReport {
+	return semdriver.CloseReport{Confirmed: true}
+}
+
+func openGridFeedInSession(t *testing.T, value QualifiedAggregateEnergy, ski string) (*host.Site, *gridFeedInInstance) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	direction := value.Direction
+	grid := &gridFeedInInstance{initial: inbound.Remote{
+		SKI: ski, Device: value.Device, Generation: direction.Session, Ready: true,
+		Entities: []inbound.Entity{{
+			Type: value.EntityType, Actor: value.Actor, Address: value.Entity,
+			Readings: []inbound.Reading{{
+				Field: value.Field, Text: fmt.Sprintf("%de%d", direction.Coefficient, direction.Scale), Unit: value.Unit,
+				Carrier: value.Carrier, Generation: direction.Session, ObservedUnix: value.ObservedAt.UnixNano(),
+				Feature: fmt.Sprintf("measurement/%d/value/%d/electrical_connection/%d/connection/%d/parameter/%d",
+					direction.MeasurementFeature, direction.MeasurementID, direction.ElectricalFeature, direction.ConnectionID, direction.ParameterID),
+				EnergyDirection: direction.PositiveDirection,
+			}},
+		}},
+	}}
+	site, err := host.Open(ctx, host.Config{
+		InstallationKey: "installation.grid", BridgeID: "bridge.grid", StateDir: t.TempDir(),
+		Instances: []host.InstanceConfig{{Kind: gridFeedInDriverKind, Instance: "instance.grid", Enabled: true}},
+	}, gridFeedInFactory{instance: grid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if err := site.Close(ctx); err != nil {
+			t.Errorf("close synthetic host: %v", err)
+		}
+	})
+	if err := site.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := site.WaitInitial(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return site, grid
+}
+
+func assertGridFeedInSession(t *testing.T, site *host.Site, availability semreg.Availability) {
+	t.Helper()
+	cut, err := site.Tree().SemanticInput(semdriver.Filter{}).Capture(context.Background(), semdriver.Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, snapshot := range cut.Snapshots {
+		var meter semreg.ResourceID
+		for _, resource := range snapshot.Resources {
+			if resource.Kind == "resource.meter" {
+				meter = resource.ResourceID
+			}
+		}
+		for _, fact := range snapshot.Facts {
+			if fact.Key.FactID != "infrastructure.energy.export" {
+				continue
+			}
+			if meter == "" || len(fact.Candidates) != 1 || len(fact.Key.Dimensions) != 1 ||
+				fact.Key.Dimensions[0].Value.Text == nil || *fact.Key.Dimensions[0].Value.Text != string(meter) {
+				t.Fatalf("managed export owner = %+v, want meter %s", fact.Key, meter)
+			}
+			candidate := fact.Candidates[0]
+			if candidate.Value == nil || candidate.Value.Quantity == nil || candidate.Value.Quantity.Unit != "unit.joule" ||
+				candidate.Value.Quantity.Number != (semreg.Decimal{Coefficient: "72", Exponent10: 2}) ||
+				candidate.Quality.Availability != availability {
+				t.Fatalf("managed export = %+v, want 7200 J with availability %s", candidate, availability)
+			}
+			return
+		}
+	}
+	t.Fatal("managed export missing")
 }

@@ -2,15 +2,12 @@ package driver
 
 import (
 	"context"
-	"net/netip"
 	"strings"
 	"testing"
 	"time"
 
-	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusservicebridge"
-	"github.com/Project-Helianthus/helianthus-semreg/semreg/host"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 )
@@ -144,55 +141,23 @@ func TestManagedRoomSetpointDriverHandoff(t *testing.T) {
 	}
 }
 
-type gridMonitoringFactory struct {
-	*Factory
-	instance *peerInstance
+type gridMonitoringSession struct {
+	roomSetpointSession
 }
 
-func (factory gridMonitoringFactory) Plan(config semdriver.Config) ([]semdriver.InstancePlan, error) {
-	return []semdriver.InstancePlan{{Driver: Kind, Instance: semdriver.InstanceKey(config.Instance)}}, nil
-}
-
-func (factory gridMonitoringFactory) Construct(context.Context, semdriver.InstancePlan) (semdriver.Instance, error) {
-	return factory.instance, nil
+func (session *gridMonitoringSession) ResourceIdentity() semdriver.ResourceIdentity { return session }
+func (session *gridMonitoringSession) Publisher() semdriver.Publisher               { return session }
+func (session *gridMonitoringSession) Allocate(key semdriver.NodeKey) (semreg.ResourceID, error) {
+	return semreg.ResourceID("resource.grid-driver/" + string(key.Kind)), nil
 }
 
 func TestManagedGridFeedInDriverHandoff(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	runtime := &pairingRuntime{}
-	const instanceKey = "instance.grid"
-	created, err := New(instanceKey, eebusruntime.Config{
-		Enabled: true, StateRoot: t.TempDir(), Interface: "offline-peer",
-		ListenAddress: netip.MustParseAddrPort("192.0.2.10:4814"), PairingPolicy: eebusruntime.PairingPolicyClosed,
-	})
-	if err != nil {
+	session := &gridMonitoringSession{}
+	session.root = semdriver.NodeRef{Bridge: "bridge.grid", ID: "resource.grid-driver"}
+	session.PairingSessionSurface = eebusservicebridge.NewPairingSessionSurface(session)
+	monitoring := &peerMonitoring{}
+	if err := monitoring.start(session); err != nil {
 		t.Fatal(err)
-	}
-	instance := created.(*peerInstance)
-	instance.runtime = runtime
-	instance.admin = &pairingAdmin{}
-	factory := gridMonitoringFactory{Factory: NewFactory(), instance: instance}
-	site, err := host.Open(ctx, host.Config{
-		InstallationKey: "installation.grid", BridgeID: "bridge.grid", StateDir: t.TempDir(),
-		Instances: []host.InstanceConfig{{Kind: Kind, Instance: instanceKey, Enabled: true}},
-	}, factory)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if err := site.Close(ctx); err != nil {
-			t.Errorf("close synthetic host: %v", err)
-		}
-	}()
-	if err := site.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := site.WaitInitial(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if runtime.sourceNotice == nil {
-		t.Fatal("managed runtime source callback missing")
 	}
 	notice := eebusfacade.RemoteSourceNotice{
 		Kind: eebusfacade.RemoteSourceQualifiedReadings, SKI: strings.Repeat("a", 40), Generation: 4,
@@ -208,39 +173,38 @@ func TestManagedGridFeedInDriverHandoff(t *testing.T) {
 	}
 	expect := func(availability semreg.Availability) {
 		t.Helper()
-		cut, err := site.Tree().SemanticInput(semdriver.Filter{}).Capture(ctx, semdriver.Filter{})
-		if err != nil {
-			t.Fatal(err)
+		var meter semreg.ResourceID
+		for _, resource := range session.batch.ResourceUpserts {
+			if resource.Kind == "resource.meter" {
+				meter = resource.ResourceID
+			}
 		}
-		for _, snapshot := range cut.Snapshots {
-			var meter semreg.ResourceID
-			for _, resource := range snapshot.Resources {
-				if resource.Kind == "resource.meter" {
-					meter = resource.ResourceID
-				}
+		for _, candidate := range session.batch.FactUpserts {
+			if candidate.Key.FactID != "infrastructure.energy.export" {
+				continue
 			}
-			for _, fact := range snapshot.Facts {
-				if fact.Key.FactID != "infrastructure.energy.export" {
-					continue
-				}
-				if meter == "" || len(fact.Candidates) != 1 || len(fact.Key.Dimensions) != 1 ||
-					fact.Key.Dimensions[0].Value.Text == nil || *fact.Key.Dimensions[0].Value.Text != string(meter) {
-					t.Fatalf("managed export owner = %+v, want meter %s", fact.Key, meter)
-				}
-				candidate := fact.Candidates[0]
-				if candidate.Value == nil || candidate.Value.Quantity == nil || candidate.Value.Quantity.Unit != "unit.joule" ||
-					candidate.Value.Quantity.Number != (semreg.Decimal{Coefficient: "72", Exponent10: 2}) ||
-					candidate.Quality.Availability != availability {
-					t.Fatalf("managed export = %+v, want 7200 J with availability %s", candidate, availability)
-				}
-				return
+			dimensions := candidate.Key.Dimensions
+			if meter == "" || len(dimensions) != 1 || dimensions[0].Value.Text == nil ||
+				*dimensions[0].Value.Text != string(meter) {
+				t.Fatalf("managed export owner = %+v, want meter %s", candidate.Key, meter)
 			}
+			if candidate.Value == nil || candidate.Value.Quantity == nil ||
+				candidate.Value.Quantity.Unit != "unit.joule" ||
+				candidate.Value.Quantity.Number != (semreg.Decimal{Coefficient: "72", Exponent10: 2}) ||
+				candidate.Quality.Availability != availability {
+				t.Fatalf("managed export = %+v, want 7200 J with availability %s", candidate, availability)
+			}
+			return
 		}
 		t.Fatal("managed export missing")
 	}
-	runtime.sourceNotice(notice)
+	if err := monitoring.source(notice); err != nil {
+		t.Fatal(err)
+	}
 	expect(semreg.AvailabilityAvailable)
 	notice.AggregateEnergy[0].Direction.Session = 3
-	runtime.sourceNotice(notice)
+	if err := monitoring.source(notice); err != nil {
+		t.Fatal(err)
+	}
 	expect(semreg.AvailabilityUnavailable)
 }

@@ -56,6 +56,7 @@ func (w *world) applyElectrical(remote Remote, entity Entity, reading Reading, u
 		}
 		return nil
 	}
+	// The managed CEM grid feed-in counter relays a meter reading. An explicit source rank takes precedence.
 	if managed && entity.Type == "CEM" && reading.Rank == "" {
 		reading.Rank = "relayed"
 	}
