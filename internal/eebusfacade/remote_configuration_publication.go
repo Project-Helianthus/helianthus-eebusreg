@@ -624,8 +624,7 @@ func (useCases *remoteUseCases) inboundTargets(ski string, remote *remoteRetaine
 						target.Feature = fmt.Sprintf("TimeSeries/%v/%d/%d/%d", base.Entity, *feature.server.Address().Feature, id, slotID)
 						target.Series, target.Slot = uint64(id), &slotID
 						out = append(out, target)
-						if target.EntityType == string(spinemodel.EntityTypeTypeEV) && slot.TimeSeriesSlotId != nil &&
-							len(base.Connector) < len(base.Entity) && slices.Equal(base.Connector, base.Entity[:len(base.Connector)]) {
+						if target.EntityType == string(spinemodel.EntityTypeTypeEV) && slot.TimeSeriesSlotId != nil {
 							target.Operation = inboundCurve
 							target.Observed = useCases.commandData[ski][inboundObservationKey(feature.server, feature.row.Function)].observed
 							out = append(out, target)

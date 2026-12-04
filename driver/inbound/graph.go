@@ -2,6 +2,7 @@ package inbound
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -91,7 +92,13 @@ func (w *world) links() []builtLink {
 		if command.operation != withdrawCurveSlot {
 			continue
 		}
-		connector := entitySlot(command.device, entityText(command.scoped.Connector)) + "/connector"
+		// Only a native parent establishes a vehicle link from discovery.
+		// Separate entities need a qualified topology relation from configuration.
+		owner, vehicle := command.scoped.Connector, command.scoped.Entity
+		if len(owner) >= len(vehicle) || !slices.Equal(owner, vehicle[:len(owner)]) {
+			continue
+		}
+		connector := entitySlot(command.device, entityText(owner)) + "/connector"
 		if _, live := w.liveNode(connector); live {
 			if _, live := w.liveNode(command.slot); live {
 				out = append(out, builtLink{relation: "evse.relation.connector_vehicle", from: connector, to: command.slot, basis: string(semreg.RelationGateRule)})
