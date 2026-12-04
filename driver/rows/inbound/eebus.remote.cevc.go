@@ -1,6 +1,10 @@
 package inbound
 
-import "github.com/Project-Helianthus/helianthus-spine-go/model"
+import (
+	"slices"
+
+	"github.com/Project-Helianthus/helianthus-spine-go/model"
+)
 
 var maximumSeriesRow = CommandRow{
 	UseCase: model.UseCaseNameTypeCoordinatedEVCharging, Scenario: 2,
@@ -76,56 +80,70 @@ func SeriesSlotWrite(series model.TimeSeriesIdType, slot model.TimeSeriesSlotIdT
 	}
 }
 
-// SeriesSlotInverse builds a partial deletion addressed to one slot in one series.
-func SeriesSlotInverse(series model.TimeSeriesIdType, slot model.TimeSeriesSlotIdType) model.CmdType {
+// SeriesSlotInverse removes a unique slot from the observed series while preserving its siblings.
+func SeriesSlotInverse(observed model.TimeSeriesListDataType, series model.TimeSeriesIdType, slot model.TimeSeriesSlotIdType) (model.CmdType, bool) {
+	if _, found := ReadSeriesSlot(observed, series, slot); !found {
+		return model.CmdType{}, false
+	}
+	index := slices.IndexFunc(observed.TimeSeriesData, func(entry model.TimeSeriesDataType) bool {
+		return equalPointer(entry.TimeSeriesId, series)
+	})
+	entry := observed.TimeSeriesData[index]
+	entry.TimeSeriesSlot = slices.DeleteFunc(slices.Clone(entry.TimeSeriesSlot), func(candidate model.TimeSeriesSlotType) bool {
+		return equalPointer(candidate.TimeSeriesSlotId, slot) || candidate.TimeSeriesSlotId == nil && slot == 0
+	})
 	function := model.FunctionTypeTimeSeriesListData
-	return model.CmdType{
-		Function: &function,
-		Filter: []model.FilterType{{
+	filter := model.NewFilterTypePartial()
+	if len(entry.TimeSeriesSlot) == 0 {
+		// An omitted slot list in a partial write leaves the existing slots in place.
+		// Clear the slot element explicitly when removing the final slot.
+		filter = &model.FilterType{
 			CmdControl:                  &model.CmdControlType{Delete: &model.ElementTagType{}},
-			TimeSeriesListDataSelectors: &model.TimeSeriesListDataSelectorsType{TimeSeriesId: &series, TimeSeriesSlotId: &slot},
-		}},
-		TimeSeriesListData: &model.TimeSeriesListDataType{TimeSeriesData: []model.TimeSeriesDataType{{TimeSeriesId: &series}}},
+			TimeSeriesListDataSelectors: &model.TimeSeriesListDataSelectorsType{TimeSeriesId: &series},
+			TimeSeriesDataElements:      &model.TimeSeriesDataElementsType{TimeSeriesSlot: &model.TimeSeriesSlotElementsType{}},
+		}
+		entry = model.TimeSeriesDataType{TimeSeriesId: &series}
 	}
-}
-
-// IncentiveTariffInverse builds a partial deletion addressed to one tariff.
-func IncentiveTariffInverse(tariff model.TariffIdType) model.CmdType {
-	function := model.FunctionTypeIncentiveTableData
 	return model.CmdType{
-		Function: &function,
-		Filter: []model.FilterType{{
-			CmdControl: &model.CmdControlType{Delete: &model.ElementTagType{}},
-			IncentiveTableDataSelectors: &model.IncentiveTableDataSelectorsType{
-				Tariff: &model.TariffListDataSelectorsType{TariffId: &tariff},
-			},
-		}},
-		IncentiveTableData: &model.IncentiveTableDataType{IncentiveTable: []model.IncentiveTableType{{
-			Tariff: &model.TariffDataType{TariffId: &tariff},
-		}}},
+		Function: &function, Filter: []model.FilterType{*filter},
+		TimeSeriesListData: &model.TimeSeriesListDataType{TimeSeriesData: []model.TimeSeriesDataType{entry}},
+	}, true
+}
+
+// IncentiveTariffInverse builds an unfiltered replacement of the observed values without the selected tariff.
+func IncentiveTariffInverse(observed model.IncentiveTableDataType, tariff model.TariffIdType) model.CmdType {
+	return incentiveValuesWrite(observed, tariff)
+}
+
+func incentiveValuesWrite(observed model.IncentiveTableDataType, tariff model.TariffIdType, replacement ...model.IncentiveTableType) model.CmdType {
+	function := model.FunctionTypeIncentiveTableData
+	entries := slices.DeleteFunc(slices.Clone(observed.IncentiveTable), func(entry model.IncentiveTableType) bool {
+		return entry.Tariff != nil && equalPointer(entry.Tariff.TariffId, tariff)
+	})
+	return model.CmdType{
+		Function:           &function,
+		IncentiveTableData: &model.IncentiveTableDataType{IncentiveTable: append(entries, replacement...)},
 	}
 }
 
-// IncentiveTariffWrite builds the paired description and value writes for one writable tariff.
-func IncentiveTariffWrite(row CommandRow, description model.IncentiveTableDescriptionType, table model.IncentiveTableType) ([2]model.CmdType, bool) {
+// IncentiveTariffWrite builds unfiltered replacements from the observed lists for one writable tariff.
+func IncentiveTariffWrite(row CommandRow, descriptions model.IncentiveTableDescriptionDataType, values model.IncentiveTableDataType, description model.IncentiveTableDescriptionType, table model.IncentiveTableType) ([2]model.CmdType, bool) {
 	if description.TariffDescription == nil || !row.MatchesTariff(*description.TariffDescription) ||
 		table.Tariff == nil || !equalPointer(table.Tariff.TariffId, *description.TariffDescription.TariffId) {
 		return [2]model.CmdType{}, false
 	}
+	tariff := *description.TariffDescription.TariffId
+	entries := slices.DeleteFunc(slices.Clone(descriptions.IncentiveTableDescription), func(entry model.IncentiveTableDescriptionType) bool {
+		return entry.TariffDescription != nil && equalPointer(entry.TariffDescription.TariffId, tariff)
+	})
 	descriptionFunction := model.FunctionTypeIncentiveTableDescriptionData
-	function := model.FunctionTypeIncentiveTableData
 	return [2]model.CmdType{
 		{
 			Function: &descriptionFunction,
-			Filter:   []model.FilterType{*model.NewFilterTypePartial()},
 			IncentiveTableDescriptionData: &model.IncentiveTableDescriptionDataType{
-				IncentiveTableDescription: []model.IncentiveTableDescriptionType{description},
+				IncentiveTableDescription: append(entries, description),
 			},
 		},
-		{
-			Function:           &function,
-			Filter:             []model.FilterType{*model.NewFilterTypePartial()},
-			IncentiveTableData: &model.IncentiveTableDataType{IncentiveTable: []model.IncentiveTableType{table}},
-		},
+		incentiveValuesWrite(values, tariff, table),
 	}, true
 }

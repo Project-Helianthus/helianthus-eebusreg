@@ -62,11 +62,14 @@ func TestMaximumSeriesCommandAndReadbackSelectSameSlot(t *testing.T) {
 	if _, found := ReadSeriesSlot(*data, series, sibling); found {
 		t.Fatal("wrong slot accepted")
 	}
-	inverse := SeriesSlotInverse(series, slot)
+	inverse, ok := SeriesSlotInverse(*data, series, slot)
+	if !ok {
+		t.Fatal("inverse did not find original slot")
+	}
 	filter := inverse.Filter[0]
 	if filter.CmdControl.Delete == nil || !equalPointer(filter.TimeSeriesListDataSelectors.TimeSeriesId, series) ||
-		!equalPointer(filter.TimeSeriesListDataSelectors.TimeSeriesSlotId, slot) {
-		t.Fatalf("inverse did not select the original slot: %+v", filter)
+		filter.TimeSeriesListDataSelectors.TimeSeriesSlotId != nil || filter.TimeSeriesDataElements.TimeSeriesSlot == nil {
+		t.Fatalf("inverse did not clear the final slot in the original series: %+v", filter)
 	}
 	data.TimeSeriesData[0].TimeSeriesSlot[0].TimeSeriesSlotId = &sibling
 	if _, found := ReadSeriesSlot(*data, series, slot); found {
@@ -80,7 +83,7 @@ func TestIncentiveWriteAndInverseSelectSameTariff(t *testing.T) {
 		TariffId: &id, ScopeType: pointer(model.ScopeTypeType("simpleIncentiveTable")), TariffWriteable: pointer(true),
 	}}
 	entry := model.IncentiveTableType{Tariff: &model.TariffDataType{TariffId: &id}}
-	write, ok := IncentiveTariffWrite(incentiveRow, description, entry)
+	write, ok := IncentiveTariffWrite(incentiveRow, model.IncentiveTableDescriptionDataType{}, model.IncentiveTableDataType{}, description, entry)
 	if !ok || !equalPointer(write[0].Function, model.FunctionTypeIncentiveTableDescriptionData) ||
 		!equalPointer(write[1].Function, model.FunctionTypeIncentiveTableData) {
 		t.Fatalf("tariff write = %+v, %v", write, ok)
@@ -92,13 +95,13 @@ func TestIncentiveWriteAndInverseSelectSameTariff(t *testing.T) {
 		t.Fatal("wrong tariff accepted")
 	}
 	entry.Tariff = &model.TariffDataType{TariffId: &other}
-	if _, ok := IncentiveTariffWrite(incentiveRow, description, entry); ok {
+	if _, ok := IncentiveTariffWrite(incentiveRow, model.IncentiveTableDescriptionDataType{}, model.IncentiveTableDataType{}, description, entry); ok {
 		t.Fatal("description and value for different tariffs accepted")
 	}
-	inverse := IncentiveTariffInverse(id)
-	filter := inverse.Filter[0]
-	if filter.CmdControl.Delete == nil || !equalPointer(filter.IncentiveTableDataSelectors.Tariff.TariffId, id) {
-		t.Fatalf("inverse did not select original tariff: %+v", filter)
+	inverse := IncentiveTariffInverse(*write[1].IncentiveTableData, id)
+	if len(inverse.Filter) != 0 || !equalPointer(inverse.Function, model.FunctionTypeIncentiveTableData) ||
+		len(inverse.IncentiveTableData.IncentiveTable) != 0 {
+		t.Fatalf("inverse did not remove the original tariff: %+v", inverse)
 	}
 }
 
