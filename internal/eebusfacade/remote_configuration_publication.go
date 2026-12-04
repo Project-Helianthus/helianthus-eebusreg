@@ -40,6 +40,7 @@ func (useCases *remoteUseCases) qualifiedReadings(observation runtimeGraphObserv
 	}
 	notice.Configuration = remote.qualifiedConfiguration(session)
 	notice.AggregateEnergy = remote.qualifiedAggregateEnergy(session)
+	notice.RoomSetpoints = useCases.qualifiedRoomSetpoints(observation.RemoteSKI, remote, session)
 	return notice
 }
 
@@ -100,7 +101,9 @@ func (useCases *remoteUseCases) publishReadings(ski string, payload spineapi.Eve
 	}
 	switch payload.Data.(type) {
 	case *spinemodel.DeviceConfigurationKeyValueDescriptionListDataType, *spinemodel.DeviceConfigurationKeyValueListDataType,
-		*spinemodel.NodeManagementUseCaseDataType:
+		*spinemodel.NodeManagementUseCaseDataType, *spinemodel.SetpointDescriptionListDataType,
+		*spinemodel.SetpointConstraintsListDataType, *spinemodel.SetpointListDataType,
+		*spinemodel.HvacSystemFunctionSetpointRelationListDataType:
 		useCases.publish(useCases, ski)
 	case *spinemodel.MeasurementDescriptionListDataType, *spinemodel.MeasurementListDataType,
 		*spinemodel.ElectricalConnectionDescriptionListDataType, *spinemodel.ElectricalConnectionParameterDescriptionListDataType:
@@ -139,7 +142,7 @@ func (handler *runtimeServiceHandler) reconcileQualifiedReadingsTrust() {
 			continue
 		}
 		notice := useCases.qualifiedReadings(observation)
-		if !observation.Paired || len(notice.Configuration) != 0 || len(notice.AggregateEnergy) != 0 {
+		if !observation.Paired || len(notice.Configuration) != 0 || len(notice.AggregateEnergy) != 0 || len(notice.RoomSetpoints) != 0 {
 			handler.notifySource(notice)
 		}
 	}

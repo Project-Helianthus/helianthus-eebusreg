@@ -91,19 +91,23 @@ func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice) e
 		(notice.Generation == current.generation && current.retired) {
 		return nil
 	}
-	if notice.Kind == eebusfacade.RemoteSourceGenerationStopped {
-		if current.generation == notice.Generation && current.published {
-			if _, err := monitoring.publisher.StopGeneration(context.Background(), monitoring.session, notice.SKI, notice.Generation); err != nil {
-				return err
-			}
+	if current.published && (current.generation < notice.Generation || notice.Kind == eebusfacade.RemoteSourceGenerationStopped) {
+		if _, err := monitoring.publisher.StopGeneration(context.Background(), monitoring.session, notice.SKI, current.generation); err != nil {
+			return err
 		}
+		current = peerMonitoringGeneration{generation: notice.Generation}
+		monitoring.active[notice.SKI] = current
+	}
+	if notice.Kind == eebusfacade.RemoteSourceGenerationStopped {
 		monitoring.active[notice.SKI] = peerMonitoringGeneration{generation: notice.Generation, retired: true}
 		return nil
 	}
 	remote := configurationRemote(notice.SKI, notice.Generation, notice.Configuration)
 	appendAggregateEnergy(&remote, notice.AggregateEnergy)
+	appendRoomSetpoints(&remote, notice.RoomSetpoints)
 	if len(remote.Entities) == 0 {
 		if current.generation != notice.Generation || !current.published {
+			monitoring.active[notice.SKI] = peerMonitoringGeneration{generation: notice.Generation}
 			return nil
 		}
 		remote.Ready = false

@@ -94,10 +94,11 @@ func (state *remoteSubscriptionState) initLocked() {
 }
 
 type remoteSubscriptionEntry struct {
-	key         string
-	lease       *rawRemoteLease
-	address     spinemodel.FeatureAddressType
-	featureType spinemodel.FeatureTypeType
+	key                     string
+	lease                   *rawRemoteLease
+	address                 spinemodel.FeatureAddressType
+	featureType             spinemodel.FeatureTypeType
+	roomSetpointReadStarted bool
 }
 
 type remoteSubscriptionWork struct {
@@ -810,6 +811,7 @@ func (bridge *rawFeatureRuntimeBridge) applyRemoteSubscriptionWork(
 		if client == nil || client.Address() == nil {
 			continue
 		}
+		bridge.readRoomSetpoint(entry, client)
 		pairs = append(pairs, session.Pair{
 			Client:            cloneRawFeatureAddress(*client.Address()),
 			Server:            cloneRawFeatureAddress(entry.address),
