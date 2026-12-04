@@ -2,7 +2,6 @@ package inbound
 
 import (
 	"math/big"
-	"slices"
 	"strings"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
@@ -10,6 +9,7 @@ import (
 	"github.com/Project-Helianthus/helianthus-spine-go/model"
 )
 
+// Observation holds the native sample and its pairing and freshness context.
 type Observation struct {
 	UseCase     model.UseCaseNameType
 	Scenario    uint
@@ -22,22 +22,26 @@ type Observation struct {
 	Boolean     *bool
 	Direction   model.EnergyDirectionType
 	Paired      bool
+	SHIPState   string
 	Unavailable bool
 	Stale       bool
 	Source      string
 }
 
+// ReadResult preserves the native sample alongside its mapped facts and lifecycle signal.
 type ReadResult struct {
 	Native     Observation
 	Facts      []Fact
 	EndSession bool
 }
 
+// Fact carries a mapped value on the row's resource kind, including its source freshness.
 type Fact struct {
-	Element  semreg.DefinitionID
-	Resource semreg.DefinitionID
-	Value    semreg.Value
-	Phases   []model.ElectricalConnectionPhaseNameType
+	Element   semreg.DefinitionID
+	Resource  semreg.DefinitionID
+	Value     semreg.Value
+	Freshness semreg.Freshness
+	Phases    []model.ElectricalConnectionPhaseNameType
 }
 
 type readRow struct {
@@ -89,9 +93,10 @@ func symbolRow(scenario uint, name string, resource, element semreg.DefinitionID
 	}}
 }
 
+// Project maps a paired native sample, or returns only the SHIP state before pairing.
 func Project(in Observation) ReadResult {
 	if !in.Paired {
-		return ReadResult{}
+		return ReadResult{Native: Observation{SHIPState: in.SHIPState}}
 	}
 	out := ReadResult{Native: in}
 	if in.Unavailable || (in.UseCase == model.UseCaseNameTypeMonitoringOfPowerConsumption && in.Entity == "") {
@@ -111,19 +116,20 @@ func Project(in Observation) ReadResult {
 			out.Facts = append(out.Facts, fact)
 		}
 	}
-	if in.UseCase == model.UseCaseNameTypeEVCommissioningAndConfiguration && !in.Stale && in.Unit == "" {
-		switch {
-		case in.Scenario == 1 && in.Name == "connected" && in.Boolean != nil:
-			out.EndSession = !*in.Boolean
-		case in.Scenario == 7 && in.Name == "chargeState" && in.Text != nil && *in.Text == "unplugged":
-			out.EndSession = true
-		}
-	}
+	out.EndSession = in.UseCase == model.UseCaseNameTypeEVCommissioningAndConfiguration &&
+		!in.Stale && in.Unit == "" && in.Scenario == 7 && in.Name == "chargeState" &&
+		equalPointer(in.Text, "unplugged")
 	return out
 }
 
 func (row readRow) project(in Observation) (Fact, bool) {
-	fact := Fact{Element: row.read.Fact.ID, Resource: row.resource, Phases: phaseMembers(in.Phase)}
+	fact := Fact{
+		Element: row.read.Fact.ID, Resource: row.resource, Phases: phaseMembers(in.Phase),
+		Freshness: semreg.FreshnessFresh,
+	}
+	if in.Stale {
+		fact.Freshness = semreg.FreshnessStale
+	}
 	switch row.resource {
 	case "resource.phase":
 		if len(fact.Phases) != 1 {
@@ -184,24 +190,16 @@ func (row readRow) quantity(number *semreg.Decimal) (*semreg.Quantity, bool) {
 	}
 	value := *number
 	conversion := row.read.ToRegistry.Numeric
-	if conversion == nil {
-		if slices.Contains([]string{"A", "V", "Hz", "m"}, row.nativeUnit) && strings.HasPrefix(number.Coefficient, "-") {
-			return nil, false
-		}
-	} else {
+	if conversion != nil {
 		coefficient, ok := new(big.Int).SetString(number.Coefficient, 10)
 		if !ok {
 			return nil, false
 		}
 		if row.nativeUnit == "%" {
-			max := big.NewInt(100)
-			if coefficient.Sign() < 0 || decimalGreaterThan(coefficient, value.Exponent10, max) {
-				return nil, false
-			}
 			value.Exponent10 -= 2
 		}
 		coefficient.Mul(coefficient, big.NewInt(conversion.Num))
-		if coefficient.Sign() < 0 {
+		if row.nativeUnit == "Wh" && coefficient.Sign() < 0 {
 			return nil, false
 		}
 		value.Coefficient = coefficient.String()
@@ -214,20 +212,6 @@ func (row readRow) quantity(number *semreg.Decimal) (*semreg.Quantity, bool) {
 		}
 	}
 	return &semreg.Quantity{Number: value, Unit: row.read.Unit}, value.Validate() == nil
-}
-
-func decimalGreaterThan(coefficient *big.Int, exponent int32, max *big.Int) bool {
-	scaled := new(big.Rat).SetInt(coefficient)
-	scale := new(big.Rat).SetInt(big.NewInt(10))
-	for exponent > 0 {
-		scaled.Mul(scaled, scale)
-		exponent--
-	}
-	for exponent < 0 {
-		scaled.Quo(scaled, scale)
-		exponent++
-	}
-	return scaled.Cmp(new(big.Rat).SetInt(max)) > 0
 }
 
 func phaseMembers(phase model.ElectricalConnectionPhaseNameType) []model.ElectricalConnectionPhaseNameType {

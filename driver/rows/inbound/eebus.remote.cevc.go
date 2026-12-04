@@ -18,12 +18,14 @@ var incentiveRow = CommandRow{
 	CaseArgument:   "energy.incentive.incentive_value", Scope: "simpleIncentiveTable",
 }
 
+// MatchesSeries checks that the series describes a writable limit in the row's unit.
 func (row CommandRow) MatchesSeries(description model.TimeSeriesDescriptionDataType) bool {
 	return row.Function == model.FunctionTypeTimeSeriesListData && description.TimeSeriesId != nil &&
 		equalPointer(description.TimeSeriesType, row.SeriesType) && equalPointer(description.TimeSeriesWriteable, true) &&
 		equalPointer(description.Unit, row.Unit)
 }
 
+// ReadSeriesSlot returns a unique slot from the requested series in the observed list.
 func ReadSeriesSlot(observed model.TimeSeriesListDataType, series model.TimeSeriesIdType, slot model.TimeSeriesSlotIdType) (model.TimeSeriesSlotType, bool) {
 	var result model.TimeSeriesSlotType
 	matches, seriesMatches := 0, 0
@@ -42,6 +44,7 @@ func ReadSeriesSlot(observed model.TimeSeriesListDataType, series model.TimeSeri
 	return result, seriesMatches == 1 && matches == 1
 }
 
+// ReadIncentiveTariff returns a unique tariff from the observed incentive table.
 func ReadIncentiveTariff(observed model.IncentiveTableDataType, tariff model.TariffIdType) (model.IncentiveTableType, bool) {
 	var result model.IncentiveTableType
 	matches := 0
@@ -54,11 +57,13 @@ func ReadIncentiveTariff(observed model.IncentiveTableDataType, tariff model.Tar
 	return result, matches == 1
 }
 
+// MatchesTariff checks that the tariff is writable and serves the row's scope.
 func (row CommandRow) MatchesTariff(description model.TariffDescriptionDataType) bool {
 	return row.Function == model.FunctionTypeIncentiveTableData && description.TariffId != nil &&
 		equalPointer(description.ScopeType, row.Scope) && equalPointer(description.TariffWriteable, true)
 }
 
+// SeriesSlotWrite builds a partial write for the specified slot's maximum power and duration.
 func SeriesSlotWrite(series model.TimeSeriesIdType, slot model.TimeSeriesSlotIdType, period model.TimePeriodType, duration model.DurationType, maximum model.ScaledNumberType) model.CmdType {
 	function := model.FunctionTypeTimeSeriesListData
 	return model.CmdType{
@@ -71,6 +76,7 @@ func SeriesSlotWrite(series model.TimeSeriesIdType, slot model.TimeSeriesSlotIdT
 	}
 }
 
+// SeriesSlotInverse builds a partial deletion addressed to one slot in one series.
 func SeriesSlotInverse(series model.TimeSeriesIdType, slot model.TimeSeriesSlotIdType) model.CmdType {
 	function := model.FunctionTypeTimeSeriesListData
 	return model.CmdType{
@@ -83,6 +89,7 @@ func SeriesSlotInverse(series model.TimeSeriesIdType, slot model.TimeSeriesSlotI
 	}
 }
 
+// IncentiveTariffInverse builds a partial deletion addressed to one tariff.
 func IncentiveTariffInverse(tariff model.TariffIdType) model.CmdType {
 	function := model.FunctionTypeIncentiveTableData
 	return model.CmdType{
@@ -99,6 +106,7 @@ func IncentiveTariffInverse(tariff model.TariffIdType) model.CmdType {
 	}
 }
 
+// IncentiveTariffWrite builds the paired description and value writes for one writable tariff.
 func IncentiveTariffWrite(row CommandRow, description model.IncentiveTableDescriptionType, table model.IncentiveTableType) ([2]model.CmdType, bool) {
 	if description.TariffDescription == nil || !row.MatchesTariff(*description.TariffDescription) ||
 		table.Tariff == nil || !equalPointer(table.Tariff.TariffId, *description.TariffDescription.TariffId) {

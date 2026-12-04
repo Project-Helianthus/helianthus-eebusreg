@@ -12,7 +12,7 @@ var evccRows = []readRow{
 	quantityRow(6, "maximumChargingPower", "W", "resource.vehicle", "evse.vehicle.maximum_power", "unit.watt"),
 	quantityRow(6, "standbyChargingPower", "W", "resource.vehicle", "evse.vehicle.standby_power", "unit.watt"),
 	symbolRow(7, "chargeState", "resource.connector", "evse.status.charging",
-		map[string]string{"normalOperation": "charging", "active": "charging", "standby": "idle", "paused": "idle", "finished": "complete"}),
+		map[string]string{"active": "charging", "paused": "idle", "finished": "complete"}),
 	symbolRow(7, "sleepMode", "resource.vehicle", "evse.vehicle.sleep",
 		map[string]string{"true": "sleeping", "false": "awake"}),
 }

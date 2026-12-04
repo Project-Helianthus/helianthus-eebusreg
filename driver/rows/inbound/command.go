@@ -7,6 +7,7 @@ import (
 	"github.com/Project-Helianthus/helianthus-spine-go/model"
 )
 
+// CommandRow describes the addressed SPINE function and native selector for one operation.
 type CommandRow struct {
 	UseCase        model.UseCaseNameType
 	Scenario       uint
@@ -21,6 +22,7 @@ type CommandRow struct {
 	SeriesType     model.TimeSeriesTypeType
 }
 
+// SelectCommand returns a row only for an offered scenario and its exact operation argument.
 func SelectCommand(operation semreg.DefinitionID, paired bool, useCase model.UseCaseNameType, scenarios []uint, argument semreg.DefinitionID) (CommandRow, bool) {
 	if !paired {
 		return CommandRow{}, false

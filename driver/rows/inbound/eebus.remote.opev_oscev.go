@@ -11,6 +11,7 @@ func phaseCurrentRow(useCase model.UseCaseNameType, specialization string, argum
 		Specialization: specialization, CaseArgument: argument, Unit: model.UnitOfMeasurementTypeA, LimitCategory: category, Scope: scope}
 }
 
+// MatchesPhaseLimit joins a limit with its electrical phase through the measurement identifier.
 func (row CommandRow) MatchesPhaseLimit(description model.LoadControlLimitDescriptionDataType, parameter model.ElectricalConnectionParameterDescriptionDataType, phase model.ElectricalConnectionPhaseNameType) bool {
 	return row.Function == model.FunctionTypeLoadControlLimitListData &&
 		description.LimitId != nil && equalPointer(description.LimitType, model.LoadControlLimitTypeTypeMaxValueLimit) &&
@@ -24,6 +25,7 @@ func equalPointer[T comparable](value *T, want T) bool {
 	return value != nil && *value == want
 }
 
+// PhaseLimitWrite sets a limit when value is present and deactivates it when value is nil.
 func PhaseLimitWrite(limit model.LoadControlLimitIdType, value *model.ScaledNumberType) model.CmdType {
 	active := value != nil
 	function := model.FunctionTypeLoadControlLimitListData
@@ -36,6 +38,7 @@ func PhaseLimitWrite(limit model.LoadControlLimitIdType, value *model.ScaledNumb
 	}
 }
 
+// ReadPhaseLimit returns the limit only when its identifier occurs once in the observed list.
 func ReadPhaseLimit(observed model.LoadControlLimitListDataType, limit model.LoadControlLimitIdType) (model.LoadControlLimitDataType, bool) {
 	var result model.LoadControlLimitDataType
 	matches := 0
