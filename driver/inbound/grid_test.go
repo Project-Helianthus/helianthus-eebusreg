@@ -150,7 +150,8 @@ func TestManagedGridFeedInRank(t *testing.T) {
 		name, entity, rank, path string
 		priority                 int32
 	}{
-		{"relayed CEM", "CEM", "", "rank/relayed/", PriorityRelayed},
+		{"default CEM", "CEM", "", "rank/producer/", PriorityProducer},
+		{"explicit relayed CEM", "CEM", "relayed", "rank/relayed/", PriorityRelayed},
 		{"direct meter", "GridConnectionPointOfPremises", "", "rank/producer/", PriorityProducer},
 		{"explicit", "CEM", "secondary", "rank/secondary/", PrioritySecondary},
 	} {
