@@ -281,8 +281,7 @@ func TestSecondHostBatteryControlUsesCommittedStorageInterface(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			factory, startup, owners := startSecondHostBattery(t, ctx, tc.coupled)
-			inverter := "resource:hybrid-inverter"
-			waitSecondHostEntity(t, ctx, startup.binding, inverter)
+			waitSecondHostEntity(t, ctx, startup.binding, "resource:hybrid-battery")
 			node, err := factory.runtime.OutputNode()
 			if err != nil {
 				t.Fatal(err)

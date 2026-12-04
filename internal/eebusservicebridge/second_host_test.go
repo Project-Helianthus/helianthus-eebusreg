@@ -115,12 +115,16 @@ func heatingPeer() inbound.Remote {
 	setpoint := replyReading("room_temperature_setpoint", "20", "degC", "")
 	setpoint.Writable = true
 	setpoint.Feature = "feature.room.setpoint.circuit"
+	setpoint.RoomSetpointLimits.Minimum = "15"
+	setpoint.RoomSetpointLimits.Maximum = "25"
 	mode := replyReading("room_mode", "on", "", "")
 	mode.Writable = true
 	mode.Feature = "feature.room.mode.circuit"
 	otherSetpoint := replyReading("room_temperature_setpoint", "19", "degC", "")
 	otherSetpoint.Writable = true
 	otherSetpoint.Feature = "feature.room.setpoint.zoned"
+	otherSetpoint.RoomSetpointLimits.Minimum = "16"
+	otherSetpoint.RoomSetpointLimits.Maximum = "24"
 	otherMode := replyReading("room_mode", "boost", "", "")
 	otherMode.Writable = true
 	otherMode.Feature = "feature.room.mode.zoned"

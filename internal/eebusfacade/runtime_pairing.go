@@ -71,6 +71,7 @@ type RemoteSourceNotice struct {
 	Target          eebusraw.FeatureTargetV1
 	Configuration   []QualifiedConfigurationValue
 	AggregateEnergy []QualifiedAggregateEnergy
+	RoomSetpoints   []QualifiedRoomSetpoint
 }
 
 // RemoteSourceFunc receives qualified observations and stopped generations for one instance.
