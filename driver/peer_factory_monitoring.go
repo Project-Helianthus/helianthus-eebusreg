@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/inbound"
@@ -105,6 +106,7 @@ func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice) e
 	remote := configurationRemote(notice.SKI, notice.Generation, notice.Configuration)
 	appendAggregateEnergy(&remote, notice.AggregateEnergy)
 	appendRoomSetpoints(&remote, notice.RoomSetpoints)
+	appendInboundCommandEntities(&remote, notice.Commands)
 	if len(remote.Entities) == 0 {
 		if current.generation != notice.Generation || !current.published {
 			monitoring.active[notice.SKI] = peerMonitoringGeneration{generation: notice.Generation}
@@ -112,7 +114,8 @@ func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice) e
 		}
 		remote.Ready = false
 	}
-	if _, err := monitoring.publisher.Apply(context.Background(), monitoring.session, []inbound.Remote{remote}); err != nil {
+	ctx := eebusfacade.WithInboundCommands(context.Background(), notice.SKI, notice.Generation, notice.Commands)
+	if _, err := monitoring.publisher.Apply(ctx, monitoring.session, []inbound.Remote{remote}); err != nil {
 		return err
 	}
 	monitoring.active[notice.SKI] = peerMonitoringGeneration{generation: notice.Generation, published: true}
@@ -162,4 +165,24 @@ func configurationRemote(ski string, generation uint64, values []eebusfacade.Qua
 		})
 	}
 	return remote
+}
+
+func appendInboundCommandEntities(remote *inbound.Remote, commands []eebusfacade.QualifiedInboundCommand) {
+	for _, command := range commands {
+		if remote.Device != "" && remote.Device != command.Device {
+			continue
+		}
+		remote.Device = command.Device
+		appendCommandEntity(remote, command.Entity, command.EntityType)
+		appendCommandEntity(remote, command.Connector, "EVSE")
+	}
+}
+
+func appendCommandEntity(remote *inbound.Remote, address []uint64, kind string) {
+	for _, entity := range remote.Entities {
+		if slices.Equal(entity.Address, address) {
+			return
+		}
+	}
+	remote.Entities = append(remote.Entities, inbound.Entity{Type: kind, Address: address})
 }

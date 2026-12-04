@@ -266,6 +266,9 @@ type remoteUseCases struct {
 	clients         []remoteUseCaseClient
 	remotes         map[string]*remoteRetainedRemote
 	deferred        deferredRemoteObservations
+	commandData     map[string]map[string]inboundCommandObservation
+	commandRequests map[string]map[string]inboundCommandRequest
+	commandResults  bool
 }
 
 func registerRemoteUseCases(
@@ -359,50 +362,6 @@ func remoteEntityKey(address []spinemodel.AddressEntityType) ([]uint64, string) 
 		parts = append(parts, strconv.FormatUint(uint64(part), 10))
 	}
 	return out, strings.Join(parts, ".")
-}
-
-func (useCases *remoteUseCases) HandleEvent(payload spineapi.EventPayload) {
-	if payload.EventType == spineapi.EventTypeEntityChange && payload.ChangeType == spineapi.ElementChangeRemove {
-		useCases.entityRemoved(payload)
-		return
-	}
-	if payload.EventType == spineapi.EventTypeEntityChange && !isNilRawRuntimeValue(payload.Entity) &&
-		payload.Entity.EntityType() == spinemodel.EntityTypeTypeHvacRoom && useCases.publish != nil && useCases.owns(payload) {
-		useCases.publish(useCases, strings.ToLower(strings.TrimSpace(payload.Ski)))
-	}
-	if payload.EventType != spineapi.EventTypeDataChange || payload.CmdClassifier == nil {
-		return
-	}
-	source := ""
-	switch *payload.CmdClassifier {
-	case spinemodel.CmdClassifierTypeReply:
-		source = RemoteMonitoringSourceReply
-	case spinemodel.CmdClassifierTypeNotify:
-		source = RemoteMonitoringSourceNotify
-	default:
-		return
-	}
-	useCases.mu.Lock()
-	stopped := useCases.stopped
-	useCases.mu.Unlock()
-	if stopped || !useCases.owns(payload) {
-		return
-	}
-	ski := strings.ToLower(strings.TrimSpace(payload.Ski))
-	if useCases.revoked != nil && useCases.revoked(ski) {
-		useCases.mu.Lock()
-		delete(useCases.remotes, ski)
-		useCases.mu.Unlock()
-		return
-	}
-	entities, connected := useCases.record(ski, payload, source)
-	if !connected {
-		return
-	}
-	for _, entity := range entities {
-		useCases.requestCharacteristics(entity)
-	}
-	useCases.publishReadings(ski, payload)
 }
 
 func (useCases *remoteUseCases) entityRemoved(payload spineapi.EventPayload) {
@@ -733,6 +692,13 @@ func (useCases *remoteUseCases) recordAnnouncements(
 }
 
 func remoteUseCaseKnown(name spinemodel.UseCaseNameType, actor spinemodel.UseCaseActorType) bool {
+	if actor == spinemodel.UseCaseActorTypeEV || actor == spinemodel.UseCaseActorTypeEVSE {
+		switch name {
+		case spinemodel.UseCaseNameTypeOverloadProtectionByEVChargingCurrentCurtailment,
+			spinemodel.UseCaseNameTypeOptimizationOfSelfConsumptionDuringEVCharging, spinemodel.UseCaseNameTypeCoordinatedEVCharging:
+			return true
+		}
+	}
 	for _, rule := range remoteUseCaseRules {
 		if rule.useCase == name && rule.actor == actor {
 			return true

@@ -1,6 +1,9 @@
 package inbound
 
-import semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+import (
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	"slices"
+)
 
 type world struct {
 	nodes     map[string]placedNode
@@ -164,4 +167,10 @@ func (w *world) clearDevice(device string) {
 	}
 	w.notes = append([]note(nil), kept...)
 	w.clearOperations(device)
+}
+
+func (w *world) dropScopedCommands(ski string, generation uint64) {
+	w.commands = slices.DeleteFunc(w.commands, func(route commandRoute) bool {
+		return route.scoped != nil && route.ski == ski && route.generation == generation
+	})
 }

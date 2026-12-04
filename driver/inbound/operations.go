@@ -3,6 +3,7 @@ package inbound
 import (
 	"context"
 	"errors"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -23,16 +24,24 @@ type writeCall struct {
 type commandRoute struct {
 	token, operation, feature, slot, device, ski, entity, path string
 	generation                                                 uint64
+	scoped                                                     *scopedCommand
 }
 
 type callTarget struct {
 	ski, operation, feature, entity, path, kind string
 	generation                                  uint64
+	scoped                                      *scopedCommand
 }
 
 type opSpec struct {
 	argument, capability, service string
 }
+
+const (
+	phaseAllocation     = "evse.operation.set_allocated_current_phase"
+	phaseRecommendation = "evse.operation.set_recommended_current_phase"
+	modifySeriesSlot    = "energy.operation.modify_series_slot"
+)
 
 var operationSpecs = map[string]opSpec{
 	roomSetpointOperation:                          {"thermal.room.setpoint_temperature_setpoint", "thermal.room.capability_set_temperature", "thermal.service.room"},
@@ -43,6 +52,8 @@ var operationSpecs = map[string]opSpec{
 	"thermal.operation.set_zone_mode":              {"thermal.mode.zone", "thermal.capability.set_zone_mode", "thermal.service.zone"},
 	"thermal.operation.set_overrun_one_time_dhw":   {"thermal.overrun.one_time_dhw", "thermal.capability.set_overrun_one_time_dhw", "thermal.service.system"},
 	"evse.operation.set_allocated_current":         {"evse.limit.allocated_current", "evse.capability.set_allocated_current", "evse.service.connector"},
+	phaseAllocation:                                {"evse.limit.allocated_current_phase", "evse.capability.set_allocated_current_phase", "evse.service.phase"},
+	modifySeriesSlot:                               {"energy.series.slot_power_maximum", "energy.capability.modify_series_slot", "energy.service.subject"},
 	"evse.operation.set_recommended_current_phase": {"evse.limit.recommended_current_phase", "evse.capability.set_recommended_current_phase", "evse.service.phase"},
 	"energy.operation.write_incentive_slot":        {"energy.incentive.incentive_value", "energy.capability.write_incentive_slot", "energy.service.tariff"},
 }
@@ -326,7 +337,7 @@ func (w *world) indexTargets() {
 	for _, command := range w.commands {
 		w.targets[command.path] = callTarget{
 			ski: command.ski, operation: command.operation, feature: command.feature, entity: command.entity,
-			path: command.path, kind: "semreg", generation: command.generation,
+			path: command.path, kind: "semreg", generation: command.generation, scoped: command.scoped,
 		}
 	}
 }
@@ -400,6 +411,17 @@ func publicationRecords(scope Scope, current *world) (attachedBatch, error) {
 	for id, binding := range extra {
 		if _, ok := bindings[id]; !ok {
 			bindings[id] = binding
+		}
+	}
+	for _, command := range current.commands {
+		if command.scoped == nil {
+			continue
+		}
+		id := featureBinding(scope, command.device, command.operation, command.feature, command.slot)
+		if _, published := extra[id]; published {
+			if err := putLink(links, id, ids[command.slot], command.device); err != nil {
+				return attachedBatch{}, err
+			}
 		}
 	}
 	return attachedBatch{
@@ -483,7 +505,7 @@ func operationRecords(scope Scope, current *world, ids map[string]semreg.Resourc
 	services := map[semreg.ServiceInstanceID]semreg.ServiceInstance{}
 	capabilities := map[semreg.CapabilityInstanceID]semreg.CapabilityInstance{}
 	bindings := map[semreg.NativeBindingID]semreg.NativeBinding{}
-	add := func(device, slot, operationID, feature string, generation uint64, value *semreg.Value) error {
+	add := func(device, slot, operationID, feature string, generation uint64, value *semreg.Value, selector string) error {
 		spec, ok := operationSpec(operationID)
 		node, placed := current.nodes[slot]
 		if !ok || !placed || ids[slot] == "" || generation == 0 || feature == "" || !serviceAdmitted(spec.service, node) {
@@ -501,8 +523,7 @@ func operationRecords(scope Scope, current *world, ids map[string]semreg.Resourc
 		if err != nil {
 			return err
 		}
-		serviceID := semreg.ServiceInstanceID(opaqueID("service.", operationID, slot))
-		capabilityID := semreg.CapabilityInstanceID(opaqueID("capability.", operationID, slot))
+		serviceID, capabilityID := settingInstances(operationID, slot, selector)
 		resource := ids[slot]
 		if _, ok := services[serviceID]; !ok {
 			services[serviceID] = semreg.ServiceInstance{
@@ -533,12 +554,20 @@ func operationRecords(scope Scope, current *world, ids map[string]semreg.Resourc
 		if !current.routableFact(fact) || !admittedSample(fact) {
 			continue
 		}
-		if err := add(fact.device, fact.slot, fact.operation, fact.feature, fact.generation, factValue(fact)); err != nil {
+		if err := add(fact.device, fact.slot, fact.operation, fact.feature, fact.generation, factValue(fact), ""); err != nil {
 			return nil, nil, nil, err
 		}
 	}
 	for _, command := range current.commands {
-		if err := add(command.device, command.slot, command.operation, command.feature, command.generation, nil); err != nil {
+		var value *semreg.Value
+		selector := ""
+		if command.scoped != nil {
+			selector = command.feature
+			if command.scoped.Current != nil {
+				value = &semreg.Value{Kind: semreg.ValueQuantity, Quantity: command.scoped.Current}
+			}
+		}
+		if err := add(command.device, command.slot, command.operation, command.feature, command.generation, value, selector); err != nil {
 			return nil, nil, nil, err
 		}
 	}
@@ -662,7 +691,7 @@ func (p *Publisher) bindExecutors(session driver.Session, tx driver.PublicationT
 		if err := tx.DeclareSettingRoute(owned); err != nil {
 			return err
 		}
-		executor := nativeExecutor{publisher: p, session: session, path: route.Owner.PathKey, argument: route.For.Key.FactID}
+		executor := nativeExecutor{publisher: p, session: session, path: route.Owner.PathKey, argument: route.For.Key.FactID, setting: route.For.Key, operation: route.Operation.ID}
 		if route.Limits != nil {
 			executor.limitProof = route.Limits.Evidence[0].Digest
 		}
@@ -765,6 +794,8 @@ type nativeExecutor struct {
 	path       string
 	argument   semreg.DefinitionID
 	limitProof semreg.Digest
+	setting    semreg.FactKey
+	operation  semreg.DefinitionID
 }
 
 func (e nativeExecutor) Execute(ctx context.Context, dispatch driver.Dispatch) (driver.Completion, error) {
@@ -782,13 +813,13 @@ func (e nativeExecutor) Execute(ctx context.Context, dispatch driver.Dispatch) (
 		}
 		selected = field
 	}
-	if selected == nil {
+	if selected == nil && e.operation != phaseAllocation && e.operation != phaseRecommendation {
 		return notSent(dispatch.AdmittedAt)
 	}
 	e.publisher.pass <- struct{}{}
 	target, ok := e.publisher.world.targets[e.path]
 	command := e.publisher.commands[target.ski]
-	blocked := !ok || command == nil
+	blocked := !ok || (command == nil && target.scoped == nil)
 	if e.limitProof != "" {
 		limits := e.publisher.world.currentRoomSetpointLimits(e.publisher.world.facts[e.path])
 		blocked = blocked || limits == nil || limits.Evidence[0].Digest != e.limitProof
@@ -803,6 +834,25 @@ func (e nativeExecutor) Execute(ctx context.Context, dispatch driver.Dispatch) (
 	}
 	<-e.publisher.pass
 	if blocked {
+		return notSent(dispatch.AdmittedAt)
+	}
+	if target.scoped != nil {
+		effect := e.setting
+		if e.operation == phaseAllocation || e.operation == phaseRecommendation {
+			effect.FactID += "_active"
+		}
+		rule := strings.Replace(string(e.operation), ".operation.", ".effect.", 1)
+		if dispatch.Request.Operation.ID != e.operation || dispatch.ExpectedEffect.Rule != thermalRef(rule) ||
+			!reflect.DeepEqual(dispatch.ExpectedEffect.Fact, effect) ||
+			!target.scoped.Execute(ctx, dispatch.Request.Arguments) {
+			return notSent(dispatch.AdmittedAt)
+		}
+		result, err := sent(dispatch.AdmittedAt, target.operation, "native write")
+		result.Outcome = operation.OutcomeIndeterminate
+		result.Acknowledgement = nil
+		return result, err
+	}
+	if selected == nil {
 		return notSent(dispatch.AdmittedAt)
 	}
 	value := commandedText(selected.Value)

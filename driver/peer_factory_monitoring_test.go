@@ -208,3 +208,52 @@ func TestManagedGridFeedInDriverHandoff(t *testing.T) {
 	}
 	expect(semreg.AvailabilityUnavailable)
 }
+
+func TestManagedChargingCommandDriverHandoff(t *testing.T) {
+	session := &gridMonitoringSession{}
+	session.root = semdriver.NodeRef{Bridge: "bridge.charging", ID: "resource.charging-driver"}
+	session.PairingSessionSurface = eebusservicebridge.NewPairingSessionSurface(session)
+	monitoring := &peerMonitoring{}
+	if err := monitoring.start(session); err != nil {
+		t.Fatal(err)
+	}
+	slot := uint64(3)
+	calls := 0
+	execute := func(context.Context, []semreg.TypedField) bool { calls++; return false }
+	notice := eebusfacade.RemoteSourceNotice{
+		Kind: eebusfacade.RemoteSourceQualifiedReadings, SKI: "synthetic-ev", Generation: 4,
+		Commands: []eebusfacade.QualifiedInboundCommand{
+			{Device: "synthetic-station", Entity: []uint64{2}, EntityType: "EV", Connector: []uint64{1},
+				Operation: "evse.operation.set_allocated_current_phase", Feature: "LoadControl/4/7/a", Phase: "a",
+				Current: &semreg.Quantity{Number: semreg.Decimal{Coefficient: "12"}, Unit: "unit.ampere"}, Execute: execute},
+			{Device: "synthetic-station", Entity: []uint64{2}, EntityType: "EV", Connector: []uint64{1},
+				Operation: "energy.operation.modify_series_slot", Feature: "TimeSeries/5/7/3", Slot: &slot, Execute: execute},
+		},
+	}
+	if err := monitoring.source(notice); err != nil {
+		t.Fatal(err)
+	}
+	if len(session.routes) != 2 || calls != 0 {
+		t.Fatalf("managed command handoff routes = %+v, calls = %d", session.routes, calls)
+	}
+	for _, route := range session.routes {
+		switch route.Operation.ID {
+		case "evse.operation.set_allocated_current_phase":
+			if route.For.Key.FactID != "evse.limit.allocated_current_phase" || len(route.For.Key.Dimensions) != 1 {
+				t.Fatalf("phase route = %+v", route)
+			}
+		case "energy.operation.modify_series_slot":
+			if route.For.Key.FactID != "energy.series.slot_power_maximum" || len(route.For.Key.Dimensions) != 3 {
+				t.Fatalf("series route = %+v", route)
+			}
+		default:
+			t.Fatalf("unexpected route = %+v", route)
+		}
+	}
+	if err := monitoring.source(eebusfacade.RemoteSourceNotice{Kind: notice.Kind, SKI: notice.SKI, Generation: notice.Generation}); err != nil {
+		t.Fatal(err)
+	}
+	if len(session.routes) != 0 || calls != 0 {
+		t.Fatalf("unqualified notice left routes %+v or sent a command", session.routes)
+	}
+}

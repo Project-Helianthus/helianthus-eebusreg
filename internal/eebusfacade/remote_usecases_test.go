@@ -1322,6 +1322,7 @@ func (f gridFeedInFactory) Construct(context.Context, semdriver.InstancePlan) (s
 
 type gridFeedInInstance struct {
 	initial   inbound.Remote
+	commands  []QualifiedInboundCommand
 	publisher *inbound.Publisher
 	session   semdriver.Session
 }
@@ -1334,6 +1335,7 @@ func (i *gridFeedInInstance) Start(ctx context.Context, session semdriver.Sessio
 	if err != nil {
 		return err
 	}
+	ctx = WithInboundCommands(ctx, i.initial.SKI, i.initial.Generation, i.commands)
 	_, err = i.publisher.Apply(ctx, session, []inbound.Remote{i.initial})
 	return err
 }

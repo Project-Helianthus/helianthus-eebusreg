@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/offlinepeer"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
@@ -664,4 +665,34 @@ func TestRoomChoicePublicationWithdrawsWithNativeMode(t *testing.T) {
 	if len(ids) != 2 || ids[0] != id || ids[1] != choice.Candidate.CandidateID {
 		t.Fatalf("mode and its derived choice withdrawals = %v", ids)
 	}
+}
+
+func TestQualifiedCommandKeys(t *testing.T) {
+	remote := chargerRemote(true, "normalOperation", "normalOperation")
+	connector := remote.Entities[0].Address
+	commands := []eebusfacade.QualifiedInboundCommand{
+		{Device: remote.Device, Operation: "evse.operation.set_allocated_current_phase", Feature: "LoadControl/4/7", Entity: connector, Connector: connector, Phase: "a",
+			Current: quantityValue("12", 0, "unit.ampere").Quantity, Execute: func(context.Context, []semreg.TypedField) bool { return false }},
+		{Device: remote.Device, Operation: "energy.operation.modify_series_slot", Feature: "TimeSeries/5/7/3", Entity: connector, Connector: connector, Slot: new(uint64),
+			Execute: func(context.Context, []semreg.TypedField) bool { return false }},
+	}
+	*commands[1].Slot = 3
+	publisher, err := New(electricalScope("instance.charger"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := eebusfacade.WithInboundCommands(context.Background(), remote.SKI, remote.Generation, commands)
+	session := newHost()
+	result, err := publisher.Apply(ctx, session, []Remote{remote})
+	if err != nil {
+		t.Fatal(err)
+	}
+	phase := onlyRoute(t, result, commands[0].Operation)
+	series := onlyRoute(t, result, commands[1].Operation)
+	if phase.For.Key.FactID != "evse.limit.allocated_current_phase" || len(phase.For.Key.Dimensions) != 1 ||
+		series.For.Key.FactID != "energy.series.slot_power_maximum" || len(series.For.Key.Dimensions) != 3 {
+		t.Fatalf("unscoped setting keys: %+v %+v", phase.For.Key, series.For.Key)
+	}
+	_ = executorFor(t, session, phase)
+	_ = executorFor(t, session, series)
 }

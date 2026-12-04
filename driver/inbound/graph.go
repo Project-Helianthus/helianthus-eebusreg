@@ -1,6 +1,7 @@
 package inbound
 
 import (
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -374,7 +375,26 @@ func (w *world) routes(scope Scope, ids map[string]semreg.ResourceID) ([]driver.
 		if command.generation == 0 || ids[command.slot] == "" || argument == "" {
 			continue
 		}
-		routes = append(routes, settingRoute(scope, ids, command.device, command.slot, argument, command.operation, command.feature, command.path, command.generation))
+		route := settingRoute(scope, ids, command.device, command.slot, argument, command.operation, command.feature, command.path, command.generation)
+		if command.scoped != nil {
+			spec, _ := operationSpec(command.operation)
+			if !serviceAdmitted(spec.service, w.nodes[command.slot]) {
+				continue
+			}
+			route.Route.ServiceInstance, route.Route.CapabilityInstance = settingInstances(command.operation, command.slot, command.feature)
+			if command.operation == modifySeriesSlot {
+				slot, err := parseDecimal(strconv.FormatUint(*command.scoped.Slot, 10))
+				if err != nil {
+					return nil, err
+				}
+				route.For.Key.Dimensions = append([]semreg.Dimension{
+					{ID: "energy.dimension.series", Value: semreg.Value{Kind: semreg.ValueSymbol, Symbol: &semreg.Symbol{Namespace: "energy.dimension.series", Token: "consumption_limit_curve", Known: true}}},
+					{ID: "energy.dimension.slot", Value: semreg.Value{Kind: semreg.ValueQuantity, Quantity: &semreg.Quantity{Number: slot, Unit: "unit.one"}}},
+				}, route.For.Key.Dimensions...)
+				route.Owner.For = route.For
+			}
+		}
+		routes = append(routes, route)
 	}
 	return routes, nil
 }
@@ -389,6 +409,14 @@ func copyRoomSetpointLimits(limits *driver.ValueLimits) *driver.ValueLimits {
 	}
 	copy.Evidence = append([]semreg.EvidenceRef(nil), limits.Evidence...)
 	return &copy
+}
+
+func settingInstances(operationID, slot, selector string) (semreg.ServiceInstanceID, semreg.CapabilityInstanceID) {
+	parts := []string{operationID, slot}
+	if selector != "" {
+		parts = append(parts, selector)
+	}
+	return semreg.ServiceInstanceID(opaqueID("service.", parts...)), semreg.CapabilityInstanceID(opaqueID("capability.", parts...))
 }
 
 func settingRoute(scope Scope, ids map[string]semreg.ResourceID, device, slot, elementFact, operationID, feature, path string, generation uint64) driver.SettingRoute {
@@ -479,4 +507,55 @@ func uniqueSorted(values []string) []string {
 		}
 	}
 	return out
+}
+
+func (w *world) admitScopedCommands(remote Remote, commands []scopedCommand) {
+	if _, stopped := w.stopped[remote.SKI][remote.Generation]; stopped {
+		return
+	}
+	for _, command := range commands {
+		if command.Execute == nil || command.Feature == "" {
+			continue
+		}
+		entity := entityText(command.Entity)
+		node, ok := w.liveNode(entitySlot(remote.Device, entity))
+		if !ok || node.ski != remote.SKI {
+			continue
+		}
+		owner := entityText(command.Connector)
+		if (node.kind != "resource.vehicle" && node.kind != "resource.evse") || owner == "" ||
+			(node.kind == "resource.evse" && owner != entity) {
+			continue
+		}
+		connector, ok := w.liveNode(entitySlot(remote.Device, owner) + "/connector")
+		if !ok || connector.kind != "resource.connector" || connector.ski != remote.SKI {
+			continue
+		}
+
+		subject := connector
+		switch command.Operation {
+		case phaseAllocation, phaseRecommendation:
+			if command.Current == nil || command.Current.Unit != "unit.ampere" || command.Current.Validate() != nil ||
+				strings.HasPrefix(command.Current.Number.Coefficient, "-") ||
+				(command.Phase != "a" && command.Phase != "b" && command.Phase != "c") {
+				continue
+			}
+			subject, ok = w.ensurePhase(remote, connector, command.Phase)
+			if !ok {
+				continue
+			}
+		case modifySeriesSlot:
+			if command.Slot == nil {
+				continue
+			}
+		default:
+			continue
+		}
+		feature := fmt.Sprintf("%d/%s", remote.Generation, command.Feature)
+		path := fmt.Sprintf("command/%s/%s/%s", command.Operation, subject.slot, feature)
+		w.commands = append(w.commands, commandRoute{
+			operation: command.Operation, feature: feature, slot: subject.slot, device: remote.Device, ski: remote.SKI,
+			entity: entity, path: path, generation: remote.Generation, scoped: &command,
+		})
+	}
 }

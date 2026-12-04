@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 )
 
@@ -33,7 +35,39 @@ func (p *Publisher) Apply(ctx context.Context, session driver.Session, remotes [
 	p.pass <- struct{}{}
 	defer func() { <-p.pass }()
 	p.remember(remotes)
-	return p.publish(ctx, session, func(next *world) error { return next.ingest(remotes) })
+	return p.publish(ctx, session, func(next *world) error {
+		for _, remote := range remotes {
+			if !remote.Ready {
+				next.dropScopedCommands(remote.SKI, remote.Generation)
+			}
+		}
+		if err := next.ingest(remotes); err != nil {
+			return err
+		}
+		if source, ok := ctx.(inboundCommandSource); ok {
+			for _, remote := range remotes {
+				if !remote.Ready || remote.Generation == 0 || remote.Device == "" {
+					continue
+				}
+				var commands []scopedCommand
+				source.VisitInboundCommands(remote.SKI, remote.Device, remote.Generation,
+					func(operation, feature string, entity, connector []uint64, phase string, slot *uint64,
+						current *semreg.Quantity, execute func(context.Context, []semreg.TypedField) bool) {
+						commands = append(commands, scopedCommand{operation, feature, entity, connector, phase, slot, current, execute})
+					})
+				next.admitScopedCommands(remote, commands)
+			}
+		}
+		return nil
+	})
+}
+
+// The managed source supplies qualified commands for this publication without adding
+// native command metadata to the public Remote contract.
+type inboundCommandSource interface {
+	VisitInboundCommands(ski, device string, generation uint64, visit func(
+		operation, feature string, entity, connector []uint64, phase string, slot *uint64,
+		current *semreg.Quantity, execute func(context.Context, []semreg.TypedField) bool))
 }
 
 // StopGeneration keeps the sources last updated at that generation, with their
@@ -43,6 +77,7 @@ func (p *Publisher) StopGeneration(ctx context.Context, session driver.Session, 
 	defer func() { <-p.pass }()
 	return p.publish(ctx, session, func(next *world) error {
 		next.stop(ski, generation)
+		next.dropScopedCommands(ski, generation)
 		return nil
 	})
 }

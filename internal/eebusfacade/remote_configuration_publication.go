@@ -1,9 +1,15 @@
 package eebusfacade
 
 import (
+	"context"
+	"fmt"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
+	rows "github.com/Project-Helianthus/helianthus-eebusreg/driver/rows/inbound"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 
 	spinemodel "github.com/Project-Helianthus/helianthus-spine-go/model"
@@ -41,6 +47,7 @@ func (useCases *remoteUseCases) qualifiedReadings(observation runtimeGraphObserv
 	notice.Configuration = remote.qualifiedConfiguration(session)
 	notice.AggregateEnergy = append(remote.qualifiedAggregateEnergy(session), remote.qualifiedGridFeedIn(session)...)
 	notice.RoomSetpoints = useCases.qualifiedRoomSetpoints(observation.RemoteSKI, remote, session)
+	notice.Commands = useCases.qualifiedInboundCommands(observation.RemoteSKI, remote, session)
 	return notice
 }
 
@@ -146,6 +153,9 @@ func (useCases *remoteUseCases) publishReadings(ski string, payload spineapi.Eve
 		return
 	}
 	switch payload.Data.(type) {
+	case *spinemodel.LoadControlLimitDescriptionListDataType, *spinemodel.LoadControlLimitListDataType,
+		*spinemodel.TimeSeriesDescriptionListDataType, *spinemodel.TimeSeriesListDataType:
+		useCases.publish(useCases, ski)
 	case *spinemodel.DeviceConfigurationKeyValueDescriptionListDataType, *spinemodel.DeviceConfigurationKeyValueListDataType,
 		*spinemodel.NodeManagementUseCaseDataType, *spinemodel.SetpointDescriptionListDataType,
 		*spinemodel.SetpointConstraintsListDataType, *spinemodel.SetpointListDataType,
@@ -156,7 +166,8 @@ func (useCases *remoteUseCases) publishReadings(ski string, payload spineapi.Eve
 		if !isNilRawRuntimeValue(payload.Entity) {
 			switch payload.Entity.EntityType() {
 			case spinemodel.EntityTypeTypeBatterySystem, spinemodel.EntityTypeTypePVSystem,
-				spinemodel.EntityTypeTypeGridConnectionPointOfPremises, spinemodel.EntityTypeTypeCEM:
+				spinemodel.EntityTypeTypeGridConnectionPointOfPremises, spinemodel.EntityTypeTypeCEM,
+				spinemodel.EntityTypeTypeEV, spinemodel.EntityTypeTypeEVSE:
 				useCases.publish(useCases, ski)
 			}
 		}
@@ -170,6 +181,7 @@ func (handler *runtimeServiceHandler) publishQualifiedReadings(useCases *remoteU
 		if observation.RemoteSKI != ski || !observation.Paired || observation.SessionState != "connected" || observation.SessionIndex == 0 {
 			continue
 		}
+		useCases.requestInboundCommands(ski, observation.SessionIndex)
 		handler.notifySource(useCases.qualifiedReadings(observation))
 		return
 	}
@@ -188,9 +200,612 @@ func (handler *runtimeServiceHandler) reconcileQualifiedReadingsTrust() {
 		if observation.SessionState != "connected" || observation.SessionIndex == 0 {
 			continue
 		}
+		if observation.Paired {
+			useCases.requestInboundCommands(observation.RemoteSKI, observation.SessionIndex)
+		}
 		notice := useCases.qualifiedReadings(observation)
-		if !observation.Paired || len(notice.Configuration) != 0 || len(notice.AggregateEnergy) != 0 || len(notice.RoomSetpoints) != 0 {
+		if !observation.Paired || len(notice.Configuration) != 0 || len(notice.AggregateEnergy) != 0 || len(notice.RoomSetpoints) != 0 || len(notice.Commands) != 0 {
 			handler.notifySource(notice)
 		}
 	}
+}
+
+// QualifiedInboundCommand ties one setting to its addressed native function and selector.
+type QualifiedInboundCommand struct {
+	Device     string
+	Entity     []uint64
+	EntityType string
+	Connector  []uint64
+	Operation  string
+	Feature    string
+	Phase      string
+	Slot       *uint64
+	Current    *semreg.Quantity
+	Execute    func(context.Context, []semreg.TypedField) bool
+}
+
+// WithInboundCommands carries the qualified commands for a single managed publication.
+func WithInboundCommands(ctx context.Context, ski string, generation uint64, commands []QualifiedInboundCommand) context.Context {
+	if len(commands) == 0 {
+		return ctx
+	}
+	return inboundCommandContext{Context: ctx, ski: ski, generation: generation, commands: commands}
+}
+
+type inboundCommandContext struct {
+	context.Context
+	ski        string
+	generation uint64
+	commands   []QualifiedInboundCommand
+}
+
+func (c inboundCommandContext) VisitInboundCommands(ski, device string, generation uint64, visit func(
+	operation, feature string, entity, connector []uint64, phase string, slot *uint64,
+	current *semreg.Quantity, execute func(context.Context, []semreg.TypedField) bool),
+) {
+	if c.ski != ski || c.generation != generation {
+		return
+	}
+	for _, command := range c.commands {
+		if command.Device == device {
+			visit(command.Operation, command.Feature, command.Entity, command.Connector, command.Phase, command.Slot, command.Current, command.Execute)
+		}
+	}
+}
+
+const (
+	inboundAllocation     = "evse.operation.set_allocated_current_phase"
+	inboundRecommendation = "evse.operation.set_recommended_current_phase"
+	inboundSeries         = "energy.operation.modify_series_slot"
+	inboundParameters     = spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData
+)
+
+var inboundCommandCases = []struct {
+	operation, argument semreg.DefinitionID
+	useCase             spinemodel.UseCaseNameType
+}{
+	{inboundAllocation, "evse.limit.allocated_current_phase", spinemodel.UseCaseNameTypeOverloadProtectionByEVChargingCurrentCurtailment},
+	{inboundRecommendation, "evse.limit.recommended_current_phase", spinemodel.UseCaseNameTypeOptimizationOfSelfConsumptionDuringEVCharging},
+	{inboundSeries, "energy.series.slot_power_maximum", spinemodel.UseCaseNameTypeCoordinatedEVCharging},
+}
+
+type inboundCommandObservation struct {
+	generation uint64
+	feature    spineapi.FeatureRemoteInterface
+	data       any
+}
+
+type inboundCommandRequest struct {
+	generation uint64
+	feature    spineapi.FeatureRemoteInterface
+	counter    spinemodel.MsgCounterType
+	bound      bool
+}
+
+func (useCases *remoteUseCases) recordInboundCommand(ski string, payload spineapi.EventPayload) {
+	feature := payload.Feature
+	if isNilRawRuntimeValue(feature) || feature.Address() == nil || feature.Role() != spinemodel.RoleTypeServer ||
+		!sameRawRuntimeValue(payload.Device.FeatureByAddress(feature.Address()), feature) {
+		return
+	}
+	switch payload.Function {
+	case spinemodel.FunctionTypeLoadControlLimitDescriptionListData, spinemodel.FunctionTypeLoadControlLimitListData:
+		if feature.Type() != spinemodel.FeatureTypeTypeLoadControl {
+			return
+		}
+	case spinemodel.FunctionTypeTimeSeriesDescriptionListData, spinemodel.FunctionTypeTimeSeriesListData:
+		if feature.Type() != spinemodel.FeatureTypeTypeTimeSeries {
+			return
+		}
+	case inboundParameters:
+		if feature.Type() != spinemodel.FeatureTypeTypeElectricalConnection {
+			return
+		}
+	default:
+		return
+	}
+	useCases.mu.Lock()
+	defer useCases.mu.Unlock()
+	generation, connected := useCases.session(ski)
+	if useCases.stopped || !connected || generation == 0 {
+		return
+	}
+	request := useCases.commandRequests[ski][feature.Address().String()]
+	if request.generation != generation || !sameRawRuntimeValue(request.feature, feature) {
+		return
+	}
+	if useCases.commandData == nil {
+		useCases.commandData = make(map[string]map[string]inboundCommandObservation)
+	}
+	data := useCases.commandData[ski]
+	if data == nil {
+		data = make(map[string]inboundCommandObservation)
+		useCases.commandData[ski] = data
+	}
+	key := inboundObservationKey(feature, payload.Function)
+	prior := data[key]
+	if payload.FilterPartial != nil || payload.FilterDelete != nil || remoteDeref(payload.CmdClassifier) != spinemodel.CmdClassifierTypeReply {
+		if prior.generation != generation || !sameRawRuntimeValue(prior.feature, feature) {
+			return
+		}
+		// The stack has merged the delta into the addressed feature before publishing the event.
+		payload.Data = feature.DataCopy(payload.Function)
+	}
+	data[key] = inboundCommandObservation{generation, feature, payload.Data}
+}
+
+func inboundObservationKey(feature spineapi.FeatureRemoteInterface, function spinemodel.FunctionType) string {
+	return feature.Address().String() + "/" + string(function)
+}
+
+func (useCases *remoteUseCases) inboundData(ski string, generation uint64, feature spineapi.FeatureRemoteInterface, function spinemodel.FunctionType) any {
+	if isNilRawRuntimeValue(feature) || feature.Address() == nil {
+		return nil
+	}
+	observation := useCases.commandData[ski][inboundObservationKey(feature, function)]
+	if observation.generation != generation || !sameRawRuntimeValue(observation.feature, feature) {
+		return nil
+	}
+	return observation.data
+}
+
+type inboundCommandFeature struct {
+	row       rows.CommandRow
+	operation string
+	entity    *remoteRetainedEntity
+	server    spineapi.FeatureRemoteInterface
+	circuit   spineapi.FeatureRemoteInterface
+	connector []uint64
+}
+
+func (useCases *remoteUseCases) inboundFeatures(ski string, remote *remoteRetainedRemote, generation uint64) []inboundCommandFeature {
+	if remote == nil || isNilRawRuntimeValue(useCases.local) {
+		return nil
+	}
+	device := useCases.local.RemoteDeviceForSki(ski)
+	if isNilRawRuntimeValue(device) || device.Address() == nil || string(*device.Address()) != remote.deviceAddress {
+		return nil
+	}
+	var out []inboundCommandFeature
+	for _, key := range remoteSortedKeys(remote.entities) {
+		entity := remote.entities[key]
+		address := make([]spinemodel.AddressEntityType, len(entity.address))
+		for i, part := range entity.address {
+			address[i] = spinemodel.AddressEntityType(part)
+		}
+		current := device.Entity(address)
+		if isNilRawRuntimeValue(current) || (current.EntityType() != spinemodel.EntityTypeTypeEV && current.EntityType() != spinemodel.EntityTypeTypeEVSE) {
+			continue
+		}
+		connector := current
+		if current.EntityType() == spinemodel.EntityTypeTypeEV {
+			connector = inboundConnector(device, address)
+		}
+		if isNilRawRuntimeValue(connector) || connector.Address() == nil {
+			continue
+		}
+		connectorAddress, _ := remoteEntityKey(connector.Address().Entity)
+		for _, candidate := range inboundCommandCases {
+			announcement := entity.announcements[candidate.useCase]
+			if announcement.announced.session != generation || string(announcement.actor) != string(current.EntityType()) {
+				continue
+			}
+			row, ok := rows.SelectCommand(candidate.operation, true, candidate.useCase, announcement.scenarios, candidate.argument)
+			if !ok {
+				continue
+			}
+			server := uniqueInboundServer(current, row.Feature)
+			if isNilRawRuntimeValue(server) || server.Address() == nil || server.Address().Feature == nil || server.Address().Device == nil {
+				continue
+			}
+			access := server.Operations()[row.Function]
+			if access == nil || !access.Read() || !access.WritePartial() || !roomSetpointReadable(server, row.Description) {
+				continue
+			}
+			circuit := uniqueInboundServer(current, spinemodel.FeatureTypeTypeElectricalConnection)
+			if row.Feature == spinemodel.FeatureTypeTypeLoadControl &&
+				(isNilRawRuntimeValue(circuit) || !roomSetpointReadable(circuit, inboundParameters)) {
+				continue
+			}
+			out = append(out, inboundCommandFeature{row, string(candidate.operation), entity, server, circuit, connectorAddress})
+		}
+	}
+	return out
+}
+
+func inboundConnector(device spineapi.DeviceRemoteInterface, address []spinemodel.AddressEntityType) spineapi.EntityRemoteInterface {
+	for length := len(address) - 1; length > 0; length-- {
+		parent := device.Entity(address[:length])
+		if !isNilRawRuntimeValue(parent) && parent.EntityType() == spinemodel.EntityTypeTypeEVSE {
+			return parent
+		}
+	}
+	var found spineapi.EntityRemoteInterface
+	for _, entity := range device.Entities() {
+		if isNilRawRuntimeValue(entity) || entity.EntityType() != spinemodel.EntityTypeTypeEVSE {
+			continue
+		}
+		if found != nil {
+			return nil
+		}
+		found = entity
+	}
+	return found
+}
+
+func uniqueInboundServer(entity spineapi.EntityRemoteInterface, kind spinemodel.FeatureTypeType) (found spineapi.FeatureRemoteInterface) {
+	for _, feature := range entity.Features() {
+		if isNilRawRuntimeValue(feature) || feature.Role() != spinemodel.RoleTypeServer || feature.Type() != kind {
+			continue
+		}
+		if found != nil {
+			return nil
+		}
+		found = feature
+	}
+	return found
+}
+
+func (useCases *remoteUseCases) requestInboundCommands(ski string, generation uint64) {
+	useCases.mu.Lock()
+	defer useCases.mu.Unlock()
+	if useCases.stopped {
+		return
+	}
+	current, connected := useCases.session(ski)
+	if !connected || current != generation {
+		return
+	}
+	features := useCases.inboundFeatures(ski, useCases.remotes[ski], generation)
+	if len(features) == 0 {
+		return
+	}
+	if useCases.commandRequests == nil {
+		useCases.commandRequests = make(map[string]map[string]inboundCommandRequest)
+	}
+	requests := useCases.commandRequests[ski]
+	if requests == nil {
+		requests = make(map[string]inboundCommandRequest)
+		useCases.commandRequests[ski] = requests
+	}
+	request := func(feature spineapi.FeatureRemoteInterface, bind bool, functions ...spinemodel.FunctionType) {
+		key := feature.Address().String()
+		prior := requests[key]
+		if prior.generation == generation && sameRawRuntimeValue(prior.feature, feature) {
+			return
+		}
+		client, added := remoteSubscriptionClient(useCases.local, feature.Type(), true)
+		if isNilRawRuntimeValue(client) {
+			return
+		}
+		if added {
+			announceRemoteSubscriptionClients(useCases.local)
+		}
+		request := inboundCommandRequest{generation: generation, feature: feature}
+		if bind {
+			management := useCases.local.NodeManagement()
+			if isNilRawRuntimeValue(management) {
+				return
+			}
+			if !useCases.commandResults {
+				management.AddResultCallback(useCases.noteInboundBinding)
+				useCases.commandResults = true
+			}
+			counter, err := client.BindToRemote(feature.Address())
+			if err != nil || counter == nil {
+				return
+			}
+			request.counter = *counter
+		}
+		requests[key] = request
+		for _, function := range functions {
+			_, _ = client.RequestRemoteData(function, nil, nil, feature)
+		}
+	}
+	for _, selection := range features {
+		request(selection.server, true, selection.row.Description, selection.row.Function)
+		if selection.row.Feature == spinemodel.FeatureTypeTypeLoadControl {
+			request(selection.circuit, false, inboundParameters)
+		}
+	}
+}
+
+func (useCases *remoteUseCases) noteInboundBinding(message spineapi.ResponseMessage) {
+	result, ok := message.Data.(*spinemodel.ResultDataType)
+	if !ok || result == nil || result.ErrorNumber == nil || *result.ErrorNumber != spinemodel.ErrorNumberTypeNoError ||
+		isNilRawRuntimeValue(message.DeviceRemote) {
+		return
+	}
+	ski := message.DeviceRemote.Ski()
+	useCases.mu.Lock()
+	generation, connected := useCases.session(ski)
+	changed := false
+	if !useCases.stopped && connected && sameRuntimeRemoteDevice(useCases.local.RemoteDeviceForSki(ski), message.DeviceRemote) {
+		for key, request := range useCases.commandRequests[ski] {
+			if request.generation == generation && request.counter != 0 && request.counter == message.MsgCounterReference &&
+				!request.bound && sameRawRuntimeValue(request.feature.Device(), message.DeviceRemote) {
+				request.bound = true
+				useCases.commandRequests[ski][key] = request
+				changed = true
+				break
+			}
+		}
+	}
+	useCases.mu.Unlock()
+	if changed && useCases.publish != nil {
+		useCases.publish(useCases, ski)
+	}
+}
+
+type inboundCommandTarget struct {
+	QualifiedInboundCommand
+	feature inboundCommandFeature
+	limit   spinemodel.LoadControlLimitIdType
+	series  spinemodel.TimeSeriesIdType
+}
+
+func (useCases *remoteUseCases) inboundTargets(ski string, remote *remoteRetainedRemote, generation uint64) []inboundCommandTarget {
+	var out []inboundCommandTarget
+	for _, feature := range useCases.inboundFeatures(ski, remote, generation) {
+		client, _ := remoteSubscriptionClient(useCases.local, feature.row.Feature, false)
+		binding := useCases.commandRequests[ski][feature.server.Address().String()]
+		if binding.generation != generation || !binding.bound || !sameRawRuntimeValue(binding.feature, feature.server) ||
+			isNilRawRuntimeValue(client) || !client.HasBindingToRemote(feature.server.Address()) {
+			continue
+		}
+		base := QualifiedInboundCommand{Device: remote.deviceAddress, Entity: slices.Clone(feature.entity.address),
+			EntityType: feature.entity.entityType, Operation: feature.operation, Connector: slices.Clone(feature.connector)}
+		descriptions := useCases.inboundData(ski, generation, feature.server, feature.row.Description)
+		values := useCases.inboundData(ski, generation, feature.server, feature.row.Function)
+		switch data := descriptions.(type) {
+		case *spinemodel.LoadControlLimitDescriptionListDataType:
+			limits, _ := values.(*spinemodel.LoadControlLimitListDataType)
+			parameters, _ := useCases.inboundData(ski, generation, feature.circuit, inboundParameters).(*spinemodel.ElectricalConnectionParameterDescriptionListDataType)
+			if data == nil || limits == nil || parameters == nil {
+				continue
+			}
+			for _, phase := range []spinemodel.ElectricalConnectionPhaseNameType{"a", "b", "c"} {
+				var id spinemodel.LoadControlLimitIdType
+				matches := 0
+				for _, description := range data.LoadControlLimitDescriptionData {
+					for _, parameter := range parameters.ElectricalConnectionParameterDescriptionData {
+						if feature.row.MatchesPhaseLimit(description, parameter, phase) {
+							id = *description.LimitId
+							matches++
+						}
+					}
+				}
+				value, present := rows.ReadPhaseLimit(*limits, id)
+				if matches != 1 || !present || !remoteDeref(value.IsLimitChangeable) || value.IsLimitActive == nil {
+					continue
+				}
+				current := inboundQuantity(value.Value, "unit.ampere")
+				if current == nil {
+					continue
+				}
+				target := inboundCommandTarget{QualifiedInboundCommand: base, feature: feature, limit: id}
+				target.Feature = fmt.Sprintf("LoadControl/%v/%d/%d/%s", base.Entity, *feature.server.Address().Feature, id, phase)
+				target.Phase, target.Current = string(phase), current
+				out = append(out, target)
+			}
+		case *spinemodel.TimeSeriesDescriptionListDataType:
+			series, _ := values.(*spinemodel.TimeSeriesListDataType)
+			if data == nil || series == nil {
+				continue
+			}
+			for _, description := range data.TimeSeriesDescriptionData {
+				if !feature.row.MatchesSeries(description) {
+					continue
+				}
+				id := *description.TimeSeriesId
+				duplicates := 0
+				for _, entry := range data.TimeSeriesDescriptionData {
+					if entry.TimeSeriesId != nil && *entry.TimeSeriesId == id {
+						duplicates++
+					}
+				}
+				if duplicates != 1 {
+					continue
+				}
+				for _, entry := range series.TimeSeriesData {
+					if entry.TimeSeriesId == nil || *entry.TimeSeriesId != id || entry.TimePeriod == nil {
+						continue
+					}
+					for _, slot := range entry.TimeSeriesSlot {
+						slotID := uint64(remoteDeref(slot.TimeSeriesSlotId))
+						if _, unique := rows.ReadSeriesSlot(*series, id, spinemodel.TimeSeriesSlotIdType(slotID)); !unique {
+							continue
+						}
+						target := inboundCommandTarget{QualifiedInboundCommand: base, feature: feature, series: id}
+						target.Feature = fmt.Sprintf("TimeSeries/%v/%d/%d/%d", base.Entity, *feature.server.Address().Feature, id, slotID)
+						target.Slot = &slotID
+						out = append(out, target)
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+func inboundQuantity(value *spinemodel.ScaledNumberType, unit semreg.DefinitionID) *semreg.Quantity {
+	if value == nil || value.Number == nil || *value.Number < 0 {
+		return nil
+	}
+	coefficient := strconv.FormatInt(int64(*value.Number), 10)
+	exponent := int32(remoteDeref(value.Scale))
+	if coefficient == "0" {
+		exponent = 0
+	} else {
+		trimmed := strings.TrimRight(coefficient, "0")
+		exponent += int32(len(coefficient) - len(trimmed))
+		coefficient = trimmed
+	}
+	quantity := &semreg.Quantity{Number: semreg.Decimal{Coefficient: coefficient, Exponent10: exponent}, Unit: unit}
+	if quantity.Validate() != nil {
+		return nil
+	}
+	return quantity
+}
+
+func (useCases *remoteUseCases) qualifiedInboundCommands(ski string, remote *remoteRetainedRemote, generation uint64) []QualifiedInboundCommand {
+	var out []QualifiedInboundCommand
+	for _, target := range useCases.inboundTargets(ski, remote, generation) {
+		target := target
+		command := target.QualifiedInboundCommand
+		command.Execute = func(ctx context.Context, args []semreg.TypedField) bool {
+			return useCases.executeInboundCommand(ctx, ski, generation, target, args)
+		}
+		out = append(out, command)
+	}
+	return out
+}
+
+func (useCases *remoteUseCases) executeInboundCommand(ctx context.Context, ski string, generation uint64, target inboundCommandTarget, args []semreg.TypedField) bool {
+	useCases.mu.Lock()
+	defer useCases.mu.Unlock()
+	current, connected := useCases.session(ski)
+	if ctx.Err() != nil || useCases.stopped || !connected || current != generation ||
+		(useCases.revoked != nil && useCases.revoked(ski)) {
+		return false
+	}
+	for _, live := range useCases.inboundTargets(ski, useCases.remotes[ski], generation) {
+		if live.Operation != target.Operation || live.Feature != target.Feature || !slices.Equal(live.Connector, target.Connector) || !sameRawRuntimeValue(live.feature.server, target.feature.server) {
+			continue
+		}
+		cmd, ok := live.write(useCases.inboundData(ski, generation, live.feature.server, live.feature.row.Function), args)
+		if !ok {
+			return false
+		}
+		client, _ := remoteSubscriptionClient(useCases.local, live.feature.row.Feature, false)
+		server := live.feature.server
+		if _, err := server.Device().Sender().Write(client.Address(), server.Address(), cmd); err != nil {
+			return false
+		}
+		if live.Operation == inboundSeries {
+			// A concurrent edit must not reuse sibling slots from before this write.
+			delete(useCases.commandData[ski], inboundObservationKey(server, live.feature.row.Function))
+		}
+		// A full list reply keeps the sibling baseline intact. Selection always uses the exact native IDs.
+		_, _ = client.RequestRemoteData(live.feature.row.Function, nil, nil, server)
+		return true
+	}
+	return false
+}
+
+func (target inboundCommandTarget) write(observed any, args []semreg.TypedField) (spinemodel.CmdType, bool) {
+	fields := make(map[semreg.DefinitionID]semreg.Value, len(args))
+	for _, arg := range args {
+		if _, duplicate := fields[arg.ID]; duplicate {
+			return spinemodel.CmdType{}, false
+		}
+		fields[arg.ID] = arg.Value
+	}
+	primary := fields[target.feature.row.CaseArgument]
+	switch target.Operation {
+	case inboundAllocation, inboundRecommendation:
+		active := fields[target.feature.row.CaseArgument+"_active"].Boolean
+		if active == nil || len(fields) != 1 && (len(fields) != 2 || primary.Quantity == nil) {
+			break
+		}
+		if !*active {
+			return rows.PhaseLimitWrite(target.limit, nil), true
+		}
+		number := inboundScaled(primary, "unit.ampere")
+		if number != nil && target.Current != nil && *primary.Quantity == *target.Current {
+			return rows.PhaseLimitWrite(target.limit, number), true
+		}
+	case inboundSeries:
+		identifier, hasIdentifier := fields["energy.series.identifier"]
+		if hasIdentifier && (identifier.Text == nil || *identifier.Text != strconv.FormatUint(uint64(target.series), 10)) {
+			break
+		}
+		permitted := 2
+		if hasIdentifier {
+			permitted++
+		}
+		maximum := inboundScaled(primary, "unit.watt")
+		duration := inboundScaled(fields["energy.series.slot_duration"], "unit.second")
+		series, _ := observed.(*spinemodel.TimeSeriesListDataType)
+		if len(fields) != permitted || maximum == nil || duration == nil || duration.GetValue() <= 0 ||
+			series == nil || target.Slot == nil {
+			break
+		}
+		seconds := fields["energy.series.slot_duration"].Quantity.Number.Coefficient
+		scale := int(remoteDeref(duration.Scale))
+		switch {
+		case scale >= 0:
+			seconds += strings.Repeat("0", scale)
+		case -scale >= len(seconds):
+			seconds = "0." + strings.Repeat("0", -scale-len(seconds)) + seconds
+		default:
+			point := len(seconds) + scale
+			seconds = seconds[:point] + "." + seconds[point:]
+		}
+		for _, entry := range series.TimeSeriesData {
+			if entry.TimeSeriesId != nil && *entry.TimeSeriesId == target.series && entry.TimePeriod != nil {
+				return rows.SeriesSlotWrite(*series, target.series, spinemodel.TimeSeriesSlotIdType(*target.Slot), *entry.TimePeriod, spinemodel.DurationType("PT"+seconds+"S"), *maximum)
+			}
+		}
+	}
+	return spinemodel.CmdType{}, false
+}
+
+func inboundScaled(value semreg.Value, unit semreg.DefinitionID) *spinemodel.ScaledNumberType {
+	q := value.Quantity
+	if q == nil || q.Unit != unit || q.Validate() != nil || q.Number.Exponent10 < -128 || q.Number.Exponent10 > 127 {
+		return nil
+	}
+	coefficient, err := strconv.ParseInt(q.Number.Coefficient, 10, 64)
+	native := spinemodel.NumberType(coefficient)
+	if err != nil || coefficient < 0 || int64(native) != coefficient {
+		return nil
+	}
+	scale := spinemodel.ScaleType(q.Number.Exponent10)
+	return &spinemodel.ScaledNumberType{Number: &native, Scale: &scale}
+}
+
+func (useCases *remoteUseCases) HandleEvent(payload spineapi.EventPayload) {
+	if payload.EventType == spineapi.EventTypeEntityChange && payload.ChangeType == spineapi.ElementChangeRemove {
+		useCases.entityRemoved(payload)
+		return
+	}
+	if payload.EventType == spineapi.EventTypeEntityChange && !isNilRawRuntimeValue(payload.Entity) &&
+		payload.Entity.EntityType() == spinemodel.EntityTypeTypeHvacRoom && useCases.publish != nil && useCases.owns(payload) {
+		useCases.publish(useCases, strings.ToLower(strings.TrimSpace(payload.Ski)))
+	}
+	if payload.EventType != spineapi.EventTypeDataChange || payload.CmdClassifier == nil {
+		return
+	}
+	source := ""
+	switch *payload.CmdClassifier {
+	case spinemodel.CmdClassifierTypeReply:
+		source = RemoteMonitoringSourceReply
+	case spinemodel.CmdClassifierTypeNotify:
+		source = RemoteMonitoringSourceNotify
+	default:
+		return
+	}
+	useCases.mu.Lock()
+	stopped := useCases.stopped
+	useCases.mu.Unlock()
+	if stopped || !useCases.owns(payload) {
+		return
+	}
+	ski := strings.ToLower(strings.TrimSpace(payload.Ski))
+	if useCases.revoked != nil && useCases.revoked(ski) {
+		useCases.mu.Lock()
+		delete(useCases.remotes, ski)
+		useCases.mu.Unlock()
+		return
+	}
+	entities, connected := useCases.record(ski, payload, source)
+	if !connected {
+		return
+	}
+	for _, entity := range entities {
+		useCases.requestCharacteristics(entity)
+	}
+	useCases.recordInboundCommand(ski, payload)
+	useCases.publishReadings(ski, payload)
 }
