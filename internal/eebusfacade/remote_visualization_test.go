@@ -22,74 +22,75 @@ type visualizationRig struct {
 	fill        func(classifier spinemodel.CmdClassifierType)
 }
 
+func newVisualizationRig(t *testing.T, name, ski string, batteryScenarios, pvScenarios []spinemodel.UseCaseScenarioSupportType) *visualizationRig {
+	t.Helper()
+	base := newUseCaseRig(t, name, ski, 9, nil)
+	rig := &visualizationRig{useCaseRig: base}
+	rig.battery = spine.NewEntityRemote(base.peer, spinemodel.EntityTypeTypeBatterySystem, []spinemodel.AddressEntityType{1})
+	base.peer.AddEntity(rig.battery)
+	rig.pv = spine.NewEntityRemote(base.peer, spinemodel.EntityTypeTypePVSystem, []spinemodel.AddressEntityType{2})
+	base.peer.AddEntity(rig.pv)
+	batteryFeature := spine.NewFeatureRemote(7, rig.battery, spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeServer)
+	rig.battery.AddFeature(batteryFeature)
+	pvFeature := spine.NewFeatureRemote(8, rig.pv, spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeServer)
+	rig.pv.AddFeature(pvFeature)
+	rig.pv.AddFeature(spine.NewFeatureRemote(9, rig.pv, spinemodel.FeatureTypeTypeDeviceConfiguration, spinemodel.RoleTypeServer))
+	data := &spinemodel.NodeManagementUseCaseDataType{}
+	if batteryScenarios != nil {
+		data.AddUseCaseSupport(*batteryFeature.Address(), spinemodel.UseCaseActorTypeBatterySystem,
+			spinemodel.UseCaseNameTypeVisualizationOfAggregatedBatteryData, "1.0.1", "RC1", true, batteryScenarios)
+	}
+	if pvScenarios != nil {
+		data.AddUseCaseSupport(*pvFeature.Address(), spinemodel.UseCaseActorTypePVSystem,
+			spinemodel.UseCaseNameTypeVisualizationOfAggregatedPhotovoltaicData, "1.0.1", "RC1", true, pvScenarios)
+	}
+	base.publishDirect(t, base.useCaseEvent(data, spinemodel.CmdClassifierTypeReply))
+	rig.feed = func(entity spineapi.EntityRemoteInterface, function spinemodel.FunctionType, data any, classifier spinemodel.CmdClassifierType) {
+		base.publishDirect(t, addressedUseCaseEvent(base.ski, base.peer, entity, function, data, classifier))
+	}
+	rig.entities = func() map[string]RemoteMonitoringEntity {
+		out := map[string]RemoteMonitoringEntity{}
+		for _, entity := range base.snapshot().Entities {
+			out[entity.EntityType+"/"+entity.UseCase] = entity
+		}
+		return out
+	}
+	rig.fill = func(classifier spinemodel.CmdClassifierType) {
+		rig.feed(rig.battery, spinemodel.FunctionTypeMeasurementDescriptionListData, &spinemodel.MeasurementDescriptionListDataType{
+			MeasurementDescriptionData: []spinemodel.MeasurementDescriptionDataType{
+				useCaseDescription(1, spinemodel.MeasurementTypeTypePower, spinemodel.ScopeTypeTypeACPowerTotal, spinemodel.UnitOfMeasurementTypeW),
+				useCaseDescription(2, spinemodel.MeasurementTypeTypeEnergy, spinemodel.ScopeTypeTypeCharge, spinemodel.UnitOfMeasurementTypeWh),
+				useCaseDescription(3, spinemodel.MeasurementTypeTypeEnergy, spinemodel.ScopeTypeTypeDischarge, spinemodel.UnitOfMeasurementTypeWh),
+				useCaseDescription(4, spinemodel.MeasurementTypeTypePercentage, spinemodel.ScopeTypeTypeStateOfCharge, spinemodel.UnitOfMeasurementTypepct),
+			}}, classifier)
+		rig.feed(rig.battery, spinemodel.FunctionTypeMeasurementListData, &spinemodel.MeasurementListDataType{MeasurementData: []spinemodel.MeasurementDataType{
+			useCaseValue(1, -2500, 0), useCaseValue(2, 8100, 0), useCaseValue(3, 7300, 0), useCaseValue(4, 64, 0),
+		}}, classifier)
+		rig.feed(rig.pv, spinemodel.FunctionTypeMeasurementDescriptionListData, &spinemodel.MeasurementDescriptionListDataType{
+			MeasurementDescriptionData: []spinemodel.MeasurementDescriptionDataType{
+				useCaseDescription(1, spinemodel.MeasurementTypeTypePower, spinemodel.ScopeTypeTypeACPowerTotal, spinemodel.UnitOfMeasurementTypeW),
+				useCaseDescription(2, spinemodel.MeasurementTypeTypeEnergy, spinemodel.ScopeTypeTypeACYieldTotal, spinemodel.UnitOfMeasurementTypeWh),
+			}}, classifier)
+		rig.feed(rig.pv, spinemodel.FunctionTypeMeasurementListData, &spinemodel.MeasurementListDataType{MeasurementData: []spinemodel.MeasurementDataType{
+			useCaseValue(1, 4200, 0), useCaseValue(2, 91, 6),
+		}}, classifier)
+		key, name := spinemodel.DeviceConfigurationKeyIdType(1), spinemodel.DeviceConfigurationKeyNameTypePeakPowerOfPVSystem
+		rig.feed(rig.pv, spinemodel.FunctionTypeDeviceConfigurationKeyValueDescriptionListData,
+			&spinemodel.DeviceConfigurationKeyValueDescriptionListDataType{DeviceConfigurationKeyValueDescriptionData: []spinemodel.DeviceConfigurationKeyValueDescriptionDataType{{KeyId: &key, KeyName: &name}}}, classifier)
+		number, scale := spinemodel.NumberType(10), spinemodel.ScaleType(3)
+		rig.feed(rig.pv, spinemodel.FunctionTypeDeviceConfigurationKeyValueListData,
+			&spinemodel.DeviceConfigurationKeyValueListDataType{DeviceConfigurationKeyValueData: []spinemodel.DeviceConfigurationKeyValueDataType{{
+				KeyId: &key, Value: &spinemodel.DeviceConfigurationKeyValueValueType{ScaledNumber: &spinemodel.ScaledNumberType{Number: &number, Scale: &scale}},
+			}}}, classifier)
+	}
+	return rig
+}
+
 func TestRemoteUseCasesVisualization(t *testing.T) {
 	const battery, pv = "BatterySystem/visualizationOfAggregatedBatteryData", "PVSystem/visualizationOfAggregatedPhotovoltaicData"
-	newRig := func(t *testing.T, name, ski string, batteryScenarios, pvScenarios []spinemodel.UseCaseScenarioSupportType) *visualizationRig {
-		t.Helper()
-		base := newUseCaseRig(t, name, ski, 9, nil)
-		rig := &visualizationRig{useCaseRig: base}
-		rig.battery = spine.NewEntityRemote(base.peer, spinemodel.EntityTypeTypeBatterySystem, []spinemodel.AddressEntityType{1})
-		base.peer.AddEntity(rig.battery)
-		rig.pv = spine.NewEntityRemote(base.peer, spinemodel.EntityTypeTypePVSystem, []spinemodel.AddressEntityType{2})
-		base.peer.AddEntity(rig.pv)
-		batteryFeature := spine.NewFeatureRemote(7, rig.battery, spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeServer)
-		rig.battery.AddFeature(batteryFeature)
-		pvFeature := spine.NewFeatureRemote(8, rig.pv, spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeServer)
-		rig.pv.AddFeature(pvFeature)
-		rig.pv.AddFeature(spine.NewFeatureRemote(9, rig.pv, spinemodel.FeatureTypeTypeDeviceConfiguration, spinemodel.RoleTypeServer))
-		data := &spinemodel.NodeManagementUseCaseDataType{}
-		if batteryScenarios != nil {
-			data.AddUseCaseSupport(*batteryFeature.Address(), spinemodel.UseCaseActorTypeBatterySystem,
-				spinemodel.UseCaseNameTypeVisualizationOfAggregatedBatteryData, "1.0.1", "RC1", true, batteryScenarios)
-		}
-		if pvScenarios != nil {
-			data.AddUseCaseSupport(*pvFeature.Address(), spinemodel.UseCaseActorTypePVSystem,
-				spinemodel.UseCaseNameTypeVisualizationOfAggregatedPhotovoltaicData, "1.0.1", "RC1", true, pvScenarios)
-		}
-		base.publishDirect(t, base.useCaseEvent(data, spinemodel.CmdClassifierTypeReply))
-		rig.feed = func(entity spineapi.EntityRemoteInterface, function spinemodel.FunctionType, data any, classifier spinemodel.CmdClassifierType) {
-			base.publishDirect(t, addressedUseCaseEvent(base.ski, base.peer, entity, function, data, classifier))
-		}
-		rig.entities = func() map[string]RemoteMonitoringEntity {
-			out := map[string]RemoteMonitoringEntity{}
-			for _, entity := range base.snapshot().Entities {
-				out[entity.EntityType+"/"+entity.UseCase] = entity
-			}
-			return out
-		}
-		rig.fill = func(classifier spinemodel.CmdClassifierType) {
-			rig.feed(rig.battery, spinemodel.FunctionTypeMeasurementDescriptionListData, &spinemodel.MeasurementDescriptionListDataType{
-				MeasurementDescriptionData: []spinemodel.MeasurementDescriptionDataType{
-					useCaseDescription(1, spinemodel.MeasurementTypeTypePower, spinemodel.ScopeTypeTypeACPowerTotal, spinemodel.UnitOfMeasurementTypeW),
-					useCaseDescription(2, spinemodel.MeasurementTypeTypeEnergy, spinemodel.ScopeTypeTypeCharge, spinemodel.UnitOfMeasurementTypeWh),
-					useCaseDescription(3, spinemodel.MeasurementTypeTypeEnergy, spinemodel.ScopeTypeTypeDischarge, spinemodel.UnitOfMeasurementTypeWh),
-					useCaseDescription(4, spinemodel.MeasurementTypeTypePercentage, spinemodel.ScopeTypeTypeStateOfCharge, spinemodel.UnitOfMeasurementTypepct),
-				}}, classifier)
-			rig.feed(rig.battery, spinemodel.FunctionTypeMeasurementListData, &spinemodel.MeasurementListDataType{MeasurementData: []spinemodel.MeasurementDataType{
-				useCaseValue(1, -2500, 0), useCaseValue(2, 8100, 0), useCaseValue(3, 7300, 0), useCaseValue(4, 64, 0),
-			}}, classifier)
-			rig.feed(rig.pv, spinemodel.FunctionTypeMeasurementDescriptionListData, &spinemodel.MeasurementDescriptionListDataType{
-				MeasurementDescriptionData: []spinemodel.MeasurementDescriptionDataType{
-					useCaseDescription(1, spinemodel.MeasurementTypeTypePower, spinemodel.ScopeTypeTypeACPowerTotal, spinemodel.UnitOfMeasurementTypeW),
-					useCaseDescription(2, spinemodel.MeasurementTypeTypeEnergy, spinemodel.ScopeTypeTypeACYieldTotal, spinemodel.UnitOfMeasurementTypeWh),
-				}}, classifier)
-			rig.feed(rig.pv, spinemodel.FunctionTypeMeasurementListData, &spinemodel.MeasurementListDataType{MeasurementData: []spinemodel.MeasurementDataType{
-				useCaseValue(1, 4200, 0), useCaseValue(2, 91, 6),
-			}}, classifier)
-			key, name := spinemodel.DeviceConfigurationKeyIdType(1), spinemodel.DeviceConfigurationKeyNameTypePeakPowerOfPVSystem
-			rig.feed(rig.pv, spinemodel.FunctionTypeDeviceConfigurationKeyValueDescriptionListData,
-				&spinemodel.DeviceConfigurationKeyValueDescriptionListDataType{DeviceConfigurationKeyValueDescriptionData: []spinemodel.DeviceConfigurationKeyValueDescriptionDataType{{KeyId: &key, KeyName: &name}}}, classifier)
-			number, scale := spinemodel.NumberType(10), spinemodel.ScaleType(3)
-			rig.feed(rig.pv, spinemodel.FunctionTypeDeviceConfigurationKeyValueListData,
-				&spinemodel.DeviceConfigurationKeyValueListDataType{DeviceConfigurationKeyValueData: []spinemodel.DeviceConfigurationKeyValueDataType{{
-					KeyId: &key, Value: &spinemodel.DeviceConfigurationKeyValueValueType{ScaledNumber: &spinemodel.ScaledNumberType{Number: &number, Scale: &scale}},
-				}}}, classifier)
-		}
-		return rig
-	}
 
 	t.Run("serves every battery and photovoltaic scenario", func(t *testing.T) {
-		rig := newRig(t, "v1", strings.Repeat("e", 40), scenarioRange(4), scenarioRange(3))
+		rig := newVisualizationRig(t, "v1", strings.Repeat("e", 40), scenarioRange(4), scenarioRange(3))
 		rig.fill(spinemodel.CmdClassifierTypeReply)
 		entities := rig.entities()
 		if len(entities) != 2 || entities[battery].Actor != "BatterySystem" || entities[pv].Actor != "PVSystem" ||
@@ -139,7 +140,7 @@ func TestRemoteUseCasesVisualization(t *testing.T) {
 	})
 
 	t.Run("an absent or unannounced value is absent never zero", func(t *testing.T) {
-		rig := newRig(t, "v2", strings.Repeat("f", 40), []spinemodel.UseCaseScenarioSupportType{1, 4}, scenarioRange(3))
+		rig := newVisualizationRig(t, "v2", strings.Repeat("f", 40), []spinemodel.UseCaseScenarioSupportType{1, 4}, scenarioRange(3))
 		rig.fill(spinemodel.CmdClassifierTypeNotify)
 		entities := rig.entities()
 		for _, missing := range []struct {
@@ -162,7 +163,7 @@ func TestRemoteUseCasesVisualization(t *testing.T) {
 			t.Logf("MANIFEST_FIELD field=unannounced.s4.stateOfCharge.source expected=notify observed=%s", soc.Source)
 		}
 
-		bare := newRig(t, "v3", strings.Repeat("a", 40), nil, scenarioRange(3))
+		bare := newVisualizationRig(t, "v3", strings.Repeat("a", 40), nil, scenarioRange(3))
 		if got := bare.entities()[pv]; len(got.Observations) != 0 || len(got.Scenarios) != 3 {
 			t.Fatalf("PV without data = %+v, want its scenarios and no observations", got)
 		}
@@ -175,7 +176,7 @@ func TestRemoteUseCasesVisualization(t *testing.T) {
 	})
 
 	t.Run("values turn stale and keep their reply time", func(t *testing.T) {
-		rig := newRig(t, "v4", strings.Repeat("b", 40), scenarioRange(4), scenarioRange(3))
+		rig := newVisualizationRig(t, "v4", strings.Repeat("b", 40), scenarioRange(4), scenarioRange(3))
 		rig.fill(spinemodel.CmdClassifierTypeReply)
 		repliedAt := rig.clock.Now()
 		rig.clock.set(repliedAt.Add(time.Hour))
@@ -195,7 +196,7 @@ func TestRemoteUseCasesVisualization(t *testing.T) {
 	})
 
 	t.Run("key varies entity use case scenario and remote", func(t *testing.T) {
-		rig := newRig(t, "v5", strings.Repeat("c", 40), []spinemodel.UseCaseScenarioSupportType{1}, []spinemodel.UseCaseScenarioSupportType{2})
+		rig := newVisualizationRig(t, "v5", strings.Repeat("c", 40), []spinemodel.UseCaseScenarioSupportType{1}, []spinemodel.UseCaseScenarioSupportType{2})
 		rig.fill(spinemodel.CmdClassifierTypeReply)
 		entities := rig.entities()
 		batteryPower, _ := observationNamed(entities[battery], 1, "power", "")
@@ -212,7 +213,7 @@ func TestRemoteUseCasesVisualization(t *testing.T) {
 			t.Logf("MANIFEST_FIELD field=unannounced_yield.s3.yieldTotal.present expected=false observed=%t", present)
 		}
 
-		other := newRig(t, "v6", strings.Repeat("d", 40), []spinemodel.UseCaseScenarioSupportType{1}, nil)
+		other := newVisualizationRig(t, "v6", strings.Repeat("d", 40), []spinemodel.UseCaseScenarioSupportType{1}, nil)
 		other.feed(other.battery, spinemodel.FunctionTypeMeasurementDescriptionListData, &spinemodel.MeasurementDescriptionListDataType{
 			MeasurementDescriptionData: []spinemodel.MeasurementDescriptionDataType{
 				useCaseDescription(1, spinemodel.MeasurementTypeTypePower, spinemodel.ScopeTypeTypeACPowerTotal, spinemodel.UnitOfMeasurementTypeW)}}, spinemodel.CmdClassifierTypeReply)
