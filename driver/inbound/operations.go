@@ -3,6 +3,7 @@ package inbound
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -43,7 +44,6 @@ var operationSpecs = map[string]opSpec{
 	"thermal.operation.set_overrun_one_time_dhw":   {"thermal.overrun.one_time_dhw", "thermal.capability.set_overrun_one_time_dhw", "thermal.service.system"},
 	"evse.operation.set_allocated_current":         {"evse.limit.allocated_current", "evse.capability.set_allocated_current", "evse.service.connector"},
 	"evse.operation.set_recommended_current_phase": {"evse.limit.recommended_current_phase", "evse.capability.set_recommended_current_phase", "evse.service.phase"},
-	"energy.operation.modify_series_slot":          {"energy.series.slot_power_nominal", "energy.capability.modify_series_slot", "energy.service.subject"},
 	"energy.operation.write_incentive_slot":        {"energy.incentive.incentive_value", "energy.capability.write_incentive_slot", "energy.service.tariff"},
 }
 
@@ -166,12 +166,15 @@ func (w *world) admitCommands(remote Remote) {
 	for _, token := range remote.Commands {
 		switch token {
 		case "overload_protection":
-			node, ok := w.oneKind(remote.Device, "resource.connector")
-			if !ok {
+			phases := w.kindNodes(remote.Device, "resource.phase")
+			if !slices.ContainsFunc(phases, func(phase placedNode) bool {
+				parent, live := w.liveNode(phase.parentSlot)
+				return live && parent.kind == "resource.connector"
+			}) {
 				w.note(remote.Device, "command_subject_missing:"+token)
 				continue
 			}
-			w.addCommand(remote, token, "evse.operation.set_allocated_current", "LoadControl", node)
+			w.note(remote.Device, "command_target_unqualified:evse.operation.set_allocated_current_phase:LoadControl")
 		case "self_consumption":
 			nodes := w.kindNodes(remote.Device, "resource.phase")
 			if len(nodes) == 0 {
@@ -191,8 +194,8 @@ func (w *world) admitCommands(remote Remote) {
 				}
 				nodes = []placedNode{node}
 			}
+			w.note(remote.Device, "command_target_unqualified:energy.operation.modify_series_slot:TimeSeries")
 			for _, node := range nodes {
-				w.addCommand(remote, token, "energy.operation.modify_series_slot", "PowerLimits", node)
 				w.addCommand(remote, token, "energy.operation.write_incentive_slot", "IncentiveTable", node)
 			}
 		default:

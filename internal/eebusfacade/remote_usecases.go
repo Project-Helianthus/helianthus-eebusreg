@@ -448,6 +448,9 @@ func (value remoteRetainedValue) asText(text string) remoteRetainedValue {
 }
 
 func (entity *remoteRetainedEntity) record(payload spineapi.EventPayload, value remoteRetainedValue) {
+	if isGridFeedInEntity(entity.entityType) {
+		value.measurementFeature = entity.recordGridFeedInEvidence(payload, value.session)
+	}
 	switch data := payload.Data.(type) {
 	case *spinemodel.SetpointDescriptionListDataType, *spinemodel.SetpointConstraintsListDataType,
 		*spinemodel.SetpointListDataType, *spinemodel.HvacSystemFunctionSetpointRelationListDataType:
@@ -469,6 +472,30 @@ func (entity *remoteRetainedEntity) record(payload spineapi.EventPayload, value 
 	default:
 		entity.recordElectricalAndText(data, value)
 	}
+}
+
+func isGridFeedInEntity(entityType string) bool {
+	return entityType == string(spinemodel.EntityTypeTypeGridConnectionPointOfPremises) ||
+		entityType == string(spinemodel.EntityTypeTypeCEM)
+}
+
+func (entity *remoteRetainedEntity) recordGridFeedInEvidence(payload spineapi.EventPayload, session uint64) *spinemodel.AddressFeatureType {
+	feature := payload.Feature
+	if isNilRawRuntimeValue(feature) || feature.Address() == nil || feature.Address().Feature == nil ||
+		feature.Role() != spinemodel.RoleTypeServer ||
+		!sameRawRuntimeValue(payload.Device.FeatureByAddress(feature.Address()), feature) ||
+		!sameRawRuntimeValue(feature.Entity(), payload.Entity) {
+		return nil
+	}
+	id := *feature.Address().Feature
+	switch feature.Type() {
+	case spinemodel.FeatureTypeTypeMeasurement:
+		entity.aggregate.recordMeasurementFeature(id, payload, session)
+		return &id
+	case spinemodel.FeatureTypeTypeElectricalConnection:
+		entity.aggregate.recordConnectionFeature(id, payload, session)
+	}
+	return nil
 }
 
 func remoteSortedKeys[K cmp.Ordered, V any](items map[K]V) []K {

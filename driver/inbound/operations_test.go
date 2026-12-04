@@ -368,14 +368,11 @@ func TestCommandUseCasesNeedTheirSubject(t *testing.T) {
 	var calls int
 	remote := chargerRemote(true, "normalOperation", "normalOperation")
 	remote.Commands = []string{"overload_protection", "self_consumption", "coordinated_charging"}
-	remote.Command = func(kind, operationID, feature, entity, value string) error {
+	remote.Command = func(string, string, string, string, string) error {
 		calls++
-		if kind != "semreg" || operationID != "evse.operation.set_allocated_current" || feature != "LoadControl" || entity != "1" || value != "16" {
-			t.Fatalf("overload command %s %s %s %s %s", kind, operationID, feature, entity, value)
-		}
 		return nil
 	}
-	result, session := publish(t, electricalScope("instance.charger"), remote)
+	result, _ := publish(t, electricalScope("instance.charger"), remote)
 	if calls != 0 {
 		t.Fatal("registration sent a command")
 	}
@@ -386,10 +383,10 @@ func TestCommandUseCasesNeedTheirSubject(t *testing.T) {
 			t.Fatalf("generation %s", route.Route.DriverGeneration)
 		}
 	}
-	if counts["evse.operation.set_allocated_current"] != 1 || counts["evse.operation.set_recommended_current_phase"] != 3 {
+	if counts["evse.operation.set_allocated_current"] != 0 || counts["evse.operation.set_allocated_current_phase"] != 0 || counts["evse.operation.set_recommended_current_phase"] != 3 {
 		t.Fatalf("counts %+v", counts)
 	}
-	if counts["energy.operation.modify_series_slot"] != 1 || counts["energy.operation.write_incentive_slot"] != 1 || len(result.Routes) != 6 {
+	if counts["energy.operation.modify_series_slot"] != 0 || counts["energy.operation.write_incentive_slot"] != 1 || len(result.Routes) != 4 {
 		t.Fatalf("counts %+v routes %d", counts, len(result.Routes))
 	}
 	for _, fact := range result.Facts {
@@ -398,15 +395,23 @@ func TestCommandUseCasesNeedTheirSubject(t *testing.T) {
 			t.Fatalf("invented command fact %s", fact.FactID)
 		}
 	}
-	overload := onlyRoute(t, result, "evse.operation.set_allocated_current")
-	completion := invokeRoute(t, session, overload, quantityValue("16", 0, "unit.ampere"))
-	if completion.Outcome != operation.OutcomeAcknowledgedUnverified || calls != 1 {
-		t.Fatalf("overload outcome %s calls %d", completion.Outcome, calls)
+	incentive := onlyRoute(t, result, "energy.operation.write_incentive_slot")
+	if incentive.For.Key.FactID != "energy.incentive.incentive_value" {
+		t.Fatalf("incentive argument = %s", incentive.For.Key.FactID)
+	}
+	gaps := gapSet(result)
+	for _, gap := range []string{
+		"device.charger:command_target_unqualified:evse.operation.set_allocated_current_phase:LoadControl",
+		"device.charger:command_target_unqualified:energy.operation.modify_series_slot:TimeSeries",
+	} {
+		if !gaps[gap] {
+			t.Fatalf("missing %s in %v", gap, result.Gaps)
+		}
 	}
 	missing := heatingRemote()
 	missing.Commands = []string{"overload_protection", "self_consumption", "coordinated_charging", "unlisted"}
 	missingResult, _ := publish(t, heatingScope("instance.heating"), missing)
-	gaps := gapSet(missingResult)
+	gaps = gapSet(missingResult)
 	for _, token := range []string{"overload_protection", "self_consumption", "coordinated_charging"} {
 		if !gaps["device.heat:command_subject_missing:"+token] {
 			t.Fatalf("gaps %v", missingResult.Gaps)
@@ -423,9 +428,10 @@ func TestCommandUseCasesNeedTheirSubject(t *testing.T) {
 	}
 	idle := chargerRemote(true, "normalOperation", "normalOperation")
 	idle.Generation = 0
+	idle.Command = remote.Command
 	idle.Commands = []string{"overload_protection"}
 	idleResult, _ := publish(t, electricalScope("instance.charger"), idle)
-	if routeCount(idleResult, "evse.operation.set_allocated_current") != 0 || gapSet(idleResult)["device.charger:command_subject_missing:overload_protection"] {
+	if calls != 0 || len(idleResult.Routes) != 0 || gapSet(idleResult)["device.charger:command_subject_missing:overload_protection"] {
 		t.Fatalf("generation zero routes %d gaps %v", len(idleResult.Routes), idleResult.Gaps)
 	}
 }

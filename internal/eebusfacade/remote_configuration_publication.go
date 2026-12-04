@@ -39,9 +39,55 @@ func (useCases *remoteUseCases) qualifiedReadings(observation runtimeGraphObserv
 		return notice
 	}
 	notice.Configuration = remote.qualifiedConfiguration(session)
-	notice.AggregateEnergy = remote.qualifiedAggregateEnergy(session)
+	notice.AggregateEnergy = append(remote.qualifiedAggregateEnergy(session), remote.qualifiedGridFeedIn(session)...)
 	notice.RoomSetpoints = useCases.qualifiedRoomSetpoints(observation.RemoteSKI, remote, session)
 	return notice
+}
+
+func (remote *remoteRetainedRemote) qualifiedGridFeedIn(session uint64) []QualifiedAggregateEnergy {
+	var out []QualifiedAggregateEnergy
+	const useCase = spinemodel.UseCaseNameTypeMonitoringOfGridConnectionPoint
+	for _, slot := range remoteSortedKeys(remote.entities) {
+		entity := remote.entities[slot]
+		announcement, ok := entity.announcements[useCase]
+		if !isGridFeedInEntity(entity.entityType) || !ok || announcement.announced.session != session ||
+			announcement.actor != spinemodel.UseCaseActorTypeGridConnectionPoint || !slices.Contains(announcement.scenarios, 3) {
+			continue
+		}
+		for _, rule := range remoteUseCaseRules {
+			if rule.useCase != useCase || rule.name != "energyFeedIn" {
+				continue
+			}
+			matches := entity.matches(rule, announcement)
+			if len(matches) != 1 {
+				continue
+			}
+			match := matches[0]
+			value := match.value
+			if value.session != session || value.at.IsZero() || value.measurementFeature == nil {
+				continue
+			}
+			featureID := *value.measurementFeature
+			measurementID := spinemodel.MeasurementIdType(match.measurementID)
+			number := entity.aggregate.measurements[featureID].number(rule, measurementID, value.number, session)
+			if number == nil {
+				continue
+			}
+			direction := AggregateDirection{
+				Session: session, MeasurementFeature: uint64(featureID), MeasurementID: uint64(measurementID),
+				Coefficient: int64(*number.Number), Scale: int8(remoteDeref(number.Scale)),
+			}
+			if !entity.aggregate.attachConnection(&direction, measurementID, session) || direction.PositiveDirection != "consume" {
+				continue
+			}
+			out = append(out, QualifiedAggregateEnergy{
+				Device: remote.deviceAddress, Entity: slices.Clone(entity.address), EntityType: entity.entityType,
+				Actor: string(announcement.actor), Field: rule.name, Unit: rule.unit,
+				ObservedAt: value.at, Carrier: value.source, Direction: direction,
+			})
+		}
+	}
+	return out
 }
 
 func (remote *remoteRetainedRemote) qualifiedConfiguration(session uint64) []QualifiedConfigurationValue {
@@ -109,7 +155,8 @@ func (useCases *remoteUseCases) publishReadings(ski string, payload spineapi.Eve
 		*spinemodel.ElectricalConnectionDescriptionListDataType, *spinemodel.ElectricalConnectionParameterDescriptionListDataType:
 		if !isNilRawRuntimeValue(payload.Entity) {
 			switch payload.Entity.EntityType() {
-			case spinemodel.EntityTypeTypeBatterySystem, spinemodel.EntityTypeTypePVSystem:
+			case spinemodel.EntityTypeTypeBatterySystem, spinemodel.EntityTypeTypePVSystem,
+				spinemodel.EntityTypeTypeGridConnectionPointOfPremises, spinemodel.EntityTypeTypeCEM:
 				useCases.publish(useCases, ski)
 			}
 		}

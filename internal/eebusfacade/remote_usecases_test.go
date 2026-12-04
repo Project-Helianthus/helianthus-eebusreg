@@ -2,6 +2,8 @@ package eebusfacade
 
 import (
 	"context"
+	"encoding/json"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1174,5 +1176,116 @@ func TestRemoteUseCasesChargingKeyVariesEntityUseCaseScenarioAndPhase(t *testing
 	}
 	if got, _ := observationNamed(rig.entities()["EVSE/evseCommissioningAndConfiguration"], 1, "deviceName", ""); got.Text != "same-field-evse" {
 		t.Errorf("first remote device name changed to %+v", got)
+	}
+}
+
+func TestManagedGridFeedInRequiresCurrentAddressedDirection(t *testing.T) {
+	ski := strings.Repeat("a", 39) + "c"
+	notices := make(chan RemoteSourceNotice, 8)
+	rig := newUseCaseRig(t, "feed-in", ski, 3, announceBoth(scenarioRange(4), nil),
+		func(useCases *remoteUseCases, _ string) {
+			notices <- useCases.qualifiedReadings(runtimeGraphObservation{
+				RemoteSKI: ski, SessionState: "connected", SessionIndex: 1, Paired: true,
+			})
+		})
+	<-notices
+	measurement := spine.NewFeatureRemote(7, rig.entity, spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeServer)
+	electrical := spine.NewFeatureRemote(8, rig.entity, spinemodel.FeatureTypeTypeElectricalConnection, spinemodel.RoleTypeServer)
+	for feature, functions := range map[*spine.FeatureRemote][]spinemodel.FunctionType{
+		measurement: {spinemodel.FunctionTypeMeasurementDescriptionListData, spinemodel.FunctionTypeMeasurementListData},
+		electrical:  {spinemodel.FunctionTypeElectricalConnectionDescriptionListData, spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData},
+	} {
+		var operations []spinemodel.FunctionPropertyType
+		for _, function := range functions {
+			operations = append(operations, spinemodel.FunctionPropertyType{
+				Function:           util.Ptr(function),
+				PossibleOperations: &spinemodel.PossibleOperationsType{Read: &spinemodel.PossibleOperationsReadType{}},
+			})
+		}
+		feature.SetOperations(operations)
+		rig.entity.AddFeature(feature)
+	}
+	counter := spinemodel.MsgCounterType(1)
+	send := func(feature spineapi.FeatureRemoteInterface, cmd spinemodel.CmdType) RemoteSourceNotice {
+		t.Helper()
+		local := rig.useCases.cem.GetOrAddFeature(feature.Type(), spinemodel.RoleTypeClient)
+		data, err := cmd.Data()
+		if err != nil {
+			t.Fatal(err)
+		}
+		reference, requestErr := local.RequestRemoteData(*data.Function, nil, nil, feature)
+		if requestErr != nil {
+			t.Fatal(requestErr)
+		}
+		payload, err := json.Marshal(spinemodel.Datagram{Datagram: spinemodel.DatagramType{
+			Header: spinemodel.HeaderType{
+				AddressSource: feature.Address(), AddressDestination: local.Address(), MsgCounter: &counter,
+				MsgCounterReference: reference, CmdClassifier: util.Ptr(spinemodel.CmdClassifierTypeReply),
+			},
+			Payload: spinemodel.PayloadType{Cmd: []spinemodel.CmdType{cmd}},
+		}})
+		counter++
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rig.peer.HandleSpineMesssage(payload); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case notice := <-notices:
+			return notice
+		case <-time.After(5 * time.Second):
+			t.Fatal("addressed reply did not reach managed publication")
+			return RemoteSourceNotice{}
+		}
+	}
+	send(measurement, spinemodel.CmdType{MeasurementDescriptionListData: &spinemodel.MeasurementDescriptionListDataType{
+		MeasurementDescriptionData: []spinemodel.MeasurementDescriptionDataType{
+			useCaseDescription(4, spinemodel.MeasurementTypeTypeEnergy, spinemodel.ScopeTypeTypeGridFeedIn, spinemodel.UnitOfMeasurementTypeWh),
+			useCaseDescription(5, spinemodel.MeasurementTypeTypeEnergy, spinemodel.ScopeTypeTypeGridConsumption, spinemodel.UnitOfMeasurementTypeWh),
+		},
+	}})
+	notice := send(measurement, spinemodel.CmdType{MeasurementListData: &spinemodel.MeasurementListDataType{
+		MeasurementData: []spinemodel.MeasurementDataType{useCaseValue(4, -2, 0), useCaseValue(5, 6, 0)},
+	}})
+	if len(notice.AggregateEnergy) != 0 {
+		t.Fatal("grid feed-in qualified without a direction witness")
+	}
+	send(electrical, spinemodel.CmdType{ElectricalConnectionParameterDescriptionListData: &spinemodel.ElectricalConnectionParameterDescriptionListDataType{
+		ElectricalConnectionParameterDescriptionData: []spinemodel.ElectricalConnectionParameterDescriptionDataType{{
+			MeasurementId:          util.Ptr(spinemodel.MeasurementIdType(4)),
+			ParameterId:            util.Ptr(spinemodel.ElectricalConnectionParameterIdType(9)),
+			ElectricalConnectionId: util.Ptr(spinemodel.ElectricalConnectionIdType(2)),
+		}},
+	}})
+	connection := func(id spinemodel.ElectricalConnectionIdType, direction spinemodel.EnergyDirectionType) RemoteSourceNotice {
+		t.Helper()
+		return send(electrical, spinemodel.CmdType{ElectricalConnectionDescriptionListData: &spinemodel.ElectricalConnectionDescriptionListDataType{
+			ElectricalConnectionDescriptionData: []spinemodel.ElectricalConnectionDescriptionDataType{{
+				ElectricalConnectionId:  &id,
+				PowerSupplyType:         util.Ptr(spinemodel.ElectricalConnectionVoltageTypeTypeAc),
+				PositiveEnergyDirection: &direction,
+			}},
+		}})
+	}
+	notice = connection(3, spinemodel.EnergyDirectionTypeConsume)
+	if len(notice.AggregateEnergy) != 0 {
+		t.Fatal("an unrelated connection qualified grid feed-in")
+	}
+	notice = connection(2, spinemodel.EnergyDirectionTypeConsume)
+	if len(notice.AggregateEnergy) != 1 {
+		t.Fatalf("qualified grid readings = %+v", notice.AggregateEnergy)
+	}
+	got := notice.AggregateEnergy[0]
+	want := AggregateDirection{Session: 1, MeasurementFeature: 7, MeasurementID: 4, ElectricalFeature: 8,
+		ConnectionID: 2, ParameterID: 9, Coefficient: -2, PositiveDirection: "consume"}
+	if got.Field != "energyFeedIn" || got.Device != rig.address || !slices.Equal(got.Entity, []uint64{3}) ||
+		got.EntityType != "GridConnectionPointOfPremises" || got.Actor != "GridConnectionPoint" ||
+		got.Unit != "Wh" || got.Carrier != "reply" || got.Direction != want {
+		t.Fatalf("grid qualification lost native evidence: %+v", got)
+	}
+	notice = connection(2, spinemodel.EnergyDirectionTypeProduce)
+	if len(notice.AggregateEnergy) != 0 {
+		t.Fatal("grid feed-in qualified with the opposite direction")
 	}
 }

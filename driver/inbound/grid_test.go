@@ -112,6 +112,39 @@ func gridRemote() Remote {
 	}
 }
 
+func TestGridDirectionalFeedIn(t *testing.T) {
+	remote := gridRemote()
+	grid := &remote.Entities[0]
+	grid.Type, grid.Actor = "CEM", "GridConnectionPoint"
+	feedIn := measure("energyFeedIn", "-2", "Wh", "")
+	feedIn.EnergyDirection = "consume"
+	feedIn.Feature = "measurement/7/4"
+	feedIn.Generation = remote.Generation
+	grid.Readings[3] = feedIn
+	result, _ := publish(t, electricalScope("instance.grid_direction"), remote)
+	exported := requireFact(t, result, "resource.meter", "infrastructure.energy.export", "-2")
+	requireQuantity(t, exported, "72", 2, "unit.joule")
+	imported := requireFact(t, result, "resource.meter", "infrastructure.energy.import", "4")
+	if exported.SubjectSlot != imported.SubjectSlot || exported.NativeUnit != "Wh" {
+		t.Fatalf("feed-in owner or native unit: %+v", exported)
+	}
+	for _, tc := range []struct {
+		text string
+		gap  string
+	}{
+		{"2", "nonpositive_energy:energyFeedIn"},
+		{"invalid", "decimal:energyFeedIn"},
+	} {
+		grid.Readings[3].Text = tc.text
+		result, _ := publish(t, electricalScope("instance.grid_direction"), remote)
+		denyFact(t, result, "infrastructure.energy.export", tc.text)
+		if !gapSet(result)["device.grid:"+tc.gap] {
+			t.Fatalf("feed-in %q gaps: %v", tc.text, result.Gaps)
+		}
+		requireQuantity(t, requireFact(t, result, "resource.meter", "infrastructure.energy.import", "4"), "144", 2, "unit.joule")
+	}
+}
+
 func TestGridRejectsSignedQuantities(t *testing.T) {
 	remote := Remote{
 		Device: "device.grid", SKI: "synthetic-ship-ski", Ready: true, Generation: 4,
