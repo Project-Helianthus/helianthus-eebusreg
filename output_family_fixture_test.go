@@ -26,16 +26,19 @@ func NewSecondHostFamilyOwners(t *testing.T, withScalar bool) *SecondHostPowerOw
 		familyResource(t, "resource:family-meter", "resource.meter", ""),
 		familyResource(t, "resource:family-string", "resource.pv_string", "resource:hybrid-array"),
 		familyResource(t, "resource:family-pack", "resource.battery_pack", ""),
+		familyResource(t, "resource:family-pv-inverter", "resource.inverter", ""),
 	)
 	batteryPack := familyRelation("helianthus.pack.storage", "storage.relation.battery_pack", "resource:hybrid-battery", "resource:family-pack")
 	batteryPack.Definition.Owner.Pack.Version = "1.1.0"
 	batteryPack.Definition.Version = "1.1.0"
 	batteryPack.BasisClass = semreg.RelationGateRule
 	batch.RelationUpserts = append(batch.RelationUpserts,
+		familyRelation("helianthus.pack.pv", "pv.relation.system_inverter", "resource:hybrid-pv", "resource:family-pv-inverter"),
 		familyRelation("helianthus.pack.pv", "pv.relation.array_string", "resource:hybrid-array", "resource:family-string"),
 		familyRelation("helianthus.pack.infrastructure", "infrastructure.relation.site_grid_connection", "resource:family-site", "resource:family-grid"),
 	)
 	inverter := familyBind(&batch, plant, "resource:hybrid-inverter")
+	pvInverter := familyBind(&batch, plant, "resource:family-pv-inverter")
 	pvString := familyBind(&batch, plant, "resource:family-string")
 	grid := familyBind(&batch, plant, "resource:family-grid")
 	meter := familyBind(&batch, plant, "resource:family-meter")
@@ -47,6 +50,7 @@ func NewSecondHostFamilyOwners(t *testing.T, withScalar bool) *SecondHostPowerOw
 	batch.RelationUpserts = append(batch.RelationUpserts, batteryPack)
 	batch.FactUpserts = append(batch.FactUpserts,
 		batterySOC,
+		familyQuantity(pvInverter, "helianthus.pack.pv", "pv.ac.frequency", "pv.dimension.inverter", pvInverter.resource, "49", "unit.hertz"),
 		familyQuantity(inverter, "helianthus.pack.pv", "pv.ac.frequency", "pv.dimension.inverter", inverter.resource, "50", "unit.hertz"),
 		familyQuantity(inverter, "helianthus.pack.pv", "pv.temperature.inverter", "pv.dimension.inverter", inverter.resource, "298", "unit.kelvin"),
 		familyQuantity(pvString, "helianthus.pack.pv", "pv.string.power", "pv.dimension.string", pvString.resource, "600", "unit.watt"),

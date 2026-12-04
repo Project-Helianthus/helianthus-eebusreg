@@ -33,6 +33,8 @@ var familyEntities = []familyEntity{
 	{"resource:hybrid-inverter", "~pves-hybrid:resource:hybrid-inverter", "Inverter", "Inverter", "monitoringOfInverter"},
 	{"resource:hybrid-battery", "resource:hybrid-inverter", "Battery", "Battery", "monitoringOfBattery"},
 	{"resource:family-string", "resource:hybrid-inverter", "PVString", "PVString", "monitoringOfPvString"},
+	{"resource:hybrid-pv", "", "PV", "", ""},
+	{"resource:family-pv-inverter", "resource:hybrid-pv", "Inverter", "Inverter", "monitoringOfInverter"},
 	{"resource:family-grid", "", "GridConnectionPointOfPremises", "GridConnectionPoint", "monitoringOfGridConnectionPoint"},
 	{"resource:family-meter", "", "SubMeterElectricity", "MonitoredUnit", "monitoringOfPowerConsumption"},
 	{"resource:family-circuit", "", "HeatingCircuit", "", ""},
@@ -143,13 +145,17 @@ func TestFamilySecondHostBatteryAdmissionRefusals(t *testing.T) {
 	factory, startup, owners := startSecondHostFamilies(t, ctx, t.TempDir(), true, (*eebusruntime.SecondHostPowerOwnerFactory).WithholdFamilyBatteryAdmission)
 	peer, _ := familyPeer(t, factory)
 	inverters := peer.discover(t)["Inverter"]
-	if len(inverters) != 1 {
+	if len(inverters) != 2 {
 		t.Fatalf("unexpected inverter placements %v", inverters)
+	}
+	inverter := readFamilyPlacements(t, peer, startup.binding)["resource:hybrid-inverter"].wire
+	if len(inverter) == 0 {
+		t.Fatal("missing hybrid inverter placement")
 	}
 	clients := peer.installSettingClient(t, "CEM", []string{"Setpoint", "DeviceConfiguration"})
 	discovery := peer.discovery(t)
-	setpoint := discovery.server(t, inverters[0], "Setpoint")
-	config := discovery.server(t, inverters[0], "DeviceConfiguration")
+	setpoint := discovery.server(t, inverter, "Setpoint")
+	config := discovery.server(t, inverter, "DeviceConfiguration")
 	bindFamilyBatteryFeature(t, peer, clients[0], setpoint, "Setpoint")
 	bindFamilyBatteryFeature(t, peer, clients[1], config, "DeviceConfiguration")
 	configuration := offlinepeer.ReadFamilyConfiguration(func(function string, data any) {
@@ -361,6 +367,7 @@ func assertFamilyMeasurements(t *testing.T, peer *vehicleReader, placements map[
 		resource, scope, unit string
 		value                 float64
 	}{
+		{"resource:family-pv-inverter", "acFrequency", "Hz", 49},
 		{"resource:hybrid-inverter", "acFrequency", "Hz", 50},
 		{"resource:hybrid-inverter", "componentTemperature", "degC", 24.85},
 		{"resource:hybrid-battery", "stateOfCharge", "pct", 50},

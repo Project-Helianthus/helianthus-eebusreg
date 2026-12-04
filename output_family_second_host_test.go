@@ -166,6 +166,7 @@ func assertFamilyCut(t *testing.T, ctx context.Context, session semdriver.Sessio
 		from, to   semreg.ResourceID
 	}{
 		{"pv.relation.inverter_array", "resource:hybrid-inverter", "resource:hybrid-array"},
+		{"pv.relation.system_inverter", "resource:hybrid-pv", "resource:family-pv-inverter"},
 		{"pv.relation.array_string", "resource:hybrid-array", "resource:family-string"},
 		{"evse.relation.evse_connector", "resource:evse:01", "resource:connector:01"},
 		{"evse.relation.connector_vehicle", "resource:connector:01", "resource:family-vehicle"},
