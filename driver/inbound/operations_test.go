@@ -5,10 +5,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/offlinepeer"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/operation"
-	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/packs/thermal"
 )
 
 func writableRoom(address uint64, feature string, generation uint64) Remote {
@@ -554,7 +554,7 @@ func TestRoomScalarCapabilityRequiresExactValue(t *testing.T) {
 	if capability.InstanceID != route.Route.CapabilityInstance || len(capability.Constraints) != 1 {
 		t.Fatalf("published scalar route and capability disagree")
 	}
-	validator := thermal.New()
+	validator := offlinepeer.FamilyThermalValidator()
 	observed := semreg.TypedField{ID: field, Value: quantityValue("29315", -2, "unit.kelvin")}
 	changed := semreg.TypedField{ID: field, Value: quantityValue("29415", -2, "unit.kelvin")}
 	if err := validator.MatchConstraints(capability, []semreg.TypedField{observed}); err != nil {
