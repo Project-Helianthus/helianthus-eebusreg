@@ -117,6 +117,14 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 	if err != nil {
 		return preparedCut{omissions: prepared.omissions}, err
 	}
+	batteryHierarchyComplete := observationsComplete
+	for _, energy := range prepared.inverters {
+		if energy.incomplete {
+			// An incomplete inverter read can hide the battery's existing parent link.
+			batteryHierarchyComplete = false
+			break
+		}
+	}
 	results := make([]eebusruntime.LensResult, 0, len(drafts))
 	for _, item := range drafts {
 		parent, cited, grouping := parentOf(item.id, item.kind, relations, parentKinds)
@@ -137,7 +145,7 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 		}
 		result, typed, overrun := convertDraft(item, parent, cited, enabled, vehicle.phases)
 		prepared.projectHybrid(item, enabled, &result)
-		if item.kind == "resource.battery" && !observationsComplete && grouping == "missing" {
+		if item.kind == "resource.battery" && !batteryHierarchyComplete && grouping == "missing" {
 			result.RetainParent = true
 		}
 		if result.ContainsCited {

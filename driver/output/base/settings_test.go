@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -333,12 +334,12 @@ func TestOutputCutHybridRequiresBothAttachments(t *testing.T) {
 			if !ok || parent.Family != "pv storage hybrid" || child.ParentResourceID != inverter.ResourceID {
 				t.Fatalf("qualified hierarchy: parent %+v, inverter %+v, battery %+v", parent, inverter, child)
 			}
-			assertHybridSurvivesPartialCut(t, script, page)
+			assertHybridSurvivesIncompleteCuts(t, script, page, pv)
 		})
 	}
 }
 
-func assertHybridSurvivesPartialCut(t *testing.T, script *feedScript, page graph.LensResult) {
+func assertHybridSurvivesIncompleteCuts(t *testing.T, script *feedScript, page graph.LensResult, pv graph.LensRelation) {
 	t.Helper()
 	node := openFeedNode(t, 4782, feedTokenB)
 	binding := newFeedBinding(t, t.TempDir(), node)
@@ -357,6 +358,18 @@ func assertHybridSurvivesPartialCut(t *testing.T, script *feedScript, page graph
 	if inverter == "" || battery == "" || hybrid == "" || !node.NestedUnder(battery, inverter) {
 		t.Fatal("ordinary publication did not place the battery in the hybrid")
 	}
+	page.Cut = cutRef("hybrid-truncated-energy", graph.CutComplete)
+	script.setLens(page.Cut, lensHierarchy, page)
+	script.setLens(page.Cut, lensComposition, page)
+	energy := graph.LensResult{Cut: page.Cut, Resources: page.Resources, Relations: []graph.LensRelation{pv},
+		Frontier: []graph.FrontierEntry{{ResourceID: "hybrid-inverter", Reason: graph.FrontierFanoutLimit, NotFollowed: 1}},
+	}
+	script.setLens(page.Cut, lensEnergy, energy)
+	apply(page.Cut)
+	if binding.ParentAddress("hybrid-inverter") != hybrid || binding.ParentAddress("battery") != inverter ||
+		!node.NestedUnder(battery, inverter) {
+		t.Fatal("truncated energy lens removed the last qualified battery hierarchy")
+	}
 	page.Cut = cutRef("hybrid-partial", graph.CutPartial)
 	page.Cut.NotIncluded = oneGap("asset-hybrid", graph.NotIncludedSourceUnavailable)
 	script.setLens(page.Cut, lensHierarchy, page)
@@ -365,6 +378,14 @@ func assertHybridSurvivesPartialCut(t *testing.T, script *feedScript, page graph
 	if binding.ParentAddress("hybrid-inverter") != hybrid || binding.ParentAddress("battery") != inverter ||
 		!node.NestedUnder(battery, inverter) {
 		t.Fatal("partial cut removed the last qualified battery hierarchy")
+	}
+	page.Cut = cutRef("hybrid-detached-battery", graph.CutComplete)
+	script.setLens(page.Cut, lensHierarchy, page)
+	script.setLens(page.Cut, lensComposition, page)
+	script.setLens(page.Cut, lensEnergy, graph.LensResult{Cut: page.Cut, Resources: page.Resources, Relations: []graph.LensRelation{pv}})
+	apply(page.Cut)
+	if binding.ParentAddress("hybrid-inverter") != binding.EntityAddress("pv") || binding.ParentAddress("battery") != "" {
+		t.Fatal("complete energy lens did not apply the detached battery hierarchy")
 	}
 }
 
@@ -379,6 +400,9 @@ func TestStorageInterfaceOwnerRequiresUniqueQualifiedLink(t *testing.T) {
 		qualified bool
 	}{
 		{name: "qualified", qualified: true},
+		{name: "unrelated omitted asset", qualified: true, mutate: func(page *graph.LensResult) {
+			page.Cut.NotIncluded = oneGap("asset-unrelated", graph.NotIncludedSourceUnavailable)
+		}},
 		{name: "absent", mutate: func(page *graph.LensResult) { page.Relations = nil }},
 		{name: "relation owner arm", mutate: func(page *graph.LensResult) { page.Relations[0].Definition.Owner.Kind = semreg.OwnerPack }},
 		{name: "wrong owning contract", mutate: func(page *graph.LensResult) { page.Relations[0].Definition.Owner.Contract = "helianthus.synthetic/v1" }},
@@ -403,6 +427,27 @@ func TestStorageInterfaceOwnerRequiresUniqueQualifiedLink(t *testing.T) {
 			other := page.Relations[0]
 			other.To = "other-interface"
 			page.Relations = append(page.Relations, other)
+		}},
+		{name: "omitted competing target", mutate: func(page *graph.LensResult) {
+			other := page.Relations[0]
+			other.To = "other-interface"
+			page.Relations = append(page.Relations, other)
+			page.Resources[2].AssetID = "asset-other-storage"
+			page.Cut.NotIncluded = oneGap("asset-other-storage", graph.NotIncludedSourceUnavailable)
+		}},
+		{name: "competing target outside cut", mutate: func(page *graph.LensResult) {
+			other := page.Relations[0]
+			other.To, other.InPlane, other.Coherence = "other-interface", false, graph.CoherenceOutsideCut
+			page.Relations = append(page.Relations, other)
+			page.Resources = slices.Delete(page.Resources, 2, 3)
+			page.Cut.NotIncluded = oneGap("asset-other-storage", graph.NotIncludedSourceUnavailable)
+		}},
+		{name: "excluded competing endpoint", mutate: func(page *graph.LensResult) {
+			other := page.Relations[0]
+			other.To, other.InPlane, other.Coherence = "other-interface", false, graph.CoherenceExcluded
+			page.Relations = append(page.Relations, other)
+			page.Resources = slices.Delete(page.Resources, 2, 3)
+			page.Cut.NotIncluded = oneGap("asset-other-storage", graph.NotIncludedExcluded)
 		}},
 		{name: "truncated inverter edges", mutate: func(page *graph.LensResult) {
 			page.Frontier = []graph.FrontierEntry{{ResourceID: "inverter", Reason: graph.FrontierFanoutLimit, NotFollowed: 1}}

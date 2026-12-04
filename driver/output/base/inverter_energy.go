@@ -79,19 +79,29 @@ func (p *preparedCut) retainInverterEnergy(inverter string, page graph.LensResul
 		return
 	}
 	hasArray, hasBattery := false, false
+	unresolvedCoupling := false
 	var interfaces []string
 	for _, relation := range page.Relations {
+		if relation.CoreType != graph.CoreSupplies || string(relation.From) != inverter {
+			continue
+		}
 		target := string(relation.To)
+		coupling := relation.Definition == storageCoupling && relation.Orientation == graph.OrientationAsCore
 		_, excluded := omitted[string(relation.AssetID)]
-		if _, _, qualified := relationEnds(relation); !qualified || excluded ||
-			relation.CoreType != graph.CoreSupplies || string(relation.From) != inverter {
+		if _, _, qualified := relationEnds(relation); !qualified || excluded {
+			if coupling && relation.State == semreg.LinkQualified &&
+				(excluded || relation.Coherence == graph.CoherenceOutsideCut || relation.Coherence == graph.CoherenceExcluded) {
+				unresolvedCoupling = true
+			}
 			continue
 		}
 		switch {
 		case relation.Definition == inverterArray && relation.Orientation == graph.OrientationInverse && kinds[target] == "resource.pv_array":
 			hasArray = true
-		case relation.Definition == storageCoupling && relation.Orientation == graph.OrientationAsCore:
+		case coupling:
 			switch kinds[target] {
+			case "":
+				unresolvedCoupling = true
 			case "resource.battery":
 				hasBattery = true
 				prior, seen := p.batteryParent[target]
@@ -110,8 +120,11 @@ func (p *preparedCut) retainInverterEnergy(inverter string, page graph.LensResul
 	truncated := slices.ContainsFunc(page.Frontier, func(entry graph.FrontierEntry) bool {
 		return string(entry.ResourceID) == inverter && entry.NotFollowed > 0
 	})
-	p.inverters[inverter] = inverterEnergy{hybrid: hasArray && hasBattery, incomplete: truncated || len(omissions) != 0}
-	if len(interfaces) != 1 || truncated {
+	incomplete := truncated || len(omissions) != 0
+	p.inverters[inverter] = inverterEnergy{hybrid: hasArray && hasBattery, incomplete: incomplete}
+	// The inverter's asset publishes its outgoing couplings. An omitted asset
+	// affects owner selection only if the lens leaves a coupling unresolved.
+	if len(interfaces) != 1 || truncated || unresolvedCoupling {
 		return
 	}
 	target := interfaces[0]
