@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"strconv"
@@ -126,7 +127,14 @@ type remoteUseCaseRule struct {
 	anyCommod   bool
 }
 
+var batterySOCRule = remoteUseCaseRule{
+	useCase: spinemodel.UseCaseNameTypeMonitoringOfBattery, actor: spinemodel.UseCaseActorTypeBattery,
+	scenario: 2, name: "stateOfCharge", measurement: spinemodel.MeasurementTypeTypePercentage,
+	scope: spinemodel.ScopeTypeTypeStateOfCharge, unit: "pct",
+}
+
 var monitoringUseCaseRules = []remoteUseCaseRule{
+	batterySOCRule,
 	{useCase: spinemodel.UseCaseNameTypeMonitoringOfGridConnectionPoint, actor: spinemodel.UseCaseActorTypeGridConnectionPoint, scenario: 1, name: "powerLimitationFactor", unit: "%", configKey: spinemodel.DeviceConfigurationKeyNameTypePvCurtailmentLimitFactor},
 	{useCase: spinemodel.UseCaseNameTypeMonitoringOfGridConnectionPoint, actor: spinemodel.UseCaseActorTypeGridConnectionPoint, scenario: 2, name: "power", measurement: spinemodel.MeasurementTypeTypePower, scope: spinemodel.ScopeTypeTypeACPowerTotal, unit: "W"},
 	{useCase: spinemodel.UseCaseNameTypeMonitoringOfGridConnectionPoint, actor: spinemodel.UseCaseActorTypeGridConnectionPoint, scenario: 3, name: "energyFeedIn", measurement: spinemodel.MeasurementTypeTypeEnergy, scope: spinemodel.ScopeTypeTypeGridFeedIn, unit: "Wh"},
@@ -232,6 +240,7 @@ type remoteRetainedAnnouncement struct {
 }
 
 type remoteRetainedEntity struct {
+	batterySOC    map[spinemodel.AddressFeatureType]*remoteBatteryMeasurement
 	roomSetpoints map[spinemodel.AddressFeatureType]*remoteRoomSetpoint
 	address       []uint64
 	entityType    string
@@ -448,6 +457,9 @@ func (value remoteRetainedValue) asText(text string) remoteRetainedValue {
 }
 
 func (entity *remoteRetainedEntity) record(payload spineapi.EventPayload, value remoteRetainedValue) {
+	if entity.entityType == string(spinemodel.EntityTypeTypeBattery) {
+		entity.recordBatteryMeasurement(payload, value)
+	}
 	switch data := payload.Data.(type) {
 	case *spinemodel.SetpointDescriptionListDataType, *spinemodel.SetpointConstraintsListDataType,
 		*spinemodel.SetpointListDataType, *spinemodel.HvacSystemFunctionSetpointRelationListDataType:
@@ -764,6 +776,18 @@ func (entity *remoteRetainedEntity) observations(
 	sessionIndex uint64,
 	connected bool,
 ) []RemoteMonitoringObservation {
+	if useCase == batterySOCRule.useCase {
+		if announcement.actor != batterySOCRule.actor || !slices.Contains(announcement.scenarios, batterySOCRule.scenario) {
+			return nil
+		}
+		var observations []RemoteMonitoringObservation
+		for _, sample := range entity.batteryMeasurements(announcement.announced.session) {
+			retained := remoteRetainedValue{at: sample.ObservedAt, source: sample.Carrier, session: sample.Generation}
+			number := float64(sample.Coefficient) * math.Pow10(int(sample.Scale))
+			observations = append(observations, batterySOCRule.observation("", retained.asNumber(number), sessionIndex, connected))
+		}
+		return observations
+	}
 	announced := make(map[uint]bool, len(announcement.scenarios))
 	for _, scenario := range announcement.scenarios {
 		announced[scenario] = true

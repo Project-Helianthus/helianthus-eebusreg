@@ -31,9 +31,10 @@ func TestGridCurtailmentSourcePreservesNativeCarrierAndRank(t *testing.T) {
 
 type roomSetpointSession struct {
 	pairingSession
-	routes []semdriver.SettingRoute
-	batch  semreg.PublicationBatch
-	passes int
+	routes  []semdriver.SettingRoute
+	batch   semreg.PublicationBatch
+	passes  int
+	samples []semdriver.Sample
 }
 
 func (session *roomSetpointSession) ResourceIdentity() semdriver.ResourceIdentity { return session }
@@ -139,5 +140,63 @@ func TestManagedRoomSetpointDriverHandoff(t *testing.T) {
 	deliver(notice)
 	if session.passes != passes {
 		t.Fatalf("stopped generation was republished: got %d passes, want %d", session.passes, passes)
+	}
+}
+
+func (session *roomSetpointSession) StageSample(sample semdriver.Sample) error {
+	session.samples = append(session.samples, sample)
+	return nil
+}
+
+func TestManagedBatterySOCPublishesExactPackOwner(t *testing.T) {
+	session := &roomSetpointSession{}
+	session.root = semdriver.NodeRef{Bridge: "bridge.storage", ID: "resource.storage-driver"}
+	session.PairingSessionSurface = eebusservicebridge.NewPairingSessionSurface(session)
+	monitoring := &peerMonitoring{}
+	if err := monitoring.start(session); err != nil {
+		t.Fatal(err)
+	}
+	ski := strings.Repeat("a", 40)
+	notice := eebusfacade.RemoteSourceNotice{
+		Kind: eebusfacade.RemoteSourceQualifiedReadings, SKI: ski, Generation: 1,
+		BatterySOC: []eebusfacade.QualifiedBatterySOC{{
+			Device: "peer-mob-soc", Entity: []uint64{3}, Feature: 7, Measurement: 47,
+			Generation: 1, ObservedAt: time.Unix(1, 0), Carrier: "notify", Coefficient: 6739, Scale: -2,
+		}},
+		AggregateEnergy: []eebusfacade.QualifiedAggregateEnergy{{
+			Device: "peer-mob-soc", Entity: []uint64{4}, EntityType: "BatterySystem", Actor: "BatterySystem",
+			Field: "energyDischarged", Unit: "Wh", Carrier: "notify", ObservedAt: time.Unix(1, 0),
+			Direction: eebusfacade.AggregateDirection{Session: 1, PositiveDirection: "consume", Coefficient: -3},
+		}},
+	}
+	if err := monitoring.source(notice); err != nil {
+		t.Fatal(err)
+	}
+	pack := map[semreg.ResourceID]bool{}
+	for _, resource := range session.batch.ResourceUpserts {
+		if resource.Kind == "resource.battery_pack" {
+			pack[resource.ResourceID] = true
+		}
+	}
+	found := 0
+	for _, sample := range session.samples {
+		fact := sample.Candidate
+		if fact.Key.FactID != "storage.state.soc" {
+			continue
+		}
+		found++
+		if !pack[sample.From.For.Subject.ID] || !strings.Contains(sample.From.PathKey, "/entity/3/") ||
+			!strings.Contains(sample.From.PathKey, "/measurement/7/value/47") || !strings.Contains(sample.From.PathKey, ski) ||
+			len(fact.Key.Dimensions) != 1 || fact.Key.Dimensions[0].ID != "storage.dimension.pack" ||
+			fact.Key.Dimensions[0].Value.Text == nil || *fact.Key.Dimensions[0].Value.Text != string(sample.From.For.Subject.ID) ||
+			fact.Value == nil || fact.Value.Quantity == nil || fact.Value.Quantity.Unit != "unit.ratio" ||
+			fact.Value.Quantity.Number != (semreg.Decimal{Coefficient: "6739", Exponent10: -4}) ||
+			fact.Quality.Qualification != semreg.QualificationQualified || fact.Quality.Freshness != semreg.FreshnessFresh ||
+			len(fact.Evidence) != 1 || fact.DriverGeneration == nil || *fact.DriverGeneration != "1" {
+			t.Fatalf("managed MOB-021 witness = %+v from %+v", fact, sample.From)
+		}
+	}
+	if found != 1 || len(pack) != 1 || len(session.routes) != 0 {
+		t.Fatalf("pack SOC samples = %d, packs = %v, routes = %v", found, pack, session.routes)
 	}
 }
