@@ -2,6 +2,9 @@ package eebusfacade
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -226,7 +229,7 @@ func scenarioRange(count int) []spinemodel.UseCaseScenarioSupportType {
 	return out
 }
 
-func feedUseCaseData(t *testing.T, rig *useCaseRig, classifier spinemodel.CmdClassifierType) {
+func feedUseCaseData(t *testing.T, rig *useCaseRig, classifier spinemodel.CmdClassifierType) map[string]any {
 	t.Helper()
 	descriptions := &spinemodel.MeasurementDescriptionListDataType{MeasurementDescriptionData: []spinemodel.MeasurementDescriptionDataType{
 		useCaseDescription(1, spinemodel.MeasurementTypeTypePower, spinemodel.ScopeTypeTypeACPowerTotal, spinemodel.UnitOfMeasurementTypeW),
@@ -269,6 +272,27 @@ func feedUseCaseData(t *testing.T, rig *useCaseRig, classifier spinemodel.CmdCla
 	rig.publishDirect(t, rig.dataEvent(spinemodel.FunctionTypeDeviceConfigurationKeyValueDescriptionListData, keys, classifier))
 	rig.publishDirect(t, rig.dataEvent(spinemodel.FunctionTypeMeasurementListData, values, classifier))
 	rig.publishDirect(t, rig.dataEvent(spinemodel.FunctionTypeDeviceConfigurationKeyValueListData, factor, classifier))
+	if os.Getenv("MANIFEST_CASE") != "mpc" {
+		return nil
+	}
+	phaseByMeasurement := make(map[spinemodel.MeasurementIdType]spinemodel.ElectricalConnectionPhaseNameType)
+	for _, phase := range phases.ElectricalConnectionParameterDescriptionData {
+		phaseByMeasurement[*phase.MeasurementId] = *phase.AcMeasuredPhases
+	}
+	var measurements []map[string]any
+	for index, description := range descriptions.MeasurementDescriptionData {
+		switch *description.ScopeType {
+		case spinemodel.ScopeTypeTypeGridFeedIn, spinemodel.ScopeTypeTypeGridConsumption:
+			continue
+		}
+		row := values.MeasurementData[index]
+		measurement := manifestMeasurement(t, description, row)
+		if phase, ok := phaseByMeasurement[*row.MeasurementId]; ok {
+			measurement["phase"] = phase
+		}
+		measurements = append(measurements, measurement)
+	}
+	return map[string]any{"classifier": classifier, "measurements": measurements}
 }
 
 type useCaseKey struct {
@@ -295,7 +319,7 @@ func useCaseObservationsByKey(t *testing.T, remote RemoteMonitoringRemote) map[u
 
 func TestRemoteUseCasesServeEveryGridAndPowerScenario(t *testing.T) {
 	rig := newUseCaseRig(t, "a", strings.Repeat("a", 40), 3, announceBoth(scenarioRange(7), scenarioRange(5)))
-	feedUseCaseData(t, rig, spinemodel.CmdClassifierTypeReply)
+	input := feedUseCaseData(t, rig, spinemodel.CmdClassifierTypeReply)
 	remote := rig.snapshot()
 	if len(remote.Entities) != 2 {
 		t.Fatalf("entities = %+v, want one per announced use case", remote.Entities)
@@ -347,13 +371,45 @@ func TestRemoteUseCasesServeEveryGridAndPowerScenario(t *testing.T) {
 		entity.EntityType != string(spinemodel.EntityTypeTypeGridConnectionPointOfPremises) || len(entity.Scenarios) == 0 {
 		t.Fatalf("entity identity = %+v", entity)
 	}
+	if os.Getenv("MANIFEST_CASE") == "mpc" && !t.Failed() {
+		unannouncedInput, unannounced := checkUseCasesConsumeOnlyAnnouncedScenarios(t)
+		liveState := manifestUseCaseState(remote, power)
+		liveState["functions"] = []spinemodel.FunctionType{
+			spinemodel.FunctionTypeMeasurementDescriptionListData,
+			spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData,
+			spinemodel.FunctionTypeMeasurementListData,
+		}
+		logUseCaseManifest(t, "mpc", "eebus.remote.mpc",
+			map[string]any{"live": input, "unannounced": unannouncedInput},
+			map[string]any{"live": liveState, "unannounced": manifestUseCaseState(unannounced, power)})
+		for _, expected := range want {
+			if expected.key.useCase == power {
+				for _, field := range manifestNumberFields(expected.key, expected.number, expected.unit, got[expected.key]) {
+					t.Log(field)
+				}
+			}
+		}
+		for _, entity := range unannounced.Entities {
+			if entity.UseCase == power {
+				_, present := observationNamed(entity, 5, "frequency", "")
+				t.Logf("MANIFEST_FIELD field=unannounced.observation_count expected=1 observed=%d", len(entity.Observations))
+				t.Logf("MANIFEST_FIELD field=unannounced.s5.frequency.present expected=true observed=%t", present)
+			}
+		}
+	}
 }
 
 func TestRemoteUseCasesConsumeOnlyAnnouncedScenarios(t *testing.T) {
+	checkUseCasesConsumeOnlyAnnouncedScenarios(t)
+}
+
+func checkUseCasesConsumeOnlyAnnouncedScenarios(t *testing.T) (map[string]any, RemoteMonitoringRemote) {
+	t.Helper()
 	rig := newUseCaseRig(t, "b", strings.Repeat("b", 40), 3,
 		announceBoth([]spinemodel.UseCaseScenarioSupportType{2}, []spinemodel.UseCaseScenarioSupportType{5}))
-	feedUseCaseData(t, rig, spinemodel.CmdClassifierTypeNotify)
-	got := useCaseObservationsByKey(t, rig.snapshot())
+	input := feedUseCaseData(t, rig, spinemodel.CmdClassifierTypeNotify)
+	remote := rig.snapshot()
+	got := useCaseObservationsByKey(t, remote)
 	grid := string(spinemodel.UseCaseNameTypeMonitoringOfGridConnectionPoint)
 	power := string(spinemodel.UseCaseNameTypeMonitoringOfPowerConsumption)
 	if len(got) != 2 {
@@ -365,6 +421,7 @@ func TestRemoteUseCasesConsumeOnlyAnnouncedScenarios(t *testing.T) {
 	if _, ok := got[useCaseKey{power, 5, "frequency", ""}]; !ok {
 		t.Fatalf("power frequency missing: %+v", got)
 	}
+	return input, remote
 }
 
 func TestRemoteUseCasesAbsentValueIsAbsentNeverZero(t *testing.T) {
@@ -835,7 +892,7 @@ func observationNamed(entity RemoteMonitoringEntity, scenario uint, name, phase 
 	return RemoteMonitoringObservation{}, false
 }
 
-func feedChargingData(t *testing.T, rig *chargingRig, classifier spinemodel.CmdClassifierType) {
+func feedChargingData(t *testing.T, rig *chargingRig, classifier spinemodel.CmdClassifierType) map[string]any {
 	t.Helper()
 	text := func(value string) *spinemodel.DeviceClassificationStringType {
 		v := spinemodel.DeviceClassificationStringType(value)
@@ -875,10 +932,10 @@ func feedChargingData(t *testing.T, rig *chargingRig, classifier spinemodel.CmdC
 	}, classifier)
 	standby := spinemodel.DeviceDiagnosisOperatingStateTypeStandby
 	rig.feed(t, rig.ev, spinemodel.FunctionTypeDeviceDiagnosisStateData, &spinemodel.DeviceDiagnosisStateDataType{OperatingState: &standby}, classifier)
-	feedChargingElectrical(t, rig, classifier)
+	return feedChargingElectrical(t, rig, classifier)
 }
 
-func feedChargingElectrical(t *testing.T, rig *chargingRig, classifier spinemodel.CmdClassifierType) {
+func feedChargingElectrical(t *testing.T, rig *chargingRig, classifier spinemodel.CmdClassifierType) map[string]any {
 	t.Helper()
 	phases := uint(3)
 	one, totalParameter, currentAParameter, currentBParameter, powerParameter := spinemodel.ElectricalConnectionIdType(1), spinemodel.ElectricalConnectionParameterIdType(1),
@@ -888,15 +945,16 @@ func feedChargingElectrical(t *testing.T, rig *chargingRig, classifier spinemode
 	}, classifier)
 	total := spinemodel.ScopeTypeTypeACPowerTotal
 	phaseA, phaseB := spinemodel.ElectricalConnectionPhaseNameTypeA, spinemodel.ElectricalConnectionPhaseNameTypeB
-	currentAMeasurement, currentBMeasurement, powerMeasurement, energyMeasurement := spinemodel.MeasurementIdType(1), spinemodel.MeasurementIdType(2), spinemodel.MeasurementIdType(3), spinemodel.MeasurementIdType(4)
-	rig.feed(t, rig.ev, spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData, &spinemodel.ElectricalConnectionParameterDescriptionListDataType{
+	currentAMeasurement, currentBMeasurement, powerMeasurement := spinemodel.MeasurementIdType(1), spinemodel.MeasurementIdType(2), spinemodel.MeasurementIdType(3)
+	parameters := &spinemodel.ElectricalConnectionParameterDescriptionListDataType{
 		ElectricalConnectionParameterDescriptionData: []spinemodel.ElectricalConnectionParameterDescriptionDataType{
 			{ElectricalConnectionId: &one, ParameterId: &totalParameter, ScopeType: &total},
 			{ElectricalConnectionId: &one, ParameterId: &currentAParameter, MeasurementId: &currentAMeasurement, AcMeasuredPhases: &phaseA},
 			{ElectricalConnectionId: &one, ParameterId: &currentBParameter, MeasurementId: &currentBMeasurement, AcMeasuredPhases: &phaseB},
 			{ElectricalConnectionId: &one, ParameterId: &powerParameter, MeasurementId: &powerMeasurement, AcMeasuredPhases: &phaseA},
 		},
-	}, classifier)
+	}
+	rig.feed(t, rig.ev, spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData, parameters, classifier)
 	number := func(n int64, scale int) spinemodel.ScaledNumberType {
 		value, exponent := spinemodel.NumberType(n), spinemodel.ScaleType(scale)
 		return spinemodel.ScaledNumberType{Number: &value, Scale: &exponent}
@@ -922,7 +980,7 @@ func feedChargingElectrical(t *testing.T, rig *chargingRig, classifier spinemode
 		description.CommodityType = nil
 		return description
 	}
-	rig.feed(t, rig.ev, spinemodel.FunctionTypeMeasurementDescriptionListData, &spinemodel.MeasurementDescriptionListDataType{
+	descriptions := &spinemodel.MeasurementDescriptionListDataType{
 		MeasurementDescriptionData: []spinemodel.MeasurementDescriptionDataType{
 			useCaseDescription(1, spinemodel.MeasurementTypeTypeCurrent, spinemodel.ScopeTypeTypeACCurrent, spinemodel.UnitOfMeasurementTypeA),
 			useCaseDescription(2, spinemodel.MeasurementTypeTypeCurrent, spinemodel.ScopeTypeTypeACCurrent, spinemodel.UnitOfMeasurementTypeA),
@@ -932,17 +990,34 @@ func feedChargingElectrical(t *testing.T, rig *chargingRig, classifier spinemode
 			noCommodity(useCaseDescription(6, spinemodel.MeasurementTypeTypePercentage, spinemodel.ScopeTypeTypeStateOfHealth, spinemodel.UnitOfMeasurementTypepct)),
 			noCommodity(useCaseDescription(7, spinemodel.MeasurementTypeTypeDistance, spinemodel.ScopeTypeTypeTravelRange, spinemodel.UnitOfMeasurementTypem)),
 		},
-	}, classifier)
-	rig.feed(t, rig.ev, spinemodel.FunctionTypeMeasurementListData, &spinemodel.MeasurementListDataType{MeasurementData: []spinemodel.MeasurementDataType{
+	}
+	rig.feed(t, rig.ev, spinemodel.FunctionTypeMeasurementDescriptionListData, descriptions, classifier)
+	readings := &spinemodel.MeasurementListDataType{MeasurementData: []spinemodel.MeasurementDataType{
 		useCaseValue(1, 160, -1), useCaseValue(2, 170, -1), useCaseValue(3, 3680, 0), useCaseValue(4, 12345, 0),
 		useCaseValue(5, 55, 0), useCaseValue(6, 97, 0), useCaseValue(7, 312, 3),
-	}}, classifier)
-	_, _ = energyMeasurement, one
+	}}
+	rig.feed(t, rig.ev, spinemodel.FunctionTypeMeasurementListData, readings, classifier)
+
+	phaseParameters := make([][]any, 0, len(parameters.ElectricalConnectionParameterDescriptionData)-1)
+	for _, parameter := range parameters.ElectricalConnectionParameterDescriptionData {
+		if parameter.MeasurementId != nil {
+			phaseParameters = append(phaseParameters, []any{*parameter.ElectricalConnectionId, *parameter.ParameterId,
+				*parameter.MeasurementId, *parameter.AcMeasuredPhases})
+		}
+	}
+	measurements := make([]map[string]any, 0, 4)
+	for index, description := range descriptions.MeasurementDescriptionData[:4] {
+		measurements = append(measurements, manifestMeasurement(t, description, readings.MeasurementData[index]))
+	}
+	return map[string]any{
+		"ac_connected_phases": phases, "classifier": classifier, "connection_id": one,
+		"measurements": measurements, "phase_parameters": phaseParameters,
+	}
 }
 
 func TestRemoteUseCasesServeEveryEVSEAndEVScenario(t *testing.T) {
 	rig := newChargingRig(t, "c1", strings.Repeat("c", 40), scenarioRange(2), scenarioRange(8), scenarioRange(3), scenarioRange(4))
-	feedChargingData(t, rig, spinemodel.CmdClassifierTypeReply)
+	electricalInput := feedChargingData(t, rig, spinemodel.CmdClassifierTypeReply)
 	remote := rig.snapshot()
 	if len(remote.Entities) != 4 {
 		t.Fatalf("entities = %+v", remote.Entities)
@@ -1003,6 +1078,7 @@ func TestRemoteUseCasesServeEveryEVSEAndEVScenario(t *testing.T) {
 		{evsoc, 4, "travelRange", "", "number", 312000, "", false, "m"},
 	}
 	entities := rig.entities()
+	var witnessFields []string
 	for _, expected := range wants {
 		if expected.name == "powerPerPhase" {
 			expected.phase, expected.number = "a", 3680
@@ -1012,15 +1088,46 @@ func TestRemoteUseCasesServeEveryEVSEAndEVScenario(t *testing.T) {
 			t.Errorf("%s scenario %d %s %s missing", expected.entity, expected.scenario, expected.name, expected.phase)
 			continue
 		}
+		if expected.entity == evcem && os.Getenv("MANIFEST_CASE") == "evcem" {
+			key := useCaseKey{scenario: expected.scenario, name: expected.name, phase: expected.phase}
+			witnessFields = append(witnessFields, manifestNumberFields(key, expected.number, expected.unit, observation)...)
+		}
 		if observation.Kind != expected.kind || observation.Number != expected.number || observation.Text != expected.text ||
 			observation.Boolean != expected.flag || observation.Unit != expected.unit || observation.Stale ||
 			observation.Source != RemoteMonitoringSourceReply || !observation.Updated.Equal(rig.clock.Now()) {
 			t.Errorf("%s %s = %+v, want %+v", expected.entity, expected.name, observation, expected)
 		}
 	}
+	if os.Getenv("MANIFEST_CASE") == "evcem" && !t.Failed() {
+		absent, connected := checkAbsentChargingValues(t)
+		live := entities[evcem]
+		state := func(entity RemoteMonitoringEntity, connected bool) map[string]any {
+			return map[string]any{"announced": entity.Scenarios, "connected": connected,
+				"entity": entity.EntityAddress, "parent": entity.ParentAddress}
+		}
+		liveState := state(live, remote.Paired)
+		liveState["functions"] = []spinemodel.FunctionType{
+			spinemodel.FunctionTypeElectricalConnectionDescriptionListData,
+			spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData,
+			spinemodel.FunctionTypeMeasurementDescriptionListData,
+			spinemodel.FunctionTypeMeasurementListData,
+		}
+		logUseCaseManifest(t, "evcem", "eebus.remote.evcem",
+			map[string]any{"absent": map[string]any{"ev_measurements": []any{}}, "live": electricalInput},
+			map[string]any{"absent": state(absent, connected), "live": liveState})
+		for _, field := range witnessFields {
+			t.Log(field)
+		}
+		t.Logf("MANIFEST_FIELD field=absent.observation_count expected=0 observed=%d", len(absent.Observations))
+	}
 }
 
 func TestRemoteUseCasesAbsentChargingValueIsAbsentNeverZero(t *testing.T) {
+	checkAbsentChargingValues(t)
+}
+
+func checkAbsentChargingValues(t *testing.T) (RemoteMonitoringEntity, bool) {
+	t.Helper()
 	rig := newChargingRig(t, "c2", strings.Repeat("b", 40), scenarioRange(2), scenarioRange(8), scenarioRange(3), scenarioRange(4))
 	name := spinemodel.DeviceClassificationStringType("only-name")
 	rig.feed(t, rig.evse, spinemodel.FunctionTypeDeviceClassificationManufacturerData,
@@ -1038,6 +1145,7 @@ func TestRemoteUseCasesAbsentChargingValueIsAbsentNeverZero(t *testing.T) {
 			t.Errorf("%s served %+v without any data", key, observations)
 		}
 	}
+	return entities["EV/measurementOfElectricityDuringEvCharging"], rig.snapshot().Paired
 }
 
 func TestRemoteUseCasesReplyOnlyChargingValuesKeepReplyTimeAndTurnStale(t *testing.T) {
@@ -1175,4 +1283,60 @@ func TestRemoteUseCasesChargingKeyVariesEntityUseCaseScenarioAndPhase(t *testing
 	if got, _ := observationNamed(rig.entities()["EVSE/evseCommissioningAndConfiguration"], 1, "deviceName", ""); got.Text != "same-field-evse" {
 		t.Errorf("first remote device name changed to %+v", got)
 	}
+}
+
+func manifestMeasurement(t *testing.T, description spinemodel.MeasurementDescriptionDataType, row spinemodel.MeasurementDataType) map[string]any {
+	t.Helper()
+	if *row.MeasurementId != *description.MeasurementId {
+		t.Fatal("measurement and description IDs differ")
+	}
+	return map[string]any{
+		"commodity": *description.CommodityType, "id": *row.MeasurementId,
+		"scope": *description.ScopeType, "type": *description.MeasurementType, "unit": *description.Unit,
+		"scaled_number": []any{*row.Value.Number, *row.Value.Scale},
+	}
+}
+
+func manifestUseCaseState(remote RemoteMonitoringRemote, useCase string) map[string]any {
+	for _, entity := range remote.Entities {
+		if entity.UseCase == useCase {
+			return map[string]any{"announced": entity.Scenarios, "connected": remote.Paired, "entity": entity.EntityAddress}
+		}
+	}
+	return nil
+}
+
+func logUseCaseManifest(t *testing.T, caseID, row string, raw, state map[string]any) {
+	t.Helper()
+	rawJSON, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateJSON, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("MANIFEST_RESULT case=%s row=%s assertion=%s", caseID, row, caseID)
+	t.Logf("MANIFEST_INPUT raw=%s state=%s", rawJSON, stateJSON)
+}
+
+func manifestNumberFields(key useCaseKey, number float64, unit string, observation RemoteMonitoringObservation) []string {
+	prefix := fmt.Sprintf("live.s%d.%s", key.scenario, key.name)
+	if key.phase != "" {
+		prefix += "." + key.phase
+	}
+	field := func(name string, want, got any) string {
+		return fmt.Sprintf("MANIFEST_FIELD field=%s.%s expected=%v observed=%v", prefix, name, want, got)
+	}
+	fields := []string{
+		field("kind", "number", observation.Kind),
+		// The native collector returns float64 after applying the SPINE decimal scale.
+		field("value", number, fmt.Sprintf("%.15g", observation.Number)),
+		field("source", RemoteMonitoringSourceReply, observation.Source),
+		field("stale", false, observation.Stale),
+	}
+	if unit != "" {
+		fields = append(fields, field("unit", unit, observation.Unit))
+	}
+	return fields
 }

@@ -1,8 +1,8 @@
 package eebusfacade
 
 import (
+	"math"
 	"slices"
-
 	"strings"
 	"testing"
 
@@ -199,7 +199,15 @@ func TestManagedBatterySOCQualifiesPairedMeasurement(t *testing.T) {
 	absent("out-of-range percentage")
 
 	before := len(notices)
-	sample(47, 6739, normal)
+	selected := useCaseValue(47, 6739, -2)
+	valueType := spinemodel.MeasurementValueTypeTypeValue
+	selected.ValueType = &valueType
+	event := addressedUseCaseEvent(rig.ski, rig.peer, entity, spinemodel.FunctionTypeMeasurementListData,
+		&spinemodel.MeasurementListDataType{MeasurementData: []spinemodel.MeasurementDataType{selected}}, spinemodel.CmdClassifierTypeNotify)
+	event.Feature = feature
+	event.FilterPartial = spinemodel.NewFilterTypePartial()
+	event.FilterPartial.MeasurementListDataSelectors = &spinemodel.MeasurementListDataSelectorsType{MeasurementId: selected.MeasurementId}
+	rig.publishDirect(t, event)
 	if len(notices) != before+1 {
 		t.Fatal("Battery Measurement event did not reach managed publication")
 	}
@@ -209,6 +217,18 @@ func TestManagedBatterySOCQualifiesPairedMeasurement(t *testing.T) {
 		got[0].Generation != 1 || got[0].Carrier != RemoteMonitoringSourceNotify || !got[0].ObservedAt.Equal(rig.clock.Now()) {
 		t.Fatalf("qualified native MOB-021 witness = %+v", got)
 	}
+	var native []RemoteMonitoringObservation
+	for _, monitored := range rig.snapshot().Entities {
+		if monitored.UseCase == string(spinemodel.UseCaseNameTypeMonitoringOfBattery) {
+			native = append(native, monitored.Observations...)
+		}
+	}
+	if len(native) != 1 || native[0].Name != "stateOfCharge" || native[0].Scenario != 2 ||
+		native[0].Unit != "pct" || math.Abs(native[0].Number-67.39) > 1e-12 || native[0].Stale {
+		t.Fatalf("native MOB-021 observations = %+v", native)
+	}
+	t.Logf("MANIFEST_FIELD field=native.stateOfCharge.value expected=67.39 observed=%.2f", native[0].Number)
+	t.Logf("MANIFEST_FIELD field=native.stateOfCharge.unit expected=pct observed=%s", native[0].Unit)
 	paired = false
 	absent("unpaired peer")
 	before = len(notices)
