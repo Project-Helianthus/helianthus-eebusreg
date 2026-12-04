@@ -8,6 +8,7 @@ import (
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/operation"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/packs/thermal"
 )
 
 func writableRoom(address uint64, feature string, generation uint64) Remote {
@@ -537,6 +538,45 @@ func TestCapabilityConstraintUsesTheAdmittedObservation(t *testing.T) {
 	if setpoints["29315"] != 1 || setpoints["29215"] != 1 || len(setpoints) != 2 || modes != 1 {
 		t.Fatalf("setpoints %+v modes %d, catches a constraint copied from the other room or an unknown mode published as known", setpoints, modes)
 	}
+}
+
+func TestRoomScalarCapabilityRequiresExactValue(t *testing.T) {
+	const operationID = "thermal.room.operation_set_temperature"
+	const field = "thermal.room.setpoint_temperature_setpoint"
+	remote := writableRoom(1, "setpoint/3/id/6", 7)
+	result, session := publish(t, heatingScope("instance.heating"), remote)
+	route := onlyRoute(t, result, operationID)
+	batch := session.batches[0]
+	if len(batch.CapabilityUpserts) != 1 {
+		t.Fatalf("scalar capabilities = %d", len(batch.CapabilityUpserts))
+	}
+	capability := batch.CapabilityUpserts[0]
+	if capability.InstanceID != route.Route.CapabilityInstance || len(capability.Constraints) != 1 {
+		t.Fatalf("published scalar route and capability disagree")
+	}
+	validator := thermal.New()
+	observed := semreg.TypedField{ID: field, Value: quantityValue("29315", -2, "unit.kelvin")}
+	changed := semreg.TypedField{ID: field, Value: quantityValue("29415", -2, "unit.kelvin")}
+	if err := validator.MatchConstraints(capability, []semreg.TypedField{observed}); err != nil {
+		t.Fatalf("observed scalar: %v", err)
+	}
+	if err := validator.MatchConstraints(capability, []semreg.TypedField{changed}); semreg.ErrorIdentifier(err) != semreg.InvalidValue {
+		t.Fatalf("different scalar: got %v, want invalid_value", err)
+	}
+	for _, constraints := range [][]semreg.TypedField{
+		{},
+		{
+			{ID: field, Value: quantityValue("28315", -2, "unit.kelvin")},
+			{ID: field, Value: quantityValue("30315", -2, "unit.kelvin")},
+		},
+	} {
+		alternative := capability
+		alternative.Constraints = constraints
+		if err := validator.ValidateCapability(alternative); err == nil {
+			t.Fatalf("scalar capability accepted %d constraints, want the declared single value", len(constraints))
+		}
+	}
+	t.Log("pinned scalar capability accepted 293.15 K and rejected 294.15 K, empty constraints and two bounds")
 }
 
 func TestRoomChoicePublicationWithdrawsWithNativeMode(t *testing.T) {

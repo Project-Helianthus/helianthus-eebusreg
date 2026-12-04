@@ -409,7 +409,11 @@ func assertMixedParents(t *testing.T, binding *eebusruntime.OutputBinding, node 
 
 func assertMixedCalls(t *testing.T, script *feedScript) {
 	t.Helper()
-	sawInverter := false
+	energyDepths := map[semreg.ResourceID]int{
+		"inv-1": 1, "evse-1": depthEnergy, "evse-2": depthEnergy,
+		"vehicle-1": 0, "grid-1": 0, "meter-1": 0,
+	}
+	seen := map[semreg.ResourceID]bool{}
 	for _, request := range script.Requests() {
 		if request.Direction != graph.DirectionOutgoing || request.PageSize != graph.MaxPageSize {
 			t.Fatalf("request %+v", request.Entry)
@@ -424,23 +428,19 @@ func assertMixedCalls(t *testing.T, script *feedScript) {
 				t.Fatalf("composition %+v", request)
 			}
 		case lensEnergy:
-			depth := depthEnergy
-			switch request.Entry.Resource {
-			case "inv-1":
-				depth, sawInverter = 1, true
-			case "evse-1", "evse-2":
-			default:
-				t.Fatalf("unexpected energy entry %+v", request.Entry)
-			}
-			if request.Depth != depth || request.Entry.Kind != graph.EntryResource {
+			depth, expected := energyDepths[request.Entry.Resource]
+			if !expected || request.Depth != depth || request.Entry.Kind != graph.EntryResource {
 				t.Fatalf("energy %+v", request)
 			}
+			seen[request.Entry.Resource] = true
 		default:
 			t.Fatalf("lens %s", request.Lens)
 		}
 	}
-	if !sawInverter {
-		t.Fatal("ordinary feed did not retrieve the inverter's energy relations")
+	for id := range energyDepths {
+		if !seen[id] {
+			t.Errorf("missing energy lens entry for %s", id)
+		}
 	}
 	sawVersion := false
 	sawFallback := false

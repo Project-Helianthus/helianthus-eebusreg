@@ -116,7 +116,7 @@ func (b *OutputBinding) serveHeatingTemperature(result LensResult) error {
 			modeLoss, modeErr = heating.ServeDHWSystemFunction(b.node, entity.address, facts, controls, notifyCompletion)
 		}
 		if result.Family == "room" || result.Family == "dhw" {
-			setpointLoss, setpointErr := b.serveRoomSetpoints(result.ResourceID, entity.address)
+			setpointLoss, setpointErr := b.serveRoomSetpoints(result.ResourceID, entity.address, result.Overlapping)
 			modeLoss = append(modeLoss, setpointLoss...)
 			modeErr = errors.Join(modeErr, setpointErr)
 		}
@@ -131,9 +131,9 @@ func (b *OutputBinding) serveHeatingTemperature(result LensResult) error {
 	return render(completion)
 }
 
-func (b *OutputBinding) serveRoomSetpoints(resource, address string) ([]string, error) {
+func (b *OutputBinding) serveRoomSetpoints(resource, address string, overlapping bool) ([]string, error) {
 	var cut any
-	if feed, ok := b.retainedSession().operations.(interface{ RoomSetpointsFor(string) any }); ok {
+	if feed, ok := b.retainedSession().operations.(interface{ RoomSetpointsFor(string) any }); ok && !overlapping {
 		cut = feed.RoomSetpointsFor(resource)
 	}
 	return heating.ServeRoomSetpoints(b.node, address, cut)

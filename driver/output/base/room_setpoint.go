@@ -16,7 +16,13 @@ import (
 const (
 	roomHeatingDimension = "thermal.dimension.heating_setpoint"
 	roomCoolingDimension = "thermal.dimension.cooling_setpoint"
+	roomScalarElement    = "thermal.room.setpoint_temperature_setpoint"
 )
+
+var roomScalarFields = roomSetpointFields{
+	operation:  "thermal.room.operation_set_temperature",
+	capability: "thermal.room.capability_set_temperature",
+}
 
 type roomSetpointFields struct {
 	family, kind, function, mode                                                     string
@@ -56,6 +62,17 @@ type roomSetpointObservations struct {
 }
 
 func (cut *preparedCut) retainRoomSetpoints(item draft) {
+	if item.kind == "resource.room" {
+		for _, fact := range item.facts {
+			if fact.Key.FactID != roomScalarElement {
+				continue
+			}
+			if cut.roomScalars == nil {
+				cut.roomScalars = make(map[string][]graph.LensFact)
+			}
+			cut.roomScalars[item.id] = append(cut.roomScalars[item.id], fact)
+		}
+	}
 	for i := range roomSetpointFunctions {
 		fields := &roomSetpointFunctions[i]
 		if fields.kind != item.kind {
@@ -68,6 +85,43 @@ func (cut *preparedCut) retainRoomSetpoints(item draft) {
 		observed.fields = fields
 		cut.roomSetpoints[item.id] = append(cut.roomSetpoints[item.id], observed)
 	}
+}
+
+func admittedRoomScalars(routes []semdriver.SettingRoute, captures map[string]operations.Capture,
+	results []eebusruntime.LensResult, observations map[string][]graph.LensFact,
+) map[string]*eebusfacade.RoomScalarSetpoint {
+	admitted := make(map[string]*eebusfacade.RoomScalarSetpoint)
+	for _, result := range results {
+		if result.Family != "room" || !result.RuntimeEnabled || !result.LensAdmitted || result.Overlapping {
+			continue
+		}
+		facts := observations[result.ResourceID]
+		if len(facts) == 0 {
+			continue
+		}
+		admitted[result.ResourceID] = nil
+		capture, retained := captures[result.ResourceID]
+		if !retained || len(facts) != 1 {
+			continue
+		}
+		fact := facts[0]
+		key := fact.Key
+		if key.PackID != "helianthus.pack.thermal" || key.PackVersion != "1.0.0" ||
+			string(fact.Subject) != result.ResourceID || len(key.Dimensions) != 1 ||
+			!resourceDimension(key, "thermal.dimension.room", result.ResourceID) ||
+			fact.Definition != (semreg.DefinitionRef{Pack: semreg.PackRef{ID: key.PackID, Version: key.PackVersion}, ID: roomScalarElement, Version: key.PackVersion}) {
+			continue
+		}
+		route, exists := roomScalarFields.route(capture, result.ResourceID, key, routes)
+		candidate := freshRoomSetpointCandidate(fact)
+		if !exists || !roomSetpointOwnedBy(candidate, route.Route) || !reflect.DeepEqual(candidate.Key, key) ||
+			candidate.Value.Kind != semreg.ValueQuantity || candidate.Value.Quantity == nil ||
+			candidate.Value.Quantity.Unit != "unit.kelvin" {
+			continue
+		}
+		admitted[result.ResourceID] = &eebusfacade.RoomScalarSetpoint{Value: *candidate.Value, Owner: route.Owner, Route: route.Route}
+	}
+	return admitted
 }
 
 func (fields roomSetpointFields) observations(facts []graph.LensFact) roomSetpointObservations {
@@ -254,7 +308,8 @@ func (s retainedOutputSession) RoomSetpointsFor(resource string) any {
 	if current == nil {
 		return nil
 	}
-	cut := eebusfacade.RoomSetpointCut{Cohorts: current.roomSetpoints[resource]}
+	scalar, attempted := current.roomScalars[resource]
+	cut := eebusfacade.RoomSetpointCut{Cohorts: current.roomSetpoints[resource], Scalar: scalar, ScalarAttempted: attempted}
 	_, _, write := s.settingFrom(current, resource)
 	if write != nil {
 		cut.Write = func(ref semreg.DefinitionRef, args []semreg.TypedField, budget operations.Budget, actor, scenario string) (operations.Outcome, error) {

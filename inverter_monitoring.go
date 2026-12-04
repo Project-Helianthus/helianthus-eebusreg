@@ -2,9 +2,11 @@ package eebusruntime
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"strings"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/inverter"
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
@@ -36,6 +38,25 @@ type monitoringOutcome struct {
 }
 
 func (b *OutputBinding) applyInverterMonitoring(result LensResult, relay powerLimitRelay) error {
+	if node, ok := b.node.(*eebusfacade.OutputNode); ok && result.Family == "inverter" &&
+		(len(result.Facts) != 0 || len(result.MissingElements) != 0) {
+		address := b.byResource[result.ResourceID].address
+		loss, err := inverter.Serve(node, address, acMonitoringFacts(result.Facts))
+		if err != nil {
+			b.recordGaps(result.ResourceID, loss)
+			return err
+		}
+		limits := withExtensionElements(result)
+		loss = append(loss, inverterPowerLimitGaps(limits)...)
+		if !slices.ContainsFunc(result.Facts, func(fact LensFact) bool {
+			return strings.HasPrefix(fact.Element, "equipment.identification.") && fact.Value.Kind == "text"
+		}) {
+			loss = append(loss, "device classification")
+		}
+		outcome := b.applyInverterPowerLimit(limits, monitoringOutcome{Loss: loss}, relay)
+		b.recordGaps(result.ResourceID, outcome.Loss)
+		return nil
+	}
 	if err := b.bindFeatures(result); err != nil {
 		return err
 	}
@@ -154,6 +175,13 @@ func monitorInverterEntity(result LensResult) monitoringOutcome {
 		loss = append(loss, "apparent power", "reactive power")
 	}
 	loss = append(loss, "device classification", "state information")
+	loss = append(loss, inverterPowerLimitGaps(result)...)
+	sort.Strings(loss)
+	return monitoringOutcome{Loss: loss, Operations: monitoringProductionWrite(false, result)}
+}
+
+func inverterPowerLimitGaps(result LensResult) []string {
+	loss := []string{"heartbeat"}
 	if !productionLimitAdmitted(result) {
 		loss = append(loss, "active power production limit")
 	}
@@ -162,9 +190,7 @@ func monitorInverterEntity(result LensResult) monitoringOutcome {
 			loss = append(loss, element)
 		}
 	}
-	loss = append(loss, "heartbeat")
-	sort.Strings(loss)
-	return monitoringOutcome{Loss: loss, Operations: monitoringProductionWrite(false, result)}
+	return loss
 }
 
 func monitoringWithdraw(outcome monitoringOutcome, gap string) monitoringOutcome {

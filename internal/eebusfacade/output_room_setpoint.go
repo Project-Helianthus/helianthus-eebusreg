@@ -27,8 +27,16 @@ type RoomSetpointCohort struct {
 	Attempted bool
 }
 
+type RoomScalarSetpoint struct {
+	Value semreg.Value
+	Owner semdriver.SourceRef
+	Route operation.Route
+}
+
 // RoomSetpointCut carries the room's independently qualified functions and current write route.
 type RoomSetpointCut struct {
-	Cohorts []RoomSetpointCohort
-	Write   func(semreg.DefinitionRef, []semreg.TypedField, operations.Budget, string, string) (operations.Outcome, error)
+	Cohorts         []RoomSetpointCohort
+	Scalar          *RoomScalarSetpoint
+	ScalarAttempted bool
+	Write           func(semreg.DefinitionRef, []semreg.TypedField, operations.Budget, string, string) (operations.Outcome, error)
 }

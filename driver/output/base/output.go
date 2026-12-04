@@ -11,6 +11,7 @@ import (
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
 )
 
 // Output is the SemReg feed of one output instance.
@@ -323,19 +324,21 @@ func copyReason(reason Reason) Reason {
 // of output resources the cut still holds. partial cuts do not withdraw the
 // resources they omit.
 type preparedCut struct {
-	results       []eebusruntime.LensResult
-	inverters     map[string]inverterEnergy
-	batteryParent map[string]string
-	batteryOwners map[string]batteryOwnerCut
-	vehicles      map[string]vehicleCut
-	overruns      map[string]*eebusfacade.DHWOverrunObservation
-	roomSetpoints map[string][]roomSetpointObservations
-	grouping      map[string]string
-	assets        map[string]string
-	seen          map[string]struct{}
-	omissions     []AssetGap
-	partial       bool
-	note          string
+	results        []eebusruntime.LensResult
+	inverters      map[string]inverterEnergy
+	arrayInverters map[string][]string
+	batteryParent  map[string]string
+	batteryOwners  map[string]batteryOwnerCut
+	vehicles       map[string]vehicleCut
+	overruns       map[string]*eebusfacade.DHWOverrunObservation
+	roomSetpoints  map[string][]roomSetpointObservations
+	roomScalars    map[string][]graph.LensFact
+	grouping       map[string]string
+	assets         map[string]string
+	seen           map[string]struct{}
+	omissions      []AssetGap
+	partial        bool
+	note           string
 }
 
 type retainedSettingSession struct {

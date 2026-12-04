@@ -6,7 +6,9 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/battery"
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/ev"
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/grid"
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/outputpeer"
@@ -209,6 +211,14 @@ func (b *OutputBinding) admitted(result LensResult) bool {
 	}
 }
 
+var outputEntityKinds = map[string]string{
+	"pv": "PV", "pv storage hybrid": "PVESHybrid", "electrical storage": "ElectricalStorage", "inverter": "Inverter",
+	"pv string": "PV String", "battery": "Battery", "grid": "GridConnectionPointOfPremises",
+	"charger": "EVSE", "ev": "EV", "meter": "SubMeterElectricity",
+	"heating circuit": "HeatingCircuit", "heating zone": "HeatingZone", "room": "HVACRoom",
+	"dhw": "DHWCircuit", "outdoor temperature": "TemperatureSensor", "heat pump": "HeatPumpAppliance",
+}
+
 func publishedFamily(result LensResult) bool {
 	return result.LensAdmitted && result.RuntimeEnabled && outputEntityKinds[result.Family] != "" &&
 		(result.Family != "pv string" || !result.InputDimension)
@@ -227,6 +237,40 @@ func (b *OutputBinding) parentAdmitted(result LensResult, kind string) bool {
 	}
 	parent, ok := b.byResource[result.ParentResourceID]
 	return ok && !parent.withdrawn && parent.kind == kind
+}
+
+func (b *OutputBinding) applyBatteryMonitoring(result LensResult) error {
+	entity := b.byResource[result.ResourceID]
+	facts := publicationLeafFacts(result.Facts)
+	entity.render = func() error {
+		inverter := b.byResource[b.byResource[result.ResourceID].parent]
+		parent := b.byResource[inverter.parent]
+		if inverter.kind != "Inverter" || (parent.kind != "PVESHybrid" && parent.kind != "ElectricalStorage") {
+			b.recordGaps(result.ResourceID, []string{"battery hierarchy parent"})
+			return nil
+		}
+		loss, err := battery.Serve(b.node, entity.address, "resource.battery", facts)
+		b.recordGaps(result.ResourceID, loss)
+		return err
+	}
+	b.byResource[result.ResourceID] = entity
+	return entity.render()
+}
+
+func (b *OutputBinding) applyGridMonitoring(result LensResult) error {
+	entity := b.byResource[result.ResourceID]
+	kind := "resource.grid_connection"
+	if result.Family == "meter" {
+		kind = "resource.meter"
+	}
+	facts := acMonitoringFacts(result.Facts)
+	entity.render = func() error {
+		loss, err := grid.Serve(b.node, entity.address, kind, facts)
+		b.recordGaps(result.ResourceID, loss)
+		return err
+	}
+	b.byResource[result.ResourceID] = entity
+	return entity.render()
 }
 
 func (b *OutputBinding) applyVehicle(result LensResult, original *LensResult) error {
@@ -432,6 +476,25 @@ func publicationLeafFacts(input []LensFact) []publicationLeafFact {
 	facts := make([]publicationLeafFact, 0, len(input))
 	for _, fact := range input {
 		facts = append(facts, publicationLeafFact{
+			Element: fact.Element, Phase: fact.Phase, Value: lensFactValue(fact),
+			Assertion: semreg.AssertionKind(fact.Quality.Assertion),
+		})
+	}
+	return facts
+}
+
+type acMonitoringFact = struct {
+	Element     string
+	Phase       string
+	Value       semreg.Value
+	Assertion   semreg.AssertionKind
+	PassiveSign bool
+}
+
+func acMonitoringFacts(input []LensFact) []acMonitoringFact {
+	facts := make([]acMonitoringFact, 0, len(input))
+	for _, fact := range input {
+		facts = append(facts, acMonitoringFact{
 			Element: fact.Element, Phase: fact.Phase, Value: lensFactValue(fact),
 			Assertion: semreg.AssertionKind(fact.Quality.Assertion),
 		})
