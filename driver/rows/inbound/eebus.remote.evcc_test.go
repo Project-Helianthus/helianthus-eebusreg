@@ -15,7 +15,7 @@ func TestEVChargeStateDoesNotInferEVSEFaultOrDisconnect(t *testing.T) {
 		in.Text = pointer(string(state))
 		got := Project(in)
 		expectSymbol(t, got, "evse.status.charging", token)
-		if len(got.Facts) != 1 || got.EndSession {
+		if len(got.Facts) != 1 || got.EndSession || got.ChargingReduced != (state == ucapi.EVChargeStateTypePaused) {
 			t.Fatalf("%s produced %+v", state, got)
 		}
 	}

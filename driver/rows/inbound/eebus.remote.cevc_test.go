@@ -69,10 +69,17 @@ func TestMaximumSeriesCommandAndReadbackSelectSameSlot(t *testing.T) {
 	if !ok {
 		t.Fatal("inverse did not find original slot")
 	}
+	if !equalPointer(inverse.Function, model.FunctionTypeTimeSeriesListData) ||
+		len(inverse.Filter) != 1 || inverse.TimeSeriesListData == nil ||
+		len(inverse.TimeSeriesListData.TimeSeriesData) != 0 {
+		t.Fatal("series inverse must use one filter and carry no replacement rows")
+	}
 	filter := inverse.Filter[0]
-	if filter.CmdControl.Delete == nil || !equalPointer(filter.TimeSeriesListDataSelectors.TimeSeriesId, series) ||
-		filter.TimeSeriesListDataSelectors.TimeSeriesSlotId != nil || filter.TimeSeriesDataElements.TimeSeriesSlot == nil {
-		t.Fatalf("inverse did not clear the final slot in the original series: %+v", filter)
+	selectors := filter.TimeSeriesListDataSelectors
+	if filter.CmdControl == nil || filter.CmdControl.Delete == nil || selectors == nil ||
+		!equalPointer(selectors.TimeSeriesId, series) || !equalPointer(selectors.TimeSeriesSlotId, slot) ||
+		filter.TimeSeriesDataElements == nil || filter.TimeSeriesDataElements.TimeSeriesSlot == nil {
+		t.Fatal("series inverse must select the original series and slot for deletion")
 	}
 	data.TimeSeriesData[0].TimeSeriesSlot[0].TimeSeriesSlotId = &sibling
 	if _, found := ReadSeriesSlot(*data, series, slot); found {
@@ -109,9 +116,15 @@ func TestIncentiveWriteAndInverseSelectSameTariff(t *testing.T) {
 		t.Fatal("description and value for different tariffs accepted")
 	}
 	inverse := IncentiveTariffInverse(*write[1].IncentiveTableData, id)
-	if len(inverse.Filter) != 0 || !equalPointer(inverse.Function, model.FunctionTypeIncentiveTableData) ||
-		len(inverse.IncentiveTableData.IncentiveTable) != 0 {
-		t.Fatalf("inverse did not remove the original tariff: %+v", inverse)
+	if len(inverse.Filter) != 1 || !equalPointer(inverse.Function, model.FunctionTypeIncentiveTableData) ||
+		inverse.IncentiveTableData == nil || len(inverse.IncentiveTableData.IncentiveTable) != 0 {
+		t.Fatal("tariff inverse must use one filter and carry no replacement rows")
+	}
+	filter := inverse.Filter[0]
+	if filter.CmdControl == nil || filter.CmdControl.Delete == nil || filter.IncentiveTableDataSelectors == nil ||
+		filter.IncentiveTableDataSelectors.Tariff == nil ||
+		!equalPointer(filter.IncentiveTableDataSelectors.Tariff.TariffId, id) {
+		t.Fatal("tariff inverse must select the original tariff for deletion")
 	}
 }
 

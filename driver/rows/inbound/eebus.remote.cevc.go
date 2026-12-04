@@ -97,39 +97,36 @@ func SeriesSlotWrite(observed model.TimeSeriesListDataType, series model.TimeSer
 	}, true
 }
 
-// SeriesSlotInverse removes a unique slot from the observed series while preserving its siblings.
+// SeriesSlotInverse selects only the observed slot for deletion.
 func SeriesSlotInverse(observed model.TimeSeriesListDataType, series model.TimeSeriesIdType, slot model.TimeSeriesSlotIdType) (model.CmdType, bool) {
 	if _, found := ReadSeriesSlot(observed, series, slot); !found {
 		return model.CmdType{}, false
 	}
-	index := slices.IndexFunc(observed.TimeSeriesData, func(entry model.TimeSeriesDataType) bool {
-		return equalPointer(entry.TimeSeriesId, series)
-	})
-	entry := observed.TimeSeriesData[index]
-	entry.TimeSeriesSlot = slices.DeleteFunc(slices.Clone(entry.TimeSeriesSlot), func(candidate model.TimeSeriesSlotType) bool {
-		return matchesSeriesSlot(candidate, slot)
-	})
 	function := model.FunctionTypeTimeSeriesListData
-	filter := model.NewFilterTypePartial()
-	if len(entry.TimeSeriesSlot) == 0 {
-		// An omitted slot list in a partial write leaves the existing slots in place.
-		// Clear the slot element explicitly when removing the final slot.
-		filter = &model.FilterType{
-			CmdControl:                  &model.CmdControlType{Delete: &model.ElementTagType{}},
-			TimeSeriesListDataSelectors: &model.TimeSeriesListDataSelectorsType{TimeSeriesId: &series},
-			TimeSeriesDataElements:      &model.TimeSeriesDataElementsType{TimeSeriesSlot: &model.TimeSeriesSlotElementsType{}},
-		}
-		entry = model.TimeSeriesDataType{TimeSeriesId: &series}
-	}
 	return model.CmdType{
-		Function: &function, Filter: []model.FilterType{*filter},
-		TimeSeriesListData: &model.TimeSeriesListDataType{TimeSeriesData: []model.TimeSeriesDataType{entry}},
+		Function: &function,
+		Filter: []model.FilterType{{
+			CmdControl:                  &model.CmdControlType{Delete: &model.ElementTagType{}},
+			TimeSeriesListDataSelectors: &model.TimeSeriesListDataSelectorsType{TimeSeriesId: &series, TimeSeriesSlotId: &slot},
+			TimeSeriesDataElements:      &model.TimeSeriesDataElementsType{TimeSeriesSlot: &model.TimeSeriesSlotElementsType{}},
+		}},
+		TimeSeriesListData: &model.TimeSeriesListDataType{},
 	}, true
 }
 
-// IncentiveTariffInverse builds an unfiltered replacement of the observed values without the selected tariff.
-func IncentiveTariffInverse(observed model.IncentiveTableDataType, tariff model.TariffIdType) model.CmdType {
-	return incentiveValuesWrite(observed, tariff)
+// IncentiveTariffInverse selects only the requested tariff for deletion.
+func IncentiveTariffInverse(_ model.IncentiveTableDataType, tariff model.TariffIdType) model.CmdType {
+	function := model.FunctionTypeIncentiveTableData
+	return model.CmdType{
+		Function: &function,
+		Filter: []model.FilterType{{
+			CmdControl: &model.CmdControlType{Delete: &model.ElementTagType{}},
+			IncentiveTableDataSelectors: &model.IncentiveTableDataSelectorsType{
+				Tariff: &model.TariffListDataSelectorsType{TariffId: &tariff},
+			},
+		}},
+		IncentiveTableData: &model.IncentiveTableDataType{},
+	}
 }
 
 func incentiveValuesWrite(observed model.IncentiveTableDataType, tariff model.TariffIdType, replacement ...model.IncentiveTableType) model.CmdType {

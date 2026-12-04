@@ -25,23 +25,27 @@ type Observation struct {
 	ConnectionState string
 	Unavailable     bool
 	Stale           bool
-	Source          string
+	Source          string // Native path containing remote SKI, entity and feature addresses.
+	Priority        int32  // Rank assigned to the source by the publisher.
 }
 
 // ReadResult preserves the native sample alongside its mapped facts and lifecycle signal.
 type ReadResult struct {
-	Native     Observation
-	Facts      []Fact
-	EndSession bool
+	Native          Observation
+	Facts           []Fact
+	EndSession      bool
+	ChargingReduced bool // The EV reported charging paused.
 }
 
 // Fact carries a mapped value on the row's resource kind, including its source freshness.
 type Fact struct {
-	Element   semreg.DefinitionID
-	Resource  semreg.DefinitionID
-	Value     semreg.Value
-	Freshness semreg.Freshness
-	Phases    []model.ElectricalConnectionPhaseNameType
+	Element    semreg.DefinitionID
+	Resource   semreg.DefinitionID
+	Value      semreg.Value
+	Freshness  semreg.Freshness
+	Phases     []model.ElectricalConnectionPhaseNameType
+	SourcePath string
+	Priority   int32
 }
 
 type readRow struct {
@@ -114,6 +118,9 @@ func Project(in Observation) ReadResult {
 		}
 		if fact, ok := row.project(in); ok {
 			out.Facts = append(out.Facts, fact)
+			if fact.Element == "evse.status.charging" && equalPointer(in.Text, "paused") {
+				out.ChargingReduced = true
+			}
 		}
 	}
 	out.EndSession = in.UseCase == model.UseCaseNameTypeEVCommissioningAndConfiguration &&
@@ -125,7 +132,7 @@ func Project(in Observation) ReadResult {
 func (row readRow) project(in Observation) (Fact, bool) {
 	fact := Fact{
 		Element: row.read.Fact.ID, Resource: row.resource, Phases: phaseMembers(in.Phase),
-		Freshness: semreg.FreshnessFresh,
+		Freshness: semreg.FreshnessFresh, SourcePath: in.Source, Priority: in.Priority,
 	}
 	if in.Stale {
 		fact.Freshness = semreg.FreshnessStale
