@@ -22,6 +22,11 @@ func TestGridFeedInRetainsSignedEvidence(t *testing.T) {
 		got.Native.Number == nil || got.Native.Number.Coefficient != "-2" {
 		t.Fatalf("feed-in = %+v", got)
 	}
+	in.Number = &semreg.Decimal{Coefficient: "2"}
+	got = Project(in)
+	if len(got.Facts) != 0 || got.Native.Number == nil || *got.Native.Number != *in.Number {
+		t.Fatalf("positive feed-in = %+v", got)
+	}
 }
 
 func TestGridLinePairUsesBothElectricalPhases(t *testing.T) {

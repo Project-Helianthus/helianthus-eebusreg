@@ -1,6 +1,7 @@
 package inbound
 
 import (
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
@@ -9,7 +10,8 @@ import (
 )
 
 func TestGridPublication(t *testing.T) {
-	result, session := publish(t, electricalScope("instance.grid"), gridRemote())
+	remote := gridRemote()
+	result, session := publish(t, electricalScope("instance.grid"), remote)
 	assertNoAccuracy(t, result)
 	pcc := requireFact(t, result, "resource.grid_connection", "infrastructure.power.pcc", "-2500")
 	requireQuantity(t, pcc, "-25", 2, "unit.watt")
@@ -65,6 +67,8 @@ func TestGridPublication(t *testing.T) {
 	}
 	assertGridAnchors(t, session.batches[0])
 	if os.Getenv("MANIFEST_CASE") == "mgcp" {
+		entity := remote.Entities[0]
+		logMonitoringInput(t, "normalized_grid", remote, entity, monitoringReadings(entity, "power", "frequency", "powerLimitationFactor", "energyFeedIn", "energyConsumed"), nil)
 		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.power.pcc.subject expected=%s observed=%v", "resource.grid_connection", pcc.SubjectKind)
 		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.power.pcc.coefficient expected=%s observed=%v", "-25", pcc.Coefficient)
 		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.power.pcc.exponent expected=%s observed=%v", "2", pcc.Exponent)
@@ -151,6 +155,8 @@ func TestGridRejectsSignedQuantities(t *testing.T) {
 		t.Fatalf("gaps = %+v", result.Gaps)
 	}
 	if os.Getenv("MANIFEST_CASE") == "mgcp" {
+		entity := remote.Entities[0]
+		logMonitoringInput(t, "signed_refusal", remote, entity, monitoringReadings(entity, "energyFeedIn", "currentPerPhase"), nil)
 		t.Logf("MANIFEST_FIELD field=signed_refusal.infrastructure.energy.export.present expected=%s observed=%v", "false", manifestHasFact(result, "infrastructure.energy.export"))
 		t.Logf("MANIFEST_FIELD field=signed_refusal.infrastructure.ac.current.present expected=%s observed=%v", "false", manifestHasFact(result, "infrastructure.ac.current"))
 		t.Logf("MANIFEST_FIELD field=signed_refusal.gap.negative_energy:energyFeedIn expected=%s observed=%v", "true", gaps["device.grid:negative_energy:energyFeedIn"])
@@ -198,4 +204,45 @@ func manifestHasFact(result Result, id string) bool {
 		}
 	}
 	return false
+}
+
+// monitoringReadings selects the native operands for a scenario in comparison order.
+func monitoringReadings(entity Entity, fields ...string) []Reading {
+	var readings []Reading
+	for _, field := range fields {
+		for _, reading := range entity.Readings {
+			if reading.Field == field {
+				readings = append(readings, reading)
+			}
+		}
+	}
+	return readings
+}
+
+func logMonitoringInput(t *testing.T, scenario string, remote Remote, entity Entity, readings []Reading, readySequence []bool) {
+	t.Helper()
+	rawReadings := make([][]string, 0, len(readings))
+	for _, reading := range readings {
+		values := []string{reading.Field, reading.Text, reading.Unit}
+		if reading.Phase != "" {
+			values = append(values, reading.Phase)
+		}
+		if reading.EnergyDirection != "" {
+			values = append(values, reading.EnergyDirection)
+		}
+		rawReadings = append(rawReadings, values)
+	}
+	raw := map[string]any{"readings": rawReadings}
+	if len(readySequence) != 0 {
+		raw["ready_sequence"] = readySequence
+	}
+	state := map[string]any{"entity": entity.Address, "generation": remote.Generation, "ready": remote.Ready}
+	if len(readings) != 0 && readings[0].Feature != "" {
+		state["feature"], state["reading_generation"] = readings[0].Feature, readings[0].Generation
+	}
+	data, err := json.Marshal(map[string]any{"scenario": scenario, "raw": raw, "state": state})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Log("MANIFEST_MONITORING_INPUT " + string(data))
 }
