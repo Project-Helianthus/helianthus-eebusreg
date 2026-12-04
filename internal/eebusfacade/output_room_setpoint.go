@@ -27,6 +27,7 @@ type RoomSetpointCohort struct {
 	Attempted bool
 }
 
+// RoomScalarSetpoint carries the qualified scalar observation and its scoped write route.
 type RoomScalarSetpoint struct {
 	Value semreg.Value
 	Owner semdriver.SourceRef

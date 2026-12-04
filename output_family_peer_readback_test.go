@@ -485,17 +485,15 @@ func assertFamilyMeasurements(t *testing.T, peer *vehicleReader, placements map[
 			continue
 		}
 		address := peer.discovery(t).server(t, path, "Measurement")
+		type measurementDescription struct {
+			MeasurementID   uint `json:"measurementId"`
+			ScopeType, Unit string
+		}
 		var descriptions struct {
-			MeasurementDescriptionData []struct {
-				MeasurementId   uint
-				ScopeType, Unit string
-			}
+			MeasurementDescriptionData []measurementDescription
 		}
 		peer.read(t, address, "measurementDescriptionListData", &descriptions)
-		index := slices.IndexFunc(descriptions.MeasurementDescriptionData, func(row struct {
-			MeasurementId   uint
-			ScopeType, Unit string
-		}) bool {
+		index := slices.IndexFunc(descriptions.MeasurementDescriptionData, func(row measurementDescription) bool {
 			return row.ScopeType == expected.scope && row.Unit == expected.unit
 		})
 		if index < 0 {
@@ -503,10 +501,10 @@ func assertFamilyMeasurements(t *testing.T, peer *vehicleReader, placements map[
 			continue
 		}
 		description := descriptions.MeasurementDescriptionData[index]
-		id := description.MeasurementId
+		id := description.MeasurementID
 		var measurements struct {
 			MeasurementData []struct {
-				MeasurementId uint
+				MeasurementID uint `json:"measurementId"`
 				Value         *struct {
 					Number float64
 					Scale  int
@@ -515,7 +513,7 @@ func assertFamilyMeasurements(t *testing.T, peer *vehicleReader, placements map[
 		}
 		peer.read(t, address, "measurementListData", &measurements)
 		for _, row := range measurements.MeasurementData {
-			if row.MeasurementId != id || row.Value == nil {
+			if row.MeasurementID != id || row.Value == nil {
 				continue
 			}
 			value := row.Value.Number * math.Pow10(row.Value.Scale)
