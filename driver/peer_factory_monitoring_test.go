@@ -2,6 +2,9 @@ package driver
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -25,14 +28,22 @@ func TestGridCurtailmentSourcePreservesNativeCarrierAndRank(t *testing.T) {
 		if len(native.Entities) != 1 || native.Entities[0].Type != test.entity || native.Entities[0].Readings[0].Rank != test.rank {
 			t.Fatalf("configuration provenance = %+v, want %s and rank %q", native.Entities, test.entity, test.rank)
 		}
+		if os.Getenv("MANIFEST_CASE") == "mgcp" {
+			prefix := "carrier_" + strings.ToLower(test.entity)
+			entity := native.Entities[0]
+			t.Logf("MANIFEST_FIELD field=%s.entity_type expected=%s observed=%s", prefix, test.entity, entity.Type)
+			t.Logf("MANIFEST_FIELD field=%s.rank expected=%s observed=%s", prefix, test.rank, entity.Readings[0].Rank)
+		}
+
 	}
 }
 
 type roomSetpointSession struct {
 	pairingSession
-	routes []semdriver.SettingRoute
-	batch  semreg.PublicationBatch
-	passes int
+	routes  []semdriver.SettingRoute
+	batch   semreg.PublicationBatch
+	passes  int
+	samples []semdriver.Sample
 }
 
 func (session *roomSetpointSession) ResourceIdentity() semdriver.ResourceIdentity { return session }
@@ -256,4 +267,90 @@ func TestManagedChargingCommandDriverHandoff(t *testing.T) {
 	if len(session.routes) != 0 || calls != 0 {
 		t.Fatalf("unqualified notice left routes %+v or sent a command", session.routes)
 	}
+}
+
+func (session *roomSetpointSession) StageSample(sample semdriver.Sample) error {
+	session.samples = append(session.samples, sample)
+	return nil
+}
+
+func TestManagedBatterySOCPublishesExactPackOwner(t *testing.T) {
+	session := &roomSetpointSession{}
+	session.root = semdriver.NodeRef{Bridge: "bridge.storage", ID: "resource.storage-driver"}
+	session.PairingSessionSurface = eebusservicebridge.NewPairingSessionSurface(session)
+	monitoring := &peerMonitoring{}
+	if err := monitoring.start(session); err != nil {
+		t.Fatal(err)
+	}
+	ski := strings.Repeat("a", 40)
+	// Replay the qualified notice checked by TestManagedBatterySOCQualifiesPairedMeasurement.
+	const measurement, coefficient, scale = 47, 6739, -2
+	notice := eebusfacade.RemoteSourceNotice{
+		Kind: eebusfacade.RemoteSourceQualifiedReadings, SKI: ski, Generation: 1,
+		BatterySOC: []eebusfacade.QualifiedBatterySOC{{
+			Device: "peer-mob-soc", Entity: []uint64{3}, Feature: 7, Measurement: measurement,
+			Generation: 1, ObservedAt: time.Unix(1, 0), Carrier: "notify", Coefficient: coefficient, Scale: scale,
+		}},
+		AggregateEnergy: []eebusfacade.QualifiedAggregateEnergy{{
+			Device: "peer-mob-soc", Entity: []uint64{4}, EntityType: "BatterySystem", Actor: "BatterySystem",
+			Field: "energyDischarged", Unit: "Wh", Carrier: "notify", ObservedAt: time.Unix(1, 0),
+			Direction: eebusfacade.AggregateDirection{Session: 1, PositiveDirection: "consume", Coefficient: -3},
+		}},
+	}
+	if err := monitoring.source(notice); err != nil {
+		t.Fatal(err)
+	}
+	pack := map[semreg.ResourceID]bool{}
+	for _, resource := range session.batch.ResourceUpserts {
+		if resource.Kind == "resource.battery_pack" {
+			pack[resource.ResourceID] = true
+		}
+	}
+	found := 0
+	var published semreg.Quantity
+	for _, sample := range session.samples {
+		fact := sample.Candidate
+		if fact.Key.FactID != "storage.state.soc" {
+			continue
+		}
+		found++
+		if !pack[sample.From.For.Subject.ID] || !strings.Contains(sample.From.PathKey, "/entity/3/") ||
+			!strings.Contains(sample.From.PathKey, "/measurement/7/value/47") || !strings.Contains(sample.From.PathKey, ski) ||
+			len(fact.Key.Dimensions) != 1 || fact.Key.Dimensions[0].ID != "storage.dimension.pack" ||
+			fact.Key.Dimensions[0].Value.Text == nil || *fact.Key.Dimensions[0].Value.Text != string(sample.From.For.Subject.ID) ||
+			fact.Value == nil || fact.Value.Quantity == nil || fact.Value.Quantity.Unit != "unit.ratio" ||
+			fact.Value.Quantity.Number != (semreg.Decimal{Coefficient: "6739", Exponent10: -4}) ||
+			fact.Quality.Qualification != semreg.QualificationQualified || fact.Quality.Freshness != semreg.FreshnessFresh ||
+			len(fact.Evidence) != 1 || fact.DriverGeneration == nil || *fact.DriverGeneration != "1" {
+			t.Fatalf("managed MOB-021 witness = %+v from %+v", fact, sample.From)
+		}
+		published = *fact.Value.Quantity
+	}
+	if found != 1 || len(pack) != 1 || len(session.routes) != 0 {
+		t.Fatalf("pack SOC samples = %d, packs = %v, routes = %v", found, pack, session.routes)
+	}
+
+	native := configurationRemote(notice.SKI, notice.Generation, notice.Configuration)
+	appendBatterySOC(&native, notice.BatterySOC)
+	if len(native.Entities) != 1 || len(native.Entities[0].Readings) != 1 {
+		t.Fatalf("native pack readings = %+v", native.Entities)
+	}
+	reading := native.Entities[0].Readings[0]
+	percent, err := strconv.ParseFloat(reading.Text, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reading.Field != "stateOfCharge" || reading.Unit != "pct" || percent != 67.39 {
+		t.Fatalf("native pack state of charge = %+v", reading)
+	}
+
+	raw := fmt.Sprintf(`{"measurementDescriptionListData":[{"commodityType":"electricity","measurementId":%d,"measurementType":"percentage","scopeType":"stateOfCharge","unit":"pct"}],"measurementListData":[{"measurementId":%d,"value":{"number":%d,"scale":%d},"valueType":"value"}]}`,
+		measurement, measurement, coefficient, scale)
+	t.Log("MANIFEST_RESULT case=mob-021 row=eebus.mob.soc assertion=mob-021")
+	t.Logf(`MANIFEST_INPUT raw=%s state={"partial_read_supported":true,"scenario":2}`, raw)
+	t.Logf("MANIFEST_FIELD field=native.stateOfCharge.value expected=67.39 observed=%g", percent)
+	t.Logf("MANIFEST_FIELD field=native.stateOfCharge.unit expected=pct observed=%s", reading.Unit)
+	t.Logf("MANIFEST_FIELD field=storage.state.soc.coefficient expected=6739 observed=%s", published.Number.Coefficient)
+	t.Logf("MANIFEST_FIELD field=storage.state.soc.exponent expected=-4 observed=%d", published.Number.Exponent10)
+	t.Logf("MANIFEST_FIELD field=storage.state.soc.unit expected=unit.ratio observed=%s", published.Unit)
 }

@@ -1,6 +1,7 @@
 package inbound
 
 import (
+	"os"
 	"strings"
 	"testing"
 
@@ -63,6 +64,29 @@ func TestGridPublication(t *testing.T) {
 		t.Fatalf("configuration relation was inferred: %+v", result.Links)
 	}
 	assertGridAnchors(t, session.batches[0])
+	if os.Getenv("MANIFEST_CASE") == "mgcp" {
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.power.pcc.subject expected=%s observed=%v", "resource.grid_connection", pcc.SubjectKind)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.power.pcc.coefficient expected=%s observed=%v", "-25", pcc.Coefficient)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.power.pcc.exponent expected=%s observed=%v", "2", pcc.Exponent)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.power.pcc.unit expected=%s observed=%v", "unit.watt", pcc.Unit)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.ac.frequency.subject expected=%s observed=%v", "resource.grid_connection", frequency.SubjectKind)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.ac.frequency.coefficient expected=%s observed=%v", "5", frequency.Coefficient)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.ac.frequency.exponent expected=%s observed=%v", "1", frequency.Exponent)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.ac.frequency.unit expected=%s observed=%v", "unit.hertz", frequency.Unit)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.limit.pv_curtailment_factor.subject expected=%s observed=%v", "resource.grid_connection", limit.SubjectKind)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.limit.pv_curtailment_factor.coefficient expected=%s observed=%v", "5", limit.Coefficient)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.limit.pv_curtailment_factor.exponent expected=%s observed=%v", "-1", limit.Exponent)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.limit.pv_curtailment_factor.unit expected=%s observed=%v", "unit.ratio", limit.Unit)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.energy.export.subject expected=%s observed=%v", "resource.meter", exported.SubjectKind)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.energy.export.coefficient expected=%s observed=%v", "108", exported.Coefficient)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.energy.export.exponent expected=%s observed=%v", "2", exported.Exponent)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.energy.export.unit expected=%s observed=%v", "unit.joule", exported.Unit)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.energy.import.subject expected=%s observed=%v", "resource.meter", imported.SubjectKind)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.energy.import.coefficient expected=%s observed=%v", "144", imported.Coefficient)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.energy.import.exponent expected=%s observed=%v", "2", imported.Exponent)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.energy.import.unit expected=%s observed=%v", "unit.joule", imported.Unit)
+	}
+
 }
 
 func assertPhaseQuantity(t *testing.T, result Result, entity, phase, id, native, coefficient string, exponent int32, unit string) {
@@ -188,6 +212,13 @@ func TestGridRejectsSignedQuantities(t *testing.T) {
 	if !gaps["device.grid:negative_energy:energyFeedIn"] || !gaps["device.grid:signed_current_not_admitted:b"] {
 		t.Fatalf("gaps = %+v", result.Gaps)
 	}
+	if os.Getenv("MANIFEST_CASE") == "mgcp" {
+		t.Logf("MANIFEST_FIELD field=signed_refusal.infrastructure.energy.export.present expected=%s observed=%v", "false", manifestHasFact(result, "infrastructure.energy.export"))
+		t.Logf("MANIFEST_FIELD field=signed_refusal.infrastructure.ac.current.present expected=%s observed=%v", "false", manifestHasFact(result, "infrastructure.ac.current"))
+		t.Logf("MANIFEST_FIELD field=signed_refusal.gap.negative_energy:energyFeedIn expected=%s observed=%v", "true", gaps["device.grid:negative_energy:energyFeedIn"])
+		t.Logf("MANIFEST_FIELD field=signed_refusal.gap.signed_current_not_admitted:b expected=%s observed=%v", "true", gaps["device.grid:signed_current_not_admitted:b"])
+	}
+
 }
 
 func TestInverterPhases(t *testing.T) {
@@ -220,4 +251,13 @@ func TestInverterPhases(t *testing.T) {
 			t.Fatalf("basis = %s", relation.BasisClass)
 		}
 	}
+}
+
+func manifestHasFact(result Result, id string) bool {
+	for _, fact := range result.Facts {
+		if fact.FactID == id {
+			return true
+		}
+	}
+	return false
 }

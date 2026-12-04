@@ -1,6 +1,9 @@
 package inbound
 
-import "testing"
+import (
+	"os"
+	"testing"
+)
 
 func TestQualifiedAggregateEnergyKeepsSignedNativeEvidence(t *testing.T) {
 	remote := aggregateRemote("50")
@@ -18,10 +21,32 @@ func TestQualifiedAggregateEnergyKeepsSignedNativeEvidence(t *testing.T) {
 	remote.Entities[0].Readings = []Reading{sample("yieldTotal", "-2")}
 	remote.Entities[1].Readings = []Reading{sample("energyCharged", "4"), sample("energyDischarged", "-3")}
 	result, _ := publish(t, electricalScope("instance.qualified_aggregate"), remote)
-	requireQuantity(t, requireFact(t, result, "resource.pv_system", "pv.energy.generated", "-2"), "72", 2, "unit.joule")
-	requireQuantity(t, requireFact(t, result, "resource.storage_system", "storage.system.energy_charged", "4"), "144", 2, "unit.joule")
-	requireQuantity(t, requireFact(t, result, "resource.storage_system", "storage.system.energy_discharged", "-3"), "108", 2, "unit.joule")
+	yield := requireFact(t, result, "resource.pv_system", "pv.energy.generated", "-2")
+	requireQuantity(t, yield, "72", 2, "unit.joule")
+	charged := requireFact(t, result, "resource.storage_system", "storage.system.energy_charged", "4")
+	requireQuantity(t, charged, "144", 2, "unit.joule")
+	discharged := requireFact(t, result, "resource.storage_system", "storage.system.energy_discharged", "-3")
+	requireQuantity(t, discharged, "108", 2, "unit.joule")
 	denyFact(t, result, "pv.vapd.ac_yield_total", "-2")
+
+	if os.Getenv("MANIFEST_CASE") == "vapd" {
+		t.Logf("MANIFEST_FIELD field=qualified_yield.pv.energy.generated.subject expected=%s observed=%v", "resource.pv_system", yield.SubjectKind)
+		t.Logf("MANIFEST_FIELD field=qualified_yield.pv.energy.generated.coefficient expected=%s observed=%v", "72", yield.Coefficient)
+		t.Logf("MANIFEST_FIELD field=qualified_yield.pv.energy.generated.exponent expected=%s observed=%v", "2", yield.Exponent)
+		t.Logf("MANIFEST_FIELD field=qualified_yield.pv.energy.generated.unit expected=%s observed=%v", "unit.joule", yield.Unit)
+		t.Logf("MANIFEST_FIELD field=qualified_yield.pv.vapd.ac_yield_total.present expected=%s observed=%v", "false", manifestHasFact(result, "pv.vapd.ac_yield_total"))
+	}
+
+	if os.Getenv("MANIFEST_CASE") == "vabd" {
+		t.Logf("MANIFEST_FIELD field=qualified_energy.storage.system.energy_charged.subject expected=%s observed=%v", "resource.storage_system", charged.SubjectKind)
+		t.Logf("MANIFEST_FIELD field=qualified_energy.storage.system.energy_charged.coefficient expected=%s observed=%v", "144", charged.Coefficient)
+		t.Logf("MANIFEST_FIELD field=qualified_energy.storage.system.energy_charged.exponent expected=%s observed=%v", "2", charged.Exponent)
+		t.Logf("MANIFEST_FIELD field=qualified_energy.storage.system.energy_charged.unit expected=%s observed=%v", "unit.joule", charged.Unit)
+		t.Logf("MANIFEST_FIELD field=qualified_energy.storage.system.energy_discharged.subject expected=%s observed=%v", "resource.storage_system", discharged.SubjectKind)
+		t.Logf("MANIFEST_FIELD field=qualified_energy.storage.system.energy_discharged.coefficient expected=%s observed=%v", "108", discharged.Coefficient)
+		t.Logf("MANIFEST_FIELD field=qualified_energy.storage.system.energy_discharged.exponent expected=%s observed=%v", "2", discharged.Exponent)
+		t.Logf("MANIFEST_FIELD field=qualified_energy.storage.system.energy_discharged.unit expected=%s observed=%v", "unit.joule", discharged.Unit)
+	}
 
 	remote.Entities[0].Readings[0].Generation--
 	remote.Entities[0].Readings = append(remote.Entities[0].Readings, measure("yieldTotal", "5", "Wh", ""))
@@ -34,4 +59,12 @@ func TestQualifiedAggregateEnergyKeepsSignedNativeEvidence(t *testing.T) {
 	denyFact(t, result, "storage.system.energy_charged", "4")
 	denyFact(t, result, "storage.system.energy_discharged", "3")
 	denyFact(t, result, "storage.system.energy_discharged", "7")
+	if os.Getenv("MANIFEST_CASE") == "vapd" {
+		t.Logf("MANIFEST_FIELD field=stale_generation.pv.energy.generated.present expected=%s observed=%v", "false", manifestHasFact(result, "pv.energy.generated"))
+	}
+
+	if os.Getenv("MANIFEST_CASE") == "vabd" {
+		t.Logf("MANIFEST_FIELD field=refused_energy.storage.system.energy_charged.present expected=%s observed=%v", "false", manifestHasFact(result, "storage.system.energy_charged"))
+		t.Logf("MANIFEST_FIELD field=refused_energy.storage.system.energy_discharged.present expected=%s observed=%v", "false", manifestHasFact(result, "storage.system.energy_discharged"))
+	}
 }

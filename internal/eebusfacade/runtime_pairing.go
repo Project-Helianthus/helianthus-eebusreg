@@ -58,6 +58,19 @@ func RemoteTransportFrom(ctx context.Context) RemoteTransportFunc {
 	return notify
 }
 
+// QualifiedBatterySOC carries the exact native MOB-021 sample and its source.
+type QualifiedBatterySOC struct {
+	Device      string
+	Entity      []uint64
+	Feature     uint64
+	Measurement uint64
+	Generation  uint64
+	ObservedAt  time.Time
+	Carrier     string
+	Coefficient int64
+	Scale       int8
+}
+
 // RemoteSourceNotice is one qualified observation or one stopped connection generation.
 // Priority zero asks the instance to use the producing remote's rank.
 type RemoteSourceNotice struct {
@@ -71,6 +84,7 @@ type RemoteSourceNotice struct {
 	Target          eebusraw.FeatureTargetV1
 	Configuration   []QualifiedConfigurationValue
 	AggregateEnergy []QualifiedAggregateEnergy
+	BatterySOC      []QualifiedBatterySOC
 	RoomSetpoints   []QualifiedRoomSetpoint
 	Commands        []QualifiedInboundCommand
 }

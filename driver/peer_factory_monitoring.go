@@ -105,6 +105,7 @@ func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice) e
 	}
 	remote := configurationRemote(notice.SKI, notice.Generation, notice.Configuration)
 	appendAggregateEnergy(&remote, notice.AggregateEnergy)
+	appendBatterySOC(&remote, notice.BatterySOC)
 	appendRoomSetpoints(&remote, notice.RoomSetpoints)
 	appendInboundCommandEntities(&remote, notice.Commands)
 	if len(remote.Entities) == 0 {
@@ -185,4 +186,30 @@ func appendCommandEntity(remote *inbound.Remote, address []uint64, kind string) 
 		}
 	}
 	remote.Entities = append(remote.Entities, inbound.Entity{Type: kind, Address: address})
+}
+
+func appendBatterySOC(remote *inbound.Remote, values []eebusfacade.QualifiedBatterySOC) {
+	for _, value := range values {
+		if value.Generation != remote.Generation || value.Device == "" || len(value.Entity) == 0 || value.ObservedAt.IsZero() ||
+			(remote.Device != "" && remote.Device != value.Device) {
+			continue
+		}
+		remote.Device = value.Device
+		index := slices.IndexFunc(remote.Entities, func(entity inbound.Entity) bool {
+			return slices.Equal(entity.Address, value.Entity)
+		})
+		if index == -1 {
+			index = len(remote.Entities)
+			remote.Entities = append(remote.Entities, inbound.Entity{Type: "Battery", Actor: "Battery", Address: value.Entity})
+		}
+		entity := &remote.Entities[index]
+		if entity.Type != "Battery" || entity.Actor != "Battery" {
+			continue
+		}
+		entity.Readings = append(entity.Readings, inbound.Reading{
+			Field: "stateOfCharge", Text: fmt.Sprintf("%de%d", value.Coefficient, value.Scale), Unit: "pct",
+			Carrier: value.Carrier, Generation: value.Generation, ObservedUnix: value.ObservedAt.UnixNano(),
+			Feature: fmt.Sprintf("ski/%s/measurement/%d/value/%d", remote.SKI, value.Feature, value.Measurement),
+		})
+	}
 }

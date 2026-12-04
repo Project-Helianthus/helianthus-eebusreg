@@ -2,6 +2,8 @@ package peer
 
 import (
 	"errors"
+	"os"
+	"reflect"
 	"testing"
 	"time"
 
@@ -183,7 +185,19 @@ func cevcIncentiveWriteAndInverse(t *testing.T, f *cevcFixture, before, beforeOt
 	cevcDistinct(t, description.Counter, values.Counter, inverseValues.Counter, inverseDescription.Counter)
 	cevcJSONEqual(t, f.peerSeries(t, cevcSeries), series)
 	cevcJSONEqual(t, f.peerSeries(t, cevcOtherSeries), otherSeries)
-	cevcAssertIncentiveCmds(t, f.toPeer.Recorded(), writtenDescription, writtenValues, beforeOther)
+	cmds := f.toPeer.Recorded()
+	cevcAssertIncentiveCmds(t, cmds, writtenDescription, writtenValues, beforeOther)
+	if os.Getenv("MANIFEST_CASE") == "cevc-tariff" {
+		filterCount := 0
+		for _, cmd := range cmds {
+			filterCount += len(cmd.Filter)
+		}
+		t.Logf("MANIFEST_FIELD field=write.count expected=%s observed=%v", "4", len(cmds))
+		t.Logf("MANIFEST_FIELD field=write.filter_count expected=%s observed=%v", "0", filterCount)
+		t.Logf("MANIFEST_FIELD field=inverse.values.tariff expected=%s observed=%v", "1", inverseValues.TariffID)
+		t.Logf("MANIFEST_FIELD field=inverse.description.tariff expected=%s observed=%v", "1", inverseDescription.TariffID)
+	}
+
 }
 
 func cevcWriteDescription(t *testing.T, f *cevcFixture, written model.IncentiveTableDescriptionType, before, beforeOther CEVCIncentiveReadback) CEVCIncentiveReceipt {
@@ -226,6 +240,33 @@ func cevcWriteValues(t *testing.T, f *cevcFixture, written model.IncentiveTableT
 	cevcAssertIncentiveOther(t, f, beforeOther)
 	cevcAssertValues(t, f.peerValues(t, cevcTariff), written)
 	cevcAssertDescription(t, f.peerDescription(t, cevcTariff), description)
+	if os.Getenv("MANIFEST_CASE") == "cevc-tariff" {
+		descriptionRead := got.Description
+		tierDescription := descriptionRead.Tier[0]
+		slot := got.Values.IncentiveSlot[0]
+		tier := slot.Tier[0]
+		t.Logf("MANIFEST_FIELD field=readback.tariff expected=1 observed=%d", *descriptionRead.TariffDescription.TariffId)
+		t.Logf("MANIFEST_FIELD field=readback.description.scope_type expected=%s observed=%v", "simpleIncentiveTable", *descriptionRead.TariffDescription.ScopeType)
+		t.Logf("MANIFEST_FIELD field=readback.description.writeable expected=%s observed=%v", "true", *descriptionRead.TariffDescription.TariffWriteable)
+		t.Logf("MANIFEST_FIELD field=readback.description.label expected=%s observed=%v", "written-one", *descriptionRead.TariffDescription.Label)
+		t.Logf("MANIFEST_FIELD field=readback.description.tier expected=%s observed=%v", "4", *tierDescription.TierDescription.TierId)
+		t.Logf("MANIFEST_FIELD field=readback.description.tier_type expected=%s observed=%v", "dynamicCost", *tierDescription.TierDescription.TierType)
+		t.Logf("MANIFEST_FIELD field=readback.description.boundary expected=%s observed=%v", "9", *tierDescription.BoundaryDescription[0].BoundaryId)
+		t.Logf("MANIFEST_FIELD field=readback.description.boundary_type expected=%s observed=%v", "energyBoundary", *tierDescription.BoundaryDescription[0].BoundaryType)
+		t.Logf("MANIFEST_FIELD field=readback.description.incentive expected=%s observed=%v", "8", *tierDescription.IncentiveDescription[0].IncentiveId)
+		t.Logf("MANIFEST_FIELD field=readback.description.incentive_type expected=%s observed=%v", "relativeCost", *tierDescription.IncentiveDescription[0].IncentiveType)
+		t.Logf("MANIFEST_FIELD field=readback.values.table expected=%s observed=%v", "4", *slot.TimeInterval.TimeTableId)
+		t.Logf("MANIFEST_FIELD field=readback.values.slot expected=%s observed=%v", "2", *slot.TimeInterval.TimeSlotId)
+		t.Logf("MANIFEST_FIELD field=readback.values.start_relative expected=%s observed=%v", "PT1H", cevcRelativeText(t, slot.TimeInterval.StartTime))
+		t.Logf("MANIFEST_FIELD field=readback.values.end_relative expected=%s observed=%v", "PT2H", cevcRelativeText(t, slot.TimeInterval.EndTime))
+		t.Logf("MANIFEST_FIELD field=readback.values.tier expected=%s observed=%v", "4", *tier.Tier.TierId)
+		t.Logf("MANIFEST_FIELD field=readback.values.boundary expected=%s observed=%v", "9", *tier.Boundary[0].BoundaryId)
+		t.Logf("MANIFEST_FIELD field=readback.values.lower expected=%s observed=%v", "1", cevcWatts(t, tier.Boundary[0].LowerBoundaryValue))
+		t.Logf("MANIFEST_FIELD field=readback.values.upper expected=%s observed=%v", "5", cevcWatts(t, tier.Boundary[0].UpperBoundaryValue))
+		t.Logf("MANIFEST_FIELD field=readback.values.incentive expected=%s observed=%v", "8", *tier.Incentive[0].IncentiveId)
+		t.Logf("MANIFEST_FIELD field=readback.values.value expected=%s observed=%v", "3", cevcWatts(t, tier.Incentive[0].Value))
+	}
+
 	return receipt
 }
 
@@ -247,6 +288,11 @@ func cevcInverseValues(t *testing.T, f *cevcFixture, description model.Incentive
 	cevcAssertDescription(t, got.Description, description)
 	cevcAssertDescription(t, f.peerDescription(t, cevcTariff), description)
 	cevcAssertIncentiveOther(t, f, beforeOther)
+	if os.Getenv("MANIFEST_CASE") == "cevc-tariff" {
+		t.Logf("MANIFEST_FIELD field=readback.after_values_inverse.values_present expected=%s observed=%v", "false", got.Values != nil)
+		t.Logf("MANIFEST_FIELD field=readback.after_values_inverse.description_unchanged expected=%s observed=%v", "true", reflect.DeepEqual(got.Description, &description))
+	}
+
 	return receipt
 }
 
@@ -266,6 +312,12 @@ func cevcInverseDescription(t *testing.T, f *cevcFixture, beforeOther CEVCIncent
 		t.Fatal("the selected tariff still has an entry after the description inverse")
 	}
 	cevcAssertIncentiveOther(t, f, beforeOther)
+	if os.Getenv("MANIFEST_CASE") == "cevc-tariff" {
+		t.Logf("MANIFEST_FIELD field=readback.after_description_inverse.description_present expected=%s observed=%v", "false", got.Description != nil)
+		t.Logf("MANIFEST_FIELD field=readback.after_description_inverse.values_present expected=%s observed=%v", "false", got.Values != nil)
+		t.Logf("MANIFEST_FIELD field=readback.other_tariff_unchanged expected=%s observed=%v", "true", reflect.DeepEqual(f.incentiveRead(t, cevcOtherTariff), beforeOther))
+	}
+
 	return receipt
 }
 
@@ -372,6 +424,10 @@ func cevcAssertDescriptionCmd(t *testing.T, cmd model.CmdType, include bool, sel
 	}
 	if include {
 		cevcAssertDescription(t, gotSelected, selected)
+		if os.Getenv("MANIFEST_CASE") == "cevc-tariff" {
+			t.Logf("MANIFEST_FIELD field=write.description.tariff expected=%s observed=%v", "1", *gotSelected.TariffDescription.TariffId)
+		}
+
 	} else if gotSelected != nil {
 		t.Fatal("the description inverse still carries the selected tariff")
 	}
@@ -404,6 +460,10 @@ func cevcAssertValuesCmd(t *testing.T, cmd model.CmdType, include bool, selected
 	}
 	if include {
 		cevcAssertValues(t, gotSelected, selected)
+		if os.Getenv("MANIFEST_CASE") == "cevc-tariff" {
+			t.Logf("MANIFEST_FIELD field=write.values.tariff expected=%s observed=%v", "1", *gotSelected.Tariff.TariffId)
+		}
+
 	} else if gotSelected != nil {
 		t.Fatal("the values inverse still carries the selected tariff")
 	}
