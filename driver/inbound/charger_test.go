@@ -2,6 +2,7 @@ package inbound
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"testing"
 
@@ -158,11 +159,13 @@ func TestChargerVehicle(t *testing.T) {
 		t.Fatalf("gaps = %+v", rejected.Gaps)
 	}
 	if os.Getenv("MANIFEST_CASE") == "evcc" {
+		logChargerVehicleInput(t, lost, "unmapped_symbol")
 		t.Logf("MANIFEST_FIELD field=unmapped_symbol.evse.session.communication_standard.present expected=%s observed=%v", "false", manifestHasFact(rejected, "evse.session.communication_standard"))
 		t.Logf("MANIFEST_FIELD field=unmapped_symbol.gap.projection_loss:evse.session.communication_standard:iso15118-2ed2 expected=%s observed=%v", "true", gapSet(rejected)["device.charger:projection_loss:evse.session.communication_standard:iso15118-2ed2"])
 	}
 
 	if os.Getenv("MANIFEST_CASE") == "evsoc" {
+		logChargerVehicleInput(t, remote, "vehicle_soc")
 		t.Logf("MANIFEST_FIELD field=vehicle_soc.evse.vehicle.state_of_charge.subject expected=%s observed=%v", "resource.vehicle", charge.SubjectKind)
 		t.Logf("MANIFEST_FIELD field=vehicle_soc.evse.vehicle.state_of_charge.coefficient expected=%s observed=%v", "25", charge.Coefficient)
 		t.Logf("MANIFEST_FIELD field=vehicle_soc.evse.vehicle.state_of_charge.exponent expected=%s observed=%v", "-2", charge.Exponent)
@@ -170,6 +173,32 @@ func TestChargerVehicle(t *testing.T) {
 		t.Logf("MANIFEST_FIELD field=vehicle_soc.storage.system.state_of_charge.present expected=%s observed=%v", "false", manifestHasFact(result, "storage.system.state_of_charge"))
 	}
 
+}
+
+func logChargerVehicleInput(t *testing.T, remote Remote, scenario string) {
+	t.Helper()
+	entity := remote.Entities[1]
+	readings := make([][]string, 0, len(entity.Readings)-1)
+	for _, reading := range entity.Readings[1:] {
+		values := []string{reading.Field, reading.Text}
+		if reading.Unit != "" {
+			values = append(values, reading.Unit)
+		}
+		readings = append(readings, values)
+	}
+	raw := map[string]any{"readings": readings}
+	if scenario == "unmapped_symbol" {
+		raw = map[string]any{"reading": readings[0]}
+	}
+	data, err := json.Marshal(map[string]any{
+		"scenario": scenario, "raw": raw,
+		"state": map[string]any{"connected": entity.Readings[0].Text == "true", "entity": entity.Address,
+			"generation": remote.Generation, "ready": remote.Ready},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Log("MANIFEST_CHARGER_INPUT " + string(data))
 }
 
 func chargerRemote(connected bool, charge, operating string) Remote {

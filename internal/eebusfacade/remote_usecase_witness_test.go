@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -81,7 +82,7 @@ func observationNamed(entity RemoteMonitoringEntity, scenario uint, name, phase 
 	return RemoteMonitoringObservation{}, false
 }
 
-func feedChargingData(t *testing.T, rig *chargingRig, classifier spinemodel.CmdClassifierType, witness *evseCCWitness) map[string]any {
+func feedChargingData(t *testing.T, rig *chargingRig, classifier spinemodel.CmdClassifierType, witness, vehicle *evseCCWitness) map[string]any {
 	t.Helper()
 	text := func(value string) *spinemodel.DeviceClassificationStringType {
 		v := spinemodel.DeviceClassificationStringType(value)
@@ -130,15 +131,21 @@ func feedChargingData(t *testing.T, rig *chargingRig, classifier spinemodel.CmdC
 		{IdentificationId: &euiShortID, IdentificationType: &euiShortType, IdentificationValue: &euiShortValue},
 		{IdentificationId: &euiLongID, IdentificationType: &euiLongType, IdentificationValue: &euiLongValue},
 	}}, classifier)
-	rig.feed(t, rig.ev, spinemodel.FunctionTypeDeviceClassificationManufacturerData, &spinemodel.DeviceClassificationManufacturerDataType{
-		DeviceName: text("ev-name"), VendorName: text("ev-vendor"),
-	}, classifier)
+	evManufacturer := &spinemodel.DeviceClassificationManufacturerDataType{DeviceName: text("ev-name"), VendorName: text("ev-vendor")}
+	rig.feed(t, rig.ev, manufacturerFunction, evManufacturer, classifier)
 	standby := spinemodel.DeviceDiagnosisOperatingStateTypeStandby
-	rig.feed(t, rig.ev, spinemodel.FunctionTypeDeviceDiagnosisStateData, &spinemodel.DeviceDiagnosisStateDataType{OperatingState: &standby}, classifier)
-	return feedChargingElectrical(t, rig, classifier)
+	evDiagnosis := &spinemodel.DeviceDiagnosisStateDataType{OperatingState: &standby}
+	rig.feed(t, rig.ev, diagnosisFunction, evDiagnosis, classifier)
+	if vehicle != nil && os.Getenv("MANIFEST_CASE") == "evcc" {
+		vehicle.raw["live"] = map[string]any{
+			"classifier": classifier, "configuration": [][]any{{standardKey, standard, iso}, {asymmetricKey, asymmetric, yes}},
+			"manufacturer": manifestObject(t, evManufacturer), "diagnosis": manifestObject(t, evDiagnosis),
+		}
+	}
+	return feedChargingElectrical(t, rig, classifier, vehicle)
 }
 
-func feedChargingElectrical(t *testing.T, rig *chargingRig, classifier spinemodel.CmdClassifierType) map[string]any {
+func feedChargingElectrical(t *testing.T, rig *chargingRig, classifier spinemodel.CmdClassifierType, vehicle *evseCCWitness) map[string]any {
 	t.Helper()
 	phases := uint(3)
 	one, totalParameter, currentAParameter, currentBParameter, powerParameter := spinemodel.ElectricalConnectionIdType(1), spinemodel.ElectricalConnectionParameterIdType(1),
@@ -208,6 +215,24 @@ func feedChargingElectrical(t *testing.T, rig *chargingRig, classifier spinemode
 				*parameter.MeasurementId, *parameter.AcMeasuredPhases})
 		}
 	}
+	if vehicle != nil {
+		switch os.Getenv("MANIFEST_CASE") {
+		case "evcc":
+			vehicle.raw["live"].(map[string]any)["permitted_power"] = map[string]any{
+				"ac_connected_phases": phases, "connection_id": one, "parameter_id": totalParameter, "scope": total,
+				"minimum": manifestScale(minimum), "maximum": manifestScale(maximum), "discrete": [][]any{manifestScale(number(5, 0))},
+			}
+		case "evsoc":
+			vehicle.raw["live"] = map[string]any{"classifier": classifier,
+				"characteristic": manifestCapacity(one, totalParameter, context, kind, capacity, unit),
+				"measurements": []any{
+					manifestMeasurement(t, descriptions.MeasurementDescriptionData[4], readings.MeasurementData[4]),
+					manifestMeasurement(t, descriptions.MeasurementDescriptionData[5], readings.MeasurementData[5]),
+					manifestMeasurement(t, descriptions.MeasurementDescriptionData[6], readings.MeasurementData[6]),
+				},
+			}
+		}
+	}
 	measurements := make([]map[string]any, 0, 4)
 	for index, description := range descriptions.MeasurementDescriptionData[:4] {
 		measurements = append(measurements, manifestMeasurement(t, description, readings.MeasurementData[index]))
@@ -224,7 +249,12 @@ func TestRemoteUseCasesServeEveryEVSEAndEVScenario(t *testing.T) {
 	if os.Getenv("MANIFEST_CASE") == "evsecc" {
 		witness = &evseCCWitness{raw: map[string]any{}, state: map[string]any{}}
 	}
-	electricalInput := feedChargingData(t, rig, spinemodel.CmdClassifierTypeReply, witness)
+	caseID := os.Getenv("MANIFEST_CASE")
+	var vehicle *evseCCWitness
+	if caseID == "evcc" || caseID == "evsoc" {
+		vehicle = &evseCCWitness{raw: map[string]any{}, state: map[string]any{}}
+	}
+	electricalInput := feedChargingData(t, rig, spinemodel.CmdClassifierTypeReply, witness, vehicle)
 	remote := rig.snapshot()
 	if len(remote.Entities) != 4 {
 		t.Fatalf("entities = %+v", remote.Entities)
@@ -306,7 +336,6 @@ func TestRemoteUseCasesServeEveryEVSEAndEVScenario(t *testing.T) {
 			logEVSECCField(t, prefix+".source", RemoteMonitoringSourceReply, observation.Source)
 			logEVSECCField(t, prefix+".stale", false, observation.Stale)
 		}
-		caseID := os.Getenv("MANIFEST_CASE")
 		if expected.entity == evsoc && caseID == "evsoc" {
 			for _, field := range manifestNumberFields(useCaseKey{scenario: expected.scenario, name: expected.name}, expected.number, expected.unit, observation) {
 				t.Log(field)
@@ -336,8 +365,12 @@ func TestRemoteUseCasesServeEveryEVSEAndEVScenario(t *testing.T) {
 			t.Errorf("%s %s = %+v, want %+v", expected.entity, expected.name, observation, expected)
 		}
 	}
+	if vehicle != nil && !t.Failed() {
+		checkVehicleManifest(t, caseID, vehicle, remote, entities)
+	}
+
 	if os.Getenv("MANIFEST_CASE") == "evcem" && !t.Failed() {
-		absent, connected := checkAbsentChargingValues(t, nil)
+		absent, connected := checkAbsentChargingValues(t, nil, nil)
 		live := entities[evcem]
 		state := func(entity RemoteMonitoringEntity, connected bool) map[string]any {
 			return map[string]any{"announced": entity.Scenarios, "connected": connected,
@@ -359,9 +392,9 @@ func TestRemoteUseCasesServeEveryEVSEAndEVScenario(t *testing.T) {
 		t.Logf("MANIFEST_FIELD field=absent.observation_count expected=0 observed=%d", len(absent.Observations))
 	}
 	if witness != nil {
-		checkAbsentChargingValues(t, witness)
+		checkAbsentChargingValues(t, witness, nil)
 		checkFailureTextReplacement(t, witness)
-		checkReplyOnlyChargingValues(t, witness)
+		checkReplyOnlyChargingValues(t, witness, nil)
 		if !t.Failed() {
 			t.Log("MANIFEST_RESULT case=evsecc row=eebus.remote.evsecc assertion=evsecc")
 			t.Log("MANIFEST_INPUT " + manifestJSON(t, map[string]string{
@@ -373,10 +406,10 @@ func TestRemoteUseCasesServeEveryEVSEAndEVScenario(t *testing.T) {
 }
 
 func TestRemoteUseCasesAbsentChargingValueIsAbsentNeverZero(t *testing.T) {
-	checkAbsentChargingValues(t, nil)
+	checkAbsentChargingValues(t, nil, nil)
 }
 
-func checkAbsentChargingValues(t *testing.T, witness *evseCCWitness) (RemoteMonitoringEntity, bool) {
+func checkAbsentChargingValues(t *testing.T, witness, vehicle *evseCCWitness) (RemoteMonitoringEntity, bool) {
 	t.Helper()
 	rig := newChargingRig(t, "c2", strings.Repeat("b", 40), scenarioRange(2), scenarioRange(8), scenarioRange(3), scenarioRange(4))
 	name := spinemodel.DeviceClassificationStringType("only-name")
@@ -401,6 +434,10 @@ func checkAbsentChargingValues(t *testing.T, witness *evseCCWitness) (RemoteMoni
 	}
 
 	remote := rig.snapshot()
+	if vehicle != nil {
+		vehicle.raw["absent"] = map[string]any{"characteristics": []any{}, "ev_measurements": []any{}}
+		vehicle.state["absent"] = manifestVehicleState(entities["EV/evStateOfCharge"], remote.Paired)
+	}
 	if witness != nil {
 		witness.raw["partial"] = map[string]any{"classifier": reply, "manufacturer": manifestObject(t, manufacturer)}
 		witness.state["partial"] = manifestUseCaseState(remote, evseCCUseCase)
@@ -412,10 +449,10 @@ func checkAbsentChargingValues(t *testing.T, witness *evseCCWitness) (RemoteMoni
 }
 
 func TestRemoteUseCasesReplyOnlyChargingValuesKeepReplyTimeAndTurnStale(t *testing.T) {
-	checkReplyOnlyChargingValues(t, nil)
+	checkReplyOnlyChargingValues(t, nil, nil)
 }
 
-func checkReplyOnlyChargingValues(t *testing.T, witness *evseCCWitness) {
+func checkReplyOnlyChargingValues(t *testing.T, witness, vehicle *evseCCWitness) {
 	t.Helper()
 	rig := newChargingRig(t, "c3", strings.Repeat("d", 40), scenarioRange(2), nil, nil, scenarioRange(4))
 	repliedAt := rig.clock.Now()
@@ -440,6 +477,12 @@ func checkReplyOnlyChargingValues(t *testing.T, witness *evseCCWitness) {
 		}},
 	}, spinemodel.CmdClassifierTypeReply)
 	before := rig.entities()
+	if vehicle != nil {
+		vehicle.raw["stale_capacity"] = map[string]any{"after_reply": "disconnect", "classifier": reply,
+			"characteristic": manifestCapacity(one, totalParameter, context, kind, spinemodel.ScaledNumberType{Number: &value, Scale: &scale}, unit),
+		}
+		vehicle.state["stale_capacity"] = manifestVehicleState(before["EV/evStateOfCharge"], rig.snapshot().Paired)
+	}
 	if witness != nil {
 		witness.state["stale"] = manifestUseCaseState(rig.snapshot(), evseCCUseCase)
 	}
@@ -530,7 +573,20 @@ func checkFailureTextReplacement(t *testing.T, witness *evseCCWitness) {
 }
 
 func TestRemoteUseCasesEVRemovalDropsOnlyTheEV(t *testing.T) {
+	checkEVRemoval(t, nil)
+}
+
+func checkEVRemoval(t *testing.T, vehicle *evseCCWitness) {
+	t.Helper()
 	rig := newChargingRig(t, "c5", strings.Repeat("f", 40), scenarioRange(2), scenarioRange(1), nil, nil)
+	if vehicle != nil {
+		before := rig.entities()
+		ev := before["EV/evCommissioningAndConfiguration"]
+		state := manifestVehicleState(ev, rig.snapshot().Paired)
+		state["evse_announced"] = before["EVSE/"+evseCCUseCase].Scenarios
+		vehicle.state["removed"] = state
+		vehicle.raw["removed"] = map[string]any{"entity": rig.ev.Address().Entity, "event": "entityRemove"}
+	}
 	rig.publishDirect(t, spineapi.EventPayload{
 		Ski: rig.ski, Device: rig.peer, Entity: rig.ev, EventType: spineapi.EventTypeEntityChange, ChangeType: spineapi.ElementChangeRemove,
 		Data: &spinemodel.NodeManagementDetailedDiscoveryDataType{},
@@ -552,10 +608,15 @@ func TestRemoteUseCasesEVRemovalDropsOnlyTheEV(t *testing.T) {
 }
 
 func TestRemoteUseCasesNominalCapacityIsReadOncePerConnection(t *testing.T) {
+	checkNominalCapacityReads(t, nil)
+}
+
+func checkNominalCapacityReads(t *testing.T, vehicle *evseCCWitness) {
+	t.Helper()
 	rig := newChargingRig(t, "c6", strings.Repeat("a", 40), nil, nil, nil, scenarioRange(4))
 	reads := func() (count int) {
 		for _, call := range rig.sender.snapshot() {
-			if call.class == spinemodel.CmdClassifierTypeRead && strings.Contains(call.destination, "7") {
+			if call.class == spinemodel.CmdClassifierTypeRead && call.destination == rig.ec.Address().String() {
 				count++
 			}
 		}
@@ -578,8 +639,18 @@ func TestRemoteUseCasesNominalCapacityIsReadOncePerConnection(t *testing.T) {
 		t.Logf("MANIFEST_FIELD field=nominal_capacity_reads.repeat_notify.count expected=%s observed=%v", "1", reads())
 	}
 
+	initialSession, _ := rig.sessions.get(rig.ski)
 	rig.sessions.set(2, true)
 	rig.publishDirect(t, rig.useCaseEvent(data, spinemodel.CmdClassifierTypeReply))
+	if vehicle != nil {
+		reconnectedSession, _ := rig.sessions.get(rig.ski)
+		entity := rig.entities()["EV/evStateOfCharge"]
+		vehicle.raw["nominal_capacity_reads"] = map[string]any{"read_feature": rig.ec.Address().Feature,
+			"sequence": []string{"initial_announcement", "repeat_notify", "reconnect_reply"}}
+		vehicle.state["nominal_capacity_reads"] = map[string]any{"announced": entity.Scenarios, "entity": entity.EntityAddress,
+			"function":              spinemodel.FunctionTypeElectricalConnectionCharacteristicListData,
+			"initial_session_index": initialSession, "reconnected_session_index": reconnectedSession}
+	}
 	if got := reads(); got != 2 {
 		t.Fatalf("reads after reconnect = %d, want 2", got)
 	}
@@ -657,7 +728,7 @@ func manifestMeasurement(t *testing.T, description spinemodel.MeasurementDescrip
 		t.Fatal("measurement and description IDs differ")
 	}
 	return map[string]any{
-		"commodity": *description.CommodityType, "id": *row.MeasurementId,
+		"commodity": description.CommodityType, "id": *row.MeasurementId,
 		"scope": *description.ScopeType, "type": *description.MeasurementType, "unit": *description.Unit,
 		"scaled_number": []any{*row.Value.Number, *row.Value.Scale},
 	}
@@ -705,4 +776,82 @@ func manifestNumberFields(key useCaseKey, number float64, unit string, observati
 		fields = append(fields, field("unit", unit, observation.Unit))
 	}
 	return fields
+}
+
+func manifestScale(value spinemodel.ScaledNumberType) []any {
+	return []any{*value.Number, *value.Scale}
+}
+
+func manifestCapacity(connection spinemodel.ElectricalConnectionIdType, parameter spinemodel.ElectricalConnectionParameterIdType,
+	context spinemodel.ElectricalConnectionCharacteristicContextType, kind spinemodel.ElectricalConnectionCharacteristicTypeType,
+	value spinemodel.ScaledNumberType, unit spinemodel.UnitOfMeasurementType,
+) map[string]any {
+	return map[string]any{"connection_id": connection, "parameter_id": parameter, "context": context, "type": kind,
+		"scaled_number": manifestScale(value), "unit": unit}
+}
+
+func manifestVehicleState(entity RemoteMonitoringEntity, connected bool) map[string]any {
+	return map[string]any{"announced": entity.Scenarios, "connected": connected, "entity": entity.EntityAddress, "parent": entity.ParentAddress}
+}
+
+func checkVehicleManifest(t *testing.T, caseID string, vehicle *evseCCWitness, remote RemoteMonitoringRemote, entities map[string]RemoteMonitoringEntity) {
+	t.Helper()
+	if caseID == "evcc" {
+		live := manifestVehicleState(entities["EV/evCommissioningAndConfiguration"], remote.Paired)
+		live["functions"] = []spinemodel.FunctionType{
+			spinemodel.FunctionTypeDeviceConfigurationKeyValueDescriptionListData,
+			spinemodel.FunctionTypeDeviceConfigurationKeyValueListData,
+			spinemodel.FunctionTypeDeviceClassificationManufacturerData,
+			spinemodel.FunctionTypeElectricalConnectionDescriptionListData,
+			spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData,
+			spinemodel.FunctionTypeElectricalConnectionPermittedValueSetListData,
+			spinemodel.FunctionTypeDeviceDiagnosisStateData,
+		}
+		vehicle.state["live"] = live
+		checkEVRemoval(t, vehicle)
+	} else {
+		live := manifestVehicleState(entities["EV/evStateOfCharge"], remote.Paired)
+		live["functions"] = []spinemodel.FunctionType{
+			spinemodel.FunctionTypeElectricalConnectionCharacteristicListData,
+			spinemodel.FunctionTypeMeasurementDescriptionListData,
+			spinemodel.FunctionTypeMeasurementListData,
+		}
+		vehicle.state["live"] = live
+		checkAbsentChargingValues(t, nil, vehicle)
+		checkReplyOnlyChargingValues(t, nil, vehicle)
+		checkNominalCapacityReads(t, vehicle)
+	}
+	collectChargerManifest(t, vehicle)
+	if !t.Failed() {
+		logUseCaseManifest(t, caseID, "eebus.remote."+caseID, vehicle.raw, vehicle.state)
+	}
+}
+
+func collectChargerManifest(t *testing.T, vehicle *evseCCWitness) {
+	t.Helper()
+	// Run the existing inbound fixture in its own package and preserve its assertions.
+	cmd := exec.Command("go", "test", "-count=1", "-v", "-run", "^TestChargerVehicle$", "./driver/inbound")
+	cmd.Dir = "../.."
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("TestChargerVehicle: %v\n%s", err, output)
+	}
+	var input struct {
+		Scenario   string
+		Raw, State json.RawMessage
+	}
+	for _, line := range strings.Split(string(output), "\n") {
+		if _, field, ok := strings.Cut(line, "MANIFEST_FIELD "); ok {
+			t.Log("MANIFEST_FIELD " + field)
+		}
+		if _, payload, ok := strings.Cut(line, "MANIFEST_CHARGER_INPUT "); ok {
+			if err := json.Unmarshal([]byte(payload), &input); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if input.Scenario == "" {
+		t.Fatal("TestChargerVehicle emitted no comparator input")
+	}
+	vehicle.raw[input.Scenario], vehicle.state[input.Scenario] = input.Raw, input.State
 }
