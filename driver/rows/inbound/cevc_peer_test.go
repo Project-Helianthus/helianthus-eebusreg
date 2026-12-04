@@ -62,6 +62,48 @@ func boundCEVCPeer(t *testing.T, feature model.FeatureTypeType, seed map[model.F
 		}
 }
 
+func TestSeriesSlotWritePreservesObservedFieldsAcrossSPINEPeer(t *testing.T) {
+	const function = model.FunctionTypeTimeSeriesListData
+	const series, other = model.TimeSeriesIdType(7), model.TimeSeriesIdType(8)
+	const slot, sibling = model.TimeSeriesSlotIdType(3), model.TimeSeriesSlotIdType(4)
+	target := model.TimeSeriesSlotType{
+		TimeSeriesSlotId: pointer(slot), Duration: pointer(model.DurationType("PT5M")),
+		MaxValue: model.NewScaledNumberType(1800), Value: model.NewScaledNumberType(1200),
+	}
+	kept := model.TimeSeriesSlotType{
+		TimeSeriesSlotId: pointer(sibling), Duration: pointer(model.DurationType("PT20M")),
+		MaxValue: model.NewScaledNumberType(2200),
+	}
+	initial := &model.TimeSeriesListDataType{TimeSeriesData: []model.TimeSeriesDataType{
+		{TimeSeriesId: pointer(series), TimeSeriesSlot: []model.TimeSeriesSlotType{target, kept}},
+		{TimeSeriesId: pointer(other), TimeSeriesSlot: []model.TimeSeriesSlotType{target}},
+	}}
+	send, read := boundCEVCPeer(t, model.FeatureTypeTypeTimeSeries, map[model.FunctionType]any{function: initial})
+	observed := read(function).(*model.TimeSeriesListDataType)
+	want := target
+	want.Duration = pointer(model.DurationType("PT15M"))
+	want.MaxValue = model.NewScaledNumberType(3100)
+	period := model.TimePeriodType{StartTime: pointer(model.AbsoluteOrRelativeTimeType("PT0S"))}
+	write, ok := SeriesSlotWrite(*observed, series, slot, period, *want.Duration, *want.MaxValue)
+	if !ok {
+		t.Fatal("series write rejected by row")
+	}
+	if value, found := ReadSeriesSlot(*observed, series, slot); !found || !reflect.DeepEqual(value, target) {
+		t.Fatal("building the write modified the observed slot")
+	}
+	send(write)
+	got := read(function).(*model.TimeSeriesListDataType)
+	if value, found := ReadSeriesSlot(*got, series, slot); !found || !reflect.DeepEqual(value, want) {
+		t.Error("updated slot did not retain its forecast alongside the new duration and maximum")
+	}
+	if value, found := ReadSeriesSlot(*got, series, sibling); !found || !reflect.DeepEqual(value, kept) {
+		t.Error("write changed or removed the sibling slot")
+	}
+	if value, found := ReadSeriesSlot(*got, other, slot); !found || !reflect.DeepEqual(value, target) {
+		t.Error("write changed or removed the slot on the unrelated series")
+	}
+}
+
 func TestSeriesSlotInverseAcrossSPINEPeer(t *testing.T) {
 	const function = model.FunctionTypeTimeSeriesListData
 	const series, other = model.TimeSeriesIdType(7), model.TimeSeriesIdType(8)

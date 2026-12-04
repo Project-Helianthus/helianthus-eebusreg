@@ -45,8 +45,11 @@ func TestMaximumSeriesCommandAndReadbackSelectSameSlot(t *testing.T) {
 	slot, sibling := model.TimeSeriesSlotIdType(3), model.TimeSeriesSlotIdType(4)
 	duration := model.DurationType("PT15M")
 	watts := model.ScaledNumberType{Number: pointer(model.NumberType(31)), Scale: pointer(model.ScaleType(2))}
-	write := SeriesSlotWrite(series, slot, model.TimePeriodType{}, duration, watts)
-	if !equalPointer(write.Function, model.FunctionTypeTimeSeriesListData) ||
+	observed := model.TimeSeriesListDataType{TimeSeriesData: []model.TimeSeriesDataType{{
+		TimeSeriesId: &series, TimeSeriesSlot: []model.TimeSeriesSlotType{{TimeSeriesSlotId: &slot}},
+	}}}
+	write, ok := SeriesSlotWrite(observed, series, slot, model.TimePeriodType{}, duration, watts)
+	if !ok || !equalPointer(write.Function, model.FunctionTypeTimeSeriesListData) ||
 		len(write.Filter) != 1 || write.Filter[0].CmdControl.Partial == nil {
 		t.Fatalf("series write = %+v", write)
 	}
@@ -74,6 +77,13 @@ func TestMaximumSeriesCommandAndReadbackSelectSameSlot(t *testing.T) {
 	data.TimeSeriesData[0].TimeSeriesSlot[0].TimeSeriesSlotId = &sibling
 	if _, found := ReadSeriesSlot(*data, series, slot); found {
 		t.Fatal("sibling confirmed removed slot")
+	}
+	if _, ok := SeriesSlotWrite(observed, series, sibling, model.TimePeriodType{}, duration, watts); ok {
+		t.Fatal("write accepted a slot missing from the observed series")
+	}
+	observed.TimeSeriesData[0].TimeSeriesSlot = append(observed.TimeSeriesData[0].TimeSeriesSlot, model.TimeSeriesSlotType{TimeSeriesSlotId: &slot})
+	if _, ok := SeriesSlotWrite(observed, series, slot, model.TimePeriodType{}, duration, watts); ok {
+		t.Fatal("write accepted an ambiguous slot")
 	}
 }
 

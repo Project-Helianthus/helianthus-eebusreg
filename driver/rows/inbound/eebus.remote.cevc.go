@@ -39,13 +39,17 @@ func ReadSeriesSlot(observed model.TimeSeriesListDataType, series model.TimeSeri
 		}
 		seriesMatches++
 		for _, candidate := range entry.TimeSeriesSlot {
-			if equalPointer(candidate.TimeSeriesSlotId, slot) || candidate.TimeSeriesSlotId == nil && slot == 0 {
+			if matchesSeriesSlot(candidate, slot) {
 				result = candidate
 				matches++
 			}
 		}
 	}
 	return result, seriesMatches == 1 && matches == 1
+}
+
+func matchesSeriesSlot(candidate model.TimeSeriesSlotType, slot model.TimeSeriesSlotIdType) bool {
+	return equalPointer(candidate.TimeSeriesSlotId, slot) || candidate.TimeSeriesSlotId == nil && slot == 0
 }
 
 // ReadIncentiveTariff returns a unique tariff from the observed incentive table.
@@ -67,17 +71,30 @@ func (row CommandRow) MatchesTariff(description model.TariffDescriptionDataType)
 		equalPointer(description.ScopeType, row.Scope) && equalPointer(description.TariffWriteable, true)
 }
 
-// SeriesSlotWrite builds a partial write for the specified slot's maximum power and duration.
-func SeriesSlotWrite(series model.TimeSeriesIdType, slot model.TimeSeriesSlotIdType, period model.TimePeriodType, duration model.DurationType, maximum model.ScaledNumberType) model.CmdType {
+// SeriesSlotWrite updates the maximum power and duration of a unique observed slot.
+// SPINE merges at the series ID, so the payload includes the full slot list.
+func SeriesSlotWrite(observed model.TimeSeriesListDataType, series model.TimeSeriesIdType, slot model.TimeSeriesSlotIdType, period model.TimePeriodType, duration model.DurationType, maximum model.ScaledNumberType) (model.CmdType, bool) {
+	if _, found := ReadSeriesSlot(observed, series, slot); !found {
+		return model.CmdType{}, false
+	}
+	index := slices.IndexFunc(observed.TimeSeriesData, func(entry model.TimeSeriesDataType) bool {
+		return equalPointer(entry.TimeSeriesId, series)
+	})
+	entry := observed.TimeSeriesData[index]
+	entry.TimePeriod = &period
+	entry.TimeSeriesSlot = slices.Clone(entry.TimeSeriesSlot)
+	slotIndex := slices.IndexFunc(entry.TimeSeriesSlot, func(candidate model.TimeSeriesSlotType) bool {
+		return matchesSeriesSlot(candidate, slot)
+	})
+	entry.TimeSeriesSlot[slotIndex].Duration = &duration
+	entry.TimeSeriesSlot[slotIndex].MaxValue = &maximum
+
 	function := model.FunctionTypeTimeSeriesListData
 	return model.CmdType{
-		Function: &function,
-		Filter:   []model.FilterType{*model.NewFilterTypePartial()},
-		TimeSeriesListData: &model.TimeSeriesListDataType{TimeSeriesData: []model.TimeSeriesDataType{{
-			TimeSeriesId: &series, TimePeriod: &period,
-			TimeSeriesSlot: []model.TimeSeriesSlotType{{TimeSeriesSlotId: &slot, Duration: &duration, MaxValue: &maximum}},
-		}}},
-	}
+		Function:           &function,
+		Filter:             []model.FilterType{*model.NewFilterTypePartial()},
+		TimeSeriesListData: &model.TimeSeriesListDataType{TimeSeriesData: []model.TimeSeriesDataType{entry}},
+	}, true
 }
 
 // SeriesSlotInverse removes a unique slot from the observed series while preserving its siblings.
@@ -90,7 +107,7 @@ func SeriesSlotInverse(observed model.TimeSeriesListDataType, series model.TimeS
 	})
 	entry := observed.TimeSeriesData[index]
 	entry.TimeSeriesSlot = slices.DeleteFunc(slices.Clone(entry.TimeSeriesSlot), func(candidate model.TimeSeriesSlotType) bool {
-		return equalPointer(candidate.TimeSeriesSlotId, slot) || candidate.TimeSeriesSlotId == nil && slot == 0
+		return matchesSeriesSlot(candidate, slot)
 	})
 	function := model.FunctionTypeTimeSeriesListData
 	filter := model.NewFilterTypePartial()
