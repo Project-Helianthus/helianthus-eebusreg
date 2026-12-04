@@ -232,6 +232,7 @@ type remoteRetainedAnnouncement struct {
 }
 
 type remoteRetainedEntity struct {
+	roomSetpoints map[spinemodel.AddressFeatureType]*remoteRoomSetpoint
 	address       []uint64
 	entityType    string
 	announcements map[spinemodel.UseCaseNameType]remoteRetainedAnnouncement
@@ -365,6 +366,10 @@ func (useCases *remoteUseCases) HandleEvent(payload spineapi.EventPayload) {
 		useCases.entityRemoved(payload)
 		return
 	}
+	if payload.EventType == spineapi.EventTypeEntityChange && !isNilRawRuntimeValue(payload.Entity) &&
+		payload.Entity.EntityType() == spinemodel.EntityTypeTypeHvacRoom && useCases.publish != nil && useCases.owns(payload) {
+		useCases.publish(useCases, strings.ToLower(strings.TrimSpace(payload.Ski)))
+	}
 	if payload.EventType != spineapi.EventTypeDataChange || payload.CmdClassifier == nil {
 		return
 	}
@@ -444,6 +449,9 @@ func (value remoteRetainedValue) asText(text string) remoteRetainedValue {
 
 func (entity *remoteRetainedEntity) record(payload spineapi.EventPayload, value remoteRetainedValue) {
 	switch data := payload.Data.(type) {
+	case *spinemodel.SetpointDescriptionListDataType, *spinemodel.SetpointConstraintsListDataType,
+		*spinemodel.SetpointListDataType, *spinemodel.HvacSystemFunctionSetpointRelationListDataType:
+		entity.recordRoomSetpoint(payload, value)
 	case *spinemodel.MeasurementDescriptionListDataType:
 		entity.recordMeasurementDescriptions(data)
 	case *spinemodel.MeasurementListDataType:

@@ -71,6 +71,9 @@ type Reading struct {
 	ObservedUnix int64
 	Feature      string
 
+	// RoomSetpointLimits carries exact bounds and an optional step in the reading's unit.
+	RoomSetpointLimits struct{ Minimum, Maximum, Step string }
+
 	// EnergyDirection is the effective AC direction of a managed aggregate measurement.
 	EnergyDirection string
 }
