@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -27,6 +28,13 @@ func TestGridCurtailmentSourcePreservesNativeCarrierAndRank(t *testing.T) {
 		if len(native.Entities) != 1 || native.Entities[0].Type != test.entity || native.Entities[0].Readings[0].Rank != test.rank {
 			t.Fatalf("configuration provenance = %+v, want %s and rank %q", native.Entities, test.entity, test.rank)
 		}
+		if os.Getenv("MANIFEST_CASE") == "mgcp" {
+			prefix := "carrier_" + strings.ToLower(test.entity)
+			entity := native.Entities[0]
+			t.Logf("MANIFEST_FIELD field=%s.entity_type expected=%s observed=%s", prefix, test.entity, entity.Type)
+			t.Logf("MANIFEST_FIELD field=%s.rank expected=%s observed=%s", prefix, test.rank, entity.Readings[0].Rank)
+		}
+
 	}
 }
 

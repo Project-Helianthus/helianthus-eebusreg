@@ -3,6 +3,7 @@ package peer
 import (
 	"encoding/json"
 	"errors"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -315,7 +316,8 @@ func TestPeerOPEVSetInverseAndReadback(t *testing.T) {
 	if err != nil || selection.LimitID != 1 || selection.MeasurementID != 1 {
 		t.Fatalf("phase a selected %+v, err %v; want obligation limit 1 on measurement 1, not recommendation limit 3", selection, err)
 	}
-	if other, err := f.opev.Select(phaseB); err != nil || other.LimitID != 2 {
+	other, err := f.opev.Select(phaseB)
+	if err != nil || other.LimitID != 2 {
 		t.Fatalf("phase b selected %+v, err %v; want limit 2", other, err)
 	}
 
@@ -365,6 +367,37 @@ func TestPeerOPEVSetInverseAndReadback(t *testing.T) {
 		*writes[2].LimitId != 1 || *writes[2].IsLimitActive {
 		t.Fatalf("recorded writes do not match set a, set b, inverse a: %+v", writes)
 	}
+	if os.Getenv("MANIFEST_CASE") == "phase-obligation" {
+		t.Logf("MANIFEST_FIELD field=select.a.limit_id expected=%s observed=%v", "1", selection.LimitID)
+		t.Logf("MANIFEST_FIELD field=select.a.measurement_id expected=%s observed=%v", "1", selection.MeasurementID)
+		t.Logf("MANIFEST_FIELD field=select.b.limit_id expected=%s observed=%v", "2", other.LimitID)
+		t.Logf("MANIFEST_FIELD field=write.count expected=%s observed=%v", "3", len(writes))
+		t.Logf("MANIFEST_FIELD field=set.a.limit_id expected=%s observed=%v", "1", *writes[0].LimitId)
+		t.Logf("MANIFEST_FIELD field=set.a.active expected=%s observed=%v", "true", *writes[0].IsLimitActive)
+		t.Logf("MANIFEST_FIELD field=set.a.amperes expected=%s observed=%v", "10", writes[0].Value.GetValue())
+		t.Logf("MANIFEST_FIELD field=set.b.limit_id expected=%s observed=%v", "2", *writes[1].LimitId)
+		t.Logf("MANIFEST_FIELD field=set.b.active expected=%s observed=%v", "true", *writes[1].IsLimitActive)
+		t.Logf("MANIFEST_FIELD field=set.b.amperes expected=%s observed=%v", "8", writes[1].Value.GetValue())
+		t.Logf("MANIFEST_FIELD field=inverse.limit_id expected=%s observed=%v", "1", *writes[2].LimitId)
+		t.Logf("MANIFEST_FIELD field=inverse.active expected=%s observed=%v", "false", *writes[2].IsLimitActive)
+	}
+
+	if os.Getenv("MANIFEST_CASE") == "phase-obligation" {
+		for _, want := range []struct {
+			id      model.LoadControlLimitIdType
+			name    string
+			amperes float64
+			active  bool
+		}{{1, "a", 10, false}, {2, "b", 8, true}, {3, "limit_3", 6, false}, {4, "limit_4", 16, false}} {
+			got, err := f.opev.Readback(want.id)
+			if err != nil || got.Value == nil || got.Active == nil {
+				t.Fatalf("readback of limit %d = %+v, %v", want.id, got, err)
+			}
+			t.Logf("MANIFEST_FIELD field=readback.after_inverse.%s.amperes expected=%g observed=%g", want.name, want.amperes, got.Value.GetValue())
+			t.Logf("MANIFEST_FIELD field=readback.after_inverse.%s.active expected=%t observed=%t", want.name, want.active, *got.Active)
+		}
+	}
+
 }
 
 func TestPeerOPEVRejectsBeforeAnyWrite(t *testing.T) {

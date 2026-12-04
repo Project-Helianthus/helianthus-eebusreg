@@ -397,6 +397,16 @@ func TestRemoteUseCasesServeEveryGridAndPowerScenario(t *testing.T) {
 			}
 		}
 	}
+	if os.Getenv("MANIFEST_CASE") == "mgcp" && !t.Failed() {
+		for _, expected := range want {
+			if expected.key.useCase == grid {
+				for _, field := range manifestNumberFields(expected.key, expected.number, expected.unit, got[expected.key]) {
+					t.Log(field)
+				}
+			}
+		}
+	}
+
 }
 
 func TestRemoteUseCasesConsumeOnlyAnnouncedScenarios(t *testing.T) {
@@ -421,6 +431,16 @@ func checkUseCasesConsumeOnlyAnnouncedScenarios(t *testing.T) (map[string]any, R
 	if _, ok := got[useCaseKey{power, 5, "frequency", ""}]; !ok {
 		t.Fatalf("power frequency missing: %+v", got)
 	}
+	if os.Getenv("MANIFEST_CASE") == "mgcp" {
+		for _, entity := range remote.Entities {
+			if entity.UseCase == grid {
+				observation, _ := observationNamed(entity, 2, "power", "")
+				t.Logf("MANIFEST_FIELD field=unannounced.observation_count expected=1 observed=%d", len(entity.Observations))
+				t.Logf("MANIFEST_FIELD field=unannounced.s2.power.source expected=notify observed=%s", observation.Source)
+			}
+		}
+	}
+
 	return input, remote
 }
 
@@ -446,6 +466,15 @@ func TestRemoteUseCasesAbsentValueIsAbsentNeverZero(t *testing.T) {
 	if observation, ok := got[useCaseKey{grid, 2, "power", ""}]; !ok || observation.Number != 0 {
 		t.Fatalf("power = %+v, want the value the remote sent", observation)
 	}
+	if os.Getenv("MANIFEST_CASE") == "mgcp" {
+		t.Logf("MANIFEST_FIELD field=invalid.observation_count expected=1 observed=%d", len(got))
+		t.Logf("MANIFEST_FIELD field=invalid.s2.power.value expected=0 observed=%g", got[useCaseKey{grid, 2, "power", ""}].Number)
+		for _, key := range []useCaseKey{{grid, 4, "energyConsumed", ""}, {grid, 5, "currentPerPhase", ""}, {grid, 7, "frequency", ""}} {
+			_, present := got[key]
+			t.Logf("MANIFEST_FIELD field=invalid.s%d.%s.present expected=false observed=%t", key.scenario, key.name, present)
+		}
+	}
+
 }
 
 func TestRemoteUseCasesStaleAfterDisconnectKeepsValueAndTime(t *testing.T) {
@@ -516,6 +545,24 @@ func TestRemoteUseCasesStaleAfterDisconnectKeepsValueAndTime(t *testing.T) {
 	if !refreshed[useCaseKey{grid, 1, "powerLimitationFactor", ""}].Stale {
 		t.Fatalf("the factor was not replied again and stays stale")
 	}
+	if os.Getenv("MANIFEST_CASE") == "mgcp" {
+		powerKey := useCaseKey{grid, 2, "power", ""}
+		factorKey := useCaseKey{grid, 1, "powerLimitationFactor", ""}
+		for _, key := range []useCaseKey{powerKey, factorKey} {
+			prefix := fmt.Sprintf("retained.disconnected.s%d.%s", key.scenario, key.name)
+			current, kept := before[key], after[key]
+			t.Logf("MANIFEST_FIELD field=%s.stale expected=true observed=%t", prefix, kept.Stale)
+			t.Logf("MANIFEST_FIELD field=%s.source expected=%s observed=%s", prefix, current.Source, kept.Source)
+			t.Logf("MANIFEST_FIELD field=%s.value_retained expected=true observed=%t", prefix, kept.Number == current.Number)
+			t.Logf("MANIFEST_FIELD field=%s.time_retained expected=true observed=%t", prefix, kept.Updated.Equal(current.Updated))
+		}
+		t.Logf("MANIFEST_FIELD field=retained.reconnected.s2.power.stale expected=true observed=%t", reconnected[powerKey].Stale)
+		t.Logf("MANIFEST_FIELD field=retained.refreshed.s2.power.value expected=1600 observed=%g", refreshed[powerKey].Number)
+		t.Logf("MANIFEST_FIELD field=retained.refreshed.s2.power.source expected=reply observed=%s", refreshed[powerKey].Source)
+		t.Logf("MANIFEST_FIELD field=retained.refreshed.s2.power.stale expected=false observed=%t", refreshed[powerKey].Stale)
+		t.Logf("MANIFEST_FIELD field=retained.refreshed.s1.powerLimitationFactor.stale expected=true observed=%t", refreshed[factorKey].Stale)
+	}
+
 }
 
 func TestRemoteUseCasesNotifiedAccessorStaysUnavailableForReplyOnlyValue(t *testing.T) {
@@ -1092,6 +1139,30 @@ func TestRemoteUseCasesServeEveryEVSEAndEVScenario(t *testing.T) {
 			key := useCaseKey{scenario: expected.scenario, name: expected.name, phase: expected.phase}
 			witnessFields = append(witnessFields, manifestNumberFields(key, expected.number, expected.unit, observation)...)
 		}
+		caseID := os.Getenv("MANIFEST_CASE")
+		if expected.entity == evsoc && caseID == "evsoc" {
+			for _, field := range manifestNumberFields(useCaseKey{scenario: expected.scenario, name: expected.name}, expected.number, expected.unit, observation) {
+				t.Log(field)
+			}
+		}
+		if expected.entity == evcc && caseID == "evcc" && expected.scenario != 4 {
+			if expected.kind == "number" {
+				for _, field := range manifestNumberFields(useCaseKey{scenario: expected.scenario, name: expected.name}, expected.number, expected.unit, observation) {
+					t.Log(field)
+				}
+			} else {
+				prefix := fmt.Sprintf("live.s%d.%s", expected.scenario, expected.name)
+				want, got := any(expected.text), any(observation.Text)
+				if expected.kind == "boolean" {
+					want, got = expected.flag, observation.Boolean
+				}
+				t.Logf("MANIFEST_FIELD field=%s.kind expected=%s observed=%s", prefix, expected.kind, observation.Kind)
+				t.Logf("MANIFEST_FIELD field=%s.value expected=%v observed=%v", prefix, want, got)
+				t.Logf("MANIFEST_FIELD field=%s.source expected=reply observed=%s", prefix, observation.Source)
+				t.Logf("MANIFEST_FIELD field=%s.stale expected=false observed=%t", prefix, observation.Stale)
+			}
+		}
+
 		if observation.Kind != expected.kind || observation.Number != expected.number || observation.Text != expected.text ||
 			observation.Boolean != expected.flag || observation.Unit != expected.unit || observation.Stale ||
 			observation.Source != RemoteMonitoringSourceReply || !observation.Updated.Equal(rig.clock.Now()) {
@@ -1145,6 +1216,10 @@ func checkAbsentChargingValues(t *testing.T) (RemoteMonitoringEntity, bool) {
 			t.Errorf("%s served %+v without any data", key, observations)
 		}
 	}
+	if os.Getenv("MANIFEST_CASE") == "evsoc" {
+		t.Logf("MANIFEST_FIELD field=absent.observation_count expected=%s observed=%v", "0", len(entities["EV/evStateOfCharge"].Observations))
+	}
+
 	return entities["EV/measurementOfElectricityDuringEvCharging"], rig.snapshot().Paired
 }
 
@@ -1195,6 +1270,17 @@ func TestRemoteUseCasesReplyOnlyChargingValuesKeepReplyTimeAndTurnStale(t *testi
 		observation.Unit != "Wh" || !observation.Updated.Equal(repliedAt.Add(time.Hour)) {
 		t.Errorf("nominal capacity = %+v, want 64000 Wh at its own reply time", observation)
 	}
+	if os.Getenv("MANIFEST_CASE") == "evsoc" {
+		const key = "EV/evStateOfCharge"
+		live, _ := observationNamed(before[key], 2, "nominalCapacity", "")
+		kept, _ := observationNamed(disconnected[key], 2, "nominalCapacity", "")
+		t.Logf("MANIFEST_FIELD field=stale_capacity.s2.nominalCapacity.value expected=64000 observed=%g", kept.Number)
+		t.Logf("MANIFEST_FIELD field=stale_capacity.s2.nominalCapacity.unit expected=Wh observed=%s", kept.Unit)
+		t.Logf("MANIFEST_FIELD field=stale_capacity.s2.nominalCapacity.source expected=reply observed=%s", kept.Source)
+		t.Logf("MANIFEST_FIELD field=stale_capacity.s2.nominalCapacity.stale expected=true observed=%t", kept.Stale)
+		t.Logf("MANIFEST_FIELD field=stale_capacity.s2.nominalCapacity.reply_time_retained expected=true observed=%t", kept.Updated.Equal(live.Updated))
+	}
+
 }
 
 func TestRemoteUseCasesFailureTextIsReplacedByTheNextStateReply(t *testing.T) {
@@ -1228,6 +1314,13 @@ func TestRemoteUseCasesEVRemovalDropsOnlyTheEV(t *testing.T) {
 	if _, ok := entities["EVSE/evseCommissioningAndConfiguration"]; !ok {
 		t.Fatalf("the EVSE disappeared with its EV: %+v", entities)
 	}
+	if os.Getenv("MANIFEST_CASE") == "evcc" {
+		_, evPresent := entities["EV/evCommissioningAndConfiguration"]
+		_, evsePresent := entities["EVSE/evseCommissioningAndConfiguration"]
+		t.Logf("MANIFEST_FIELD field=removed.ev.present expected=false observed=%t", evPresent)
+		t.Logf("MANIFEST_FIELD field=removed.evse.present expected=true observed=%t", evsePresent)
+	}
+
 }
 
 func TestRemoteUseCasesNominalCapacityIsReadOncePerConnection(t *testing.T) {
@@ -1243,17 +1336,29 @@ func TestRemoteUseCasesNominalCapacityIsReadOncePerConnection(t *testing.T) {
 	if got := reads(); got != 1 {
 		t.Fatalf("characteristic reads = %d, want 1: %+v", got, rig.sender.snapshot())
 	}
+	if os.Getenv("MANIFEST_CASE") == "evsoc" {
+		t.Logf("MANIFEST_FIELD field=nominal_capacity_reads.initial.count expected=%s observed=%v", "1", reads())
+	}
+
 	data := &spinemodel.NodeManagementUseCaseDataType{}
 	data.AddUseCaseSupport(*rig.ec.Address(), spinemodel.UseCaseActorTypeEV, spinemodel.UseCaseNameTypeEVStateOfCharge, "1.0.0", "RC1", true, scenarioRange(4))
 	rig.publishDirect(t, rig.useCaseEvent(data, spinemodel.CmdClassifierTypeNotify))
 	if got := reads(); got != 1 {
 		t.Fatalf("a repeated announcement sent a duplicate read: %d", got)
 	}
+	if os.Getenv("MANIFEST_CASE") == "evsoc" {
+		t.Logf("MANIFEST_FIELD field=nominal_capacity_reads.repeat_notify.count expected=%s observed=%v", "1", reads())
+	}
+
 	rig.sessions.set(2, true)
 	rig.publishDirect(t, rig.useCaseEvent(data, spinemodel.CmdClassifierTypeReply))
 	if got := reads(); got != 2 {
 		t.Fatalf("reads after reconnect = %d, want 2", got)
 	}
+	if os.Getenv("MANIFEST_CASE") == "evsoc" {
+		t.Logf("MANIFEST_FIELD field=nominal_capacity_reads.reconnect_reply.count expected=%s observed=%v", "2", reads())
+	}
+
 }
 
 func TestRemoteUseCasesChargingKeyVariesEntityUseCaseScenarioAndPhase(t *testing.T) {

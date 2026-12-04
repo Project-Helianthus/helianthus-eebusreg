@@ -2,6 +2,7 @@ package inbound
 
 import (
 	"context"
+	"os"
 	"testing"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
@@ -156,6 +157,19 @@ func TestChargerVehicle(t *testing.T) {
 	if !gapSet(rejected)["device.charger:projection_loss:evse.session.communication_standard:iso15118-2ed2"] {
 		t.Fatalf("gaps = %+v", rejected.Gaps)
 	}
+	if os.Getenv("MANIFEST_CASE") == "evcc" {
+		t.Logf("MANIFEST_FIELD field=unmapped_symbol.evse.session.communication_standard.present expected=%s observed=%v", "false", manifestHasFact(rejected, "evse.session.communication_standard"))
+		t.Logf("MANIFEST_FIELD field=unmapped_symbol.gap.projection_loss:evse.session.communication_standard:iso15118-2ed2 expected=%s observed=%v", "true", gapSet(rejected)["device.charger:projection_loss:evse.session.communication_standard:iso15118-2ed2"])
+	}
+
+	if os.Getenv("MANIFEST_CASE") == "evsoc" {
+		t.Logf("MANIFEST_FIELD field=vehicle_soc.evse.vehicle.state_of_charge.subject expected=%s observed=%v", "resource.vehicle", charge.SubjectKind)
+		t.Logf("MANIFEST_FIELD field=vehicle_soc.evse.vehicle.state_of_charge.coefficient expected=%s observed=%v", "25", charge.Coefficient)
+		t.Logf("MANIFEST_FIELD field=vehicle_soc.evse.vehicle.state_of_charge.exponent expected=%s observed=%v", "-2", charge.Exponent)
+		t.Logf("MANIFEST_FIELD field=vehicle_soc.evse.vehicle.state_of_charge.unit expected=%s observed=%v", "unit.ratio", charge.Unit)
+		t.Logf("MANIFEST_FIELD field=vehicle_soc.storage.system.state_of_charge.present expected=%s observed=%v", "false", manifestHasFact(result, "storage.system.state_of_charge"))
+	}
+
 }
 
 func chargerRemote(connected bool, charge, operating string) Remote {

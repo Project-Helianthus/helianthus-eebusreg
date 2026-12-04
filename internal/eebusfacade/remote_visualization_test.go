@@ -1,6 +1,8 @@
 package eebusfacade
 
 import (
+	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -111,6 +113,16 @@ func TestRemoteUseCasesVisualization(t *testing.T) {
 				t.Errorf("%s scenario %d %s missing", expected.entity, expected.scenario, expected.name)
 				continue
 			}
+			caseID := os.Getenv("MANIFEST_CASE")
+			if (caseID == "vabd" && expected.entity == battery) || (caseID == "vapd" && expected.entity == pv) {
+				prefix := fmt.Sprintf("live.s%d.%s", expected.scenario, expected.name)
+				t.Logf("MANIFEST_FIELD field=%s.kind expected=number observed=%s", prefix, observation.Kind)
+				t.Logf("MANIFEST_FIELD field=%s.value expected=%.15g observed=%.15g", prefix, expected.number, observation.Number)
+				t.Logf("MANIFEST_FIELD field=%s.unit expected=%s observed=%s", prefix, expected.unit, observation.Unit)
+				t.Logf("MANIFEST_FIELD field=%s.source expected=reply observed=%s", prefix, observation.Source)
+				t.Logf("MANIFEST_FIELD field=%s.stale expected=false observed=%t", prefix, observation.Stale)
+			}
+
 			if observation.Kind != RemoteMonitoringKindNumber || observation.Number != expected.number || observation.Unit != expected.unit ||
 				observation.Stale || observation.Source != RemoteMonitoringSourceReply || !observation.Updated.Equal(rig.clock.Now()) {
 				t.Errorf("%s %s = %+v, want %+v", expected.entity, expected.name, observation, expected)
@@ -119,6 +131,11 @@ func TestRemoteUseCasesVisualization(t *testing.T) {
 		if _, ok := observationNamed(entities[pv], 1, "power", ""); ok {
 			t.Errorf("PV scenario 1 served a power value; it serves the nominal peak power only")
 		}
+		if os.Getenv("MANIFEST_CASE") == "vapd" {
+			_, present := observationNamed(entities[pv], 1, "power", "")
+			t.Logf("MANIFEST_FIELD field=live.s1.power.present expected=false observed=%t", present)
+		}
+
 	})
 
 	t.Run("an absent or unannounced value is absent never zero", func(t *testing.T) {
@@ -136,10 +153,25 @@ func TestRemoteUseCasesVisualization(t *testing.T) {
 		if got, ok := observationNamed(entities[battery], 4, "stateOfCharge", ""); !ok || got.Source != RemoteMonitoringSourceNotify {
 			t.Errorf("announced battery state of charge = %+v, %v", got, ok)
 		}
+		if os.Getenv("MANIFEST_CASE") == "vabd" {
+			_, charged := observationNamed(entities[battery], 2, "energyCharged", "")
+			_, discharged := observationNamed(entities[battery], 3, "energyDischarged", "")
+			soc, _ := observationNamed(entities[battery], 4, "stateOfCharge", "")
+			t.Logf("MANIFEST_FIELD field=unannounced.s2.energyCharged.present expected=false observed=%t", charged)
+			t.Logf("MANIFEST_FIELD field=unannounced.s3.energyDischarged.present expected=false observed=%t", discharged)
+			t.Logf("MANIFEST_FIELD field=unannounced.s4.stateOfCharge.source expected=notify observed=%s", soc.Source)
+		}
+
 		bare := newRig(t, "v3", strings.Repeat("a", 40), nil, scenarioRange(3))
 		if got := bare.entities()[pv]; len(got.Observations) != 0 || len(got.Scenarios) != 3 {
 			t.Fatalf("PV without data = %+v, want its scenarios and no observations", got)
 		}
+		if os.Getenv("MANIFEST_CASE") == "vapd" {
+			got := bare.entities()[pv]
+			t.Logf("MANIFEST_FIELD field=absent.observation_count expected=0 observed=%d", len(got.Observations))
+			t.Logf("MANIFEST_FIELD field=absent.scenario_count expected=3 observed=%d", len(got.Scenarios))
+		}
+
 	})
 
 	t.Run("values turn stale and keep their reply time", func(t *testing.T) {
@@ -174,6 +206,12 @@ func TestRemoteUseCasesVisualization(t *testing.T) {
 		if _, ok := observationNamed(entities[pv], 3, "yieldTotal", ""); ok {
 			t.Errorf("PV yield served though scenario 3 is not announced")
 		}
+		if os.Getenv("MANIFEST_CASE") == "vapd" {
+			_, present := observationNamed(entities[pv], 3, "yieldTotal", "")
+			t.Logf("MANIFEST_FIELD field=unannounced_yield.s2.power.value expected=4200 observed=%g", pvPower.Number)
+			t.Logf("MANIFEST_FIELD field=unannounced_yield.s3.yieldTotal.present expected=false observed=%t", present)
+		}
+
 		other := newRig(t, "v6", strings.Repeat("d", 40), []spinemodel.UseCaseScenarioSupportType{1}, nil)
 		other.feed(other.battery, spinemodel.FunctionTypeMeasurementDescriptionListData, &spinemodel.MeasurementDescriptionListDataType{
 			MeasurementDescriptionData: []spinemodel.MeasurementDescriptionDataType{
