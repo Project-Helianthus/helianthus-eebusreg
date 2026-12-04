@@ -33,10 +33,8 @@ func evaluateCapture(capture Capture) (map[semreg.CandidateID]semreg.EvaluatedFa
 func oneConnector(snapshot semreg.Snapshot, evse string) (string, Outcome, bool) {
 	var connectors []string
 	for _, relation := range snapshot.Relations {
-		if relation.State != semreg.LinkQualified || relation.Definition.Pack != packRef(packEVSE) {
-			continue
-		}
-		if string(relation.Definition.ID) != relationEVSEConnector || string(relation.From) != evse {
+		if relation.State != semreg.LinkQualified || relation.Definition != semreg.PackElement(definitionRef(packEVSE, relationEVSEConnector)) ||
+			string(relation.From) != evse {
 			continue
 		}
 		connectors = append(connectors, string(relation.To))
@@ -195,10 +193,8 @@ func publishedFloor(snapshot semreg.Snapshot, view map[semreg.CandidateID]semreg
 func connectorPhases(snapshot semreg.Snapshot, connector string) map[string]struct{} {
 	allowed := map[string]struct{}{}
 	for _, relation := range snapshot.Relations {
-		if relation.State != semreg.LinkQualified || relation.Definition.Pack != packRef(packEVSE) {
-			continue
-		}
-		if string(relation.Definition.ID) != relationConnectorPhase || string(relation.From) != connector {
+		if relation.State != semreg.LinkQualified || relation.Definition != semreg.PackElement(definitionRef(packEVSE, relationConnectorPhase)) ||
+			string(relation.From) != connector {
 			continue
 		}
 		allowed[string(relation.To)] = struct{}{}

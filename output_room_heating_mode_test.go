@@ -126,7 +126,7 @@ func roomHeatingModeInput() *vehicleCutInput {
 			snapshot, setting := roomModeFixture(room)
 			page.Resources = append(page.Resources, graph.LensResource{AssetID: snapshot.AssetID, Resource: snapshot.Resources[0]})
 			page.Relations = append(page.Relations, graph.LensRelation{
-				Definition: semreg.DefinitionRef{ID: "thermal.relation.circuit_room"}, From: circuit.ResourceID,
+				Definition: semreg.PackElement(semreg.DefinitionRef{Pack: semreg.PackRef{ID: "helianthus.pack.thermal", Version: "1.0.0"}, ID: "thermal.relation.circuit_room", Version: "1.0.0"}), From: circuit.ResourceID,
 				To: semreg.ResourceID(room), State: semreg.LinkQualified, Coherence: graph.CoherenceCoherent, InPlane: true,
 			})
 			page.Facts = append(page.Facts, roomModeFixtureFacts(room)...)

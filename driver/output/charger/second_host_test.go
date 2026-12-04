@@ -525,7 +525,7 @@ func hostResource(id, kind, asset string) graph.LensResource {
 
 func hostRelation(definition, from, to, asset string) graph.LensRelation {
 	return graph.LensRelation{
-		AssetID: semreg.AssetID(asset), Definition: semreg.DefinitionRef{ID: semreg.DefinitionID(definition)},
+		AssetID: semreg.AssetID(asset), Definition: semreg.ElementRef{ID: semreg.DefinitionID(definition)},
 		From: semreg.ResourceID(from), To: semreg.ResourceID(to),
 		State: semreg.LinkQualified, Coherence: graph.CoherenceCoherent, InPlane: true,
 	}

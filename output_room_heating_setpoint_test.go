@@ -3,13 +3,19 @@ package eebusruntime_test
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
+	eebusdriver "github.com/Project-Helianthus/helianthus-eebusreg/driver"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusservicebridge"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/offlinepeer"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/host"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
@@ -261,4 +267,163 @@ func roomSetpointQuantity(coefficient string, exponent int32, unit semreg.Defini
 	return semreg.Value{Kind: semreg.ValueQuantity, Quantity: &semreg.Quantity{
 		Number: semreg.Decimal{Coefficient: coefficient, Exponent10: exponent}, Unit: unit,
 	}}
+}
+
+func TestSecondHostBatteryControlUsesCommittedStorageInterface(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		coupled bool
+	}{
+		{name: "qualified interface", coupled: true},
+		{name: "unlinked interface"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			factory, startup, owners := startSecondHostBattery(t, ctx, tc.coupled)
+			inverter := "resource:hybrid-inverter"
+			waitSecondHostEntity(t, ctx, startup.binding, inverter)
+			node, err := factory.runtime.OutputNode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			service := vehicleFixtureField(node, "service").Interface().(*eebusservicebridge.Service)
+			peer := newVehicleReader(t, service)
+			discovered := peer.discover(t)
+			hybrids, inverters, batteries := discovered["PVESHybrid"], discovered["Inverter"], discovered["Battery"]
+			if len(hybrids) != 1 || len(inverters) != 1 || len(batteries) != 1 ||
+				!slices.Equal(inverters[0][:len(inverters[0])-1], hybrids[0]) ||
+				!slices.Equal(batteries[0][:len(batteries[0])-1], inverters[0]) {
+				t.Fatalf("qualified hybrid topology was not on the native node: %v", discovered)
+			}
+			if !heatingUseCaseAvailable(t, peer, inverters[0], "Inverter", "controlOfBattery") {
+				t.Fatal("addressed inverter did not announce COB")
+			}
+			client := peer.installSettingClient(t, "CEM", []string{"Setpoint"})[0]
+			server := peer.discovery(t).server(t, inverters[0], "Setpoint")
+			management := vehicleNodeManagement()
+			management.Device = client.Device
+			peer.sendSetting(t, management, vehicleNodeManagement(), "call", "nodeManagementBindingRequestCall", map[string]any{
+				"bindingRequest": map[string]any{"clientAddress": client, "serverAddress": server, "serverFeatureType": "Setpoint"},
+			}, true)
+			data := map[string]any{"setpointData": []any{map[string]any{
+				"setpointId": 2, "value": map[string]int{"number": -149, "scale": 0}, "isSetpointActive": true,
+			}}}
+			peer.sendSetting(t, client, server, "write", "setpointListData", data, tc.coupled,
+				json.RawMessage(`[{"cmdControl":{"partial":{}}}]`))
+			calls := owners.PeerDispatches("storage-interface")
+			if !tc.coupled {
+				if len(calls) != 0 {
+					t.Fatalf("unlinked interface owned a native write: %+v", calls)
+				}
+				return
+			}
+			if len(calls) != 1 {
+				t.Fatalf("committed interface calls = %+v", calls)
+			}
+			assertBatteryInterfaceDispatch(t, ctx, startup.session, calls[0])
+			owners.RefuseNextPeerWrite("storage-interface")
+			peer.sendSetting(t, client, server, "write", "setpointListData", data, false,
+				json.RawMessage(`[{"cmdControl":{"partial":{}}}]`))
+			if calls := owners.PeerDispatches("storage-interface"); len(calls) != 2 {
+				t.Fatalf("refusal did not come from the selected owner: %+v", calls)
+			}
+		})
+	}
+}
+
+func startSecondHostBattery(t *testing.T, ctx context.Context, coupled bool) (*secondHostPeerFactory, secondHostPeerStartup, *eebusruntime.SecondHostPowerOwnerFactory) {
+	t.Helper()
+	factory := newSecondHostPeerFactory(t)
+	owners := eebusruntime.NewSecondHostBatteryOwnerFactory(t, coupled)
+	ready := make(chan struct{})
+	factory.wrapSession = offlinepeer.WaitForInitialPublication(ready)
+	raw, err := json.Marshal(eebusruntime.Config{
+		Enabled: true, StateRoot: t.TempDir(), Interface: "offline-peer",
+		ListenAddress: netip.MustParseAddrPort("192.0.2.10:4814"), PairingPolicy: eebusruntime.PairingPolicyClosed,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	site, err := host.Open(ctx, host.Config{
+		InstallationKey: "offline-storage-fixture", BridgeID: "bridge.storage", StateDir: t.TempDir(),
+		Instances: []host.InstanceConfig{
+			{Kind: owners.Kind(), Instance: "storage-interface", Enabled: true},
+			{Kind: eebusdriver.Kind, Instance: "storage-output", Enabled: true, Options: raw},
+		},
+	}, factory, owners)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		closeCtx, done := context.WithTimeout(context.Background(), 5*time.Second)
+		defer done()
+		if err := site.Close(closeCtx); err != nil {
+			t.Errorf("close storage host: %v", err)
+		}
+	})
+	if err := site.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var startup secondHostPeerStartup
+	select {
+	case startup = <-factory.started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if startup.err != nil || startup.binding == nil {
+		t.Fatalf("ordinary output startup: %+v", startup)
+	}
+	if err := site.WaitInitial(ctx); err != nil {
+		t.Fatal(err)
+	}
+	close(ready)
+	return factory, startup, owners
+}
+
+func assertBatteryInterfaceDispatch(t *testing.T, ctx context.Context, session semdriver.Session, call eebusruntime.SecondHostPowerDispatch) {
+	t.Helper()
+	ref := semreg.DefinitionRef{
+		Pack: semreg.PackRef{ID: "helianthus.pack.storage", Version: "1.1.0"}, ID: "storage.operation.set_dc_power", Version: "1.1.0",
+	}
+	cut, err := session.SemanticInput().Capture(ctx, semdriver.Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cut.SettingRoutes) != 1 {
+		t.Fatalf("ordinary setting routes: %+v", cut.SettingRoutes)
+	}
+	route := cut.SettingRoutes[0]
+	index := slices.IndexFunc(cut.Snapshots, func(snapshot semreg.Snapshot) bool {
+		return slices.ContainsFunc(snapshot.Services, func(service semreg.ServiceInstance) bool {
+			return service.Resource != nil && *service.Resource == "resource:storage-interface"
+		})
+	})
+	if index < 0 {
+		t.Fatal("storage interface service was not committed")
+	}
+	snapshot := cut.Snapshots[index]
+	if route.For.Subject.ID != "resource:storage-interface" || len(snapshot.Capabilities) != 1 ||
+		len(snapshot.Services) != 1 || snapshot.Services[0].Resource == nil ||
+		*snapshot.Services[0].Resource != route.For.Subject.ID {
+		t.Fatalf("service did not own the committed interface: route %+v services %+v", route, snapshot.Services)
+	}
+	request := call.Dispatch.Request
+	if request.Operation != ref || request.AssetID != snapshot.AssetID || request.BindingID != route.Route.BindingID ||
+		request.CapabilityInstanceID != route.Route.CapabilityInstance || request.ExpectedSourceEpochID != route.Route.SourceEpochID ||
+		request.ExpectedDriverGeneration != route.Route.DriverGeneration || request.ExpectedSemanticRevision != snapshot.Revisions.Semantic ||
+		request.ExpectedCapabilityRevision != snapshot.Revisions.Capabilities ||
+		request.ExpectedCapabilityInstanceRevision != snapshot.Capabilities[0].Revision || request.Timeout <= 0 || call.Deadline.IsZero() {
+		t.Fatalf("write did not retain the same-cut interface owner: %+v", request)
+	}
+	args := request.Arguments
+	if len(args) != 2 || args[0].ID != "storage.setpoint.active" || args[0].Value.Boolean == nil || !*args[0].Value.Boolean {
+		t.Fatalf("DC setpoint arguments: %+v", args)
+	}
+	assertSecondHostQuantity(t, args[1], "storage.setpoint.dc_power", "unit.watt", semreg.Decimal{Coefficient: "-149"})
+	dimensions := call.Dispatch.ExpectedEffect.Fact.Dimensions
+	if len(dimensions) != 1 || dimensions[0].ID != "storage.dimension.interface" ||
+		dimensions[0].Value.Text == nil || *dimensions[0].Value.Text != "resource:storage-interface" {
+		t.Fatalf("unexpected DC setpoint effect scope: %+v", dimensions)
+	}
 }

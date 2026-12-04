@@ -409,6 +409,7 @@ func assertMixedParents(t *testing.T, binding *eebusruntime.OutputBinding, node 
 
 func assertMixedCalls(t *testing.T, script *feedScript) {
 	t.Helper()
+	sawInverter := false
 	for _, request := range script.Requests() {
 		if request.Direction != graph.DirectionOutgoing || request.PageSize != graph.MaxPageSize {
 			t.Fatalf("request %+v", request.Entry)
@@ -423,12 +424,23 @@ func assertMixedCalls(t *testing.T, script *feedScript) {
 				t.Fatalf("composition %+v", request)
 			}
 		case lensEnergy:
-			if request.Depth != depthEnergy || request.Entry.Kind != graph.EntryResource {
+			depth := depthEnergy
+			switch request.Entry.Resource {
+			case "inv-1":
+				depth, sawInverter = 1, true
+			case "evse-1", "evse-2":
+			default:
+				t.Fatalf("unexpected energy entry %+v", request.Entry)
+			}
+			if request.Depth != depth || request.Entry.Kind != graph.EntryResource {
 				t.Fatalf("energy %+v", request)
 			}
 		default:
 			t.Fatalf("lens %s", request.Lens)
 		}
+	}
+	if !sawInverter {
+		t.Fatal("ordinary feed did not retrieve the inverter's energy relations")
 	}
 	sawVersion := false
 	sawFallback := false

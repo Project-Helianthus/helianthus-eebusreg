@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -258,5 +259,220 @@ func settingSnapshot(id, semanticRev, capabilitiesRev, instanceRev, generation s
 			Definition:    semreg.DefinitionRef{Pack: pack, ID: "thermal.room.capability_set_temperature", Version: "1.0.0"},
 			Qualification: semreg.QualificationQualified, Availability: semreg.AvailabilityAvailable,
 		}},
+	}
+}
+
+func TestOutputCutHybridRequiresBothAttachments(t *testing.T) {
+	ref := cutRef("hybrid", graph.CutComplete)
+	pvRef := semreg.PackElement(semreg.DefinitionRef{
+		Pack: semreg.PackRef{ID: "helianthus.pack.pv", Version: "1.0.0"}, ID: "pv.relation.inverter_array", Version: "1.0.0",
+	})
+	attachPV := qualifiedRelation(string(pvRef.ID), "hybrid-inverter", "array", "asset-hybrid", graph.CoreSupplies)
+	attachPV.Definition = pvRef
+	attachPV.Orientation = graph.OrientationInverse
+	batteryRef := semreg.CoreElement("relation.storage_coupling", "1.0.0")
+	attachBattery := qualifiedRelation(string(batteryRef.ID), "hybrid-inverter", "battery", "asset-hybrid", graph.CoreSupplies)
+	attachBattery.Definition = batteryRef
+	attachBattery.Orientation = graph.OrientationAsCore
+	page := graph.LensResult{Cut: ref, Resources: []graph.LensResource{
+		lensResource("hybrid-inverter", "resource.inverter", "asset-hybrid"),
+		lensResource("pv", "resource.pv_system", "asset-hybrid"),
+		lensResource("array", "resource.pv_array", "asset-hybrid"),
+		lensResource("battery", "resource.battery", "asset-battery"),
+		lensResource("interface", "resource.storage_interface", "asset-hybrid"),
+		lensResource("storage-inverter", "resource.inverter", "asset-storage"),
+		lensResource("storage", "resource.storage_system", "asset-storage"),
+	}, Relations: []graph.LensRelation{
+		qualifiedRelation("pv.relation.system_inverter", "pv", "hybrid-inverter", "asset-hybrid", graph.CoreGroups),
+		containsRelation("storage", "storage-inverter", "asset-storage"),
+	}}
+	for _, tc := range []struct {
+		name      string
+		mutate    func(*graph.LensRelation, *graph.LensRelation)
+		qualified bool
+	}{
+		{name: "both attachments", qualified: true},
+		{name: "missing array", mutate: func(pv, _ *graph.LensRelation) { pv.InPlane = false }},
+		{name: "array on another inverter", mutate: func(pv, _ *graph.LensRelation) { pv.From = "storage-inverter" }},
+		{name: "wrong PV owner arm", mutate: func(pv, _ *graph.LensRelation) { pv.Definition.Owner.Kind = semreg.OwnerCore }},
+		{name: "wrong PV owner", mutate: func(pv, _ *graph.LensRelation) { pv.Definition.Owner.Pack.ID = "helianthus.pack.storage" }},
+		{name: "wrong PV pack version", mutate: func(pv, _ *graph.LensRelation) { pv.Definition.Owner.Pack.Version = "2.0.0" }},
+		{name: "extra PV core owner", mutate: func(pv, _ *graph.LensRelation) { pv.Definition.Owner.Contract = semreg.ContractKernelV1 }},
+		{name: "extra PV native owner", mutate: func(pv, _ *graph.LensRelation) { pv.Definition.Owner.Repository = "synthetic" }},
+		{name: "wrong PV relation", mutate: func(pv, _ *graph.LensRelation) { pv.Definition.ID = "pv.relation.inverter_input" }},
+		{name: "wrong PV relation version", mutate: func(pv, _ *graph.LensRelation) { pv.Definition.Version = "2.0.0" }},
+		{name: "wrong PV direction", mutate: func(pv, _ *graph.LensRelation) { pv.Orientation = graph.OrientationAsCore }},
+		{name: "interface alone", mutate: func(_, battery *graph.LensRelation) { battery.To = "interface" }},
+		{name: "candidate battery edge", mutate: func(_, battery *graph.LensRelation) { battery.State = semreg.LinkCandidate }},
+		{name: "incoherent battery edge", mutate: func(_, battery *graph.LensRelation) { battery.Coherence = "conflicting" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pv, battery := attachPV, attachBattery
+			if tc.mutate != nil {
+				tc.mutate(&pv, &battery)
+			}
+			energy := page
+			energy.Relations = []graph.LensRelation{pv, battery}
+			script := newFeedScript(ref)
+			script.setLens(ref, lensHierarchy, page)
+			script.setLens(ref, lensComposition, page)
+			script.setLens(ref, lensEnergy, energy)
+			prepared := mustPrepare(t, script, ref, true)
+			inverter, _ := resultByID(prepared.results, "hybrid-inverter")
+			storage, _ := resultByID(prepared.results, "storage-inverter")
+			if storage.ParentResourceID != "storage" {
+				t.Fatalf("separate storage parent changed: %+v", storage)
+			}
+			if !tc.qualified {
+				if inverter.ParentResourceID != "pv" {
+					t.Fatalf("unproven hybrid changed PV hierarchy: %+v", inverter)
+				}
+				return
+			}
+			parent, ok := resultByID(prepared.results, inverter.ParentResourceID)
+			child, _ := resultByID(prepared.results, "battery")
+			if !ok || parent.Family != "pv storage hybrid" || child.ParentResourceID != inverter.ResourceID {
+				t.Fatalf("qualified hierarchy: parent %+v, inverter %+v, battery %+v", parent, inverter, child)
+			}
+			assertHybridSurvivesIncompleteCuts(t, script, page, pv)
+		})
+	}
+}
+
+func assertHybridSurvivesIncompleteCuts(t *testing.T, script *feedScript, page graph.LensResult, pv graph.LensRelation) {
+	t.Helper()
+	node := openFeedNode(t, 4782, feedTokenB)
+	binding := newFeedBinding(t, t.TempDir(), node)
+	output := New(binding, true, nil)
+	session := newOutputSession(nil)
+	apply := func(ref graph.CutRef) {
+		t.Helper()
+		if err := output.applyCut(context.Background(), script, semdriver.SemanticCut{Ref: ref}, session, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply(page.Cut)
+	inverter := binding.EntityAddress("hybrid-inverter")
+	battery := binding.EntityAddress("battery")
+	hybrid := binding.ParentAddress("hybrid-inverter")
+	if inverter == "" || battery == "" || hybrid == "" || !node.NestedUnder(battery, inverter) {
+		t.Fatal("ordinary publication did not place the battery in the hybrid")
+	}
+	page.Cut = cutRef("hybrid-truncated-energy", graph.CutComplete)
+	script.setLens(page.Cut, lensHierarchy, page)
+	script.setLens(page.Cut, lensComposition, page)
+	energy := graph.LensResult{Cut: page.Cut, Resources: page.Resources, Relations: []graph.LensRelation{pv},
+		Frontier: []graph.FrontierEntry{{ResourceID: "hybrid-inverter", Reason: graph.FrontierFanoutLimit, NotFollowed: 1}},
+	}
+	script.setLens(page.Cut, lensEnergy, energy)
+	apply(page.Cut)
+	if binding.ParentAddress("hybrid-inverter") != hybrid || binding.ParentAddress("battery") != inverter ||
+		!node.NestedUnder(battery, inverter) {
+		t.Fatal("truncated energy lens removed the last qualified battery hierarchy")
+	}
+	page.Cut = cutRef("hybrid-partial", graph.CutPartial)
+	page.Cut.NotIncluded = oneGap("asset-hybrid", graph.NotIncludedSourceUnavailable)
+	script.setLens(page.Cut, lensHierarchy, page)
+	script.setLens(page.Cut, lensComposition, page)
+	apply(page.Cut)
+	if binding.ParentAddress("hybrid-inverter") != hybrid || binding.ParentAddress("battery") != inverter ||
+		!node.NestedUnder(battery, inverter) {
+		t.Fatal("partial cut removed the last qualified battery hierarchy")
+	}
+	page.Cut = cutRef("hybrid-detached-battery", graph.CutComplete)
+	script.setLens(page.Cut, lensHierarchy, page)
+	script.setLens(page.Cut, lensComposition, page)
+	script.setLens(page.Cut, lensEnergy, graph.LensResult{Cut: page.Cut, Resources: page.Resources, Relations: []graph.LensRelation{pv}})
+	apply(page.Cut)
+	if binding.ParentAddress("hybrid-inverter") != binding.EntityAddress("pv") || binding.ParentAddress("battery") != "" {
+		t.Fatal("complete energy lens did not apply the detached battery hierarchy")
+	}
+}
+
+func TestStorageInterfaceOwnerRequiresUniqueQualifiedLink(t *testing.T) {
+	ref := cutRef("storage", graph.CutComplete)
+	coupled := qualifiedRelation("relation.storage_coupling", "inverter", "interface", "asset-inverter", graph.CoreSupplies)
+	coupled.Definition = semreg.CoreElement("relation.storage_coupling", "1.0.0")
+	coupled.Orientation = graph.OrientationAsCore
+	for _, tc := range []struct {
+		name      string
+		mutate    func(*graph.LensResult)
+		qualified bool
+	}{
+		{name: "qualified", qualified: true},
+		{name: "unrelated omitted asset", qualified: true, mutate: func(page *graph.LensResult) {
+			page.Cut.NotIncluded = oneGap("asset-unrelated", graph.NotIncludedSourceUnavailable)
+		}},
+		{name: "absent", mutate: func(page *graph.LensResult) { page.Relations = nil }},
+		{name: "relation owner arm", mutate: func(page *graph.LensResult) { page.Relations[0].Definition.Owner.Kind = semreg.OwnerPack }},
+		{name: "wrong owning contract", mutate: func(page *graph.LensResult) { page.Relations[0].Definition.Owner.Contract = "helianthus.synthetic/v1" }},
+		{name: "extra pack owner", mutate: func(page *graph.LensResult) { page.Relations[0].Definition.Owner.Pack.ID = "helianthus.pack.storage" }},
+		{name: "extra pack version", mutate: func(page *graph.LensResult) { page.Relations[0].Definition.Owner.Pack.Version = "1.1.0" }},
+		{name: "extra native owner", mutate: func(page *graph.LensResult) { page.Relations[0].Definition.Owner.Repository = "synthetic" }},
+		{name: "wrong relation ID", mutate: func(page *graph.LensResult) { page.Relations[0].Definition.ID = "relation.electrical_supply" }},
+		{name: "wrong relation version", mutate: func(page *graph.LensResult) { page.Relations[0].Definition.Version = "2.0.0" }},
+		{name: "inverse", mutate: func(page *graph.LensResult) { page.Relations[0].Orientation = graph.OrientationInverse }},
+		{name: "wrong type", mutate: func(page *graph.LensResult) { page.Relations[0].CoreType = graph.CoreGroups }},
+		{name: "outside energy plane", mutate: func(page *graph.LensResult) { page.Relations[0].InPlane = false }},
+		{name: "candidate", mutate: func(page *graph.LensResult) { page.Relations[0].State = semreg.LinkCandidate }},
+		{name: "conflicted", mutate: func(page *graph.LensResult) { page.Relations[0].Coherence = graph.CoherenceConflict }},
+		{name: "other inverter", mutate: func(page *graph.LensResult) { page.Relations[0].From = "decoy-inverter" }},
+		{name: "missing target", mutate: func(page *graph.LensResult) { page.Relations[0].To = "missing" }},
+		{name: "wrong target kind", mutate: func(page *graph.LensResult) { page.Resources[1].Resource.Kind = "resource.battery" }},
+		{name: "withdrawn target", mutate: func(page *graph.LensResult) { page.Resources[1].Resource.State = semreg.ResourceWithdrawn }},
+		{name: "omitted target asset", mutate: func(page *graph.LensResult) {
+			page.Cut.NotIncluded = oneGap("asset-storage", graph.NotIncludedSourceUnavailable)
+		}},
+		{name: "multiple distinct targets", mutate: func(page *graph.LensResult) {
+			other := page.Relations[0]
+			other.To = "other-interface"
+			page.Relations = append(page.Relations, other)
+		}},
+		{name: "omitted competing target", mutate: func(page *graph.LensResult) {
+			other := page.Relations[0]
+			other.To = "other-interface"
+			page.Relations = append(page.Relations, other)
+			page.Resources[2].AssetID = "asset-other-storage"
+			page.Cut.NotIncluded = oneGap("asset-other-storage", graph.NotIncludedSourceUnavailable)
+		}},
+		{name: "competing target outside cut", mutate: func(page *graph.LensResult) {
+			other := page.Relations[0]
+			other.To, other.InPlane, other.Coherence = "other-interface", false, graph.CoherenceOutsideCut
+			page.Relations = append(page.Relations, other)
+			page.Resources = slices.Delete(page.Resources, 2, 3)
+			page.Cut.NotIncluded = oneGap("asset-other-storage", graph.NotIncludedSourceUnavailable)
+		}},
+		{name: "excluded competing endpoint", mutate: func(page *graph.LensResult) {
+			other := page.Relations[0]
+			other.To, other.InPlane, other.Coherence = "other-interface", false, graph.CoherenceExcluded
+			page.Relations = append(page.Relations, other)
+			page.Resources = slices.Delete(page.Resources, 2, 3)
+			page.Cut.NotIncluded = oneGap("asset-other-storage", graph.NotIncludedExcluded)
+		}},
+		{name: "truncated inverter edges", mutate: func(page *graph.LensResult) {
+			page.Frontier = []graph.FrontierEntry{{ResourceID: "inverter", Reason: graph.FrontierFanoutLimit, NotFollowed: 1}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page := graph.LensResult{Cut: ref, Resources: []graph.LensResource{
+				lensResource("inverter", "resource.inverter", "asset-inverter"),
+				lensResource("interface", "resource.storage_interface", "asset-storage"),
+				lensResource("other-interface", "resource.storage_interface", "asset-storage"),
+				lensResource("decoy-inverter", "resource.inverter", "asset-other"),
+			}, Relations: []graph.LensRelation{coupled}}
+			script := newFeedScript(ref)
+			topology := graph.LensResult{Cut: ref, Resources: page.Resources[:1]}
+			script.setLens(ref, lensHierarchy, topology)
+			script.setLens(ref, lensComposition, topology)
+			if tc.mutate != nil {
+				tc.mutate(&page)
+			}
+			script.setLens(ref, lensEnergy, page)
+			prepared := mustPrepare(t, script, ref, true)
+			owner, admitted := prepared.batteryOwners["inverter"]
+			if admitted != tc.qualified || (admitted && (owner.resource != "interface" || prepared.assets[owner.resource] != "asset-storage")) {
+				t.Fatalf("ordinary owner = %+v, admitted = %t", owner, admitted)
+			}
+		})
 	}
 }

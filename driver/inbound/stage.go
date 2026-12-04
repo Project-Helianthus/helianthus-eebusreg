@@ -161,7 +161,7 @@ func (w *world) relationWithdrawals(scope Scope) ([]semreg.RelationKey, error) {
 		if ids[link.from] == "" || ids[link.to] == "" {
 			return nil, errors.New("inbound: a withdrawn relation names a missing resource")
 		}
-		keys = append(keys, semreg.RelationKey{Definition: thermalRef(link.relation), From: ids[link.from], To: ids[link.to]})
+		keys = append(keys, semreg.RelationKey{Definition: semreg.PackElement(thermalRef(link.relation)), From: ids[link.from], To: ids[link.to]})
 	}
 	sort.Slice(keys, func(i, j int) bool {
 		if keys[i].Definition.ID != keys[j].Definition.ID {

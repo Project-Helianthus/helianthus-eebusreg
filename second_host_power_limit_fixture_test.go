@@ -1,10 +1,12 @@
 package eebusruntime
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +16,8 @@ import (
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/operation"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/packs/energymanagement"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/packs/pv"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/packs/storage"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/packs/thermal"
 )
 
@@ -289,7 +293,7 @@ func secondHostPowerBatch(plant routerPlant) semreg.PublicationBatch {
 	}
 	if plant.pack == "helianthus.pack.evse" {
 		relation := routerConnectorRelation("resource:station:01", "resource:evse:01")
-		relation.Definition = routerRef(plant.pack, "evse.relation.asset_evse")
+		relation.Definition = semreg.PackElement(routerRef(plant.pack, "evse.relation.asset_evse"))
 		batch.RelationUpserts = append([]semreg.RelationInstance{relation}, batch.RelationUpserts...)
 	}
 	for _, source := range snapshot.Sources {
@@ -316,4 +320,86 @@ func (owner *secondHostPowerOwner) Stop(context.Context) semdriver.CloseReport {
 		owner.unregister()
 	}
 	return semdriver.CloseReport{Confirmed: true}
+}
+
+func NewSecondHostBatteryOwnerFactory(t *testing.T, coupled bool) *SecondHostPowerOwnerFactory {
+	t.Helper()
+	plant := routerPlant{
+		asset: "asset:hybrid", binding: "binding:storage-interface", source: "source:storage-interface",
+		epoch: "epoch:storage-interface", generation: "1", service: "service:storage-interface", capability: "capability:dc-power",
+		resource: "resource:storage-interface", pack: "helianthus.pack.storage", operation: "storage.operation.set_dc_power",
+		argument: "storage.setpoint.dc_power", dimension: "storage.dimension.interface",
+	}
+	route := routerRoute(plant)
+	route.For.Key.PackVersion = "1.1.0"
+	route.Owner.For = route.For
+	route.Operation.Pack.Version, route.Operation.Version = "1.1.0", "1.1.0"
+	kernel, err := semreg.NewGraphPublicationKernel(semreg.AssetID(plant.asset), routerCatalog(t), pv.New(), storage.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	plant.snapshot = routerApply(t, kernel, secondHostBatteryBatch(plant, route, coupled))
+	return &SecondHostPowerOwnerFactory{owners: map[semdriver.InstanceKey]*secondHostPowerOwner{
+		"storage-interface": {t: t, plant: plant, setting: &route},
+	}}
+}
+
+func secondHostBatteryBatch(plant routerPlant, route semdriver.SettingRoute, coupled bool) semreg.PublicationBatch {
+	const inverter, array, bank, system = "resource:hybrid-inverter", "resource:hybrid-array", "resource:hybrid-battery", "resource:hybrid-pv"
+	batch := routerBatch(plant.asset, plant.source, plant.epoch, plant.generation, "1", "0")
+	interfaceID := semreg.ResourceID(plant.resource)
+	pvSystem := routerResource(system, "resource.pv_system", "pv", "", true)
+	pvSystem.Anchor.Class = semreg.AnchorFunction
+	pvArray := routerResource(array, "resource.pv_array", "array", "", true)
+	pvArray.Anchor.Class = semreg.AnchorFunction
+	inverterRow := routerResource(inverter, "resource.inverter", "inverter", "", true)
+	batch.ResourceUpserts = []semreg.Resource{
+		pvArray,
+		routerResource(bank, "resource.battery", "bank", "", true),
+		inverterRow, pvSystem,
+		routerResource(plant.resource, "resource.storage_interface", "interface", inverter, false),
+	}
+	makeRelation := func(ref semreg.ElementRef, from, to string) semreg.RelationInstance {
+		return semreg.RelationInstance{
+			Definition: ref, From: semreg.ResourceID(from), To: semreg.ResourceID(to),
+			State: semreg.LinkQualified, Revision: "1", BasisClass: semreg.RelationConfiguration,
+			Basis: []semreg.EvidenceRef{routerEvidence("qualified-attachment:" + to)}, Origin: inverterRow.Origin,
+		}
+	}
+	storageRef := semreg.CoreElement("relation.storage_coupling", "1.0.0")
+	batch.RelationUpserts = []semreg.RelationInstance{
+		makeRelation(semreg.PackElement(routerRef("helianthus.pack.pv", "pv.relation.inverter_array")), inverter, array),
+		makeRelation(semreg.PackElement(routerRef("helianthus.pack.pv", "pv.relation.system_inverter")), system, inverter),
+		makeRelation(storageRef, inverter, bank),
+	}
+	if coupled {
+		batch.RelationUpserts = append(batch.RelationUpserts, makeRelation(storageRef, inverter, plant.resource))
+	}
+	slices.SortFunc(batch.RelationUpserts, func(a, b semreg.RelationInstance) int {
+		if c := cmp.Compare(a.Definition.ID, b.Definition.ID); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.To, b.To)
+	})
+	batch.SourceUpserts = []semreg.SourceDescriptor{routerSource(plant.source, plant.epoch)}
+	batch.BindingUpserts = []semreg.NativeBinding{routerBinding(plant.asset, plant.binding, plant.source, plant.epoch, plant.generation)}
+	batch.IdentityLinkUpserts = []semreg.IdentityLink{{
+		AssetID: semreg.AssetID(plant.asset), BindingID: route.Route.BindingID, State: semreg.LinkQualified,
+		Basis: []semreg.EvidenceRef{routerEvidence("storage-interface-binding")}, Revision: "1", Resource: &interfaceID,
+	}}
+	batch.ServiceUpserts = []semreg.ServiceInstance{{
+		InstanceID: route.Route.ServiceInstance, AssetID: semreg.AssetID(plant.asset),
+		Definition: semreg.DefinitionRef{Pack: route.Operation.Pack, ID: "storage.service.interface", Version: route.Operation.Version},
+		BindingID:  route.Route.BindingID, SourceEpochID: route.Route.SourceEpochID, DriverGeneration: route.Route.DriverGeneration,
+		Qualification: semreg.QualificationQualified, Availability: semreg.AvailabilityAvailable, Revision: "1", Resource: &interfaceID,
+	}}
+	batch.CapabilityUpserts = []semreg.CapabilityInstance{{
+		InstanceID: route.Route.CapabilityInstance, AssetID: semreg.AssetID(plant.asset), ServiceInstance: route.Route.ServiceInstance,
+		Definition: semreg.DefinitionRef{Pack: route.Operation.Pack, ID: "storage.capability.set_dc_power", Version: route.Operation.Version},
+		BindingID:  route.Route.BindingID, SourceEpochID: route.Route.SourceEpochID, DriverGeneration: route.Route.DriverGeneration,
+		Qualification: semreg.QualificationQualified, Availability: semreg.AvailabilityAvailable, Revision: "1",
+		Constraints:        []semreg.TypedField{routerQuantity(plant.argument, "-149", "unit.watt")},
+		ActivationEvidence: []semreg.EvidenceRef{routerEvidence("DC setpoint capability")},
+	}}
+	return batch
 }

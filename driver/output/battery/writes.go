@@ -20,7 +20,7 @@ func (control *controlFeature) onSetpoint(msg *spineapi.Message) {
 		if item.SetpointId != nil {
 			row, ok := control.setpoints[*item.SetpointId]
 			if args := setpointArguments(row, item); ok && args != nil && setpointFilters(msg, *item.SetpointId) {
-				result = control.dispatch(row, args)
+				result = control.dispatch(row, args, msg.WriteApprovalDeadline)
 				if result.ErrorNumber == model.ErrorNumberTypeNoError {
 					control.setpointUpdate(msg, item)
 				}
@@ -63,7 +63,7 @@ func (control *controlFeature) approveConfigurationKey(msg *spineapi.Message, it
 	if value.Kind == "" {
 		return rejected("")
 	}
-	result := control.dispatch(row, []semreg.TypedField{{ID: semreg.DefinitionID(row.element), Value: value}})
+	result := control.dispatch(row, []semreg.TypedField{{ID: semreg.DefinitionID(row.element), Value: value}}, msg.WriteApprovalDeadline)
 	if result.ErrorNumber == model.ErrorNumberTypeNoError {
 		msg.FilterPartial = model.NewFilterTypePartial()
 	}
@@ -234,12 +234,12 @@ func configFilters(msg *spineapi.Message, id model.DeviceConfigurationKeyIdType)
 	return ok && selector.KeyId != nil && *selector.KeyId == id
 }
 
-func (control *controlFeature) dispatch(row controlRow, args []semreg.TypedField) model.ErrorType {
+func (control *controlFeature) dispatch(row controlRow, args []semreg.TypedField, deadline time.Time) model.ErrorType {
 	owner := control.route
 	ref := operationRef("operation", row.operation)
 	reason := string(ref.ID)
 	if owner.PeerWrite != nil {
-		approved, detail := owner.PeerWrite(owner.Snapshot, owner.Resource, ref, args, "CEM", row.clause)
+		approved, detail := owner.PeerWrite(owner.Snapshot, owner.Resource, ref, args, "CEM", row.clause, deadline)
 		if approved {
 			return model.ErrorType{ErrorNumber: model.ErrorNumberTypeNoError}
 		}

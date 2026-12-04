@@ -312,7 +312,7 @@ func evseRelations(spec evseSpec) []semreg.RelationInstance {
 
 func evseConnectorRelation(evse, connector string) semreg.RelationInstance {
 	return semreg.RelationInstance{
-		Definition: definitionRef(packEVSE, relationEVSEConnector), From: semreg.ResourceID(evse), To: semreg.ResourceID(connector),
+		Definition: semreg.PackElement(definitionRef(packEVSE, relationEVSEConnector)), From: semreg.ResourceID(evse), To: semreg.ResourceID(connector),
 		State: semreg.LinkQualified, BasisClass: semreg.RelationConfiguration, Basis: []semreg.EvidenceRef{evidence("relation-" + connector)},
 		Origin: operatorOrigin("relation-" + connector), Revision: "1",
 	}
@@ -338,7 +338,7 @@ func connectorPhaseRelation(spec evseSpec, connector, phase string) semreg.Relat
 	epoch := semreg.SourceEpochID(spec.epoch)
 	binding := semreg.NativeBindingID(spec.binding)
 	return semreg.RelationInstance{
-		Definition: definitionRef(packEVSE, relationConnectorPhase), From: semreg.ResourceID(connector), To: semreg.ResourceID(phase),
+		Definition: semreg.PackElement(definitionRef(packEVSE, relationConnectorPhase)), From: semreg.ResourceID(connector), To: semreg.ResourceID(phase),
 		State: semreg.LinkQualified, BasisClass: semreg.RelationGateRule, Basis: []semreg.EvidenceRef{proof},
 		Origin: semreg.OriginRef{
 			OriginID: semreg.OriginID("origin:phase:" + connector + ":" + phase), Kind: semreg.OriginNativeObservation,

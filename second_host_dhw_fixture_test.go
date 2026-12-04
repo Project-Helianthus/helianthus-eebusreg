@@ -67,7 +67,7 @@ func secondHostDHWBatch(plant routerPlant, route semdriver.SettingRoute, capabil
 	system.Anchor.Class = semreg.AnchorFunction
 	batch.ResourceUpserts = []semreg.Resource{circuit, system}
 	batch.RelationUpserts = []semreg.RelationInstance{{
-		Definition: routerRef(plant.pack, "thermal.relation.system_member"), From: system.ResourceID, To: resource,
+		Definition: semreg.PackElement(routerRef(plant.pack, "thermal.relation.system_member")), From: system.ResourceID, To: resource,
 		State: semreg.LinkQualified, Revision: "1", BasisClass: semreg.RelationConfiguration,
 		Basis: []semreg.EvidenceRef{routerEvidence("DHW system membership")}, Origin: system.Origin,
 	}}
