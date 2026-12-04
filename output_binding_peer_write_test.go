@@ -107,6 +107,14 @@ func newPeerRouter(t *testing.T, ref semreg.DefinitionRef, primary semreg.TypedF
 		For: element, Operation: ref, Owner: semdriver.SourceRef{For: element, Producer: node, PathKey: "peer-setting"},
 		Route: operation.Route{CapabilityInstance: capID, ServiceInstance: serviceID, BindingID: binding, SourceID: source, SourceEpochID: epoch, DriverGeneration: generation},
 	}
+	if ref.ID == "thermal.room.operation_set_temperature" {
+		route.Limits = &semdriver.ValueLimits{
+			Min:      &semreg.Quantity{Number: routerDecimal("288"), Unit: "unit.kelvin"},
+			Max:      &semreg.Quantity{Number: routerDecimal("303"), Unit: "unit.kelvin"},
+			Origin:   semdriver.LimitDeviceQuery,
+			Evidence: []semreg.EvidenceRef{routerEvidence("peer-room-setting-limits")},
+		}
+	}
 	owner := &peerOwner{IntentOwner: call.NewIntentOwner("runtime:peer")}
 	cut := semdriver.SemanticCut{Ref: graph.CutRef{CutID: routerEvidence("peer-cut").Digest}, Snapshots: []semreg.Snapshot{snapshot}, SettingRoutes: []semdriver.SettingRoute{route}}
 	router, err := call.NewRouter(call.Config{Capture: &routerCapture{cuts: map[string]semdriver.SemanticCut{asset: cut}}, Owner: owner, Now: func() time.Time { return time.Unix(1_700_000_001, 0).UTC() }})

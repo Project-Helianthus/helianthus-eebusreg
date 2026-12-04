@@ -1,6 +1,7 @@
 package eebusfacade
 
 import (
+	"context"
 	"encoding/json"
 	"go/ast"
 	"go/parser"
@@ -10,6 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/inbound"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/host"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/operation"
 	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	"github.com/Project-Helianthus/helianthus-spine-go/model"
 	"github.com/Project-Helianthus/helianthus-spine-go/spine"
@@ -357,4 +363,146 @@ func assertRoomSetpointInitialReads(t *testing.T, rig *useCaseRig, features ...s
 			}
 		}
 	}
+}
+
+const roomRouteDriverKind = "synthetic-room-setpoint"
+const roomRouteCapability = "thermal.room.capability_set_temperature"
+
+type roomRouteFactory struct {
+	instance *roomRouteInstance
+}
+
+func (f roomRouteFactory) Descriptor() semdriver.Descriptor {
+	return semdriver.Descriptor{Kinds: []semdriver.DriverKind{roomRouteDriverKind}}
+}
+
+func (f roomRouteFactory) Plan(config semdriver.Config) ([]semdriver.InstancePlan, error) {
+	return []semdriver.InstancePlan{{Driver: roomRouteDriverKind, Instance: semdriver.InstanceKey(config.Instance)}}, nil
+}
+
+func (f roomRouteFactory) Construct(context.Context, semdriver.InstancePlan) (semdriver.Instance, error) {
+	return f.instance, nil
+}
+
+type roomRouteInstance struct {
+	session   semdriver.Session
+	publisher *inbound.Publisher
+	remote    inbound.Remote
+	sends     []string
+}
+
+func (i *roomRouteInstance) Start(ctx context.Context, session semdriver.Session) error {
+	i.session = session
+	scope := session.(semdriver.ResourceIdentitySession).ResourceIdentity().Scope()
+	var err error
+	i.publisher, err = inbound.New(inbound.Scope{Installation: scope.Installation, Instance: string(scope.Instance), Bridge: string(scope.Bridge)})
+	if err != nil {
+		return err
+	}
+	reading := inbound.Reading{
+		Field: "room_temperature_setpoint", Text: "20", Unit: "degC", Carrier: "reply",
+		Generation: 4, ObservedUnix: time.Now().UnixNano(), Writable: true, Feature: "setpoint/9/key/11",
+	}
+	reading.RoomSetpointLimits.Minimum = "15"
+	reading.RoomSetpointLimits.Maximum = "25"
+	reading.RoomSetpointLimits.Step = "0.5"
+	i.remote = inbound.Remote{
+		SKI: "synthetic-room", Device: "synthetic-room-device", Generation: 4, Ready: true,
+		Entities: []inbound.Entity{{Type: "HVACRoom", Address: []uint64{7, 3}, Readings: []inbound.Reading{reading}}},
+		Command: func(kind, operation, feature, entity, value string) error {
+			i.sends = append(i.sends, strings.Join([]string{kind, operation, feature, entity, value}, " "))
+			return nil
+		},
+	}
+	_, err = i.publisher.Apply(ctx, session, []inbound.Remote{i.remote})
+	return err
+}
+
+func (*roomRouteInstance) FenceWithdrawal() {}
+func (*roomRouteInstance) Stop(context.Context) semdriver.CloseReport {
+	return semdriver.CloseReport{Confirmed: true}
+}
+
+func TestManagedRoomSetpointOrdinarySession(t *testing.T) {
+	for _, tc := range []struct {
+		name, coefficient, bound string
+		stale                    bool
+		want                     operation.DeliveryState
+	}{
+		{name: "changed in range", coefficient: "29465", want: operation.DeliverySent},
+		{name: "above maximum", coefficient: "29865", bound: "max", want: operation.DeliveryNotSent},
+		{name: "off step", coefficient: "29441", bound: "step", want: operation.DeliveryNotSent},
+		{name: "stale owner", coefficient: "29465", stale: true, want: operation.DeliveryNotSent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			i := &roomRouteInstance{}
+			site, err := host.Open(ctx, host.Config{
+				InstallationKey: "installation.room", BridgeID: "bridge.room", StateDir: t.TempDir(),
+				Instances: []host.InstanceConfig{{Kind: roomRouteDriverKind, Instance: "instance.room", Enabled: true}},
+			}, roomRouteFactory{instance: i})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := site.Close(ctx); err != nil {
+					t.Errorf("close synthetic host: %v", err)
+				}
+			}()
+			if err := site.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := site.WaitInitial(ctx); err != nil {
+				t.Fatal(err)
+			}
+			request := roomRouteRequest(t, ctx, site, tc.coefficient)
+			if tc.stale {
+				if _, err := i.publisher.StopGeneration(ctx, i.session, i.remote.SKI, i.remote.Generation); err != nil {
+					t.Fatal(err)
+				}
+			}
+			result, err := i.session.ScopedOperations().Invoke(ctx, request)
+			if err != nil || result.Delivery != tc.want {
+				t.Fatalf("invoke = %+v, %v; want delivery %s", result, err, tc.want)
+			}
+			if tc.bound != "" && !strings.HasPrefix(result.Reason, "semantic.operation.reason.outside_limit "+tc.bound+"=") {
+				t.Fatalf("refusal = %q, want %s limit refusal", result.Reason, tc.bound)
+			}
+			var want []string
+			if tc.want == operation.DeliverySent {
+				want = []string{"semreg thermal.room.operation_set_temperature setpoint/9/key/11 7.3 " + tc.coefficient}
+			}
+			if !slices.Equal(i.sends, want) {
+				t.Fatalf("native sends = %v, want %v", i.sends, want)
+			}
+		})
+	}
+}
+
+func roomRouteRequest(t *testing.T, ctx context.Context, site *host.Site, coefficient string) semdriver.OperationRequest {
+	t.Helper()
+	cut, err := site.Tree().SemanticInput(semdriver.Filter{}).Capture(ctx, semdriver.Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, snapshot := range cut.Snapshots {
+		for _, capability := range snapshot.Capabilities {
+			if capability.Definition.ID != roomRouteCapability {
+				continue
+			}
+			return semdriver.OperationRequest{
+				AssetID: snapshot.AssetID, BindingID: capability.BindingID, CapabilityInstanceID: capability.InstanceID,
+				Operation: semreg.DefinitionRef{Pack: capability.Definition.Pack, Version: capability.Definition.Version, ID: "thermal.room.operation_set_temperature"},
+				Arguments: []semreg.TypedField{{ID: "thermal.room.setpoint_temperature_setpoint", Value: semreg.Value{
+					Kind: semreg.ValueQuantity, Quantity: &semreg.Quantity{Unit: "unit.kelvin", Number: semreg.Decimal{Coefficient: coefficient, Exponent10: -2}},
+				}}},
+				ExpectedSemanticRevision: snapshot.Revisions.Semantic, ExpectedCapabilityRevision: snapshot.Revisions.Capabilities,
+				ExpectedCapabilityInstanceRevision: capability.Revision, ExpectedDriverGeneration: capability.DriverGeneration,
+				ExpectedSourceEpochID: capability.SourceEpochID, Preconditions: []operation.Precondition{}, Timeout: time.Second,
+			}
+		}
+	}
+	t.Fatal("ordinary Session published no room setpoint capability")
+	return semdriver.OperationRequest{}
 }

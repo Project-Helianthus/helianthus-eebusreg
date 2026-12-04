@@ -9,15 +9,36 @@ import (
 )
 
 func appendRoomSetpoints(remote *inbound.Remote, values []eebusfacade.QualifiedRoomSetpoint) {
-	counts := make(map[string]int)
-	for _, value := range values {
-		if validRoomSetpointOrigin(remote, value) {
-			counts[fmt.Sprint(value.Entity)]++
-		}
+	type roomObservation struct {
+		index     int
+		conflict  bool
+		duplicate bool
 	}
-	for _, value := range values {
-		if !validRoomSetpointOrigin(remote, value) || counts[fmt.Sprint(value.Entity)] != 1 {
+	rooms := make(map[string]roomObservation)
+	for i, value := range values {
+		if !validRoomSetpointOrigin(remote, value) {
 			continue
+		}
+		address := fmt.Sprint(value.Entity)
+		room, exists := rooms[address]
+		if !exists {
+			rooms[address] = roomObservation{index: i}
+			continue
+		}
+		first := values[room.index]
+		room.duplicate = true
+		room.conflict = room.conflict || first.Device != value.Device || first.Feature != value.Feature ||
+			first.Selector != value.Selector || first.Value != value.Value || first.Carrier != value.Carrier ||
+			!first.ObservedAt.Equal(value.ObservedAt)
+		rooms[address] = room
+	}
+	for i, value := range values {
+		room, exists := rooms[fmt.Sprint(value.Entity)]
+		if !exists || room.index != i || room.conflict || !validRoomSetpointOrigin(remote, value) {
+			continue
+		}
+		if room.duplicate {
+			value.Limits = nil
 		}
 		index := slices.IndexFunc(remote.Entities, func(entity inbound.Entity) bool {
 			return slices.Equal(entity.Address, value.Entity)
@@ -31,12 +52,24 @@ func appendRoomSetpoints(remote *inbound.Remote, values []eebusfacade.QualifiedR
 			continue
 		}
 		remote.Device = value.Device
-		entity.Readings = append(entity.Readings, inbound.Reading{
-			Field: "room_temperature_setpoint", Text: fmt.Sprintf("%de%d", value.Value.Coefficient, value.Value.Scale), Unit: "degC",
+		reading := inbound.Reading{
+			Field: "room_temperature_setpoint", Text: roomSetpointDecimal(value.Value), Unit: "degC",
 			Carrier: value.Carrier, Generation: value.Generation, ObservedUnix: value.ObservedAt.UnixNano(),
 			Feature: fmt.Sprintf("setpoint/%d/key/%d", value.Feature, value.Selector), Writable: value.Limits != nil,
-		})
+		}
+		if limits := value.Limits; limits != nil {
+			reading.RoomSetpointLimits.Minimum = roomSetpointDecimal(limits.Minimum)
+			reading.RoomSetpointLimits.Maximum = roomSetpointDecimal(limits.Maximum)
+			if limits.Step != nil {
+				reading.RoomSetpointLimits.Step = roomSetpointDecimal(*limits.Step)
+			}
+		}
+		entity.Readings = append(entity.Readings, reading)
 	}
+}
+
+func roomSetpointDecimal(value eebusfacade.NativeSetpointNumber) string {
+	return fmt.Sprintf("%de%d", value.Coefficient, value.Scale)
 }
 
 func validRoomSetpointOrigin(remote *inbound.Remote, value eebusfacade.QualifiedRoomSetpoint) bool {

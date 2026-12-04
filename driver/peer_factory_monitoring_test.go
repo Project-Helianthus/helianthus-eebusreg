@@ -103,6 +103,23 @@ func TestManagedRoomSetpointDriverHandoff(t *testing.T) {
 		t.Fatalf("wrong managed route: %+v", session.routes)
 	}
 
+	limits := session.routes[0].Limits
+	if limits == nil || limits.Origin != semdriver.LimitDeviceQuery || len(limits.Evidence) != 1 {
+		t.Fatalf("missing source-backed limits: %+v", limits)
+	}
+	for _, bound := range []struct {
+		got  *semreg.Quantity
+		want semreg.Decimal
+	}{
+		{limits.Min, semreg.Decimal{Coefficient: "28915", Exponent10: -2}},
+		{limits.Max, semreg.Decimal{Coefficient: "30115", Exponent10: -2}},
+		{limits.Step, semreg.Decimal{Coefficient: "5", Exponent10: -1}},
+	} {
+		if bound.got == nil || bound.got.Unit != "unit.kelvin" || bound.got.Number != bound.want {
+			t.Fatalf("limit = %+v, want %v kelvin", bound.got, bound.want)
+		}
+	}
+
 	readOnly := notice
 	readOnly.RoomSetpoints = []eebusfacade.QualifiedRoomSetpoint{roomSetpointFixture()}
 	readOnly.RoomSetpoints[0].Limits = nil

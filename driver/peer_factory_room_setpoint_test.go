@@ -17,6 +17,7 @@ func roomSetpointFixture() eebusfacade.QualifiedRoomSetpoint {
 		Limits: &eebusfacade.RoomSetpointLimits{
 			Minimum: eebusfacade.NativeSetpointNumber{Coefficient: 16},
 			Maximum: eebusfacade.NativeSetpointNumber{Coefficient: 28},
+			Step:    &eebusfacade.NativeSetpointNumber{Coefficient: 5, Scale: -1},
 		},
 	}
 }
@@ -54,5 +55,27 @@ func TestRoomSetpointDriverMapping(t *testing.T) {
 	appendRoomSetpoints(&remote, []eebusfacade.QualifiedRoomSetpoint{value, ambiguous})
 	if len(remote.Entities) != 0 {
 		t.Fatalf("ambiguous room published: %+v", remote)
+	}
+}
+
+func TestRoomSetpointDriverRetainsObservationWithConflictingLimits(t *testing.T) {
+	value := roomSetpointFixture()
+	conflicting := value
+	limits := *value.Limits
+	limits.Maximum.Coefficient++
+	conflicting.Limits = &limits
+	remote := inbound.Remote{Device: value.Device, SKI: "synthetic-peer", Generation: 4, Ready: true}
+
+	appendRoomSetpoints(&remote, []eebusfacade.QualifiedRoomSetpoint{value, conflicting})
+
+	if len(remote.Entities) != 1 || len(remote.Entities[0].Readings) != 1 {
+		t.Fatalf("expected one retained observation, got %+v", remote.Entities)
+	}
+	reading := remote.Entities[0].Readings[0]
+	if reading.Text != "215e-1" || reading.Feature != "setpoint/9/key/11" ||
+		reading.ObservedUnix != value.ObservedAt.UnixNano() || reading.Writable ||
+		reading.RoomSetpointLimits.Minimum != "" || reading.RoomSetpointLimits.Maximum != "" ||
+		reading.RoomSetpointLimits.Step != "" {
+		t.Fatalf("expected the original observation without write limits, got %+v", reading)
 	}
 }

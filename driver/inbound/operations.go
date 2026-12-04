@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"strconv"
 	"strings"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
@@ -15,6 +16,7 @@ import (
 type writeCall struct {
 	slot, device, ski, field, feature, entity string
 	generation                                uint64
+	limits                                    *driver.ValueLimits
 }
 
 type commandRoute struct {
@@ -32,7 +34,7 @@ type opSpec struct {
 }
 
 var operationSpecs = map[string]opSpec{
-	"thermal.room.operation_set_temperature":       {"thermal.room.setpoint_temperature_setpoint", "thermal.room.capability_set_temperature", "thermal.service.room"},
+	roomSetpointOperation:                          {"thermal.room.setpoint_temperature_setpoint", "thermal.room.capability_set_temperature", "thermal.service.room"},
 	"thermal.room.operation_set_zone_mode":         {"thermal.room.mode_zone", "thermal.room.capability_set_zone_mode", "thermal.service.room"},
 	"thermal.operation.set_dhw_temperature":        {"thermal.setpoint.dhw_temperature_setpoint", "thermal.capability.set_dhw_temperature", "thermal.service.dhw"},
 	"thermal.operation.set_dhw_mode":               {"thermal.mode.dhw", "thermal.capability.set_dhw_mode", "thermal.service.dhw"},
@@ -160,6 +162,7 @@ func (w *world) admitCommands(remote Remote) {
 	if !remote.Ready || remote.Generation == 0 {
 		return
 	}
+	w.admitRoomSetpointLimits(remote)
 	for _, token := range remote.Commands {
 		switch token {
 		case "overload_protection":
@@ -198,6 +201,86 @@ func (w *world) admitCommands(remote Remote) {
 	}
 }
 
+const roomSetpointOperation = "thermal.room.operation_set_temperature"
+
+func (w *world) admitRoomSetpointLimits(remote Remote) {
+	row, _ := findRow("HVACRoom", "room_temperature_setpoint")
+	seen := map[string]bool{}
+	for _, entity := range remote.Entities {
+		if entity.Type != "HVACRoom" {
+			continue
+		}
+		address := entityText(entity.Address)
+		for _, reading := range entity.Readings {
+			if reading.Field != row.Field || reading.Text == "" {
+				continue
+			}
+			path := sourcePath(reading.Rank, remote.Device, address, row.Fact, "")
+			if seen[path] {
+				delete(w.writes, path)
+				continue
+			}
+			seen[path] = true
+			fact := w.facts[path]
+			if !reading.Writable || reading.Generation != remote.Generation || fact.operation != roomSetpointOperation ||
+				fact.ski != remote.SKI || fact.generation != reading.Generation || fact.feature != reading.Feature ||
+				fact.native != reading.Text || fact.unit != reading.Unit || fact.observed != reading.ObservedUnix ||
+				fact.carrier != reading.Carrier || fact.rank != "producer" {
+				continue
+			}
+			if limits := roomSetpointLimits(row, fact, reading); limits != nil {
+				w.writes[path] = writeCall{device: remote.Device, ski: remote.SKI, limits: limits}
+			}
+		}
+	}
+}
+
+func roomSetpointLimits(row heatingRow, fact placedFact, reading Reading) *driver.ValueLimits {
+	native := reading.RoomSetpointLimits
+	min, minErr := convertTemperature(row, native.Minimum, reading.Unit)
+	max, maxErr := convertTemperature(row, native.Maximum, reading.Unit)
+	if minErr != nil || maxErr != nil || fact.quantity == nil {
+		return nil
+	}
+	lower, _ := decimalRat(min)
+	upper, _ := decimalRat(max)
+	observed, _ := decimalRat(fact.quantity.Number)
+	if lower.Cmp(observed) > 0 || upper.Cmp(observed) < 0 {
+		return nil
+	}
+	unit := fact.quantity.Unit
+	limits := &driver.ValueLimits{
+		Min:    &semreg.Quantity{Number: min, Unit: unit},
+		Max:    &semreg.Quantity{Number: max, Unit: unit},
+		Origin: driver.LimitDeviceQuery,
+	}
+	if native.Step != "" {
+		step, err := parseDecimal(native.Step)
+		if err != nil || step.Coefficient == "0" || strings.HasPrefix(step.Coefficient, "-") {
+			return nil
+		}
+		limits.Step = &semreg.Quantity{Number: step, Unit: unit}
+	}
+	proof, err := proofFor(strings.Join([]string{fact.path, fact.ski, fact.feature, strconv.FormatUint(fact.generation, 10),
+		native.Minimum, native.Maximum, native.Step}, "\n"), reading.Unit)
+	if err != nil {
+		return nil
+	}
+	limits.Evidence = []semreg.EvidenceRef{proof}
+	if limits.Validate() != nil {
+		return nil
+	}
+	return limits
+}
+
+func (w *world) currentRoomSetpointLimits(fact placedFact) *driver.ValueLimits {
+	if fact.operation != roomSetpointOperation || fact.availability != semreg.AvailabilityAvailable ||
+		fact.freshness != semreg.FreshnessFresh {
+		return nil
+	}
+	return w.writes[fact.path].limits
+}
+
 func (w *world) addCommand(remote Remote, token, operationID, feature string, node placedNode) {
 	if _, ok := operationSpec(operationID); !ok {
 		return
@@ -229,7 +312,7 @@ func (w *world) kindNodes(device, kind string) []placedNode {
 func (w *world) indexTargets() {
 	w.targets = map[string]callTarget{}
 	for _, fact := range w.facts {
-		if fact.withdrawn || fact.operation == "" || fact.feature == "" || fact.generation == 0 {
+		if !w.routableFact(fact) {
 			continue
 		}
 		w.targets[fact.path] = callTarget{
@@ -444,7 +527,7 @@ func operationRecords(scope Scope, current *world, ids map[string]semreg.Resourc
 	sort.Strings(paths)
 	for _, path := range paths {
 		fact := current.facts[path]
-		if fact.withdrawn || fact.operation == "" || fact.feature == "" || fact.generation == 0 || !admittedSample(fact) {
+		if !current.routableFact(fact) || !admittedSample(fact) {
 			continue
 		}
 		if err := add(fact.device, fact.slot, fact.operation, fact.feature, fact.generation, factValue(fact)); err != nil {
@@ -576,7 +659,11 @@ func (p *Publisher) bindExecutors(session driver.Session, tx driver.PublicationT
 		if err := tx.DeclareSettingRoute(owned); err != nil {
 			return err
 		}
-		cancel, err := session.RegisterExecutor(owned, nativeExecutor{publisher: p, session: session, path: route.Owner.PathKey})
+		executor := nativeExecutor{publisher: p, session: session, path: route.Owner.PathKey}
+		if route.Limits != nil {
+			executor.limitProof = route.Limits.Evidence[0].Digest
+		}
+		cancel, err := session.RegisterExecutor(owned, executor)
 		if err != nil {
 			return err
 		}
@@ -613,6 +700,9 @@ func (p *Publisher) stageWrites(native driver.NativeRegistry, current *world) er
 	ids := slotIDs(p.scope, current.nodes)
 	for _, key := range keys {
 		call := current.writes[key]
+		if call.limits != nil {
+			continue
+		}
 		node, ok := current.nodes[call.slot]
 		if !ok {
 			continue
@@ -667,9 +757,10 @@ func (p *Publisher) writeMethod(slot, local string) driver.NativeMethod {
 }
 
 type nativeExecutor struct {
-	publisher *Publisher
-	session   driver.Session
-	path      string
+	publisher  *Publisher
+	session    driver.Session
+	path       string
+	limitProof semreg.Digest
 }
 
 func (e nativeExecutor) Execute(ctx context.Context, dispatch driver.Dispatch) (driver.Completion, error) {
@@ -680,6 +771,10 @@ func (e nativeExecutor) Execute(ctx context.Context, dispatch driver.Dispatch) (
 	target, ok := e.publisher.world.targets[e.path]
 	command := e.publisher.commands[target.ski]
 	blocked := !ok || command == nil
+	if e.limitProof != "" {
+		limits := e.publisher.world.currentRoomSetpointLimits(e.publisher.world.facts[e.path])
+		blocked = blocked || limits == nil || limits.Evidence[0].Digest != e.limitProof
+	}
 	if ok {
 		if _, stopped := e.publisher.world.stopped[target.ski][target.generation]; stopped {
 			blocked = true

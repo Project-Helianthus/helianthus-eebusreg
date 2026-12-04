@@ -340,6 +340,17 @@ func identityGaps(node placedNode) []string {
 	return gaps
 }
 
+func (w *world) routableFact(fact placedFact) bool {
+	if fact.withdrawn || fact.operation == "" || fact.feature == "" || fact.generation == 0 {
+		return false
+	}
+	// Addressed native Setpoints require limits for this exact observation.
+	if fact.operation == roomSetpointOperation && strings.HasPrefix(fact.feature, "setpoint/") {
+		return w.currentRoomSetpointLimits(fact) != nil
+	}
+	return true
+}
+
 func (w *world) routes(scope Scope, ids map[string]semreg.ResourceID) ([]driver.SettingRoute, error) {
 	var routes []driver.SettingRoute
 	paths := make([]string, 0, len(w.facts))
@@ -349,10 +360,14 @@ func (w *world) routes(scope Scope, ids map[string]semreg.ResourceID) ([]driver.
 	sort.Strings(paths)
 	for _, path := range paths {
 		fact := w.facts[path]
-		if fact.withdrawn || fact.operation == "" || fact.feature == "" || fact.generation == 0 {
+		if !w.routableFact(fact) {
 			continue
 		}
-		routes = append(routes, settingRoute(scope, ids, fact.device, fact.slot, fact.fact, fact.operation, fact.feature, fact.path, fact.generation))
+		route := settingRoute(scope, ids, fact.device, fact.slot, fact.fact, fact.operation, fact.feature, fact.path, fact.generation)
+		if limits := w.currentRoomSetpointLimits(fact); limits != nil {
+			route.Limits = copyRoomSetpointLimits(limits)
+		}
+		routes = append(routes, route)
 	}
 	for _, command := range w.commands {
 		argument := operationArgument(command.operation)
@@ -362,6 +377,18 @@ func (w *world) routes(scope Scope, ids map[string]semreg.ResourceID) ([]driver.
 		routes = append(routes, settingRoute(scope, ids, command.device, command.slot, argument, command.operation, command.feature, command.path, command.generation))
 	}
 	return routes, nil
+}
+
+func copyRoomSetpointLimits(limits *driver.ValueLimits) *driver.ValueLimits {
+	copy := *limits
+	min, max := *limits.Min, *limits.Max
+	copy.Min, copy.Max = &min, &max
+	if limits.Step != nil {
+		step := *limits.Step
+		copy.Step = &step
+	}
+	copy.Evidence = append([]semreg.EvidenceRef(nil), limits.Evidence...)
+	return &copy
 }
 
 func settingRoute(scope Scope, ids map[string]semreg.ResourceID, device, slot, elementFact, operationID, feature, path string, generation uint64) driver.SettingRoute {
