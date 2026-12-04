@@ -10,19 +10,36 @@ import (
 
 func boundCEVCPeer(t *testing.T, feature model.FeatureTypeType, seed map[model.FunctionType]any) (func(model.CmdType), func(model.FunctionType) any) {
 	t.Helper()
+	send, read := boundCommandPeer(t, "d:_n:synthetic-ev", feature, seed)
+	return func(cmd model.CmdType) { send(cmd) }, read
+}
+
+func boundCommandPeer(t *testing.T, address string, feature model.FeatureTypeType, seed map[model.FunctionType]any) (func(model.CmdType) model.CmdType, func(model.FunctionType) any) {
+	t.Helper()
 	cem := spine.NewDeviceLocal("", "", "", "", "d:_n:synthetic-cem", model.DeviceTypeTypeEnergyManagementSystem, "")
-	ev := spine.NewDeviceLocal("", "", "", "", "d:_n:synthetic-ev", model.DeviceTypeTypeChargingStation, "")
+	ev := spine.NewDeviceLocal("", "", "", "", address, model.DeviceTypeTypeChargingStation, "")
 	addr := []model.AddressEntityType{1}
 	cemEntity := spine.NewEntityLocal(cem, model.EntityTypeTypeCEM, addr, 0)
 	evEntity := spine.NewEntityLocal(ev, model.EntityTypeTypeEV, addr, 0)
 	client := spine.NewFeatureLocal(1, cemEntity, feature, model.RoleTypeClient)
 	server := spine.NewFeatureLocal(1, evEntity, feature, model.RoleTypeServer)
+	circuitClient := spine.NewFeatureLocal(2, cemEntity, model.FeatureTypeTypeElectricalConnection, model.RoleTypeClient)
+	circuit := spine.NewFeatureLocal(2, evEntity, model.FeatureTypeTypeElectricalConnection, model.RoleTypeServer)
+	const parameters = model.FunctionTypeElectricalConnectionParameterDescriptionListData
 	for function, data := range seed {
-		server.AddFunctionType(function, true, true)
-		server.SetData(function, data)
+		destination := server
+		if function == parameters {
+			destination = circuit
+		}
+		destination.AddFunctionType(function, true, true)
+		destination.SetData(function, data)
 	}
 	cemEntity.AddFeature(client)
 	evEntity.AddFeature(server)
+	if _, ok := seed[parameters]; ok {
+		cemEntity.AddFeature(circuitClient)
+		evEntity.AddFeature(circuit)
+	}
 	cem.AddEntity(cemEntity)
 	ev.AddEntity(evEntity)
 
@@ -37,6 +54,9 @@ func boundCEVCPeer(t *testing.T, feature model.FeatureTypeType, seed map[model.F
 	pump()
 	remote := cem.RemoteDeviceForSki("synthetic-ev").Entity(addr)
 	target := remote.FeatureOfTypeAndRole(feature, model.RoleTypeServer)
+	if !equalPointer(target.Address().Device, model.AddressDeviceType(address)) || !reflect.DeepEqual(target.Address().Entity, addr) {
+		t.Fatalf("unexpected peer address: %+v", target.Address())
+	}
 	if _, err := client.BindToRemote(target.Address()); err != nil {
 		t.Fatal(err)
 	}
@@ -44,21 +64,28 @@ func boundCEVCPeer(t *testing.T, feature model.FeatureTypeType, seed map[model.F
 	if got := ev.BindingManager().BindingsOnFeature(*server.Address()); len(got) != 1 {
 		t.Fatalf("peer binding count = %d", len(got))
 	}
-	return func(cmd model.CmdType) {
+	return func(cmd model.CmdType) model.CmdType {
 			t.Helper()
 			if _, err := remote.Device().Sender().Write(client.Address(), target.Address(), cmd); err != nil {
 				t.Fatal(err)
 			}
-			if writes := pump(); len(writes) != 1 || !reflect.DeepEqual(writes[0].Function, cmd.Function) {
+			writes := pump()
+			if len(writes) != 1 || !reflect.DeepEqual(writes[0].Function, cmd.Function) {
 				t.Fatalf("unexpected writes: %+v", writes)
 			}
+			return writes[0]
 		}, func(function model.FunctionType) any {
 			t.Helper()
-			if _, err := client.RequestRemoteData(function, nil, nil, target); err != nil {
+			reader, source := client, target
+			if function == parameters {
+				reader = circuitClient
+				source = remote.FeatureOfTypeAndRole(model.FeatureTypeTypeElectricalConnection, model.RoleTypeServer)
+			}
+			if _, err := reader.RequestRemoteData(function, nil, nil, source); err != nil {
 				t.Fatal(err)
 			}
 			pump()
-			return target.DataCopy(function)
+			return source.DataCopy(function)
 		}
 }
 
