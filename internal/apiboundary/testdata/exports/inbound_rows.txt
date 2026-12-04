@@ -1,0 +1,17 @@
+func CommandRow.MatchesPhaseLimit
+func CommandRow.MatchesSeries
+func CommandRow.MatchesTariff
+func IncentiveTariffInverse
+func IncentiveTariffWrite
+func PhaseLimitWrite
+func Project
+func ReadIncentiveTariff
+func ReadPhaseLimit
+func ReadSeriesSlot
+func SelectCommand
+func SeriesSlotInverse
+func SeriesSlotWrite
+type CommandRow
+type Fact
+type Observation
+type ReadResult

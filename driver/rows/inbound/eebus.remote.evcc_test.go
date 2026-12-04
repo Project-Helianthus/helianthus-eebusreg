@@ -1,0 +1,56 @@
+package inbound
+
+import (
+	"testing"
+
+	ucapi "github.com/Project-Helianthus/helianthus-eebus-go/usecases/api"
+	"github.com/Project-Helianthus/helianthus-spine-go/model"
+)
+
+func TestEVChargeStateDoesNotInferEVSEFaultOrDisconnect(t *testing.T) {
+	in := Observation{UseCase: model.UseCaseNameTypeEVCommissioningAndConfiguration, Scenario: 7, Name: "chargeState", Paired: true}
+	for state, token := range map[ucapi.EVChargeStateType]string{
+		ucapi.EVChargeStateTypeActive: "charging", ucapi.EVChargeStateTypePaused: "idle", ucapi.EVChargeStateTypeFinished: "complete",
+	} {
+		in.Text = pointer(string(state))
+		got := Project(in)
+		expectSymbol(t, got, "evse.status.charging", token)
+		if len(got.Facts) != 1 || got.EndSession {
+			t.Fatalf("%s produced %+v", state, got)
+		}
+	}
+	for _, state := range []ucapi.EVChargeStateType{ucapi.EVChargeStateTypeError, ucapi.EVChargeStateTypeUnknown} {
+		in.Text = pointer(string(state))
+		if got := Project(in); len(got.Facts) != 0 || got.EndSession {
+			t.Fatalf("%s produced %+v", state, got)
+		}
+	}
+	in.Text = pointer(string(ucapi.EVChargeStateTypeUnplugged))
+	in.Unavailable = true
+	if got := Project(in); len(got.Facts) != 0 || got.EndSession {
+		t.Fatalf("failed unplugged read produced %+v", got)
+	}
+	in.Unavailable = false
+	if got := Project(in); len(got.Facts) != 0 || !got.EndSession {
+		t.Fatalf("successful unplugged read produced %+v", got)
+	}
+}
+
+func TestVehicleIdentificationPreservesBothNativeArms(t *testing.T) {
+	in := Observation{
+		UseCase:  model.UseCaseNameTypeEVCommissioningAndConfiguration,
+		Scenario: 4, Paired: true,
+	}
+	for name, value := range map[string]string{
+		"identificationEui48": "synthetic-eui48",
+		"identificationEui64": "synthetic-eui64",
+	} {
+		in.Name, in.Text = name, &value
+		got := Project(in)
+		if len(got.Facts) != 1 || got.Facts[0].Element != "evse.vehicle.identifier" ||
+			got.Facts[0].Resource != "resource.vehicle" || got.Facts[0].Value.Text == nil ||
+			*got.Facts[0].Value.Text != value || got.Native.Name != name {
+			t.Fatalf("%s produced %+v", name, got)
+		}
+	}
+}
