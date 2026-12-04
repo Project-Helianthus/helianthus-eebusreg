@@ -1,12 +1,80 @@
 package base
 
 import (
+	"context"
 	"slices"
 	"testing"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
 )
+
+func TestPVStringCutRetainsStringsBehindOmittedArray(t *testing.T) {
+	const inverter, array, pvString, sibling = "inverter", "array", "array-string", "direct-string"
+	node := openFeedNode(t, 4782, feedTokenB)
+	binding := newFeedBinding(t, t.TempDir(), node)
+	output := New(binding, true, nil)
+	session := newOutputSession(nil)
+	inverterResource := lensResource(inverter, "resource.inverter", "asset-inverter")
+	arrayResource := lensResource(array, "resource.pv_array", "asset-array")
+	inverterEdge := qualifiedRelation(string(inverterArray.ID), inverter, array, "asset-inverter", graph.CoreSupplies)
+	inverterEdge.Definition, inverterEdge.Orientation = inverterArray, graph.OrientationInverse
+	stringEdge := qualifiedRelation(string(arrayString.ID), array, pvString, "asset-array", graph.CoreContains)
+	stringEdge.Definition, stringEdge.Orientation = arrayString, graph.OrientationAsCore
+	apply := func(name string, initial, omitted bool) {
+		t.Helper()
+		ref := cutRef(name, graph.CutComplete)
+		root := graph.LensResult{Cut: ref, Resources: []graph.LensResource{inverterResource}}
+		arrayPage := graph.LensResult{Cut: ref, Resources: []graph.LensResource{arrayResource}}
+		if initial {
+			root.Resources = append(root.Resources, lensResource(sibling, "resource.pv_string", "asset-sibling"))
+			root.Relations = []graph.LensRelation{containsRelation(inverter, sibling, "asset-inverter")}
+			arrayPage.Resources = append(arrayPage.Resources, lensResource(pvString, "resource.pv_string", "asset-string"))
+			arrayPage.Relations = []graph.LensRelation{stringEdge}
+		}
+		if omitted {
+			arrayPage.Cut.NotIncluded = oneGap("asset-array", graph.NotIncludedSourceUnavailable)
+			arrayPage.Resources = nil
+		}
+		script := newFeedScript(ref)
+		script.setLens(ref, lensHierarchy, root)
+		script.setLens(ref, lensEnergy, graph.LensResult{Cut: ref,
+			Resources: []graph.LensResource{inverterResource, arrayResource}, Relations: []graph.LensRelation{inverterEdge}})
+		input := arrayCompositionInput{feedScript: script, page: arrayPage}
+		if err := output.applyCut(context.Background(), input, semdriver.SemanticCut{Ref: ref}, session, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply("published", true, false)
+	address := binding.EntityAddress(pvString)
+	if address == "" || !node.NestedUnder(address, binding.EntityAddress(inverter)) || !binding.EntityPresent(sibling) {
+		t.Fatal("initial cut did not publish both strings")
+	}
+	apply("array omitted", false, true)
+	if !binding.EntityPresent(pvString) || binding.EntityAddress(pvString) != address {
+		t.Error("array omission withdrew the string found through its supplemental composition")
+	}
+	if binding.EntityPresent(sibling) {
+		t.Error("array omission kept the unrelated absent string")
+	}
+	apply("array read confirms absence", false, false)
+	if binding.EntityPresent(pvString) {
+		t.Error("complete array traversal did not withdraw the absent string")
+	}
+}
+
+type arrayCompositionInput struct {
+	*feedScript
+	page graph.LensResult
+}
+
+func (input arrayCompositionInput) RetrieveLens(ctx context.Context, ref graph.CutRef, request graph.LensRequest) (graph.LensResult, error) {
+	if request.Lens == lensComposition && request.Entry.Kind == graph.EntryResource && request.Entry.Resource == "array" {
+		return input.page, nil
+	}
+	return input.feedScript.RetrieveLens(ctx, ref, request)
+}
 
 func TestPVStringCutPreservesOmissionAndCarriesExplicitInvalidation(t *testing.T) {
 	const current = "pv.string.current"

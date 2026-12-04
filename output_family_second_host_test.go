@@ -15,6 +15,7 @@ import (
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
 	eebusdriver "github.com/Project-Helianthus/helianthus-eebusreg/driver"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusservicebridge"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/offlinepeer"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/host"
@@ -27,6 +28,59 @@ import (
 type familyPlacement struct {
 	address, parent string
 	wire            []uint
+}
+
+func TestBatteryMonitoringRetainsSOCWhenInverterReparents(t *testing.T) {
+	service, err := eebusfacade.NewPreparedOutputService(eebusfacade.RuntimeConfig{
+		Interface: "fixture-battery", ListenPort: 4711, ListenAddress: netip.MustParseAddrPort("192.0.2.1:4711"),
+	}, "0123456789abcdef0123456789abcdef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(service.Shutdown)
+	node, err := eebusfacade.OpenOutputNode(eebusfacade.NewOutputServiceBackend(service))
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding, err := eebusruntime.NewOutputBinding(&vehicleOfflineRuntime{node: node}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply := func(family, resource, parent string, facts ...eebusruntime.LensFact) {
+		t.Helper()
+		result := eebusruntime.LensResult{
+			Family: family, ResourceID: resource, ParentResourceID: parent, ContainsCited: parent != "",
+			LensAdmitted: true, RuntimeEnabled: true, Facts: facts,
+		}
+		if losses := binding.Apply(result); len(losses) != 0 {
+			t.Fatalf("apply %s: %v", resource, losses)
+		}
+	}
+	apply("electrical storage", "storage", "")
+	apply("pv storage hybrid", "hybrid", "")
+	apply("inverter", "inverter", "storage")
+	const battery = "resource:hybrid-battery"
+	apply("battery", battery, "inverter", pvStringFact("storage.state.soc", "unit.ratio", "5", -1))
+	apply("battery", battery, "inverter", pvStringFact("storage.state.soh", "unit.ratio", "9", -1))
+	peer := newVehicleReader(t, service)
+	readBattery := func() []uint {
+		t.Helper()
+		paths := peer.discover(t)["Battery"]
+		if len(paths) != 1 || len(paths[0]) != 3 {
+			t.Fatalf("battery discovery paths %v", paths)
+		}
+		readback := assertFamilyMeasurements(t, peer, map[string]familyPlacement{battery: {wire: paths[0]}})
+		if len(readback) != 1 {
+			t.Fatalf("battery measurement readback %+v", readback)
+		}
+		return paths[0]
+	}
+	before := readBattery()
+	apply("inverter", "inverter", "hybrid")
+	after := readBattery()
+	if before[0] == after[0] || !slices.Equal(before[1:], after[1:]) {
+		t.Fatalf("inverter did not move its battery to the new parent: %v -> %v", before, after)
+	}
 }
 
 type familyEntity struct {

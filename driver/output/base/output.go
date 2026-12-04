@@ -3,6 +3,7 @@ package base
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -25,7 +26,12 @@ type Output struct {
 // exported value cannot carry a sync type.
 type feedState struct {
 	reason  Reason
-	applied map[string]string
+	applied map[string]appliedResource
+}
+
+type appliedResource struct {
+	asset       string
+	arrayAssets []string
 }
 
 var (
@@ -41,7 +47,7 @@ func (o *Output) withState(fn func(*feedState)) {
 	defer stateMu.Unlock()
 	state := states[o]
 	if state == nil {
-		state = &feedState{applied: map[string]string{}}
+		state = &feedState{applied: map[string]appliedResource{}}
 		states[o] = state
 	}
 	fn(state)
@@ -237,7 +243,15 @@ func (o *Output) record(prepared preparedCut, losses [][]string, settle bool) {
 			}
 			if o.binding != nil && o.binding.EntityPresent(result.ResourceID) {
 				line.Announced = true
-				state.applied[result.ResourceID] = prepared.assets[result.ResourceID]
+				applied := state.applied[result.ResourceID]
+				applied.asset = prepared.assets[result.ResourceID]
+				if settle && !result.RetainParent {
+					applied.arrayAssets = nil
+					if result.ContainsCited {
+						applied.arrayAssets = prepared.stringArrayAssets[result.ResourceID]
+					}
+				}
+				state.applied[result.ResourceID] = applied
 			}
 			if result.MemberSum != nil {
 				line.SumWithheld = result.MemberSum.Withheld
@@ -250,11 +264,13 @@ func (o *Output) record(prepared preparedCut, losses [][]string, settle bool) {
 			lines = append(lines, line)
 		}
 		if settle && !prepared.partial {
-			for id, asset := range state.applied {
+			for id, applied := range state.applied {
 				if _, present := prepared.seen[id]; present {
 					continue
 				}
-				if omissionHas(prepared.omissions, asset) {
+				if omissionHas(prepared.omissions, applied.asset) || slices.ContainsFunc(applied.arrayAssets, func(asset string) bool {
+					return omissionHas(prepared.omissions, asset)
+				}) {
 					continue
 				}
 				if o.binding != nil {
@@ -324,21 +340,22 @@ func copyReason(reason Reason) Reason {
 // of output resources the cut still holds. partial cuts do not withdraw the
 // resources they omit.
 type preparedCut struct {
-	results        []eebusruntime.LensResult
-	inverters      map[string]inverterEnergy
-	arrayInverters map[string][]string
-	batteryParent  map[string]string
-	batteryOwners  map[string]batteryOwnerCut
-	vehicles       map[string]vehicleCut
-	overruns       map[string]*eebusfacade.DHWOverrunObservation
-	roomSetpoints  map[string][]roomSetpointObservations
-	roomScalars    map[string][]graph.LensFact
-	grouping       map[string]string
-	assets         map[string]string
-	seen           map[string]struct{}
-	omissions      []AssetGap
-	partial        bool
-	note           string
+	results           []eebusruntime.LensResult
+	inverters         map[string]inverterEnergy
+	arrayInverters    map[string][]string
+	stringArrayAssets map[string][]string
+	batteryParent     map[string]string
+	batteryOwners     map[string]batteryOwnerCut
+	vehicles          map[string]vehicleCut
+	overruns          map[string]*eebusfacade.DHWOverrunObservation
+	roomSetpoints     map[string][]roomSetpointObservations
+	roomScalars       map[string][]graph.LensFact
+	grouping          map[string]string
+	assets            map[string]string
+	seen              map[string]struct{}
+	omissions         []AssetGap
+	partial           bool
+	note              string
 }
 
 type retainedSettingSession struct {

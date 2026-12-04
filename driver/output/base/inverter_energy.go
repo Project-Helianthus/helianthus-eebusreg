@@ -138,6 +138,7 @@ func (p *preparedCut) readInverterEnergy(ctx context.Context, input semdriver.Se
 }
 
 func (p *preparedCut) readArrayComposition(ctx context.Context, input semdriver.SemanticInput, ref graph.CutRef, cuts []graph.CutRef) ([]graph.LensResult, error) {
+	p.stringArrayAssets = map[string][]string{}
 	arrays := make([]string, 0, len(p.arrayInverters))
 	for array := range p.arrayInverters {
 		arrays = append(arrays, array)
@@ -169,11 +170,18 @@ func (p *preparedCut) readArrayComposition(ctx context.Context, input semdriver.
 					subjects[child] = struct{}{}
 				}
 			}
+			var arrayAsset string
 			for _, resource := range resources {
 				id := string(resource.Resource.ResourceID)
+				if id == array {
+					arrayAsset = string(resource.AssetID)
+				}
 				if _, stringSubject := subjects[id]; id == array || stringSubject {
 					selected.Resources = append(selected.Resources, resource)
 				}
+			}
+			for subject := range subjects {
+				p.stringArrayAssets[subject] = append(p.stringArrayAssets[subject], arrayAsset)
 			}
 			selected.Facts = factsForSubjects(page.Facts, subjects, omitted)
 		}

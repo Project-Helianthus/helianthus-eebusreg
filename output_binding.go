@@ -143,6 +143,7 @@ type boundEntity struct {
 	vehicleFacts     []vehicleLeafFact
 	vehiclePhases    map[string]string
 	vehicleConnector string
+	batteryFacts     []LensFact
 	heatingFacts     []LensFact
 	dhwOverrun       *dhwOverrunState
 	pvStringFacts    []LensFact
@@ -465,6 +466,7 @@ func (b *OutputBinding) withdraw(resourceID, kind string) error {
 	entity = b.byResource[resourceID]
 	entity.render, entity.setting, entity.powerLimit = nil, nil, nil
 	entity.vehicleFacts, entity.vehiclePhases, entity.vehicleConnector = nil, nil, ""
+	entity.batteryFacts = nil
 	entity.heatingFacts = nil
 	entity.dhwOverrun = nil
 	entity.pvStringFacts = nil

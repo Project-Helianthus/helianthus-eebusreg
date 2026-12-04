@@ -241,7 +241,8 @@ func (b *OutputBinding) parentAdmitted(result LensResult, kind string) bool {
 
 func (b *OutputBinding) applyBatteryMonitoring(result LensResult) error {
 	entity := b.byResource[result.ResourceID]
-	facts := publicationLeafFacts(result.Facts)
+	entity.batteryFacts = retainScopedFacts(entity.batteryFacts, result.Facts)
+	facts := publicationLeafFacts(entity.batteryFacts)
 	entity.render = func() error {
 		inverter := b.byResource[b.byResource[result.ResourceID].parent]
 		parent := b.byResource[inverter.parent]
