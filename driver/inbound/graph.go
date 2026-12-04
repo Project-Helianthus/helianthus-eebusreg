@@ -87,6 +87,17 @@ func (w *world) links() []builtLink {
 		out = append(out, membership(node, systems, entities)...)
 	}
 	out = append(out, electricalLinks(w.nodes)...)
+	for _, command := range w.commands {
+		if command.operation != withdrawCurveSlot {
+			continue
+		}
+		connector := entitySlot(command.device, entityText(command.scoped.Connector)) + "/connector"
+		if _, live := w.liveNode(connector); live {
+			if _, live := w.liveNode(command.slot); live {
+				out = append(out, builtLink{relation: "evse.relation.connector_vehicle", from: connector, to: command.slot, basis: string(semreg.RelationGateRule)})
+			}
+		}
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].relation != out[j].relation {
 			return out[i].relation < out[j].relation
@@ -382,7 +393,8 @@ func (w *world) routes(scope Scope, ids map[string]semreg.ResourceID) ([]driver.
 				continue
 			}
 			route.Route.ServiceInstance, route.Route.CapabilityInstance = settingInstances(command.operation, command.slot, command.feature)
-			if command.operation == modifySeriesSlot {
+			switch command.operation {
+			case modifySeriesSlot:
 				slot, err := parseDecimal(strconv.FormatUint(*command.scoped.Slot, 10))
 				if err != nil {
 					return nil, err
@@ -392,11 +404,23 @@ func (w *world) routes(scope Scope, ids map[string]semreg.ResourceID) ([]driver.
 					{ID: "energy.dimension.slot", Value: semreg.Value{Kind: semreg.ValueQuantity, Quantity: &semreg.Quantity{Number: slot, Unit: "unit.one"}}},
 				}, route.For.Key.Dimensions...)
 				route.Owner.For = route.For
+			case withdrawCurveSlot:
+				series, err := seriesIndexDimension(curveSeriesDim, command.scoped.Series)
+				if err != nil {
+					return nil, err
+				}
+				route.For.Key.Dimensions = append([]semreg.Dimension{series}, route.For.Key.Dimensions...)
+				route.Owner.For = route.For
 			}
 		}
 		routes = append(routes, route)
 	}
 	return routes, nil
+}
+
+func seriesIndexDimension(id semreg.DefinitionID, index uint64) (semreg.Dimension, error) {
+	number, err := parseDecimal(strconv.FormatUint(index, 10))
+	return semreg.Dimension{ID: id, Value: semreg.Value{Kind: semreg.ValueQuantity, Quantity: &semreg.Quantity{Number: number, Unit: "unit.one"}}}, err
 }
 
 func copyRoomSetpointLimits(limits *driver.ValueLimits) *driver.ValueLimits {
@@ -548,6 +572,11 @@ func (w *world) admitScopedCommands(remote Remote, commands []scopedCommand) {
 			if command.Slot == nil {
 				continue
 			}
+		case withdrawCurveSlot:
+			if node.kind != "resource.vehicle" || command.Slot == nil || command.Observed <= 0 {
+				continue
+			}
+			subject = node
 		default:
 			continue
 		}

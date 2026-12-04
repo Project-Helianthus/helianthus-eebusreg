@@ -3,6 +3,7 @@ package inbound
 import (
 	"context"
 	"errors"
+	"slices"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 
@@ -51,9 +52,9 @@ func (p *Publisher) Apply(ctx context.Context, session driver.Session, remotes [
 				}
 				var commands []scopedCommand
 				source.VisitInboundCommands(remote.SKI, remote.Device, remote.Generation,
-					func(operation, feature string, entity, connector []uint64, phase string, slot *uint64,
+					func(operation, feature string, entity, connector []uint64, phase string, series uint64, slot *uint64, observed int64,
 						current *semreg.Quantity, execute func(context.Context, []semreg.TypedField) bool) {
-						commands = append(commands, scopedCommand{operation, feature, entity, connector, phase, slot, current, execute})
+						commands = append(commands, scopedCommand{operation, feature, entity, connector, phase, series, observed, slot, current, execute})
 					})
 				next.admitScopedCommands(remote, commands)
 			}
@@ -66,7 +67,7 @@ func (p *Publisher) Apply(ctx context.Context, session driver.Session, remotes [
 // native command metadata to the public Remote contract.
 type inboundCommandSource interface {
 	VisitInboundCommands(ski, device string, generation uint64, visit func(
-		operation, feature string, entity, connector []uint64, phase string, slot *uint64,
+		operation, feature string, entity, connector []uint64, phase string, series uint64, slot *uint64, observed int64,
 		current *semreg.Quantity, execute func(context.Context, []semreg.TypedField) bool))
 }
 
@@ -99,6 +100,15 @@ func (p *Publisher) publish(ctx context.Context, session driver.Session, mutate 
 	if err := mutate(next); err != nil {
 		return Result{}, err
 	}
+	next.curveWithdrawals = nil
+	for _, prior := range p.world.commands {
+		if prior.operation == withdrawCurveSlot && !slices.ContainsFunc(next.commands, func(command commandRoute) bool {
+			return command.path == prior.path
+		}) {
+			next.curveWithdrawals = append(next.curveWithdrawals, factCandidateID(p.scope, prior.path))
+		}
+	}
+	slices.Sort(next.curveWithdrawals)
 	next.keepWithdrawals(previous)
 	result, err := next.view(p.scope)
 	if err != nil {

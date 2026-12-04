@@ -3,6 +3,7 @@ package eebusfacade
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -130,11 +131,13 @@ func TestManagedConfigurationHasNoNativeTrustFallback(t *testing.T) {
 func TestManagedChargingCommandsOrdinarySession(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	remote, commands, entity, pump, sessions := chargingCommandPeer(t, ctx)
+	var readback chargingSeriesReadback
+	clock := chargingSessionClock{time.Now()}
+	remote, commands, entity, pump, sessions := chargingCommandPeer(t, ctx, clock.Now, &readback)
 	const limits = spinemodel.FunctionTypeLoadControlLimitListData
 	const series = spinemodel.FunctionTypeTimeSeriesListData
 	instance := &gridFeedInInstance{initial: remote, commands: commands}
-	site, err := host.Open(ctx, host.Config{InstallationKey: "installation.charging", BridgeID: "bridge.charging", StateDir: t.TempDir(),
+	site, err := host.Open(ctx, host.Config{InstallationKey: "installation.charging", BridgeID: "bridge.charging", StateDir: t.TempDir(), Clock: clock,
 		Instances: []host.InstanceConfig{{Kind: gridFeedInDriverKind, Instance: "instance.charging", Enabled: true}}}, gridFeedInFactory{instance})
 	if err != nil {
 		t.Fatal(err)
@@ -181,7 +184,8 @@ func TestManagedChargingCommandsOrdinarySession(t *testing.T) {
 					if delivery == operation.DeliverySent {
 						wantWrites = 1
 					}
-					if err != nil || result.Delivery != delivery || len(writes) != wantWrites {
+					if err != nil || result.Delivery != delivery || len(writes) != wantWrites ||
+						(readback.discard && result.KernelOutcome == operation.OutcomeApplied) {
 						t.Fatalf("%s delivery = %+v, %v, native writes = %d", op, result, err, len(writes))
 					}
 					return writes
@@ -245,9 +249,102 @@ func TestManagedChargingCommandsOrdinarySession(t *testing.T) {
 	}
 	sessions.set(2, true)
 	invoke(inboundSeries, "/7/3", args, operation.DeliveryNotSent)
+	sessions.set(1, true)
+	const withdraw = "evse.operation.change_vehicle_power_curve"
+	remove := []semreg.TypedField{
+		{ID: "evse.coordination.curve.slots_present", Value: semreg.Value{Kind: semreg.ValueBoolean, Boolean: util.Ptr(false)}},
+		quantity("evse.coordination.key.series", "7", "unit.one", 0),
+		quantity("evse.coordination.key.series_slot", "3", "unit.one", 0),
+	}
+	invoke(withdraw, "/7/3", remove, operation.DeliveryNotSent)
+	configureSyntheticChargingConnector(t, ctx, site, instance.session)
+	remove[1] = quantity("evse.coordination.key.series", "8", "unit.one", 0)
+	invoke(withdraw, "/7/3", remove, operation.DeliveryNotSent)
+	remove[1] = quantity("evse.coordination.key.series", "7", "unit.one", 0)
+	remove[2] = quantity("evse.coordination.key.series_slot", "4", "unit.one", 0)
+	invoke(withdraw, "/7/3", remove, operation.DeliveryNotSent)
+	remove[2] = quantity("evse.coordination.key.series_slot", "3", "unit.one", 0)
+	inverse := invoke(withdraw, "/7/3", remove, operation.DeliverySent)[0]
+	if len(inverse.Filter) != 1 {
+		t.Fatalf("slot withdrawal filter = %+v", inverse.Filter)
+	}
+	filter := inverse.Filter[0]
+	selector := filter.TimeSeriesListDataSelectors
+	if inverse.TimeSeriesListData == nil || len(inverse.TimeSeriesListData.TimeSeriesData) != 0 ||
+		filter.CmdControl == nil || filter.CmdControl.Delete == nil || selector == nil ||
+		selector.TimeSeriesId == nil || *selector.TimeSeriesId != 7 ||
+		selector.TimeSeriesSlotId == nil || *selector.TimeSeriesSlotId != 3 ||
+		filter.TimeSeriesDataElements == nil || filter.TimeSeriesDataElements.TimeSeriesSlot == nil {
+		t.Fatalf("wrong TimeSeries slot withdrawal: %+v", inverse)
+	}
+	want := *observed
+	want.TimeSeriesData = append([]spinemodel.TimeSeriesDataType(nil), observed.TimeSeriesData...)
+	want.TimeSeriesData[0].TimeSeriesSlot = []spinemodel.TimeSeriesSlotType{sameSeries}
+	got := entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeTimeSeries, spinemodel.RoleTypeServer).DataCopy(series)
+	if !reflect.DeepEqual(got, &want) || !reflect.DeepEqual(readback.reply, &want) {
+		t.Fatalf("withdrawal readback = %+v, wire reply = %+v, want %+v", got, readback.reply, &want)
+	}
+	readback.discard = true
+	remove[2] = quantity("evse.coordination.key.series_slot", "4", "unit.one", 0)
+	invoke(withdraw, "/7/4", remove, operation.DeliverySent)
+	if readback.reply != nil || readback.discarded != 1 {
+		t.Fatalf("missing-readback case got reply %+v and discarded %d", readback.reply, readback.discarded)
+	}
+	invoke(withdraw, "/7/4", remove, operation.DeliveryNotSent)
+
 }
 
-func chargingCommandPeer(t *testing.T, ctx context.Context) (inbound.Remote, []QualifiedInboundCommand, spineapi.EntityRemoteInterface, func() []spinemodel.CmdType, *useCaseSessions) {
+type chargingSessionClock struct{ time.Time }
+
+func (c chargingSessionClock) Now() time.Time                       { return c.Time }
+func (chargingSessionClock) Sample() (uint64, error)                { return 1, nil }
+func (chargingSessionClock) Anchor(uint64) ([]byte, error)          { return []byte{1}, nil }
+func (chargingSessionClock) Elapsed([]byte, uint64) (uint64, error) { return 0, nil }
+
+func configureSyntheticChargingConnector(t *testing.T, ctx context.Context, site *host.Site, session semdriver.Session) {
+	t.Helper()
+	cut, err := site.Tree().SemanticInput(semdriver.Filter{}).Capture(ctx, semdriver.Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes := map[semreg.DefinitionID]semreg.Resource{}
+	for _, snapshot := range cut.Snapshots {
+		for _, resource := range snapshot.Resources {
+			nodes[resource.Kind] = resource
+		}
+	}
+	tx, err := session.Publisher().Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := session.Prepare(func(batch *semreg.PublicationBatch) {
+		evse, connector := nodes["resource.evse"], nodes["resource.connector"]
+		basis := evse.Anchor.Evidence
+		batch.RelationUpserts = []semreg.RelationInstance{{
+			Definition: semreg.PackElement(semreg.DefinitionRef{Pack: semreg.PackRef{ID: "helianthus.pack.evse", Version: "1.0.0"}, ID: "evse.relation.evse_connector", Version: "1.0.0"}),
+			From:       evse.ResourceID, To: connector.ResourceID, State: semreg.LinkQualified,
+			BasisClass: semreg.RelationConfiguration, Basis: basis, Revision: "1",
+			Origin: semreg.OriginRef{OriginID: "origin.synthetic-topology", Kind: semreg.OriginOperator, Evidence: basis},
+		}}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Stage(batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type chargingSeriesReadback struct {
+	discard   bool
+	discarded int
+	reply     *spinemodel.TimeSeriesListDataType
+}
+
+func chargingCommandPeer(t *testing.T, ctx context.Context, now func() time.Time, readback *chargingSeriesReadback) (inbound.Remote, []QualifiedInboundCommand, spineapi.EntityRemoteInterface, func() []spinemodel.CmdType, *useCaseSessions) {
 	t.Helper()
 	const ski = "synthetic-ev"
 	const (
@@ -256,7 +353,7 @@ func chargingCommandPeer(t *testing.T, ctx context.Context) (inbound.Remote, []Q
 		series             = spinemodel.FunctionTypeTimeSeriesListData
 		seriesDescriptions = spinemodel.FunctionTypeTimeSeriesDescriptionListData
 	)
-	address := []spinemodel.AddressEntityType{2}
+	address := []spinemodel.AddressEntityType{1, 2}
 	local := spine.NewDeviceLocal("", "", "", "", "d:_n:synthetic-cem", spinemodel.DeviceTypeTypeEnergyManagementSystem, "")
 	peer := spine.NewDeviceLocal("", "", "", "", "d:_n:synthetic-ev", spinemodel.DeviceTypeTypeChargingStation, "")
 	cem := spine.NewEntityLocal(local, spinemodel.EntityTypeTypeCEM, []spinemodel.AddressEntityType{1}, 0)
@@ -326,7 +423,10 @@ func chargingCommandPeer(t *testing.T, ctx context.Context) (inbound.Remote, []Q
 		sink.messages = nil
 		return messages
 	}
+	var useCases *remoteUseCases
 	pump := func() (writes []spinemodel.CmdType) {
+		seriesReads := make(map[spinemodel.MsgCounterType]string)
+		readback.reply = nil
 		for {
 			outbound, inbound := drain(toPeer), drain(toLocal)
 			if len(outbound)+len(inbound) == 0 {
@@ -337,13 +437,50 @@ func chargingCommandPeer(t *testing.T, ctx context.Context) (inbound.Remote, []Q
 				if err := json.Unmarshal(message, &frame); err != nil {
 					t.Fatal(err)
 				}
-				if remoteDeref(frame.Datagram.Header.CmdClassifier) == spinemodel.CmdClassifierTypeWrite {
+				switch remoteDeref(frame.Datagram.Header.CmdClassifier) {
+				case spinemodel.CmdClassifierTypeWrite:
 					writes = append(writes, frame.Datagram.Payload.Cmd...)
+				case spinemodel.CmdClassifierTypeRead:
+					for _, cmd := range frame.Datagram.Payload.Cmd {
+						if remoteDeref(cmd.Function) == series || cmd.TimeSeriesListData != nil {
+							header := frame.Datagram.Header
+							seriesReads[remoteDeref(header.MsgCounter)] = header.AddressDestination.String()
+						}
+					}
 				}
 				peerReceiver.HandleShipPayloadMessage(message)
 			}
 			for _, message := range inbound {
-				localReceiver.HandleShipPayloadMessage(message)
+				var frame spinemodel.Datagram
+				if err := json.Unmarshal(message, &frame); err != nil {
+					t.Fatal(err)
+				}
+				if useCases != nil && remoteDeref(frame.Datagram.Header.CmdClassifier) == spinemodel.CmdClassifierTypeReply {
+					for _, cmd := range frame.Datagram.Payload.Cmd {
+						if cmd.TimeSeriesListData == nil {
+							continue
+						}
+						header := frame.Datagram.Header
+						if header.MsgCounterReference == nil || seriesReads[*header.MsgCounterReference] != header.AddressSource.String() {
+							t.Fatalf("TimeSeries reply does not match the addressed read: %+v", header)
+						}
+						if readback.discard {
+							readback.discarded++
+							message = nil
+							break
+						}
+						readback.reply = cmd.TimeSeriesListData
+						device := local.RemoteDeviceForSki(ski)
+						entity := device.Entity(address)
+						feature := device.FeatureByAddress(frame.Datagram.Header.AddressSource)
+						useCases.HandleEvent(spineapi.EventPayload{Ski: ski, Device: device, Entity: entity, Feature: feature,
+							Function: series, EventType: spineapi.EventTypeDataChange,
+							CmdClassifier: frame.Datagram.Header.CmdClassifier, Data: cmd.TimeSeriesListData})
+					}
+				}
+				if message != nil {
+					localReceiver.HandleShipPayloadMessage(message)
+				}
 			}
 		}
 	}
@@ -354,7 +491,7 @@ func chargingCommandPeer(t *testing.T, ctx context.Context) (inbound.Remote, []Q
 		t.Fatal("EV missing from native discovery")
 	}
 	sessions := &useCaseSessions{index: 1, up: true}
-	useCases := &remoteUseCases{local: local, cem: cem, now: time.Now, session: sessions.get, remotes: make(map[string]*remoteRetainedRemote)}
+	useCases = &remoteUseCases{local: local, cem: cem, now: now, session: sessions.get, remotes: make(map[string]*remoteRetainedRemote)}
 	useCases.HandleEvent(spineapi.EventPayload{Ski: ski, Device: device, EventType: spineapi.EventTypeDataChange,
 		CmdClassifier: util.Ptr(spinemodel.CmdClassifierTypeReply), Data: &spinemodel.NodeManagementUseCaseDataType{
 			UseCaseInformation: []spinemodel.UseCaseInformationDataType{{
@@ -377,7 +514,7 @@ func chargingCommandPeer(t *testing.T, ctx context.Context) (inbound.Remote, []Q
 	var notice RemoteSourceNotice
 	for {
 		notice = useCases.qualifiedReadings(runtimeGraphObservation{RemoteSKI: ski, Paired: true, SessionState: "connected", SessionIndex: 1})
-		if len(notice.Commands) == 5 {
+		if len(notice.Commands) == 7 {
 			break
 		}
 		select {
@@ -387,7 +524,7 @@ func chargingCommandPeer(t *testing.T, ctx context.Context) (inbound.Remote, []Q
 		}
 	}
 	remote := inbound.Remote{Device: string(*device.Address()), SKI: ski, Ready: true, Generation: 1, Entities: []inbound.Entity{
-		{Type: "EVSE", Address: []uint64{1}}, {Type: "EV", Address: []uint64{2}},
+		{Type: "EVSE", Address: []uint64{1}}, {Type: "EV", Address: []uint64{1, 2}},
 	}}
 	return remote, notice.Commands, entity, pump, sessions
 }

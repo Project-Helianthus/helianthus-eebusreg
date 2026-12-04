@@ -50,6 +50,8 @@ type scopedCommand struct {
 	Entity    []uint64
 	Connector []uint64
 	Phase     string
+	Series    uint64
+	Observed  int64
 	Slot      *uint64
 	Current   *semreg.Quantity
 	Execute   func(context.Context, []semreg.TypedField) bool

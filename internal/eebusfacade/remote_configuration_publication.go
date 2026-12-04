@@ -219,6 +219,8 @@ type QualifiedInboundCommand struct {
 	Operation  string
 	Feature    string
 	Phase      string
+	Series     uint64
+	Observed   int64
 	Slot       *uint64
 	Current    *semreg.Quantity
 	Execute    func(context.Context, []semreg.TypedField) bool
@@ -240,7 +242,7 @@ type inboundCommandContext struct {
 }
 
 func (c inboundCommandContext) VisitInboundCommands(ski, device string, generation uint64, visit func(
-	operation, feature string, entity, connector []uint64, phase string, slot *uint64,
+	operation, feature string, entity, connector []uint64, phase string, series uint64, slot *uint64, observed int64,
 	current *semreg.Quantity, execute func(context.Context, []semreg.TypedField) bool),
 ) {
 	if c.ski != ski || c.generation != generation {
@@ -248,7 +250,7 @@ func (c inboundCommandContext) VisitInboundCommands(ski, device string, generati
 	}
 	for _, command := range c.commands {
 		if command.Device == device {
-			visit(command.Operation, command.Feature, command.Entity, command.Connector, command.Phase, command.Slot, command.Current, command.Execute)
+			visit(command.Operation, command.Feature, command.Entity, command.Connector, command.Phase, command.Series, command.Slot, command.Observed, command.Current, command.Execute)
 		}
 	}
 }
@@ -257,6 +259,7 @@ const (
 	inboundAllocation     = "evse.operation.set_allocated_current_phase"
 	inboundRecommendation = "evse.operation.set_recommended_current_phase"
 	inboundSeries         = "energy.operation.modify_series_slot"
+	inboundCurve          = "evse.operation.change_vehicle_power_curve"
 	inboundParameters     = spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData
 )
 
@@ -273,6 +276,7 @@ type inboundCommandObservation struct {
 	generation uint64
 	feature    spineapi.FeatureRemoteInterface
 	data       any
+	observed   int64
 }
 
 type inboundCommandRequest struct {
@@ -331,7 +335,7 @@ func (useCases *remoteUseCases) recordInboundCommand(ski string, payload spineap
 		// The stack has merged the delta into the addressed feature before publishing the event.
 		payload.Data = feature.DataCopy(payload.Function)
 	}
-	data[key] = inboundCommandObservation{generation, feature, payload.Data}
+	data[key] = inboundCommandObservation{generation, feature, payload.Data, useCases.now().UnixNano()}
 }
 
 func inboundObservationKey(feature spineapi.FeatureRemoteInterface, function spinemodel.FunctionType) string {
@@ -618,8 +622,14 @@ func (useCases *remoteUseCases) inboundTargets(ski string, remote *remoteRetaine
 						}
 						target := inboundCommandTarget{QualifiedInboundCommand: base, feature: feature, series: id}
 						target.Feature = fmt.Sprintf("TimeSeries/%v/%d/%d/%d", base.Entity, *feature.server.Address().Feature, id, slotID)
-						target.Slot = &slotID
+						target.Series, target.Slot = uint64(id), &slotID
 						out = append(out, target)
+						if target.EntityType == string(spinemodel.EntityTypeTypeEV) && slot.TimeSeriesSlotId != nil &&
+							len(base.Connector) < len(base.Entity) && slices.Equal(base.Connector, base.Entity[:len(base.Connector)]) {
+							target.Operation = inboundCurve
+							target.Observed = useCases.commandData[ski][inboundObservationKey(feature.server, feature.row.Function)].observed
+							out = append(out, target)
+						}
 					}
 				}
 			}
@@ -682,7 +692,7 @@ func (useCases *remoteUseCases) executeInboundCommand(ctx context.Context, ski s
 		if _, err := server.Device().Sender().Write(client.Address(), server.Address(), cmd); err != nil {
 			return false
 		}
-		if live.Operation == inboundSeries {
+		if live.Operation == inboundSeries || live.Operation == inboundCurve {
 			// A concurrent edit must not reuse sibling slots from before this write.
 			delete(useCases.commandData[ski], inboundObservationKey(server, live.feature.row.Function))
 		}
@@ -715,6 +725,15 @@ func (target inboundCommandTarget) write(observed any, args []semreg.TypedField)
 		if number != nil && target.Current != nil && *primary.Quantity == *target.Current {
 			return rows.PhaseLimitWrite(target.limit, number), true
 		}
+	case inboundCurve:
+		series, _ := observed.(*spinemodel.TimeSeriesListDataType)
+		present := fields["evse.coordination.curve.slots_present"].Boolean
+		if series == nil || target.Slot == nil || len(fields) != 3 || present == nil || *present ||
+			!inboundCurveKey(fields["evse.coordination.key.series"], uint64(target.series)) ||
+			!inboundCurveKey(fields["evse.coordination.key.series_slot"], *target.Slot) {
+			break
+		}
+		return rows.SeriesSlotInverse(*series, target.series, spinemodel.TimeSeriesSlotIdType(*target.Slot))
 	case inboundSeries:
 		identifier, hasIdentifier := fields["energy.series.identifier"]
 		if hasIdentifier && (identifier.Text == nil || *identifier.Text != strconv.FormatUint(uint64(target.series), 10)) {
@@ -749,6 +768,14 @@ func (target inboundCommandTarget) write(observed any, args []semreg.TypedField)
 		}
 	}
 	return spinemodel.CmdType{}, false
+}
+
+func inboundCurveKey(value semreg.Value, id uint64) bool {
+	q := value.Quantity
+	if q == nil || q.Unit != "unit.one" || q.Validate() != nil || q.Number.Exponent10 < 0 || q.Number.Exponent10 > 19 {
+		return false
+	}
+	return q.Number.Coefficient+strings.Repeat("0", int(q.Number.Exponent10)) == strconv.FormatUint(id, 10)
 }
 
 func inboundScaled(value semreg.Value, unit semreg.DefinitionID) *spinemodel.ScaledNumberType {
