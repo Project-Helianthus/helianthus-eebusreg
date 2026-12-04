@@ -12,7 +12,7 @@ import (
 	"time"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
-	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusservicebridge"
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/offlinepeer"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
@@ -35,6 +35,8 @@ var familyEntities = []familyEntity{
 	{"resource:family-string", "resource:hybrid-inverter", "PVString", "PVString", "monitoringOfPvString"},
 	{"resource:hybrid-pv", "", "PV", "", ""},
 	{"resource:family-pv-inverter", "resource:hybrid-pv", "Inverter", "Inverter", "monitoringOfInverter"},
+	{"resource:family-ac-storage", "", "ElectricalStorage", "", ""},
+	{"resource:family-ac-inverter", "resource:family-ac-storage", "Inverter", "Inverter", "monitoringOfInverter"},
 	{"resource:family-grid", "", "GridConnectionPointOfPremises", "GridConnectionPoint", "monitoringOfGridConnectionPoint"},
 	{"resource:family-meter", "", "SubMeterElectricity", "MonitoredUnit", "monitoringOfPowerConsumption"},
 	{"resource:family-circuit", "", "HeatingCircuit", "", ""},
@@ -74,18 +76,23 @@ func readFamilyPlacements(t *testing.T, peer *vehicleReader, binding *eebusrunti
 	return placements
 }
 
-func assertFamilyBatteryControl(t *testing.T, ctx context.Context, peer *vehicleReader, inverter []uint,
-	owners *eebusruntime.SecondHostPowerOwnerFactory, session semdriver.Session,
+func assertFamilyBatteryControl(t *testing.T, ctx context.Context, peer *vehicleReader, clients []vehicleWireAddress, inverter []uint,
+	owners *eebusruntime.SecondHostPowerOwnerFactory, session semdriver.Session, ac bool,
 ) {
 	t.Helper()
-	if !heatingUseCaseAvailable(t, peer, inverter, "Inverter", "controlOfBattery") {
-		t.Fatal("addressed hybrid inverter does not announce Control of Battery")
+	if len(inverter) == 0 || !heatingUseCaseAvailable(t, peer, inverter, "Inverter", "controlOfBattery") {
+		t.Fatal("addressed inverter does not announce Control of Battery")
+	}
+	instance, other := semdriver.InstanceKey("storage-interface"), semdriver.InstanceKey("ac-storage-interface")
+	resource := semreg.ResourceID("resource:storage-interface")
+	if ac {
+		instance, other = other, instance
+		resource = "resource:family-ac-interface"
 	}
 	cut, err := session.SemanticInput().Capture(ctx, semdriver.Filter{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	clients := peer.installSettingClient(t, "CEM", []string{"Setpoint", "DeviceConfiguration"})
 	discovery := peer.discovery(t)
 	setpoint := discovery.server(t, inverter, "Setpoint")
 	config := discovery.server(t, inverter, "DeviceConfiguration")
@@ -94,21 +101,42 @@ func assertFamilyBatteryControl(t *testing.T, ctx context.Context, peer *vehicle
 	scoped := offlinepeer.FamilyScopedResults(session)
 	run := func(t *testing.T, name string, args []semreg.TypedField, write func(bool)) {
 		t.Helper()
-		before := len(owners.PeerDispatches("storage-interface"))
+		before := len(owners.PeerDispatches(instance))
+		otherBefore := len(owners.PeerDispatches(other))
 		write(true)
-		calls := owners.PeerDispatches("storage-interface")
-		if len(calls) != before+1 {
-			t.Fatalf("%s produced %d owner calls, want 1", name, len(calls)-before)
+		calls := owners.PeerDispatches(instance)
+		if len(calls) != before+1 || len(owners.PeerDispatches(other)) != otherBefore {
+			t.Fatalf("%s produced %d calls to %s and %d to %s", name, len(calls)-before, instance, len(owners.PeerDispatches(other))-otherBefore, other)
 		}
-		assertFamilyBatteryDispatch(t, cut, calls[before], name, args)
+		assertFamilyBatteryDispatch(t, cut, calls[before], resource, name, args)
 	}
+	var observed offlinepeer.SetpointListData
+	peer.read(t, setpoint, "setpointListData", &observed)
 	for _, row := range []struct {
-		name, primary string
-		id, watts     int
+		name, primary  string
+		id, watts      int
+		acOnly, dcOnly bool
 	}{
-		{"set_dc_power", "storage.setpoint.dc_power", 2, -149},
-		{"set_pcc_power", "storage.setpoint.pcc_power", 3, 237},
+		{"set_ac_power", "storage.setpoint.ac_power", 1, -148, true, false},
+		{"set_dc_power", "storage.setpoint.dc_power", 2, -149, false, true},
+		{"set_pcc_power", "storage.setpoint.pcc_power", 3, 237, false, false},
 	} {
+		if (row.acOnly && !ac) || (row.dcOnly && ac) {
+			for _, item := range observed.SetpointData {
+				if item.SetpointId != nil && int(*item.SetpointId) == row.id {
+					t.Errorf("inverter advertises %s outside its parent scope", row.name)
+				}
+			}
+			calls, invokes := len(owners.PeerDispatches(instance)), len(scoped())
+			writeFamilyBatterySetpoint(t, peer, clients[0], setpoint, row.id, row.watts, true, -1, false)
+			if len(owners.PeerDispatches(instance)) != calls || len(scoped()) != invokes {
+				t.Fatalf("out-of-scope %s reached scoped admission", row.name)
+			}
+			continue
+		}
+		if ac && row.name == "set_pcc_power" {
+			continue
+		}
 		for _, duration := range []int{-1, 27, 0} {
 			t.Run(row.name+"/duration_"+strconv.Itoa(duration), func(t *testing.T) {
 				active := duration != 27
@@ -126,7 +154,10 @@ func assertFamilyBatteryControl(t *testing.T, ctx context.Context, peer *vehicle
 			})
 		}
 	}
-	assertFamilyBatteryConfiguration(t, peer, clients[1], config, owners, scoped, run)
+	assertFamilyBatteryConfiguration(t, peer, clients[1], config, owners, instance, scoped, run, ac)
+	if ac {
+		return
+	}
 	calls, invokes := len(owners.PeerDispatches("storage-interface")), len(scoped())
 	owners.RemoveFamilyBatteryExecutors()
 	writeFamilyBatterySetpoint(t, peer, clients[0], setpoint, 2, -149, true, -1, false)
@@ -140,12 +171,12 @@ func assertFamilyBatteryControl(t *testing.T, ctx context.Context, peer *vehicle
 }
 
 func TestFamilySecondHostBatteryAdmissionRefusals(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), familyPhaseTimeout)
 	defer cancel()
 	factory, startup, owners := startSecondHostFamilies(t, ctx, t.TempDir(), true, (*eebusruntime.SecondHostPowerOwnerFactory).WithholdFamilyBatteryAdmission)
-	peer, _ := familyPeer(t, factory)
+	peer := familyPeer(t, factory)
 	inverters := peer.discover(t)["Inverter"]
-	if len(inverters) != 2 {
+	if len(inverters) != 3 {
 		t.Fatalf("unexpected inverter placements %v", inverters)
 	}
 	inverter := readFamilyPlacements(t, peer, startup.binding)["resource:hybrid-inverter"].wire
@@ -203,18 +234,19 @@ func writeFamilyBatterySetpoint(t *testing.T, peer *vehicleReader, client, serve
 }
 
 func assertFamilyBatteryConfiguration(t *testing.T, peer *vehicleReader, client, server vehicleWireAddress,
-	owners *eebusruntime.SecondHostPowerOwnerFactory, scoped func() []semdriver.OperationResult,
-	run func(*testing.T, string, []semreg.TypedField, func(bool)),
+	owners *eebusruntime.SecondHostPowerOwnerFactory, instance semdriver.InstanceKey, scoped func() []semdriver.OperationResult,
+	run func(*testing.T, string, []semreg.TypedField, func(bool)), ac bool,
 ) {
 	t.Helper()
 	read := func(function string, data any) { peer.read(t, server, function, data) }
 	configuration := offlinepeer.ReadFamilyConfiguration(read)
-	for _, row := range []struct {
+	type configurationCase struct {
 		key, name, field string
 		number           int
 		wire, unit       string
 		readOnly         bool
-	}{
+	}
+	rows := []configurationCase{
 		{"maxDcChargePower", "set_dc_charge_power_limit", "storage.limit.dc_charge_power", 621, "", "unit.watt", false},
 		{"maxDcDischargePower", "set_dc_discharge_power_limit", "storage.limit.dc_discharge_power", 743, "", "unit.watt", false},
 		{"batteryActiveControlMode", "set_control_mode", "storage.configuration.control_mode", 0, "pcc", "", false},
@@ -223,7 +255,16 @@ func assertFamilyBatteryConfiguration(t *testing.T, peer *vehicleReader, client,
 		{"failsafeDcPowerSetpoint", "set_failsafe_dc_power", "storage.configuration.failsafe_dc_power", -246, "", "unit.watt", false},
 		{"failsafePccPowerSetpoint", "set_failsafe_pcc_power", "storage.configuration.failsafe_pcc_power", 365, "", "unit.watt", false},
 		{"failsafeDurationMinimum", "set_failsafe_duration_minimum", "storage.configuration.failsafe_duration_minimum", 10800, "PT3H", "unit.second", false},
-	} {
+	}
+	if ac {
+		rows = []configurationCase{
+			{"maxAcChargePower", "set_ac_charge_power_limit", "storage.limit.ac_charge_power", 511, "", "unit.watt", false},
+			{"maxAcDischargePower", "set_ac_discharge_power_limit", "storage.limit.ac_discharge_power", 637, "", "unit.watt", false},
+			{"defaultAcPower", "set_default_ac_power", "storage.configuration.default_ac_power", -183, "", "unit.watt", true},
+			{"failsafeAcPowerSetpoint", "set_failsafe_ac_power", "storage.configuration.failsafe_ac_power", -257, "", "unit.watt", false},
+		}
+	}
+	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
 			id, value := configuration.Key(t, row.key)
 			wireKey, wireValue := "scaledNumber", any(map[string]int{"number": row.number, "scale": 0})
@@ -254,9 +295,9 @@ func assertFamilyBatteryConfiguration(t *testing.T, peer *vehicleReader, client,
 				}
 			}
 			deny := func(value any) {
-				before, invokes := len(owners.PeerDispatches("storage-interface")), len(scoped())
+				before, invokes := len(owners.PeerDispatches(instance)), len(scoped())
 				write(value, false)
-				if len(owners.PeerDispatches("storage-interface")) != before || len(scoped()) != invokes {
+				if len(owners.PeerDispatches(instance)) != before || len(scoped()) != invokes {
 					t.Fatal("locally refused configuration write reached scoped admission")
 				}
 			}
@@ -274,11 +315,14 @@ func assertFamilyBatteryConfiguration(t *testing.T, peer *vehicleReader, client,
 		})
 	}
 	after := configuration.ReadValues(read)
-	for _, key := range []string{"defaultDcPower", "defaultPccPower"} {
-		_, original := configuration.Key(t, key)
-		_, current := after.Key(t, key)
+	for _, row := range rows {
+		if !row.readOnly {
+			continue
+		}
+		_, original := configuration.Key(t, row.key)
+		_, current := after.Key(t, row.key)
 		if !reflect.DeepEqual(original, current) {
-			t.Errorf("read-only default %s changed after battery writes: before %+v, after %+v", key, original, current)
+			t.Errorf("read-only default %s changed after battery writes: before %+v, after %+v", row.key, original, current)
 		}
 	}
 }
@@ -309,14 +353,11 @@ func familyBatteryQuantity(field string, number int, unit string) semreg.TypedFi
 }
 
 func assertFamilyBatteryDispatch(t *testing.T, cut semdriver.SemanticCut, call eebusruntime.SecondHostPowerDispatch,
-	name string, args []semreg.TypedField,
+	resource semreg.ResourceID, name string, args []semreg.TypedField,
 ) {
 	t.Helper()
-	const resource = "resource:storage-interface"
 	request := call.Dispatch.Request
-	ref := semreg.DefinitionRef{
-		Pack: semreg.PackRef{ID: "helianthus.pack.storage", Version: "1.1.0"}, ID: semreg.DefinitionID("storage.operation." + name), Version: "1.1.0",
-	}
+	ref := familyStorageOperation(name)
 	routeIndex := slices.IndexFunc(cut.SettingRoutes, func(route semdriver.SettingRoute) bool {
 		return route.Operation == ref && route.For.Subject.ID == resource
 	})
@@ -354,6 +395,64 @@ func assertFamilyBatteryDispatch(t *testing.T, cut semdriver.SemanticCut, call e
 	t.Logf("%s reached the committed interface with %d ordered arguments", ref.ID, len(args))
 }
 
+func familyStorageOperation(name string) semreg.DefinitionRef {
+	const version = "1.1.0"
+	return semreg.DefinitionRef{
+		Pack: semreg.PackRef{ID: "helianthus.pack.storage", Version: version},
+		ID:   semreg.DefinitionID("storage.operation." + name), Version: version,
+	}
+}
+
+func TestFamilySecondHostOrdinaryLimitPeerRelay(t *testing.T) {
+	startupCtx, cancelStartup := context.WithTimeout(context.Background(), familyPhaseTimeout)
+	defer cancelStartup()
+	_, startup, owners := startSecondHostFamilies(t, startupCtx, t.TempDir(), true)
+	cancelStartup()
+	ctx, cancel := context.WithTimeout(context.Background(), familyPhaseTimeout)
+	defer cancel()
+	cut, err := startup.session.SemanticInput().Capture(ctx, semdriver.Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const instance, resource = "ac-storage-interface", "resource:family-ac-interface"
+	index := slices.IndexFunc(cut.Snapshots, func(snapshot semreg.Snapshot) bool {
+		return slices.ContainsFunc(snapshot.Resources, func(candidate semreg.Resource) bool {
+			return candidate.ResourceID == resource
+		})
+	})
+	if index < 0 {
+		t.Fatal("ordinary Session cut missing the storage owner")
+	}
+	relay := operations.NewRelay()
+	capture := operations.Capture{Snapshot: cut.Snapshots[index]}
+	port := startup.session.ScopedOperations()
+	for _, row := range []struct {
+		name, field, scenario string
+		watts                 int
+	}{
+		{"set_charge_limit", "storage.limit.charge_power", "COB-022", 181},
+		{"set_discharge_limit", "storage.limit.discharge_power", "COB-023", 193},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			ref := familyStorageOperation(row.name)
+			before := len(owners.PeerDispatches(instance))
+			args := []semreg.TypedField{familyBatteryQuantity(row.field, row.watts, "unit.watt")}
+			outcome, err := relay.PeerWrite(ctx, port, capture, ref, args, resource, operations.Budget{Timeout: familyPhaseTimeout}, "CEM", row.scenario)
+			calls := owners.PeerDispatches(instance)
+			if err != nil || outcome.Reply != operations.ReplyACK || outcome.Delivery != operation.DeliverySent || len(calls) != before+1 {
+				t.Fatalf("%s result = %+v, error %v, owner calls = %d", ref.ID, outcome, err, len(calls)-before)
+			}
+			assertFamilyBatteryDispatch(t, cut, calls[before], resource, row.name, args)
+			args[0] = familyBatteryQuantity(row.field, -1, "unit.watt")
+			outcome, err = relay.PeerWrite(ctx, port, capture, ref, args, resource, operations.Budget{Timeout: familyPhaseTimeout}, "CEM", row.scenario)
+			if err != nil || outcome.Reply != operations.ReplyNACK || outcome.Delivery != operation.DeliveryNotSent ||
+				len(owners.PeerDispatches(instance)) != before+1 || len(owners.PeerDispatches("storage-interface")) != 0 {
+				t.Fatalf("%s lower-bound refusal = %+v, error %v", ref.ID, outcome, err)
+			}
+		})
+	}
+}
+
 type familyMeasurementReadback struct {
 	resource, scope, unit string
 	feature, id           uint
@@ -369,6 +468,7 @@ func assertFamilyMeasurements(t *testing.T, peer *vehicleReader, placements map[
 	}{
 		{"resource:family-pv-inverter", "acFrequency", "Hz", 49},
 		{"resource:hybrid-inverter", "acFrequency", "Hz", 50},
+		{"resource:family-ac-inverter", "acFrequency", "Hz", 52},
 		{"resource:hybrid-inverter", "componentTemperature", "degC", 24.85},
 		{"resource:hybrid-battery", "stateOfCharge", "pct", 50},
 		{"resource:family-grid", "acFrequency", "Hz", 51},
@@ -441,7 +541,7 @@ type familyRoomReadback struct {
 	setpoints                    offlinepeer.SetpointListData
 }
 
-func assertFamilyRoomSettings(t *testing.T, ctx context.Context, peer *vehicleReader, service *eebusservicebridge.Service,
+func assertFamilyRoomSettings(t *testing.T, ctx context.Context, peer *vehicleReader,
 	placements map[string]familyPlacement, owners *eebusruntime.SecondHostPowerOwnerFactory, session semdriver.Session, withScalar bool,
 ) map[string]familyRoomReadback {
 	t.Helper()
@@ -450,15 +550,16 @@ func assertFamilyRoomSettings(t *testing.T, ctx context.Context, peer *vehicleRe
 		t.Fatal(err)
 	}
 	scoped := offlinepeer.FamilyScopedResults(session)
+	client := peer.installVehicleClients(t, "Generic", 2, 1, []string{"Setpoint"})[0]
 	readback := map[string]familyRoomReadback{}
 	for _, room := range []struct {
 		id                        string
 		wireTemp, mode, writeTemp int
-		kelvin, key               string
+		kelvin, changed, min, key string
 		scalarID, keyedID         uint
 	}{
-		{"resource:family-room-a", 1985, 2, 22, "29515", "2", 1, 2},
-		{"resource:family-room-b", 2285, 3, 23, "29615", "1", 2, 1},
+		{"resource:family-room-a", 1985, 2, 22, "29515", "29715", "28315", "2", 1, 2},
+		{"resource:family-room-b", 2285, 3, 23, "29615", "29815", "28415", "1", 2, 1},
 	} {
 		path := placements[room.id].wire
 		if len(path) == 0 {
@@ -496,36 +597,49 @@ func assertFamilyRoomSettings(t *testing.T, ctx context.Context, peer *vehicleRe
 		if found != scalar || (scalar && uint(id) != room.scalarID) {
 			t.Errorf("%s scalar record id %d, published %t, want separate record %t", room.id, id, found, scalar)
 		}
-		write := offlinepeer.RoomSetpointClient(t, service.LocalDevice(), address.Entity, address.Feature, func(time.Time) {})
+		write := func(id offlinepeer.SetpointID, celsius int) error {
+			request := peer.settingRequest(t, client, address, "write", "setpointListData", map[string]any{
+				"setpointData": []any{map[string]any{"setpointId": id, "value": map[string]int{"number": celsius, "scale": 0}}},
+			}, json.RawMessage(`[{"cmdControl":{"partial":{}}}]`))
+			return sendFamilySetting(t, peer, request)
+		}
 		before := len(owners.PeerDispatches("rooms"))
 		invokes := len(scoped())
-		reply := write(ctx, uint(id), int64(room.writeTemp), true)
+		reply := write(id, room.writeTemp)
 		calls := owners.PeerDispatches("rooms")
 		if !scalar {
-			if reply == offlinepeer.Accepted || len(calls) != before || len(scoped()) != invokes {
+			if reply == nil || len(calls) != before || len(scoped()) != invokes {
 				t.Errorf("%s without a scalar owner accepted or invoked an operation", room.id)
 			}
-		} else if reply != offlinepeer.Accepted || len(calls) != before+1 {
-			t.Errorf("%s scalar write result %d, owner calls = %d, want %d, scoped results %v", room.id, reply, len(calls), before+1, scoped()[invokes:])
+		} else if reply != nil || len(calls) != before+1 {
+			t.Errorf("%s scalar write result %v, owner calls = %d, want %d, scoped results %v", room.id, reply, len(calls), before+1, scoped()[invokes:])
 		} else {
 			assertFamilyRoomDispatch(t, cut, calls[before].Dispatch, room.id, "set_temperature", "thermal.room.setpoint_temperature_setpoint", "thermal.room.effect_set_temperature", room.kelvin, "")
-			assertFamilyScalarRange(t, cut, room.id)
-			invokes = len(scoped())
-			if code := write(ctx, uint(id), int64(room.writeTemp+1), true); code == offlinepeer.Accepted {
-				t.Errorf("%s accepted a different in-range value with the pinned exact-value capability", room.id)
+			assertFamilyScalarRange(t, cut, room.id, room.min)
+			before, invokes = len(calls), len(scoped())
+			reply := write(id, room.writeTemp+2)
+			calls = owners.PeerDispatches("rooms")
+			if reply != nil || len(calls) != before+1 {
+				t.Fatalf("%s changed scalar result %v, owner calls = %d, want %d, scoped results %v", room.id, reply, len(calls), before+1, scoped()[invokes:])
 			}
-			results := scoped()[invokes:]
-			if len(owners.PeerDispatches("rooms")) != len(calls) || len(results) != 1 ||
-				results[0].Status != "failed" || results[0].KernelOutcome != operation.OutcomeRejected || results[0].Delivery != operation.DeliveryNotSent ||
-				results[0].Reason != "semantic.operation.reason.admission:ambiguous_route" {
-				t.Errorf("%s unexpected scoped refusal: %+v", room.id, results)
-			} else {
-				t.Logf("%s refused the different in-range scalar: %s %s %s", room.id, results[0].Status, results[0].Delivery, results[0].Reason)
+			assertFamilyRoomDispatch(t, cut, calls[before].Dispatch, room.id, "set_temperature", "thermal.room.setpoint_temperature_setpoint", "thermal.room.effect_set_temperature", room.changed, "")
+			for _, rejected := range []struct {
+				celsius int
+				reason  string
+			}{{room.writeTemp + 1, "step"}, {31, "max"}, {9, "min"}} {
+				invokes = len(scoped())
+				reply := write(id, rejected.celsius)
+				results := scoped()[invokes:]
+				if reply == nil || len(owners.PeerDispatches("rooms")) != len(calls) || len(results) != 1 ||
+					results[0].KernelOutcome != operation.OutcomeRejected || results[0].Delivery != operation.DeliveryNotSent ||
+					!strings.Contains(results[0].Reason, " "+rejected.reason+"=") {
+					t.Errorf("%s scalar %d °C: reply %v, want %s refusal with zero sends, scoped %+v", room.id, rejected.celsius, reply, rejected.reason, results)
+				}
 			}
 		}
 		before = len(calls)
-		if reply := write(ctx, room.keyedID, int64(room.writeTemp), true); reply != offlinepeer.Accepted {
-			t.Errorf("%s keyed write result %d", room.id, reply)
+		if reply := write(offlinepeer.SetpointID(room.keyedID), room.writeTemp); reply != nil {
+			t.Errorf("%s keyed write result %v", room.id, reply)
 		} else if calls := owners.PeerDispatches("rooms"); len(calls) != before+1 {
 			t.Errorf("%s keyed owner calls = %d, want %d", room.id, len(calls), before+1)
 		} else {
@@ -540,20 +654,21 @@ func assertFamilyRoomSettings(t *testing.T, ctx context.Context, peer *vehicleRe
 	return readback
 }
 
-func assertFamilyScalarRange(t *testing.T, cut semdriver.SemanticCut, room string) {
+func assertFamilyScalarRange(t *testing.T, cut semdriver.SemanticCut, room, minimum string) {
 	t.Helper()
 	for _, route := range cut.SettingRoutes {
 		if string(route.For.Subject.ID) == room && route.Operation.ID == "thermal.room.operation_set_temperature" {
 			limits := route.Limits
 			if limits != nil && limits.Origin == semdriver.LimitDeviceQuery && len(limits.Evidence) == 1 &&
 				limits.Min != nil && limits.Max != nil && limits.Min.Unit == "unit.kelvin" && limits.Max.Unit == "unit.kelvin" &&
-				limits.Min.Number == (semreg.Decimal{Coefficient: "28315", Exponent10: -2}) &&
-				limits.Max.Number == (semreg.Decimal{Coefficient: "30315", Exponent10: -2}) {
+				limits.Min.Number == (semreg.Decimal{Coefficient: minimum, Exponent10: -2}) &&
+				limits.Max.Number == (semreg.Decimal{Coefficient: "30315", Exponent10: -2}) &&
+				limits.Step != nil && limits.Step.Unit == "unit.kelvin" && limits.Step.Number == (semreg.Decimal{Coefficient: "2"}) {
 				return
 			}
 		}
 	}
-	t.Fatalf("%s scalar did not retain the synthetic peer range 283.15–303.15 K", room)
+	t.Fatalf("%s scalar did not retain its qualified bounds and 2 K step", room)
 }
 
 func assertFamilyRoomDispatch(t *testing.T, cut semdriver.SemanticCut, dispatch semdriver.Dispatch, room, operation, field, effect, kelvin, key string) {
@@ -570,7 +685,7 @@ func assertFamilyRoomDispatch(t *testing.T, cut semdriver.SemanticCut, dispatch 
 	route := cut.SettingRoutes[index]
 	if request.Operation != route.Operation || dispatch.Route != route.Route ||
 		request.BindingID != route.Route.BindingID || request.CapabilityInstanceID != route.Route.CapabilityInstance ||
-		dispatch.ExpectedEffect.Rule.ID != semreg.DefinitionID(effect) || dispatch.ExpectedEffect.Fact.FactID != semreg.DefinitionID(field) ||
+		dispatch.ExpectedEffect.Rule.ID != semreg.DefinitionID(effect) || !reflect.DeepEqual(dispatch.ExpectedEffect.Fact, route.For.Key) ||
 		!slices.ContainsFunc(dispatch.ExpectedEffect.Fact.Dimensions, func(d semreg.Dimension) bool {
 			return d.ID == "thermal.dimension.room" && d.Value.Text != nil && *d.Value.Text == room
 		}) {

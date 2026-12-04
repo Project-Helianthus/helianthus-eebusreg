@@ -59,8 +59,9 @@ func NewSecondHostFamilyOwners(t *testing.T, withScalar bool) *SecondHostPowerOw
 		familyQuantity(grid, "helianthus.pack.infrastructure", "infrastructure.ac.frequency", "infrastructure.dimension.grid_connection", grid.resource, "51", "unit.hertz"),
 		familyQuantity(meter, "helianthus.pack.infrastructure", "infrastructure.energy.import", "infrastructure.dimension.meter", meter.resource, "3600000", "unit.joule"),
 	)
-	addFamilyBatteryOwnerRows(&batch, storageOwner)
+	addFamilyBatteryOwnerRows(&batch, storageOwner, hybridBatteryRows)
 	storageOwner.plant.snapshot = familySnapshot(t, batch, pv.New(), storage.New(), infrastructure.New())
+	factory.owners["ac-storage-interface"] = newSecondHostACStorageOwner(t)
 
 	power := NewSecondHostPowerOwnerFactory(t)
 	factory.owners["heat-pump"] = power.owners["heat-pump"]
@@ -80,22 +81,26 @@ func NewSecondHostFamilyOwners(t *testing.T, withScalar bool) *SecondHostPowerOw
 	return factory
 }
 
-func addFamilyBatteryOwnerRows(batch *semreg.PublicationBatch, owner *secondHostPowerOwner) {
+type familyBatteryRow struct {
+	operation, field, number, unit string
+}
+
+var hybridBatteryRows = []familyBatteryRow{
+	{"set_pcc_power", "storage.setpoint.pcc_power", "237", "unit.watt"},
+	{"set_dc_charge_power_limit", "storage.limit.dc_charge_power", "621", "unit.watt"},
+	{"set_dc_discharge_power_limit", "storage.limit.dc_discharge_power", "743", "unit.watt"},
+	{"set_control_mode", "storage.configuration.control_mode", "pcc", ""},
+	{"set_default_dc_power", "storage.configuration.default_dc_power", "-189", "unit.watt"},
+	{"set_default_pcc_power", "storage.configuration.default_pcc_power", "216", "unit.watt"},
+	{"set_failsafe_dc_power", "storage.configuration.failsafe_dc_power", "-246", "unit.watt"},
+	{"set_failsafe_pcc_power", "storage.configuration.failsafe_pcc_power", "365", "unit.watt"},
+	{"set_failsafe_duration_minimum", "storage.configuration.failsafe_duration_minimum", "10800", "unit.second"},
+}
+
+func addFamilyBatteryOwnerRows(batch *semreg.PublicationBatch, owner *secondHostPowerOwner, rows []familyBatteryRow) {
 	const pack = "helianthus.pack.storage"
 	plant := owner.plant
-	for _, row := range []struct {
-		operation, field, number, unit string
-	}{
-		{"set_pcc_power", "storage.setpoint.pcc_power", "237", "unit.watt"},
-		{"set_dc_charge_power_limit", "storage.limit.dc_charge_power", "621", "unit.watt"},
-		{"set_dc_discharge_power_limit", "storage.limit.dc_discharge_power", "743", "unit.watt"},
-		{"set_control_mode", "storage.configuration.control_mode", "pcc", ""},
-		{"set_default_dc_power", "storage.configuration.default_dc_power", "-189", "unit.watt"},
-		{"set_default_pcc_power", "storage.configuration.default_pcc_power", "216", "unit.watt"},
-		{"set_failsafe_dc_power", "storage.configuration.failsafe_dc_power", "-246", "unit.watt"},
-		{"set_failsafe_pcc_power", "storage.configuration.failsafe_pcc_power", "365", "unit.watt"},
-		{"set_failsafe_duration_minimum", "storage.configuration.failsafe_duration_minimum", "10800", "unit.second"},
-	} {
+	for _, row := range rows {
 		target := plant
 		target.operation = "storage.operation." + row.operation
 		target.argument = row.field
@@ -110,17 +115,97 @@ func addFamilyBatteryOwnerRows(batch *semreg.PublicationBatch, owner *secondHost
 		route.For.Key.PackVersion = "1.1.0"
 		route.Owner.For, route.Owner.PathKey = route.For, row.operation
 		route.Operation.Pack.Version, route.Operation.Version = "1.1.0", "1.1.0"
-		capability := batch.CapabilityUpserts[0]
-		capability.InstanceID = route.Route.CapabilityInstance
-		capability.Definition.ID = semreg.DefinitionID("storage.capability." + row.operation)
-		capability.Constraints = []semreg.TypedField{value}
-		capability.ActivationEvidence = []semreg.EvidenceRef{routerEvidence(row.operation)}
-		batch.CapabilityUpserts = append(batch.CapabilityUpserts, capability)
-		owner.additionalSettings = append(owner.additionalSettings, route)
+		constraints := []semreg.TypedField{value}
+		if row.operation == "set_charge_limit" || row.operation == "set_discharge_limit" {
+			// The managed native owner declares a lower bound and keeps the observation out of admission.
+			constraints = []semreg.TypedField{}
+			route.Limits = &semdriver.ValueLimits{
+				Min:    routerSettingQuantity("0", 0, "unit.watt").Quantity,
+				Origin: semdriver.LimitSpecification, Evidence: []semreg.EvidenceRef{routerEvidence(row.operation + " lower bound")},
+			}
+		}
+		capability := route.Operation
+		capability.ID = semreg.DefinitionID("storage.capability." + row.operation)
+		batch.CapabilityUpserts = append(batch.CapabilityUpserts, semreg.CapabilityInstance{
+			InstanceID: route.Route.CapabilityInstance, AssetID: batch.AssetID, ServiceInstance: route.Route.ServiceInstance,
+			Definition: capability, BindingID: route.Route.BindingID, SourceEpochID: route.Route.SourceEpochID,
+			DriverGeneration: route.Route.DriverGeneration, Revision: "1",
+			Qualification: semreg.QualificationQualified, Availability: semreg.AvailabilityAvailable,
+			Constraints: constraints, ActivationEvidence: []semreg.EvidenceRef{routerEvidence(row.operation)},
+		})
+		if owner.setting == nil {
+			owner.setting = &route
+		} else {
+			owner.additionalSettings = append(owner.additionalSettings, route)
+		}
 		fact := familyQuantity(plant, pack, row.field, plant.dimension, plant.resource, row.number, row.unit)
 		fact.Key.PackVersion = "1.1.0"
 		fact.Value = &value.Value
 		batch.FactUpserts = append(batch.FactUpserts, fact)
+	}
+}
+
+func newSecondHostACStorageOwner(t *testing.T) *secondHostPowerOwner {
+	t.Helper()
+	const system, inverter, resource = "resource:family-ac-storage", "resource:family-ac-inverter", "resource:family-ac-interface"
+	plant := routerPlant{
+		asset: "asset:family-ac-storage", source: "source:family-ac-storage", epoch: "epoch:family-ac-storage", generation: "1",
+		pack: "helianthus.pack.storage", service: "service:family-ac-interface", dimension: "storage.dimension.interface",
+	}
+	batch := routerBatch(plant.asset, plant.source, plant.epoch, plant.generation, "1", "0")
+	batch.SourceUpserts = []semreg.SourceDescriptor{routerSource(plant.source, plant.epoch)}
+	batch.ResourceUpserts = []semreg.Resource{
+		familyResource(t, system, "resource.storage_system", ""),
+		familyResource(t, inverter, "resource.inverter", ""),
+		familyResource(t, resource, "resource.storage_interface", inverter),
+	}
+	for _, edge := range []struct{ id, from, to string }{
+		{"relation.storage_system_inverter", system, inverter},
+		{"relation.storage_coupling", inverter, resource},
+	} {
+		relation := familyRelation("", edge.id, edge.from, edge.to)
+		relation.Definition = semreg.CoreElement(semreg.DefinitionID(edge.id), "1.0.0")
+		batch.RelationUpserts = append(batch.RelationUpserts, relation)
+	}
+	plant = familyBind(&batch, plant, resource)
+	inverterBinding := familyBind(&batch, plant, inverter)
+	batch.FactUpserts = append(batch.FactUpserts,
+		familyQuantity(inverterBinding, "helianthus.pack.pv", "pv.ac.frequency", "pv.dimension.inverter", inverter, "52", "unit.hertz"))
+	id := semreg.ResourceID(resource)
+	pack := semreg.PackRef{ID: semreg.DefinitionID(plant.pack), Version: "1.1.0"}
+	batch.ServiceUpserts = []semreg.ServiceInstance{{
+		InstanceID: semreg.ServiceInstanceID(plant.service), AssetID: batch.AssetID,
+		Definition: semreg.DefinitionRef{Pack: pack, ID: "storage.service.interface", Version: pack.Version},
+		BindingID:  semreg.NativeBindingID(plant.binding), SourceEpochID: batch.SourceEpochID, DriverGeneration: batch.DriverGeneration,
+		Resource: &id, Qualification: semreg.QualificationQualified, Availability: semreg.AvailabilityAvailable, Revision: "1",
+	}}
+	owner := &secondHostPowerOwner{plant: plant, t: t}
+	addFamilyBatteryOwnerRows(&batch, owner, []familyBatteryRow{
+		{"set_ac_power", "storage.setpoint.ac_power", "-148", "unit.watt"},
+		{"set_ac_charge_power_limit", "storage.limit.ac_charge_power", "511", "unit.watt"},
+		{"set_ac_discharge_power_limit", "storage.limit.ac_discharge_power", "637", "unit.watt"},
+		{"set_default_ac_power", "storage.configuration.default_ac_power", "-183", "unit.watt"},
+		{"set_failsafe_ac_power", "storage.configuration.failsafe_ac_power", "-257", "unit.watt"},
+		{"set_charge_limit", "storage.limit.charge_power", "151", "unit.watt"},
+		{"set_discharge_limit", "storage.limit.discharge_power", "152", "unit.watt"},
+	})
+	owner.plant.snapshot = familySnapshot(t, batch, pv.New(), storage.New())
+	return owner
+}
+
+func (f *SecondHostPowerOwnerFactory) StaleFamilyScalarObservation() {
+	owner := f.owners["rooms"]
+	for index := range owner.plant.snapshot.Facts {
+		fact := &owner.plant.snapshot.Facts[index]
+		if fact.Key.FactID == "thermal.room.setpoint_temperature_setpoint" &&
+			fact.Key.Dimensions[0].Value.Text != nil && *fact.Key.Dimensions[0].Value.Text == "resource:family-room-b" {
+			for index := range fact.Candidates {
+				candidate := &fact.Candidates[index]
+				candidate.Quality.Freshness = semreg.FreshnessStale
+				candidate.FreshnessPolicy.FreshForNS = "1"
+				candidate.Times.ReceiptMonotonic.Nanoseconds = "1"
+			}
+		}
 	}
 }
 
@@ -248,10 +333,10 @@ func newSecondHostRoomOwner(t *testing.T, withScalar bool) *secondHostPowerOwner
 	}
 	var routes []semdriver.SettingRoute
 	for _, room := range []struct {
-		id, relation, parent, mode, scalar, command, key string
+		id, relation, parent, mode, scalar, minimum, key string
 	}{
-		{"resource:family-room-a", "thermal.relation.circuit_room", circuit, "on", "293", "29515", "2"},
-		{"resource:family-room-b", "thermal.relation.zone_room", zone, "off", "296", "29615", "1"},
+		{"resource:family-room-a", "thermal.relation.circuit_room", circuit, "on", "293", "28315", "2"},
+		{"resource:family-room-b", "thermal.relation.zone_room", zone, "off", "296", "28415", "1"},
 	} {
 		batch.ResourceUpserts = append(batch.ResourceUpserts, familyResource(t, room.id, "resource.room", ""))
 		batch.RelationUpserts = append(batch.RelationUpserts, familyRelation(pack, room.relation, room.parent, room.id))
@@ -276,10 +361,10 @@ func newSecondHostRoomOwner(t *testing.T, withScalar bool) *secondHostPowerOwner
 		scalarValue := routerSettingQuantity(room.scalar, 0, "unit.kelvin")
 		observation(scalar, scalarValue, nil)
 		if withScalar || room.id == "resource:family-room-a" {
-			allowed := routerSettingQuantity(room.command, -2, "unit.kelvin")
-			route := familyRoomRoute(&batch, target, "set_temperature", scalar, *allowed)
+			route := familyRoomRoute(&batch, target, "set_temperature", scalar, *scalarValue)
 			route.Limits = &semdriver.ValueLimits{
-				Min: routerSettingQuantity("28315", -2, "unit.kelvin").Quantity, Max: routerSettingQuantity("30315", -2, "unit.kelvin").Quantity,
+				Min: routerSettingQuantity(room.minimum, -2, "unit.kelvin").Quantity, Max: routerSettingQuantity("30315", -2, "unit.kelvin").Quantity,
+				Step:   routerSettingQuantity("2", 0, "unit.kelvin").Quantity,
 				Origin: semdriver.LimitDeviceQuery, Evidence: []semreg.EvidenceRef{routerEvidence("scalar room range:" + room.id)},
 			}
 			routes = append(routes, route)

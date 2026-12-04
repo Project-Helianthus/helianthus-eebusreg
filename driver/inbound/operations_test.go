@@ -183,7 +183,12 @@ func TestDeclaredWritableFieldsGainRoutes(t *testing.T) {
 
 func TestWritableRouteSendsOnInvoke(t *testing.T) {
 	var calls []string
-	remote := writableRoom(6, "feature.room.setpoint", 4)
+	const feature = "setpoint/9/key/11"
+	remote := writableRoom(6, feature, 4)
+	reading := &remote.Entities[0].Readings[0]
+	reading.RoomSetpointLimits.Minimum = "15"
+	reading.RoomSetpointLimits.Maximum = "25"
+	reading.RoomSetpointLimits.Step = "0.5"
 	remote.Command = func(kind, operationID, feature, entity, value string) error {
 		calls = append(calls, kind+" "+operationID+" "+feature+" "+entity+" "+value)
 		return nil
@@ -209,7 +214,7 @@ func TestWritableRouteSendsOnInvoke(t *testing.T) {
 	if completion.Outcome != operation.OutcomeAcknowledgedUnverified || completion.Dispatch == nil || completion.Dispatch.Delivery != operation.DeliverySent {
 		t.Fatalf("completion = %+v", completion)
 	}
-	if len(calls) != 1 || calls[0] != "semreg thermal.room.operation_set_temperature feature.room.setpoint 6 29415" {
+	if len(calls) != 1 || calls[0] != "semreg thermal.room.operation_set_temperature "+feature+" 6 29415" {
 		t.Fatalf("command = %v", calls)
 	}
 	if before != "29315" || setpointCoefficient(t, session.batches, route.For.Subject.ID) != "29415" {
@@ -540,10 +545,14 @@ func TestCapabilityConstraintUsesTheAdmittedObservation(t *testing.T) {
 	}
 }
 
-func TestRoomScalarCapabilityRequiresExactValue(t *testing.T) {
+func TestRoomScalarCapabilityRetainsObservationAndQualifiedLimits(t *testing.T) {
 	const operationID = "thermal.room.operation_set_temperature"
 	const field = "thermal.room.setpoint_temperature_setpoint"
-	remote := writableRoom(1, "setpoint/3/id/6", 7)
+	remote := writableRoom(1, "setpoint/3/key/6", 7)
+	reading := &remote.Entities[0].Readings[0]
+	reading.RoomSetpointLimits.Minimum = "10"
+	reading.RoomSetpointLimits.Maximum = "30"
+	reading.RoomSetpointLimits.Step = "0.5"
 	result, session := publish(t, heatingScope("instance.heating"), remote)
 	route := onlyRoute(t, result, operationID)
 	batch := session.batches[0]
@@ -554,7 +563,15 @@ func TestRoomScalarCapabilityRequiresExactValue(t *testing.T) {
 	if capability.InstanceID != route.Route.CapabilityInstance || len(capability.Constraints) != 1 {
 		t.Fatalf("published scalar route and capability disagree")
 	}
+	limits := route.Limits
+	if limits == nil || limits.Origin != driver.LimitDeviceQuery || len(limits.Evidence) != 1 ||
+		limits.Min == nil || *limits.Min != *quantityValue("28315", -2, "unit.kelvin").Quantity ||
+		limits.Max == nil || *limits.Max != *quantityValue("30315", -2, "unit.kelvin").Quantity ||
+		limits.Step == nil || *limits.Step != *quantityValue("5", -1, "unit.kelvin").Quantity {
+		t.Fatalf("qualified scalar limits = %+v", limits)
+	}
 	validator := offlinepeer.FamilyThermalValidator()
+	// The pack still records the observation. The Session router admits writes against the setting route.
 	observed := semreg.TypedField{ID: field, Value: quantityValue("29315", -2, "unit.kelvin")}
 	changed := semreg.TypedField{ID: field, Value: quantityValue("29415", -2, "unit.kelvin")}
 	if err := validator.MatchConstraints(capability, []semreg.TypedField{observed}); err != nil {
@@ -576,7 +593,7 @@ func TestRoomScalarCapabilityRequiresExactValue(t *testing.T) {
 			t.Fatalf("scalar capability accepted %d constraints, want the declared single value", len(constraints))
 		}
 	}
-	t.Log("pinned scalar capability accepted 293.15 K and rejected 294.15 K, empty constraints and two bounds")
+	t.Log("scalar capability retains its observation and the addressed setting route carries native bounds and step")
 }
 
 func TestRoomChoicePublicationWithdrawsWithNativeMode(t *testing.T) {

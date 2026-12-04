@@ -72,8 +72,9 @@ func TestBatteryMonitoringRetainsSOCWhenInverterReparents(t *testing.T) {
 	}
 }
 
+const familyPhaseTimeout = 30 * time.Second
+
 func TestFamilySecondHost(t *testing.T) {
-	const phaseTimeout = 20 * time.Second
 	var before map[string]familyPlacement
 	var beforeWire map[string][][]uint
 	var beforeRooms map[string]familyRoomReadback
@@ -81,11 +82,11 @@ func TestFamilySecondHost(t *testing.T) {
 	stateRoot := t.TempDir()
 	for _, lifecycle := range []string{"initial", "restart"} {
 		t.Run(lifecycle, func(t *testing.T) {
-			startupCtx, cancelStartup := context.WithTimeout(context.Background(), phaseTimeout)
+			startupCtx, cancelStartup := context.WithTimeout(context.Background(), familyPhaseTimeout)
 			defer cancelStartup()
 			factory, startup, owners := startSecondHostFamilies(t, startupCtx, stateRoot, true)
 			cancelStartup()
-			peer, service := familyPeer(t, factory)
+			peer := familyPeer(t, factory)
 			wire := peer.discover(t)
 			current := readFamilyPlacements(t, peer, startup.binding)
 			if before == nil {
@@ -98,25 +99,31 @@ func TestFamilySecondHost(t *testing.T) {
 			}
 			t.Logf("peer resource placements: %v", current)
 			t.Run("committed_cut", func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(context.Background(), phaseTimeout)
+				ctx, cancel := context.WithTimeout(context.Background(), familyPhaseTimeout)
 				defer cancel()
 				assertFamilyCut(t, ctx, startup.session)
 			})
 			var rooms map[string]familyRoomReadback
 			t.Run("room_settings", func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(context.Background(), phaseTimeout)
+				ctx, cancel := context.WithTimeout(context.Background(), familyPhaseTimeout)
 				defer cancel()
-				rooms = assertFamilyRoomSettings(t, ctx, peer, service, current, owners, startup.session, true)
+				rooms = assertFamilyRoomSettings(t, ctx, peer, current, owners, startup.session, true)
 			})
 			t.Run("heat_pump", func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(context.Background(), phaseTimeout)
+				ctx, cancel := context.WithTimeout(context.Background(), familyPhaseTimeout)
 				defer cancel()
 				assertSecondHostHeatPump(t, ctx, factory, startup.binding, owners, factory.runtime.GridGuard(t))
 			})
 			t.Run("battery_control", func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(context.Background(), phaseTimeout)
+				ctx, cancel := context.WithTimeout(context.Background(), familyPhaseTimeout)
 				defer cancel()
-				assertFamilyBatteryControl(t, ctx, peer, current["resource:hybrid-inverter"].wire, owners, startup.session)
+				clients := peer.installSettingClient(t, "CEM", []string{"Setpoint", "DeviceConfiguration"})
+				t.Run("hybrid", func(t *testing.T) {
+					assertFamilyBatteryControl(t, ctx, peer, clients, current["resource:hybrid-inverter"].wire, owners, startup.session, false)
+				})
+				t.Run("ac_storage", func(t *testing.T) {
+					assertFamilyBatteryControl(t, ctx, peer, clients, current["resource:family-ac-inverter"].wire, owners, startup.session, true)
+				})
 			})
 			var measurements []familyMeasurementReadback
 			t.Run("measurements", func(t *testing.T) {
@@ -168,6 +175,8 @@ func assertFamilyCut(t *testing.T, ctx context.Context, session semdriver.Sessio
 		{"pv.relation.inverter_array", "resource:hybrid-inverter", "resource:hybrid-array"},
 		{"pv.relation.system_inverter", "resource:hybrid-pv", "resource:family-pv-inverter"},
 		{"pv.relation.array_string", "resource:hybrid-array", "resource:family-string"},
+		{"relation.storage_system_inverter", "resource:family-ac-storage", "resource:family-ac-inverter"},
+		{"relation.storage_coupling", "resource:family-ac-inverter", "resource:family-ac-interface"},
 		{"evse.relation.evse_connector", "resource:evse:01", "resource:connector:01"},
 		{"evse.relation.connector_vehicle", "resource:connector:01", "resource:family-vehicle"},
 	} {
@@ -183,27 +192,50 @@ func assertFamilyCut(t *testing.T, ctx context.Context, session semdriver.Sessio
 }
 
 func TestManagedScalarRoomSetpointRefusesMissingOwner(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	assertFamilyScalarOwnerRefusal(t, false)
+}
+
+func TestManagedScalarRoomSetpointRefusesStaleOwner(t *testing.T) {
+	assertFamilyScalarOwnerRefusal(t, true, (*eebusruntime.SecondHostPowerOwnerFactory).StaleFamilyScalarObservation)
+}
+
+func assertFamilyScalarOwnerRefusal(t *testing.T, stale bool, configure ...func(*eebusruntime.SecondHostPowerOwnerFactory)) {
+	t.Helper()
+	startupCtx, cancelStartup := context.WithTimeout(context.Background(), familyPhaseTimeout)
+	defer cancelStartup()
+	factory, startup, owners := startSecondHostFamilies(t, startupCtx, t.TempDir(), stale, configure...)
+	cancelStartup()
+	ctx, cancel := context.WithTimeout(context.Background(), familyPhaseTimeout)
 	defer cancel()
-	factory, startup, owners := startSecondHostFamilies(t, ctx, t.TempDir(), false)
-	peer, service := familyPeer(t, factory)
+	if stale {
+		cut, err := startup.session.SemanticInput().Capture(ctx, semdriver.Filter{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(cut.SettingRoutes, func(route semdriver.SettingRoute) bool {
+			return route.For.Subject.ID == "resource:family-room-b" && route.Operation.ID == "thermal.room.operation_set_temperature"
+		}) {
+			t.Fatal("stale observation test requires a declared scalar setting route")
+		}
+	}
+	peer := familyPeer(t, factory)
 	rooms := peer.discover(t)["HVACRoom"]
 	if len(rooms) != 2 || len(rooms[0]) != 2 || len(rooms[1]) != 3 {
 		t.Fatalf("unexpected room hierarchy: %v", rooms)
 	}
-	assertFamilyRoomSettings(t, ctx, peer, service, map[string]familyPlacement{
+	assertFamilyRoomSettings(t, ctx, peer, map[string]familyPlacement{
 		"resource:family-room-a": {wire: rooms[0]}, "resource:family-room-b": {wire: rooms[1]},
 	}, owners, startup.session, false)
 }
 
-func familyPeer(t *testing.T, factory *secondHostPeerFactory) (*vehicleReader, *eebusservicebridge.Service) {
+func familyPeer(t *testing.T, factory *secondHostPeerFactory) *vehicleReader {
 	t.Helper()
 	node, err := factory.runtime.OutputNode()
 	if err != nil {
 		t.Fatal(err)
 	}
 	service := vehicleFixtureField(node, "service").Interface().(*eebusservicebridge.Service)
-	return newVehicleReader(t, service), service
+	return newVehicleReader(t, service)
 }
 
 func startSecondHostFamilies(t *testing.T, ctx context.Context, stateRoot string, withScalar bool,
@@ -226,7 +258,7 @@ func startSecondHostFamilies(t *testing.T, ctx context.Context, stateRoot string
 		t.Fatal(err)
 	}
 	instances := []host.InstanceConfig{{Kind: eebusdriver.Kind, Instance: "family-output", Enabled: true, Options: raw}}
-	for _, owner := range []semdriver.InstanceKey{"storage-interface", "rooms", "heat-pump", "evse"} {
+	for _, owner := range []semdriver.InstanceKey{"storage-interface", "ac-storage-interface", "rooms", "heat-pump", "evse"} {
 		instances = append(instances, host.InstanceConfig{Kind: owners.Kind(), Instance: owner, Enabled: true})
 	}
 	site, err := host.Open(ctx, host.Config{
@@ -236,7 +268,7 @@ func startSecondHostFamilies(t *testing.T, ctx context.Context, stateRoot string
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		closeCtx, done := context.WithTimeout(context.Background(), 5*time.Second)
+		closeCtx, done := context.WithTimeout(context.Background(), familyPhaseTimeout)
 		defer done()
 		if err := site.Close(closeCtx); err != nil {
 			t.Errorf("close family host: %v", err)
