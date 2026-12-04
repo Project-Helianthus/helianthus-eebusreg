@@ -493,7 +493,7 @@ func routerResource(id, kind, slot, parent string, equipment bool) semreg.Resour
 
 func routerConnectorRelation(evseID, connector string) semreg.RelationInstance {
 	return semreg.RelationInstance{
-		Definition: routerRef("helianthus.pack.evse", "evse.relation.evse_connector"), From: semreg.ResourceID(evseID), To: semreg.ResourceID(connector),
+		Definition: semreg.PackElement(routerRef("helianthus.pack.evse", "evse.relation.evse_connector")), From: semreg.ResourceID(evseID), To: semreg.ResourceID(connector),
 		State: semreg.LinkQualified, BasisClass: semreg.RelationConfiguration, Basis: []semreg.EvidenceRef{routerEvidence("relation-" + connector)},
 		Origin:   semreg.OriginRef{OriginID: semreg.OriginID("origin:operator:relation-" + connector), Kind: semreg.OriginOperator, Evidence: []semreg.EvidenceRef{routerEvidence("origin-relation-" + connector)}},
 		Revision: "1",
@@ -510,7 +510,7 @@ func routerPhaseRelations(connector, binding, source, epoch string) []semreg.Rel
 		phase := "resource:phase:" + slot
 		proof := routerEvidence("phase-" + connector + "-" + phase)
 		relations = append(relations, semreg.RelationInstance{
-			Definition: routerRef("helianthus.pack.evse", "evse.relation.connector_phase"),
+			Definition: semreg.PackElement(routerRef("helianthus.pack.evse", "evse.relation.connector_phase")),
 			From:       semreg.ResourceID(connector), To: semreg.ResourceID(phase),
 			State: semreg.LinkQualified, BasisClass: semreg.RelationGateRule, Basis: []semreg.EvidenceRef{proof},
 			Origin: semreg.OriginRef{

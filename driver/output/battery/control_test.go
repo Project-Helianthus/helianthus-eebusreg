@@ -14,6 +14,7 @@ import (
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/operation"
+	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	model "github.com/Project-Helianthus/helianthus-spine-go/model"
 )
 
@@ -32,10 +33,12 @@ func TestControlDoesNotImportSiblingDrivers(t *testing.T) {
 type scopedFixture struct {
 	requests []semdriver.OperationRequest
 	result   semdriver.OperationResult
+	deadline time.Time
 }
 
-func (f *scopedFixture) Invoke(_ context.Context, request semdriver.OperationRequest) (semdriver.OperationResult, error) {
+func (f *scopedFixture) Invoke(ctx context.Context, request semdriver.OperationRequest) (semdriver.OperationResult, error) {
 	f.requests = append(f.requests, request)
+	f.deadline, _ = ctx.Deadline()
 	return f.result, nil
 }
 
@@ -66,11 +69,76 @@ func controlRoute(ops *scopedFixture, names ...string) route {
 	return route{
 		Snapshot: snapshot,
 		Resource: string(resource),
-		PeerWrite: func(snapshot semreg.Snapshot, resource string, ref semreg.DefinitionRef, args []semreg.TypedField, actor, scenario string) (bool, string) {
+		PeerWrite: func(snapshot semreg.Snapshot, resource string, ref semreg.DefinitionRef, args []semreg.TypedField, actor, scenario string, deadline time.Time) (bool, string) {
 			outcome, err := relay.PeerWrite(context.Background(), ops, operations.Capture{Snapshot: snapshot},
-				ref, args, resource, operations.Budget{Timeout: time.Second}, actor, scenario)
+				ref, args, resource, operations.Budget{Absolute: deadline, Timeout: time.Until(deadline)}, actor, scenario)
 			return err == nil && outcome.Reply == operations.ReplyACK, outcome.Reason
 		},
+	}
+}
+
+func TestControlNativeWriteApprovalDeadline(t *testing.T) {
+	now := time.Now()
+	for _, path := range []string{"setpoint", "configuration"} {
+		for _, approval := range []struct {
+			name     string
+			deadline time.Time
+			calls    int
+		}{
+			{"timely", now.Add(time.Minute), 1},
+			{"expired", now.Add(-time.Minute), 0},
+		} {
+			t.Run(path+"/"+approval.name, func(t *testing.T) {
+				node := preparedBattery(t, "ElectricalStorage")
+				ops := &scopedFixture{result: semdriver.OperationResult{Status: "accepted", Delivery: operation.DeliverySent}}
+				owner := controlRoute(ops, "set_ac_power", "set_ac_charge_power_limit")
+				if _, err := ServeControl(node, "b", nil, true, owner); err != nil {
+					t.Fatal(err)
+				}
+				_, entity := resolveEntity(node, "b")
+				control := serverFeature(entity, model.FeatureTypeTypeSetpoint).(*controlFeature)
+				peer := remotePeer(control, model.EntityTypeTypeCEM)
+				msg := &spineapi.Message{
+					EntityRemote: peer.client.Entity(), FeatureRemote: peer.client, DeviceRemote: peer.device,
+					WriteApprovalDeadline: approval.deadline,
+				}
+				value := &model.ScaledNumberType{Number: ptr(model.NumberType(73)), Scale: ptr(model.ScaleType(0))}
+				if path == "setpoint" {
+					setpoint := localData[model.SetpointDescriptionListDataType](control, model.FunctionTypeSetpointDescriptionListData)
+					msg.Cmd.SetpointListData = &model.SetpointListDataType{SetpointData: []model.SetpointDataType{{
+						SetpointId: setpoint.SetpointDescriptionData[0].SetpointId, IsSetpointActive: ptr(true), Value: value,
+					}}}
+					control.onSetpoint(msg)
+				} else {
+					peer := remotePeer(control.config, model.EntityTypeTypeCEM)
+					msg.EntityRemote, msg.FeatureRemote, msg.DeviceRemote = peer.client.Entity(), peer.client, peer.device
+					keys := localData[model.DeviceConfigurationKeyValueDescriptionListDataType](control.config, model.FunctionTypeDeviceConfigurationKeyValueDescriptionListData)
+					id, ok := configurationID(keys, "maxAcChargePower")
+					if !ok {
+						t.Fatal("charge limit key unavailable")
+					}
+					msg.Cmd.DeviceConfigurationKeyValueListData = &model.DeviceConfigurationKeyValueListDataType{
+						DeviceConfigurationKeyValueData: []model.DeviceConfigurationKeyValueDataType{{
+							KeyId: &id, Value: &model.DeviceConfigurationKeyValueValueType{ScaledNumber: value},
+						}},
+					}
+					result, owned := control.ApproveBatteryConfiguration(msg)
+					want := model.ErrorNumberTypeNoError
+					if approval.calls == 0 {
+						want = model.ErrorNumberTypeCommandRejected
+					}
+					if !owned || result.ErrorNumber != want {
+						t.Fatalf("configuration approval owned=%t result=%v", owned, result)
+					}
+				}
+				if len(ops.requests) != approval.calls {
+					t.Fatalf("got %d owner calls, want %d", len(ops.requests), approval.calls)
+				}
+				if approval.calls == 1 && !ops.deadline.Equal(approval.deadline) {
+					t.Fatalf("owner deadline differs from the native deadline by %v", ops.deadline.Sub(approval.deadline))
+				}
+			})
+		}
 	}
 }
 

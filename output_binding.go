@@ -97,12 +97,8 @@ var syncBindingFile = func(file *os.File) error {
 }
 
 var knownUseCases = map[string]struct{}{
-	"Monitoring of Inverter":               {},
-	"Monitoring of PV String":              {},
-	"Limitation of Power Production":       {},
-	"EVSE Commissioning and Configuration": {},
-	"Monitoring of Power Consumption":      {},
-	useCaseConsumption:                     {},
+	"Monitoring of Inverter": {}, "Monitoring of PV String": {}, "Monitoring of Power Consumption": {},
+	"Limitation of Power Production": {}, useCaseConsumption: {}, "EVSE Commissioning and Configuration": {},
 }
 
 // OutputBinding maps an admitted lens result onto this node's server features.
@@ -295,7 +291,7 @@ func (b *OutputBinding) applyResult(result LensResult, relay powerLimitRelay, or
 	outputBindingGate.Lock()
 	defer outputBindingGate.Unlock()
 	node := b.liveNodeLocked()
-	if result.RetainParent {
+	if result.RetainParent && result.Family != "inverter" && result.Family != "battery" {
 		existing, ok := b.byResource[result.ResourceID]
 		if !ok || existing.withdrawn {
 			return nil
@@ -334,10 +330,10 @@ func (b *OutputBinding) applyResult(result LensResult, relay powerLimitRelay, or
 			b.byResource[result.ResourceID] = entity
 		}
 	}
-	if err := b.serveEntity(result, relay, original); err != nil {
+	_, native := node.(*eebusfacade.OutputNode)
+	if err := b.serveEntity(result, relay, original, native); err != nil {
 		return applyLoss(err)
 	}
-	_, native := node.(*eebusfacade.OutputNode)
 	if !result.Overlapping && (result.Family == "ev" || native && result.Family == "pv string") {
 		return slices.Clone(b.gaps[result.ResourceID])
 	}
@@ -347,21 +343,20 @@ func (b *OutputBinding) applyResult(result LensResult, relay powerLimitRelay, or
 	return announcementLoss(result)
 }
 
-func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay, original *LensResult) error {
-	if result.Family == "heat pump" {
+func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay, original *LensResult, native bool) error {
+	switch {
+	case result.Family == "heat pump":
 		return b.serveHeatPump(result.ResourceID, result.Overlapping)
-	}
-	if publishesHeatingTemperature(result.Family) {
+	case publishesHeatingTemperature(result.Family):
 		return b.serveHeatingTemperature(result)
-	}
-	if result.Overlapping || (result.Family != "charger" && result.Family != "inverter" && result.Family != "pv string" && result.Family != "ev") {
+	case result.Overlapping:
 		return nil
-	}
-	if result.Family == "ev" {
+	case result.Family == "ev":
 		return b.applyVehicle(result, original)
-	}
-	if _, native := b.node.(*eebusfacade.OutputNode); native && result.Family == "pv string" {
+	case native && result.Family == "pv string":
 		return b.applyPVString(result)
+	case result.Family != "charger" && result.Family != "inverter" && result.Family != "pv string":
+		return nil
 	}
 	result.Elements = slices.Clone(result.Elements)
 	result.MissingElements = slices.Clone(result.MissingElements)
@@ -374,22 +369,28 @@ func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay, or
 	}
 	entity := b.byResource[result.ResourceID]
 	entity.render = func() error {
-		switch result.Family {
-		case "charger":
+		if result.Family == "charger" {
 			served := withExtensionElements(result)
 			loss := b.serveChargerOutput(served).Loss
-			if _, gap, routed := b.serveBoundPowerLimit(served, eebusfacade.PowerLimitKindConsumption); routed {
-				if gap != "" {
-					loss = append(loss, gap)
-				}
-			} else {
+			switch _, gap, routed := b.serveBoundPowerLimit(served, eebusfacade.PowerLimitKindConsumption); {
+			case !routed:
 				loss = holdChargerConsumption(relay, served, loss)
+			case gap != "":
+				loss = append(loss, gap)
 			}
 			b.recordGaps(result.ResourceID, loss)
 			return nil
-		default:
-			return b.applyInverterMonitoring(result, relay)
 		}
+		err := b.applyInverterMonitoring(result, relay)
+		feed, managed := b.retainedSession().operations.(interface {
+			ServeBatteryControl(any, string, string, string) ([]string, error)
+		})
+		if err != nil || !managed || result.Family != "inverter" {
+			return err
+		}
+		loss, err := feed.ServeBatteryControl(b.node, entity.address, result.ResourceID, b.byResource[b.byResource[result.ResourceID].parent].kind)
+		b.recordGaps(result.ResourceID, append(b.gaps[result.ResourceID], loss...))
+		return err
 	}
 	b.byResource[result.ResourceID] = entity
 	return entity.render()
@@ -653,7 +654,7 @@ func (b *OutputBinding) ensureEntity(result LensResult) error {
 		parent = result.ParentResourceID
 	}
 	if exists && !existing.withdrawn {
-		if result.RetainParent || existing.parent == parent {
+		if existing.parent == parent || (result.RetainParent && (result.Family != "inverter" || b.byResource[existing.parent].kind == "PVESHybrid")) {
 			return nil
 		}
 		return b.reparentEntity(result.ResourceID, parent)
@@ -717,7 +718,7 @@ func (b *OutputBinding) reparentEntity(resource, parent string) error {
 }
 
 var outputEntityKinds = map[string]string{
-	"pv": "PV", "electrical storage": "ElectricalStorage", "inverter": "Inverter",
+	"pv": "PV", "pv storage hybrid": "PVESHybrid", "electrical storage": "ElectricalStorage", "inverter": "Inverter",
 	"pv string": "PV String", "battery": "Battery", "grid": "GridConnectionPointOfPremises",
 	"charger": "EVSE", "ev": "EV", "meter": "SubMeterElectricity",
 	"heating circuit": "HeatingCircuit", "heating zone": "HeatingZone", "room": "HVACRoom",

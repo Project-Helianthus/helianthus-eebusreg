@@ -113,40 +113,14 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 			relations = append(relations, relation)
 		}
 	}
-	energyByEVSE := map[string]graph.LensResult{}
-	for index := range drafts {
-		if drafts[index].kind != "resource.evse" {
-			continue
-		}
-		request := lensRequest(lensEnergy, depthEnergy, graph.EntryPoint{
-			Kind:     graph.EntryResource,
-			Resource: semreg.ResourceID(drafts[index].id),
-		})
-		energy, err := readLens(ctx, input, ref, request)
-		if err != nil {
-			return preparedCut{}, err
-		}
-		if !sameCut(ref, energy.Cut) {
-			return preparedCut{omissions: omissionsOf(append(cuts, energy.Cut)...)}, errCutMismatch
-		}
-		energyByEVSE[drafts[index].id] = energy
-		selected := energyFacts(energy, drafts[index].id, kinds, omitted)
-		rewritePhaseDimensions(selected, phaseLetters(energy.Resources))
-		drafts[index].facts = appendFacts(drafts[index].facts, selected)
-		drafts[index].sumOmissions = omissionsOf(ref, energy.Cut)
-		sum, err := input.SumMembers(ctx, ref, request, activePowerDefinition(drafts[index].facts), semreg.ResourceID(drafts[index].id))
-		if err != nil {
-			if ctx.Err() != nil {
-				return preparedCut{}, err
-			}
-			drafts[index].sumErr = true
-			continue
-		}
-		drafts[index].sum = &sum
+	energyByEVSE, err := readOutputEnergy(ctx, input, ref, cuts, drafts, kinds, omitted, &prepared)
+	if err != nil {
+		return preparedCut{omissions: prepared.omissions}, err
 	}
 	results := make([]eebusruntime.LensResult, 0, len(drafts))
 	for _, item := range drafts {
 		parent, cited, grouping := parentOf(item.id, item.kind, relations, parentKinds)
+		parent, cited, grouping = prepared.energyParent(item, parent, cited, grouping)
 		vehicle := vehicleCut{preserveOmitted: !observationsComplete}
 		if energy, ok := energyByEVSE[parent]; item.kind == "resource.vehicle" && ok {
 			sessionOmissions := omissionSet(omissionsOf(append(cuts, energy.Cut)...))
@@ -162,6 +136,13 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 			}
 		}
 		result, typed, overrun := convertDraft(item, parent, cited, enabled, vehicle.phases)
+		prepared.projectHybrid(item, enabled, &result)
+		if item.kind == "resource.battery" && !observationsComplete && grouping == "missing" {
+			result.RetainParent = true
+		}
+		if result.ContainsCited {
+			grouping = ""
+		}
 		if item.kind == "resource.vehicle" && cited {
 			vehicle.facts = typed
 			prepared.vehicles[item.id] = vehicle
@@ -186,7 +167,7 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 		}
 		results = append(results, result)
 	}
-	prepared.results = orderResults(results)
+	prepared.results = orderResults(append(prepared.results, results...))
 	return prepared, nil
 }
 
@@ -232,6 +213,7 @@ func readLens(ctx context.Context, input semdriver.SemanticInput, ref graph.CutR
 			combined.Facts = append(combined.Facts, page.Facts...)
 			combined.Services = append(combined.Services, page.Services...)
 			combined.Capabilities = append(combined.Capabilities, page.Capabilities...)
+			combined.Frontier = append(combined.Frontier, page.Frontier...)
 			if len(page.Cut.NotIncluded) > 0 {
 				combined.Cut.NotIncluded = page.Cut.NotIncluded
 			}
@@ -819,7 +801,7 @@ func elementID(fact graph.LensFact) string {
 	return string(fact.Key.FactID)
 }
 
-func definitionID(ref semreg.DefinitionRef) string {
+func definitionID(ref semreg.ElementRef) string {
 	return string(ref.ID)
 }
 

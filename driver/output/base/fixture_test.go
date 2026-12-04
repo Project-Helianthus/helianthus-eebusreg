@@ -291,7 +291,7 @@ func lensResource(id, kind, asset string) graph.LensResource {
 func qualifiedRelation(definition, from, to, asset string, core graph.CoreType) graph.LensRelation {
 	return graph.LensRelation{
 		AssetID:    semreg.AssetID(asset),
-		Definition: semreg.DefinitionRef{ID: semreg.DefinitionID(definition)},
+		Definition: semreg.ElementRef{ID: semreg.DefinitionID(definition)},
 		From:       semreg.ResourceID(from),
 		To:         semreg.ResourceID(to),
 		State:      semreg.LinkQualified,

@@ -4,8 +4,10 @@ import (
 	"context"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/battery"
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
@@ -16,12 +18,19 @@ import (
 
 type settingCut struct {
 	byResource     map[string]operations.Capture
+	batteryOwners  map[string]batteryOwnerCut
+	settingRoutes  []semdriver.SettingRoute
 	heatPumpLimits map[string]int
 	overruns       map[string]*eebusfacade.DHWOverrunObservation
 	overrunRoutes  map[dhwOverrunRoute]int
 	roomModes      map[roomModeKey][]string
 	roomSetpoints  map[string][]eebusfacade.RoomSetpointCohort
 	vehicles       map[*eebusruntime.LensResult]vehicleCut
+}
+
+type batteryOwnerCut struct {
+	resource string
+	facts    []batteryFact
 }
 
 type vehicleCut struct {
@@ -45,6 +54,7 @@ type settingWrite = func(context.Context, semreg.DefinitionRef, []semreg.TypedFi
 type settingFeed = func(string) (semdriver.ScopedOperations, operations.Capture, settingWrite)
 
 type outputSession struct {
+	ctx     context.Context
 	port    semdriver.ScopedOperations
 	relay   *operations.Relay
 	current atomic.Pointer[settingCut]
@@ -84,6 +94,7 @@ func newOutputSession(port semdriver.ScopedOperations) *outputSession {
 func (s *outputSession) retain(cut semdriver.SemanticCut, prepared preparedCut) {
 	current := &settingCut{
 		byResource: captureSettings(cut, prepared.assets), overruns: prepared.overruns,
+		batteryOwners: prepared.batteryOwners, settingRoutes: cut.SettingRoutes,
 		vehicles: make(map[*eebusruntime.LensResult]vehicleCut, len(prepared.vehicles)),
 	}
 	for index := range prepared.results {
@@ -99,6 +110,50 @@ func (s *outputSession) retain(cut semdriver.SemanticCut, prepared preparedCut) 
 		current.roomSetpoints = admittedRoomSetpoints(cut.SettingRoutes, current.byResource, prepared.results, prepared.roomSetpoints)
 	}
 	s.current.Store(current)
+}
+
+type batteryFact = struct {
+	Element   string
+	Phase     string
+	Value     semreg.Value
+	Assertion semreg.AssertionKind
+}
+
+type batteryWrite = func(semreg.Snapshot, string, semreg.DefinitionRef, []semreg.TypedField, string, string, time.Time) (bool, string)
+
+func (s retainedSettingSession) ServeBatteryControl(surface any, address, inverter, parentKind string) ([]string, error) {
+	node, ok := surface.(*eebusfacade.OutputNode)
+	if !ok || (parentKind != "PVESHybrid" && parentKind != "ElectricalStorage") {
+		return nil, nil
+	}
+	current := s.current.Load()
+	if current == nil {
+		return nil, nil
+	}
+	owner := current.batteryOwners[inverter]
+	_, capture, write := s.settingFrom(current, owner.resource)
+	var peerWrite batteryWrite
+	if write != nil {
+		peerWrite = func(_ semreg.Snapshot, _ string, operation semreg.DefinitionRef, args []semreg.TypedField, actor, scenario string, deadline time.Time) (bool, string) {
+			outcome, err := write(s.ctx, operation, args, operations.Budget{Absolute: deadline, Timeout: time.Until(deadline)}, actor, scenario)
+			return err == nil && outcome.Reply == operations.ReplyACK, outcome.Reason
+		}
+	}
+	return battery.ServeControl(node, address, owner.facts, write != nil && batteryModeChangeable(current, owner.resource, capture), struct {
+		Snapshot  semreg.Snapshot
+		Resource  string
+		PeerWrite batteryWrite
+	}{capture.Snapshot, owner.resource, peerWrite})
+}
+
+func batteryModeChangeable(current *settingCut, resource string, capture operations.Capture) bool {
+	pack := semreg.PackRef{ID: "helianthus.pack.storage", Version: "1.1.0"}
+	mode := semreg.DefinitionRef{Pack: pack, ID: "storage.operation.set_control_mode", Version: pack.Version}
+	capability := semreg.DefinitionRef{Pack: pack, ID: "storage.capability.set_control_mode", Version: pack.Version}
+	return slices.ContainsFunc(current.settingRoutes, func(route semdriver.SettingRoute) bool {
+		return route.Operation == mode && string(route.For.Subject.ID) == resource &&
+			capture.MatchesSettingRoute(capability, resource, route.Route)
+	})
 }
 
 func captureSettings(cut semdriver.SemanticCut, assets map[string]string) map[string]operations.Capture {

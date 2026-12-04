@@ -119,6 +119,7 @@ func (o *Output) StartOutput(ctx context.Context, input semdriver.SemanticInput,
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	session := newOutputSession(operations)
+	session.ctx = ctx
 	if o.binding != nil {
 		feed := retainedSettingSession{session}
 		if operations == nil {
@@ -323,6 +324,9 @@ func copyReason(reason Reason) Reason {
 // resources they omit.
 type preparedCut struct {
 	results       []eebusruntime.LensResult
+	inverters     map[string]inverterEnergy
+	batteryParent map[string]string
+	batteryOwners map[string]batteryOwnerCut
 	vehicles      map[string]vehicleCut
 	overruns      map[string]*eebusfacade.DHWOverrunObservation
 	roomSetpoints map[string][]roomSetpointObservations

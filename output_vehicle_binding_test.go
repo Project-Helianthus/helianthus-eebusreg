@@ -387,7 +387,7 @@ func newVehicleCutInput() *vehicleCutInput {
 		}}
 	}
 	relation := func(id, from, to string) graph.LensRelation {
-		return graph.LensRelation{Definition: semreg.DefinitionRef{ID: semreg.DefinitionID(id)},
+		return graph.LensRelation{Definition: semreg.ElementRef{ID: semreg.DefinitionID(id)},
 			From: semreg.ResourceID(from), To: semreg.ResourceID(to), State: semreg.LinkQualified,
 			Coherence: graph.CoherenceCoherent, InPlane: true}
 	}

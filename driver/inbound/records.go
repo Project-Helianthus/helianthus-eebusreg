@@ -50,7 +50,7 @@ func relationRecord(scope Scope, link builtLink, from, to semreg.ResourceID) (se
 	}
 	source, epoch, binding := deviceBinding(scope, deviceFromSlot(link.from))
 	return semreg.RelationInstance{
-		Definition: thermalRef(link.relation), From: from, To: to, State: semreg.LinkQualified,
+		Definition: semreg.PackElement(thermalRef(link.relation)), From: from, To: to, State: semreg.LinkQualified,
 		BasisClass: linkBasis(link), Basis: []semreg.EvidenceRef{proof},
 		Origin:   nativeOrigin(semreg.OriginID(opaqueID("origin.", link.relation, link.from, link.to)), source, epoch, binding, proof),
 		Revision: "1",
@@ -72,7 +72,7 @@ func relationClass(link builtLink) (semreg.RelationBasis, bool) {
 	if err != nil {
 		return "", false
 	}
-	definition, ok := catalog.RelationDefinition(thermalRef(link.relation))
+	definition, ok := catalog.RelationDefinition(semreg.PackElement(thermalRef(link.relation)))
 	if !ok || definition.Membership.Disposition != semreg.GraphMember {
 		return "", false
 	}

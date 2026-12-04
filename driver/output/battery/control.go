@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"time"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
@@ -16,7 +17,7 @@ import (
 type route = struct {
 	Snapshot  semreg.Snapshot
 	Resource  string
-	PeerWrite func(snapshot semreg.Snapshot, resource string, operation semreg.DefinitionRef, arguments []semreg.TypedField, actor, scenario string) (approved bool, reason string)
+	PeerWrite func(snapshot semreg.Snapshot, resource string, operation semreg.DefinitionRef, arguments []semreg.TypedField, actor, scenario string, deadline time.Time) (approved bool, reason string)
 }
 
 type controlFeature struct {
