@@ -122,45 +122,9 @@ func TestManagedRoomSetpointAddressedReplyAndNotify(t *testing.T) {
 	room.AddFeature(server)
 	hvac := spine.NewFeatureRemote(10, room, model.FeatureTypeTypeHvac, model.RoleTypeServer)
 	room.AddFeature(hvac)
-	modelAccess := func(feature spineapi.FeatureRemoteInterface, writable bool) []model.FunctionPropertyType {
-		var access []model.FunctionPropertyType
-		for _, function := range roomSetpointFunctions(feature) {
-			operations := &model.PossibleOperationsType{Read: &model.PossibleOperationsReadType{}}
-			if writable && function == model.FunctionTypeSetpointListData {
-				operations.Write = &model.PossibleOperationsWriteType{Partial: util.Ptr(model.ElementTagType{})}
-			}
-			access = append(access, model.FunctionPropertyType{Function: util.Ptr(function), PossibleOperations: operations})
-		}
-		return access
-	}
-	server.SetOperations(modelAccess(server, true))
-	hvac.SetOperations(modelAccess(hvac, false))
-	lease := &rawRemoteLease{remote: rig.peer, ski: rig.ski}
-	bridge := &rawFeatureRuntimeBridge{}
-	bridge.remoteSubscriptions.initLocked()
-	for _, feature := range []spineapi.FeatureRemoteInterface{server, hvac} {
-		key := remoteSubscriptionKey(rig.ski, feature)
-		entry := &remoteSubscriptionEntry{key: key, lease: lease, address: *feature.Address(), featureType: feature.Type()}
-		bridge.remoteSubscriptions.active[key] = entry
-		client := rig.local.EntityForType(model.EntityTypeTypeCEM).GetOrAddFeature(feature.Type(), model.RoleTypeClient)
-		before := len(rig.sender.snapshot())
-		bridge.readRoomSetpoint(entry, client)
-		bridge.readRoomSetpoint(entry, client)
-		calls := rig.sender.snapshot()[before:]
-		want := 3
-		if feature.Type() == model.FeatureTypeTypeHvac {
-			want = 1
-		}
-		if len(calls) != want {
-			t.Fatalf("initial reads for %s = %+v, want %d", feature.Type(), calls, want)
-		}
-		for _, call := range calls {
-			if call.class != model.CmdClassifierTypeRead || call.destination != feature.Address().String() ||
-				call.source != client.Address().String() {
-				t.Fatalf("misaddressed initial read: %+v", call)
-			}
-		}
-	}
+	server.SetOperations(roomSetpointTestAccess(server, true))
+	hvac.SetOperations(roomSetpointTestAccess(hvac, false))
+	assertRoomSetpointInitialReads(t, rig, server, hvac)
 	counter := model.MsgCounterType(1)
 	send := func(feature spineapi.FeatureRemoteInterface, classifier model.CmdClassifierType, command model.CmdType) []QualifiedRoomSetpoint {
 		t.Helper()
@@ -205,16 +169,13 @@ func TestManagedRoomSetpointAddressedReplyAndNotify(t *testing.T) {
 		return model.SetpointDescriptionDataType{SetpointId: &id, ScopeType: util.Ptr(model.ScopeTypeTypeRoomAirTemperature),
 			Unit: util.Ptr(model.UnitOfMeasurementTypedegC), SetpointType: util.Ptr(model.SetpointTypeTypeValueAbsolute)}
 	}
-	number := func(n model.NumberType, s model.ScaleType) *model.ScaledNumberType {
-		return &model.ScaledNumberType{Number: &n, Scale: &s}
-	}
 	descriptions := model.CmdType{SetpointDescriptionListData: &model.SetpointDescriptionListDataType{
 		SetpointDescriptionData: []model.SetpointDescriptionDataType{description(scalar), description(keyed)},
 	}}
 	values := model.CmdType{SetpointListData: &model.SetpointListDataType{
 		SetpointData: []model.SetpointDataType{
-			{SetpointId: &scalar, Value: number(215, -1), IsSetpointChangeable: util.Ptr(true)},
-			{SetpointId: &keyed, Value: number(18, 0), IsSetpointChangeable: util.Ptr(true)},
+			{SetpointId: &scalar, Value: roomSetpointTestNumber(215, -1), IsSetpointChangeable: util.Ptr(true)},
+			{SetpointId: &keyed, Value: roomSetpointTestNumber(18, 0), IsSetpointChangeable: util.Ptr(true)},
 		},
 	}}
 	relation := model.CmdType{HvacSystemFunctionSetPointRelationListData: &model.HvacSystemFunctionSetpointRelationListDataType{
@@ -223,13 +184,6 @@ func TestManagedRoomSetpointAddressedReplyAndNotify(t *testing.T) {
 			SetpointId: []model.SetpointIdType{keyed},
 		}},
 	}}
-	bounds := func(id model.SetpointIdType) model.CmdType {
-		return model.CmdType{SetpointConstraintsListData: &model.SetpointConstraintsListDataType{
-			SetpointConstraintsData: []model.SetpointConstraintsDataType{{
-				SetpointId: &id, SetpointRangeMin: number(16, 0), SetpointRangeMax: number(275, -1), SetpointStepSize: number(5, -1),
-			}},
-		}}
-	}
 	reply, notify := model.CmdClassifierTypeReply, model.CmdClassifierTypeNotify
 	expect := func(got []QualifiedRoomSetpoint, writable bool, carrier model.CmdClassifierType) {
 		t.Helper()
@@ -258,7 +212,7 @@ func TestManagedRoomSetpointAddressedReplyAndNotify(t *testing.T) {
 	absent(send(server, reply, descriptions))
 	absent(send(server, notify, values))
 	expect(send(hvac, reply, relation), false, notify)
-	expect(send(server, reply, bounds(keyed)), false, notify)
+	expect(send(server, reply, roomSetpointTestBounds(keyed)), false, notify)
 
 	impostor := spine.NewDeviceRemote(rig.local, rig.ski, rig.sender)
 	deviceType := model.DeviceTypeTypeHeatgenerationSystem
@@ -270,11 +224,11 @@ func TestManagedRoomSetpointAddressedReplyAndNotify(t *testing.T) {
 	impostor.AddEntity(impostorRoom)
 	impostorServer := spine.NewFeatureRemote(9, impostorRoom, model.FeatureTypeTypeSetpoint, model.RoleTypeServer)
 	impostorRoom.AddFeature(impostorServer)
-	impostorServer.SetOperations(modelAccess(impostorServer, true))
+	impostorServer.SetOperations(roomSetpointTestAccess(impostorServer, true))
 	rig.publishDirect(t, spineapi.EventPayload{
 		Ski: rig.ski, EventType: spineapi.EventTypeDataChange, Device: impostor, Entity: impostorRoom,
 		Feature: impostorServer, Function: model.FunctionTypeSetpointConstraintsListData,
-		CmdClassifier: &reply, Data: bounds(scalar).SetpointConstraintsListData,
+		CmdClassifier: &reply, Data: roomSetpointTestBounds(scalar).SetpointConstraintsListData,
 	})
 	expect(rig.useCases.qualifiedReadings(observation).RoomSetpoints, false, notify)
 	// A second room uses the same IDs and changes only its own origin.
@@ -282,11 +236,11 @@ func TestManagedRoomSetpointAddressedReplyAndNotify(t *testing.T) {
 	rig.peer.AddEntity(otherRoom)
 	otherEntity := spine.NewFeatureRemote(9, otherRoom, model.FeatureTypeTypeSetpoint, model.RoleTypeServer)
 	otherRoom.AddFeature(otherEntity)
-	otherEntity.SetOperations(modelAccess(otherEntity, true))
-	expect(send(otherEntity, reply, bounds(keyed)), false, notify)
-	expect(send(otherEntity, reply, bounds(scalar)), false, notify)
+	otherEntity.SetOperations(roomSetpointTestAccess(otherEntity, true))
+	expect(send(otherEntity, reply, roomSetpointTestBounds(keyed)), false, notify)
+	expect(send(otherEntity, reply, roomSetpointTestBounds(scalar)), false, notify)
 
-	expect(send(server, reply, bounds(scalar)), true, notify)
+	expect(send(server, reply, roomSetpointTestBounds(scalar)), true, notify)
 	expect(send(server, reply, values), true, reply)
 
 	failedConstraints := func(id model.SetpointIdType) []QualifiedRoomSetpoint {
@@ -296,7 +250,7 @@ func TestManagedRoomSetpointAddressedReplyAndNotify(t *testing.T) {
 		rig.publishDirect(t, spineapi.EventPayload{
 			Ski: rig.ski, EventType: spineapi.EventTypeDataChange, Device: rig.peer, Entity: room,
 			Feature: server, Function: model.FunctionTypeSetpointConstraintsListData,
-			CmdClassifier: &notify, FilterPartial: model.NewFilterTypePartial(), Data: bounds(id).SetpointConstraintsListData,
+			CmdClassifier: &notify, FilterPartial: model.NewFilterTypePartial(), Data: roomSetpointTestBounds(id).SetpointConstraintsListData,
 		})
 		return (<-notices).RoomSetpoints
 	}
@@ -304,7 +258,7 @@ func TestManagedRoomSetpointAddressedReplyAndNotify(t *testing.T) {
 	expect(send(server, notify, values), true, notify)
 	expect(failedConstraints(scalar), false, notify)
 	expect(send(server, notify, values), false, notify)
-	expect(send(server, reply, bounds(scalar)), true, notify)
+	expect(send(server, reply, roomSetpointTestBounds(scalar)), true, notify)
 	expect(send(server, reply, values), true, reply)
 
 	changeability := model.CmdType{
@@ -327,9 +281,9 @@ func TestManagedRoomSetpointAddressedReplyAndNotify(t *testing.T) {
 	expect(send(server, reply, values), true, reply)
 
 	// Native access is independently required even when all row evidence agrees.
-	server.SetOperations(modelAccess(server, false))
+	server.SetOperations(roomSetpointTestAccess(server, false))
 	expect(send(server, notify, values), false, notify)
-	server.SetOperations(modelAccess(server, true))
+	server.SetOperations(roomSetpointTestAccess(server, true))
 
 	observation.Paired = false
 	absent(rig.useCases.qualifiedReadings(observation).RoomSetpoints)
@@ -339,11 +293,68 @@ func TestManagedRoomSetpointAddressedReplyAndNotify(t *testing.T) {
 	absent(send(server, notify, values))
 	absent(send(server, reply, descriptions))
 	expect(send(hvac, reply, relation), false, notify)
-	expect(send(server, reply, bounds(scalar)), true, notify)
+	expect(send(server, reply, roomSetpointTestBounds(scalar)), true, notify)
 
 	// A second Setpoint server on the same room makes ownership ambiguous.
 	otherFeature := spine.NewFeatureRemote(12, room, model.FeatureTypeTypeSetpoint, model.RoleTypeServer)
 	room.AddFeature(otherFeature)
-	otherFeature.SetOperations(modelAccess(otherFeature, true))
-	absent(send(otherFeature, reply, bounds(scalar)))
+	otherFeature.SetOperations(roomSetpointTestAccess(otherFeature, true))
+	absent(send(otherFeature, reply, roomSetpointTestBounds(scalar)))
+}
+
+func roomSetpointTestNumber(n model.NumberType, s model.ScaleType) *model.ScaledNumberType {
+	return &model.ScaledNumberType{Number: &n, Scale: &s}
+}
+
+func roomSetpointTestBounds(id model.SetpointIdType) model.CmdType {
+	return model.CmdType{SetpointConstraintsListData: &model.SetpointConstraintsListDataType{
+		SetpointConstraintsData: []model.SetpointConstraintsDataType{{
+			SetpointId:       &id,
+			SetpointRangeMin: roomSetpointTestNumber(16, 0),
+			SetpointRangeMax: roomSetpointTestNumber(275, -1),
+			SetpointStepSize: roomSetpointTestNumber(5, -1),
+		}},
+	}}
+}
+
+func roomSetpointTestAccess(feature spineapi.FeatureRemoteInterface, writable bool) []model.FunctionPropertyType {
+	var access []model.FunctionPropertyType
+	for _, function := range roomSetpointFunctions(feature) {
+		operations := &model.PossibleOperationsType{Read: &model.PossibleOperationsReadType{}}
+		if writable && function == model.FunctionTypeSetpointListData {
+			operations.Write = &model.PossibleOperationsWriteType{Partial: util.Ptr(model.ElementTagType{})}
+		}
+		access = append(access, model.FunctionPropertyType{Function: util.Ptr(function), PossibleOperations: operations})
+	}
+	return access
+}
+
+func assertRoomSetpointInitialReads(t *testing.T, rig *useCaseRig, features ...spineapi.FeatureRemoteInterface) {
+	t.Helper()
+	lease := &rawRemoteLease{remote: rig.peer, ski: rig.ski}
+	bridge := &rawFeatureRuntimeBridge{}
+	bridge.remoteSubscriptions.initLocked()
+	for _, feature := range features {
+		key := remoteSubscriptionKey(rig.ski, feature)
+		entry := &remoteSubscriptionEntry{key: key, lease: lease, address: *feature.Address(), featureType: feature.Type()}
+		bridge.remoteSubscriptions.active[key] = entry
+		client := rig.local.EntityForType(model.EntityTypeTypeCEM).GetOrAddFeature(feature.Type(), model.RoleTypeClient)
+		before := len(rig.sender.snapshot())
+		bridge.readRoomSetpoint(entry, client)
+		bridge.readRoomSetpoint(entry, client)
+		calls := rig.sender.snapshot()[before:]
+		want := 3
+		if feature.Type() == model.FeatureTypeTypeHvac {
+			want = 1
+		}
+		if len(calls) != want {
+			t.Fatalf("initial reads for %s = %+v, want %d", feature.Type(), calls, want)
+		}
+		for _, call := range calls {
+			if call.class != model.CmdClassifierTypeRead || call.destination != feature.Address().String() ||
+				call.source != client.Address().String() {
+				t.Fatalf("misaddressed initial read: %+v", call)
+			}
+		}
+	}
 }
