@@ -2,16 +2,105 @@ package eebusfacade
 
 import (
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"slices"
+	"strings"
+	"testing"
 	"time"
 
 	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	"github.com/Project-Helianthus/helianthus-spine-go/model"
 	"github.com/Project-Helianthus/helianthus-spine-go/spine"
 	"github.com/Project-Helianthus/helianthus-spine-go/util"
-	"strings"
-	"testing"
 )
+
+func TestManagedRoomSetpointEvidenceGodoc(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "remote_room_setpoint.go", nil, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, spec := range file.Decls {
+		decl, ok := spec.(*ast.GenDecl)
+		if !ok || decl.Tok != token.TYPE {
+			continue
+		}
+		for _, spec := range decl.Specs {
+			typ := spec.(*ast.TypeSpec)
+			switch typ.Name.Name {
+			case "NativeSetpointNumber", "QualifiedRoomSetpoint", "RoomSetpointLimits":
+				if !strings.HasPrefix(decl.Doc.Text(), typ.Name.Name+" ") &&
+					!strings.HasPrefix(typ.Doc.Text(), typ.Name.Name+" ") {
+					t.Errorf("%s is missing godoc", typ.Name.Name)
+				}
+			}
+		}
+	}
+}
+
+type roomSetpointReadClient struct {
+	spineapi.FeatureLocalInterface
+	calls []model.FunctionType
+	fail  model.FunctionType
+}
+
+func (client *roomSetpointReadClient) RequestRemoteData(function model.FunctionType, selector, elements any, destination spineapi.FeatureRemoteInterface) (*model.MsgCounterType, *model.ErrorType) {
+	client.calls = append(client.calls, function)
+	if function == client.fail {
+		return nil, model.NewErrorTypeFromString("synthetic read failure")
+	}
+	return client.FeatureLocalInterface.RequestRemoteData(function, selector, elements, destination)
+}
+
+func TestManagedRoomSetpointReadsFollowFunctionAccess(t *testing.T) {
+	rig := newUseCaseRig(t, "room", strings.Repeat("a", 40), 3, nil)
+	room := spine.NewEntityRemote(rig.peer, model.EntityTypeTypeHvacRoom, []model.AddressEntityType{7, 3})
+	rig.peer.AddEntity(room)
+	server := spine.NewFeatureRemote(9, room, model.FeatureTypeTypeSetpoint, model.RoleTypeServer)
+	room.AddFeature(server)
+	key := remoteSubscriptionKey(rig.ski, server)
+	entry := &remoteSubscriptionEntry{key: key, lease: &rawRemoteLease{remote: rig.peer, ski: rig.ski}, address: *server.Address()}
+	bridge := &rawFeatureRuntimeBridge{}
+	bridge.remoteSubscriptions.initLocked()
+	bridge.remoteSubscriptions.active[key] = entry
+	client := &roomSetpointReadClient{
+		FeatureLocalInterface: rig.local.EntityForType(model.EntityTypeTypeCEM).GetOrAddFeature(server.Type(), model.RoleTypeClient),
+	}
+	values := model.FunctionTypeSetpointListData
+	descriptions := model.FunctionTypeSetpointDescriptionListData
+	constraints := model.FunctionTypeSetpointConstraintsListData
+	allow := func(functions ...model.FunctionType) {
+		access := make([]model.FunctionPropertyType, 0, len(functions))
+		for _, function := range functions {
+			access = append(access, model.FunctionPropertyType{
+				Function:           util.Ptr(function),
+				PossibleOperations: &model.PossibleOperationsType{Read: &model.PossibleOperationsReadType{}},
+			})
+		}
+		server.SetOperations(access)
+	}
+	refresh := func(want ...model.FunctionType) {
+		t.Helper()
+		client.calls = nil
+		bridge.readRoomSetpoint(entry, client)
+		if !slices.Equal(client.calls, want) {
+			t.Errorf("initial read requests = %v, want %v", client.calls, want)
+		}
+	}
+	allow(values)
+	refresh(values)
+	allow(values, descriptions, constraints)
+	client.fail = constraints
+	refresh(descriptions, constraints)
+	client.fail = ""
+	refresh(constraints)
+	refresh()
+	allow(values, constraints)
+	refresh()
+	allow(values, constraints, descriptions)
+	refresh(descriptions)
+}
 
 func TestManagedRoomSetpointHasNoEvidenceBeforeObservation(t *testing.T) {
 	rig := newUseCaseRig(t, "room", strings.Repeat("a", 40), 3, nil)
@@ -197,6 +286,24 @@ func TestManagedRoomSetpointAddressedReplyAndNotify(t *testing.T) {
 	expect(send(otherEntity, reply, bounds(keyed)), false, notify)
 	expect(send(otherEntity, reply, bounds(scalar)), false, notify)
 
+	expect(send(server, reply, bounds(scalar)), true, notify)
+	expect(send(server, reply, values), true, reply)
+
+	failedConstraints := func(id model.SetpointIdType) []QualifiedRoomSetpoint {
+		t.Helper()
+		// The pinned decoder cannot merge partial constraint rows. Deliver the
+		// update at the facade event boundary to exercise its recovery path.
+		rig.publishDirect(t, spineapi.EventPayload{
+			Ski: rig.ski, EventType: spineapi.EventTypeDataChange, Device: rig.peer, Entity: room,
+			Feature: server, Function: model.FunctionTypeSetpointConstraintsListData,
+			CmdClassifier: &notify, FilterPartial: model.NewFilterTypePartial(), Data: bounds(id).SetpointConstraintsListData,
+		})
+		return (<-notices).RoomSetpoints
+	}
+	expect(failedConstraints(keyed), true, reply)
+	expect(send(server, notify, values), true, notify)
+	expect(failedConstraints(scalar), false, notify)
+	expect(send(server, notify, values), false, notify)
 	expect(send(server, reply, bounds(scalar)), true, notify)
 	expect(send(server, reply, values), true, reply)
 

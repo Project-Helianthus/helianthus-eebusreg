@@ -12,11 +12,16 @@ import (
 
 const roomSetpointRelation = model.FunctionTypeHvacSystemFunctionSetPointRelationListData
 
+// NativeSetpointNumber preserves the exact decimal value Coefficient × 10^Scale.
+// An omitted native scale is represented by zero.
 type NativeSetpointNumber struct {
 	Coefficient int64
 	Scale       int8
 }
 
+// QualifiedRoomSetpoint is a scalar room-temperature reading tied to its native
+// address, selector, and connection generation. Nil Limits means the reading
+// qualified, but the source did not establish a writable target.
 type QualifiedRoomSetpoint struct {
 	Device     string
 	Entity     []uint64
@@ -29,6 +34,8 @@ type QualifiedRoomSetpoint struct {
 	Limits     *RoomSetpointLimits
 }
 
+// RoomSetpointLimits contains the inclusive bounds reported for the reading's
+// own selector. A nil Step means the source supplied no increment.
 type RoomSetpointLimits struct {
 	Minimum NativeSetpointNumber
 	Maximum NativeSetpointNumber
@@ -36,15 +43,17 @@ type RoomSetpointLimits struct {
 }
 
 type remoteRoomSetpoint struct {
-	feature             spineapi.FeatureRemoteInterface
-	generation          uint64
-	descriptions        *spine.FunctionData[model.SetpointDescriptionListDataType]
-	constraints         *spine.FunctionData[model.SetpointConstraintsListDataType]
-	values              *spine.FunctionData[model.SetpointListDataType]
-	stamps              map[model.SetpointIdType]remoteRetainedValue
-	relation            map[model.SetpointIdType]bool
-	descriptionComplete bool
-	valueWriteEvidence  bool
+	feature              spineapi.FeatureRemoteInterface
+	generation           uint64
+	descriptions         *spine.FunctionData[model.SetpointDescriptionListDataType]
+	constraints          *spine.FunctionData[model.SetpointConstraintsListDataType]
+	values               *spine.FunctionData[model.SetpointListDataType]
+	stamps               map[model.SetpointIdType]remoteRetainedValue
+	relation             map[model.SetpointIdType]bool
+	descriptionComplete  bool
+	valueWriteEvidence   bool
+	constraintsUncertain bool
+	uncertainLimits      map[model.SetpointIdType]bool
 }
 
 func roomSetpointFunctions(feature spineapi.FeatureRemoteInterface) []model.FunctionType {
@@ -100,9 +109,7 @@ func (entity *remoteRetainedEntity) recordRoomSetpoint(payload spineapi.EventPay
 		}
 	case *model.SetpointConstraintsListDataType:
 		if payload.Function == model.FunctionTypeSetpointConstraintsListData {
-			if _, err := stored.constraints.UpdateData(false, true, data, payload.FilterPartial, payload.FilterDelete); err != nil {
-				stored.constraints = spine.NewFunctionData[model.SetpointConstraintsListDataType](model.FunctionTypeSetpointConstraintsListData)
-			}
+			stored.recordConstraints(payload, data)
 		}
 	case *model.SetpointListDataType:
 		if payload.Function == model.FunctionTypeSetpointListData && data != nil {
@@ -111,6 +118,42 @@ func (entity *remoteRetainedEntity) recordRoomSetpoint(payload spineapi.EventPay
 	case *model.HvacSystemFunctionSetpointRelationListDataType:
 		if payload.Function == roomSetpointRelation {
 			stored.relation = roomSetpointModeSelectors(payload, data)
+		}
+	}
+}
+
+func (stored *remoteRoomSetpoint) recordConstraints(payload spineapi.EventPayload, data *model.SetpointConstraintsListDataType) {
+	if _, err := stored.constraints.UpdateData(false, true, data, payload.FilterPartial, payload.FilterDelete); err == nil {
+		if payload.FilterPartial == nil && payload.FilterDelete == nil {
+			stored.constraintsUncertain = false
+			stored.uncertainLimits = nil
+		}
+		return
+	}
+
+	// Keep the last accepted table. A failed update only invalidates write
+	// evidence for selectors it could have changed, until a full list arrives.
+	if stored.uncertainLimits == nil {
+		stored.uncertainLimits = make(map[model.SetpointIdType]bool)
+	}
+	hasRows := data != nil && len(data.SetpointConstraintsData) != 0
+	for _, filter := range []*model.FilterType{payload.FilterPartial, payload.FilterDelete} {
+		if filter == nil {
+			continue
+		}
+		if selector := filter.SetpointConstraintsListDataSelectors; selector != nil && selector.SetpointId != nil {
+			stored.uncertainLimits[*selector.SetpointId] = true
+		} else if filter == payload.FilterDelete || !hasRows {
+			stored.constraintsUncertain = true
+		}
+	}
+	if hasRows {
+		for _, row := range data.SetpointConstraintsData {
+			if row.SetpointId == nil {
+				stored.constraintsUncertain = true
+			} else {
+				stored.uncertainLimits[*row.SetpointId] = true
+			}
 		}
 	}
 }
@@ -276,6 +319,9 @@ func (stored *remoteRoomSetpoint) qualified(modeSelectors map[model.SetpointIdTy
 }
 
 func (stored *remoteRoomSetpoint) limits(id model.SetpointIdType, value NativeSetpointNumber) *RoomSetpointLimits {
+	if stored.constraintsUncertain || stored.uncertainLimits[id] {
+		return nil
+	}
 	data := stored.constraints.DataCopy()
 	if data == nil {
 		return nil
@@ -321,19 +367,32 @@ func (number NativeSetpointNumber) exact() *big.Rat {
 
 func (bridge *rawFeatureRuntimeBridge) readRoomSetpoint(entry *remoteSubscriptionEntry, client spineapi.FeatureLocalInterface) {
 	bridge.mu.Lock()
-	if entry.roomSetpointReadStarted || bridge.remoteSubscriptions.active[entry.key] != entry || entry.lease.retired {
-		bridge.mu.Unlock()
+	active := bridge.remoteSubscriptions.active[entry.key] == entry && !entry.lease.retired
+	bridge.mu.Unlock()
+	if !active {
 		return
 	}
-	entry.roomSetpointReadStarted = true
-	bridge.mu.Unlock()
+
+	// Subscription actions are serialized. Carry forward only successful
+	// requests for functions that are still readable on this refresh.
+	previous := entry.roomSetpointReads
+	entry.roomSetpointReads = nil
 	feature := entry.lease.remote.FeatureByAddress(&entry.address)
 	if isNilRawRuntimeValue(feature) {
 		return
 	}
 	for _, function := range roomSetpointFunctions(feature) {
-		if roomSetpointReadable(feature, function) {
-			_, _ = client.RequestRemoteData(function, nil, nil, feature)
+		if !roomSetpointReadable(feature, function) {
+			continue
 		}
+		if !previous[function] {
+			if _, err := client.RequestRemoteData(function, nil, nil, feature); err != nil {
+				continue
+			}
+		}
+		if entry.roomSetpointReads == nil {
+			entry.roomSetpointReads = make(map[model.FunctionType]bool)
+		}
+		entry.roomSetpointReads[function] = true
 	}
 }

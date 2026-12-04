@@ -94,11 +94,11 @@ func (state *remoteSubscriptionState) initLocked() {
 }
 
 type remoteSubscriptionEntry struct {
-	key                     string
-	lease                   *rawRemoteLease
-	address                 spinemodel.FeatureAddressType
-	featureType             spinemodel.FeatureTypeType
-	roomSetpointReadStarted bool
+	key               string
+	lease             *rawRemoteLease
+	address           spinemodel.FeatureAddressType
+	featureType       spinemodel.FeatureTypeType
+	roomSetpointReads map[spinemodel.FunctionType]bool
 }
 
 type remoteSubscriptionWork struct {
