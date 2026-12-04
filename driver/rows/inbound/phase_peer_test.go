@@ -6,14 +6,20 @@ import (
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	shipapi "github.com/Project-Helianthus/helianthus-ship-go/api"
+	shipmocks "github.com/Project-Helianthus/helianthus-ship-go/mocks"
 	"github.com/Project-Helianthus/helianthus-spine-go/model"
 	"github.com/Project-Helianthus/helianthus-spine-go/spine"
 )
 
 type peerPayloads chan []byte
 
-func (p peerPayloads) WriteShipMessageWithPayload(message []byte) {
-	p <- append([]byte(nil), message...)
+func (p peerPayloads) writer(t *testing.T) shipapi.ShipConnectionDataWriterInterface {
+	t.Helper()
+	writer := shipmocks.NewShipConnectionDataWriterInterface(t)
+	writer.EXPECT().WriteShipMessageWithPayload("mock.Anything").Run(func(message []byte) {
+		p <- append([]byte(nil), message...)
+	}).Return().Maybe()
+	return writer
 }
 
 func drainPeerPayloads(t *testing.T, toEV, toCEM peerPayloads, ev, cem shipapi.ShipConnectionDataReaderInterface) []model.CmdType {
@@ -38,7 +44,7 @@ func drainPeerPayloads(t *testing.T, toEV, toCEM peerPayloads, ev, cem shipapi.S
 	}
 }
 
-func TestPhaseCommandsAcrossSPINEPeer(t *testing.T) {
+func TestPhaseCommandsAcrossPeer(t *testing.T) {
 	const limits = model.FunctionTypeLoadControlLimitListData
 	const descriptions = model.FunctionTypeLoadControlLimitDescriptionListData
 	const parameters = model.FunctionTypeElectricalConnectionParameterDescriptionListData
@@ -97,8 +103,8 @@ func TestPhaseCommandsAcrossSPINEPeer(t *testing.T) {
 	})
 
 	toEV, toCEM := make(peerPayloads, 32), make(peerPayloads, 32)
-	cemReceiver := cem.SetupRemoteDevice("synthetic-ev", toEV)
-	evReceiver := ev.SetupRemoteDevice("synthetic-cem", toCEM)
+	cemReceiver := cem.SetupRemoteDevice("synthetic-ev", toEV.writer(t))
+	evReceiver := ev.SetupRemoteDevice("synthetic-cem", toCEM.writer(t))
 	t.Cleanup(func() {
 		cem.RemoveRemoteDevice("synthetic-ev")
 		ev.RemoveRemoteDevice("synthetic-cem")

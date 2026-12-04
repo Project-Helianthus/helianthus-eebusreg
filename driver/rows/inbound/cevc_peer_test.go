@@ -27,8 +27,8 @@ func boundCEVCPeer(t *testing.T, feature model.FeatureTypeType, seed map[model.F
 	ev.AddEntity(evEntity)
 
 	toEV, toCEM := make(peerPayloads, 32), make(peerPayloads, 32)
-	cemReceiver := cem.SetupRemoteDevice("synthetic-ev", toEV)
-	evReceiver := ev.SetupRemoteDevice("synthetic-cem", toCEM)
+	cemReceiver := cem.SetupRemoteDevice("synthetic-ev", toEV.writer(t))
+	evReceiver := ev.SetupRemoteDevice("synthetic-cem", toCEM.writer(t))
 	t.Cleanup(func() {
 		cem.RemoveRemoteDevice("synthetic-ev")
 		ev.RemoveRemoteDevice("synthetic-cem")
@@ -62,7 +62,7 @@ func boundCEVCPeer(t *testing.T, feature model.FeatureTypeType, seed map[model.F
 		}
 }
 
-func TestSeriesSlotWritePreservesObservedFieldsAcrossSPINEPeer(t *testing.T) {
+func TestSeriesSlotWritePreservesObservedFieldsAcrossPeer(t *testing.T) {
 	const function = model.FunctionTypeTimeSeriesListData
 	const series, other = model.TimeSeriesIdType(7), model.TimeSeriesIdType(8)
 	const slot, sibling = model.TimeSeriesSlotIdType(3), model.TimeSeriesSlotIdType(4)
@@ -104,7 +104,7 @@ func TestSeriesSlotWritePreservesObservedFieldsAcrossSPINEPeer(t *testing.T) {
 	}
 }
 
-func TestSeriesSlotInverseAcrossSPINEPeer(t *testing.T) {
+func TestSeriesSlotInverseAcrossPeer(t *testing.T) {
 	const function = model.FunctionTypeTimeSeriesListData
 	const series, other = model.TimeSeriesIdType(7), model.TimeSeriesIdType(8)
 	const slot, sibling = model.TimeSeriesSlotIdType(3), model.TimeSeriesSlotIdType(4)
@@ -146,7 +146,7 @@ func TestSeriesSlotInverseAcrossSPINEPeer(t *testing.T) {
 	t.Fatal("clearing the final slot did not preserve the series and its period")
 }
 
-func TestIncentiveTariffUpdatesAcrossSPINEPeer(t *testing.T) {
+func TestIncentiveTariffUpdatesAcrossPeer(t *testing.T) {
 	const values = model.FunctionTypeIncentiveTableData
 	const descriptions = model.FunctionTypeIncentiveTableDescriptionData
 	const id, other = model.TariffIdType(7), model.TariffIdType(8)

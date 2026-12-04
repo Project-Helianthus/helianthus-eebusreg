@@ -7,7 +7,7 @@ import (
 	"github.com/Project-Helianthus/helianthus-spine-go/model"
 )
 
-func TestGridProjectionDistinguishesStaleFacts(t *testing.T) {
+func TestGridReadDistinguishesStaleFacts(t *testing.T) {
 	in := numeric(model.UseCaseNameTypeMonitoringOfGridConnectionPoint, 2, "power", "W", "51")
 	fresh := Project(in)
 	in.Stale = true
@@ -21,7 +21,7 @@ func TestGridProjectionDistinguishesStaleFacts(t *testing.T) {
 	}
 }
 
-func TestProjectionDoesNotInventNumericBounds(t *testing.T) {
+func TestReadDoesNotInventNumericBounds(t *testing.T) {
 	in := numeric(model.UseCaseNameTypeMonitoringOfGridConnectionPoint, 5, "currentPerPhase", "A", "-2")
 	in.Phase = "a"
 	expectQuantity(t, in, "resource.phase", "infrastructure.ac.current", "unit.ampere", "-2", 0)
@@ -57,13 +57,13 @@ func TestEVConnectionFlagDoesNotEndSession(t *testing.T) {
 	}
 }
 
-func TestUnpairedProjectionRetainsOnlySHIPState(t *testing.T) {
+func TestUnpairedReadRetainsOnlyConnectionState(t *testing.T) {
 	in := numeric(model.UseCaseNameTypeMonitoringOfGridConnectionPoint, 2, "power", "W", "51")
 	in.Paired = false
-	in.SHIPState = "queued"
+	in.ConnectionState = "queued"
 	in.Source = "synthetic-source"
 	got := Project(in)
-	if got.Native != (Observation{SHIPState: "queued"}) || len(got.Facts) != 0 || got.EndSession {
+	if got.Native != (Observation{ConnectionState: "queued"}) || len(got.Facts) != 0 || got.EndSession {
 		t.Fatalf("unpaired projection = %+v", got)
 	}
 }

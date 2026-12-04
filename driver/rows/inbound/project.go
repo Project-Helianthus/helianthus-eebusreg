@@ -11,21 +11,21 @@ import (
 
 // Observation holds the native sample and its pairing and freshness context.
 type Observation struct {
-	UseCase     model.UseCaseNameType
-	Scenario    uint
-	Entity      model.EntityTypeType
-	Name        string
-	Phase       model.ElectricalConnectionPhaseNameType
-	Unit        string
-	Number      *semreg.Decimal
-	Text        *string
-	Boolean     *bool
-	Direction   model.EnergyDirectionType
-	Paired      bool
-	SHIPState   string
-	Unavailable bool
-	Stale       bool
-	Source      string
+	UseCase         model.UseCaseNameType
+	Scenario        uint
+	Entity          model.EntityTypeType
+	Name            string
+	Phase           model.ElectricalConnectionPhaseNameType
+	Unit            string
+	Number          *semreg.Decimal
+	Text            *string
+	Boolean         *bool
+	Direction       model.EnergyDirectionType
+	Paired          bool
+	ConnectionState string
+	Unavailable     bool
+	Stale           bool
+	Source          string
 }
 
 // ReadResult preserves the native sample alongside its mapped facts and lifecycle signal.
@@ -93,10 +93,10 @@ func symbolRow(scenario uint, name string, resource, element semreg.DefinitionID
 	}}
 }
 
-// Project maps a paired native sample, or returns only the SHIP state before pairing.
+// Project maps a paired native sample, or returns only the connection state before pairing.
 func Project(in Observation) ReadResult {
 	if !in.Paired {
-		return ReadResult{Native: Observation{SHIPState: in.SHIPState}}
+		return ReadResult{Native: Observation{ConnectionState: in.ConnectionState}}
 	}
 	out := ReadResult{Native: in}
 	if in.Unavailable || (in.UseCase == model.UseCaseNameTypeMonitoringOfPowerConsumption && in.Entity == "") {
