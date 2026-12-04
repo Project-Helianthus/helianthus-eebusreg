@@ -47,6 +47,22 @@ func ServeRoomSetpoints(surface any, address string, observation any) ([]string,
 		feature.route.Store(nil)
 	}
 	names, data := qualifiedRoomSetpointData(node, address, hvac, cut)
+	var scalarLoss []string
+	if entity.EntityType() == room && cut.ScalarAttempted {
+		if hvac != nil && cut.Write != nil && names == nil {
+			names = make(map[model.UseCaseNameType]bool)
+			data.targets = make(map[model.SetpointIdType]roomSetpointTarget)
+		}
+		switch {
+		case cut.Scalar == nil || names == nil || !data.addScalar(hvac, *cut.Scalar):
+			scalarLoss = append(scalarLoss, "thermal.room.operation_set_temperature")
+		default:
+			if !names[model.UseCaseNameTypeConfigurationOfRoomHeatingTemperature] {
+				scalarLoss = append(scalarLoss, "thermal.room.setpoint_temperature_setpoint mode relation")
+			}
+			names[model.UseCaseNameTypeConfigurationOfRoomHeatingTemperature] = true
+		}
+	}
 	if len(names) != 0 && feature == nil {
 		if serverFeature(entity, model.FeatureTypeTypeSetpoint) != nil {
 			return nil, errors.New("existing Setpoint server belongs to another use case")
@@ -69,7 +85,7 @@ func ServeRoomSetpoints(surface any, address string, observation any) ([]string,
 	if err != nil {
 		err = errors.Join(err, discardRoomSetpointData(node, address, hvac, feature))
 	}
-	return losses, err
+	return append(losses, scalarLoss...), err
 }
 
 func clearRoomSetpointRelation(hvac *roomModeFeature) error {
@@ -206,13 +222,21 @@ func (feature *roomSetpointFeature) dispatchSetpointWrite(msg *spineapi.Message)
 	if value.Quantity == nil {
 		return reject("temperature setpoint value cannot be represented")
 	}
-	row := roomSetpointRowFor(target.function)
-	args := []semreg.TypedField{
-		{ID: semreg.DefinitionID(row.namespace + ".key_" + target.function + "_setpoint"), Value: target.record.Selector},
-		{ID: semreg.DefinitionID(row.namespace + ".setpoint_" + target.function + "_value"), Value: value},
+	budget := operations.Budget{Absolute: deadline, Timeout: remaining}
+	actor := string(model.UseCaseActorTypeConfigurationAppliance)
+	var outcome operations.Outcome
+	var err error
+	if target.function == "scalar" {
+		row := systems[0].setpoint
+		outcome, err = route.write(thermalRef(row.operation), []semreg.TypedField{{ID: semreg.DefinitionID(row.element), Value: value}}, budget, actor, row.scenario)
+	} else {
+		row := roomSetpointRowFor(target.function)
+		args := []semreg.TypedField{
+			{ID: semreg.DefinitionID(row.namespace + ".key_" + target.function + "_setpoint"), Value: target.record.Selector},
+			{ID: semreg.DefinitionID(row.namespace + ".setpoint_" + target.function + "_value"), Value: value},
+		}
+		outcome, err = route.write(thermalRef(row.namespace+".operation_set_"+target.function+"_setpoint"), args, budget, actor, row.scenario)
 	}
-	outcome, err := route.write(thermalRef(row.namespace+".operation_set_"+target.function+"_setpoint"), args,
-		operations.Budget{Absolute: deadline, Timeout: remaining}, string(model.UseCaseActorTypeConfigurationAppliance), row.scenario)
 	if err != nil || outcome.Reply != operations.ReplyACK {
 		return reject("temperature setpoint was not accepted")
 	}

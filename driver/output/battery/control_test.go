@@ -298,6 +298,11 @@ func TestControlConfigurationPeerAccess(t *testing.T) {
 				t.Fatal(result.String())
 			}
 			requireRequest(t, ops, tc.operation, []semreg.TypedField{{ID: semreg.DefinitionID(tc.element), Value: want}})
+			peer.read(t, model.CmdType{DeviceConfigurationKeyValueListData: &model.DeviceConfigurationKeyValueListDataType{}})
+			updated := peer.reply.DeviceConfigurationKeyValueListData.DeviceConfigurationKeyValueData
+			if len(updated) != 1 || !reflect.DeepEqual(updated[0].KeyId, &key) || !reflect.DeepEqual(updated[0].Value, wire) {
+				t.Fatalf("approved key %d did not contain the written value: %+v", key, updated)
+			}
 			if tc.unit != "" {
 				return
 			}

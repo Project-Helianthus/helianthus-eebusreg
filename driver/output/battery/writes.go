@@ -66,6 +66,7 @@ func (control *controlFeature) approveConfigurationKey(msg *spineapi.Message, it
 	result := control.dispatch(row, []semreg.TypedField{{ID: semreg.DefinitionID(row.element), Value: value}}, msg.WriteApprovalDeadline)
 	if result.ErrorNumber == model.ErrorNumberTypeNoError {
 		msg.FilterPartial = model.NewFilterTypePartial()
+		msg.FilterPartial.DeviceConfigurationKeyValueListDataSelectors = &model.DeviceConfigurationKeyValueListDataSelectorsType{KeyId: item.KeyId}
 	}
 	return result
 }

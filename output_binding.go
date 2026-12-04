@@ -143,6 +143,7 @@ type boundEntity struct {
 	vehicleFacts     []vehicleLeafFact
 	vehiclePhases    map[string]string
 	vehicleConnector string
+	batteryFacts     []LensFact
 	heatingFacts     []LensFact
 	dhwOverrun       *dhwOverrunState
 	pvStringFacts    []LensFact
@@ -334,7 +335,8 @@ func (b *OutputBinding) applyResult(result LensResult, relay powerLimitRelay, or
 	if err := b.serveEntity(result, relay, original, native); err != nil {
 		return applyLoss(err)
 	}
-	if !result.Overlapping && (result.Family == "ev" || native && result.Family == "pv string") {
+	if !result.Overlapping && (result.Family == "ev" || native &&
+		(result.Family == "pv string" || result.Family == "battery" || result.Family == "grid" || result.Family == "meter")) {
 		return slices.Clone(b.gaps[result.ResourceID])
 	}
 	if result.Family == "heat pump" || publishesHeatingTemperature(result.Family) {
@@ -355,6 +357,10 @@ func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay, or
 		return b.applyVehicle(result, original)
 	case native && result.Family == "pv string":
 		return b.applyPVString(result)
+	case native && result.Family == "battery":
+		return b.applyBatteryMonitoring(result)
+	case native && (result.Family == "grid" || result.Family == "meter"):
+		return b.applyGridMonitoring(result)
 	case result.Family != "charger" && result.Family != "inverter" && result.Family != "pv string":
 		return nil
 	}
@@ -460,6 +466,7 @@ func (b *OutputBinding) withdraw(resourceID, kind string) error {
 	entity = b.byResource[resourceID]
 	entity.render, entity.setting, entity.powerLimit = nil, nil, nil
 	entity.vehicleFacts, entity.vehiclePhases, entity.vehicleConnector = nil, nil, ""
+	entity.batteryFacts = nil
 	entity.heatingFacts = nil
 	entity.dhwOverrun = nil
 	entity.pvStringFacts = nil
@@ -715,14 +722,6 @@ func (b *OutputBinding) reparentEntity(resource, parent string) error {
 		}
 	}
 	return failure
-}
-
-var outputEntityKinds = map[string]string{
-	"pv": "PV", "pv storage hybrid": "PVESHybrid", "electrical storage": "ElectricalStorage", "inverter": "Inverter",
-	"pv string": "PV String", "battery": "Battery", "grid": "GridConnectionPointOfPremises",
-	"charger": "EVSE", "ev": "EV", "meter": "SubMeterElectricity",
-	"heating circuit": "HeatingCircuit", "heating zone": "HeatingZone", "room": "HVACRoom",
-	"dhw": "DHWCircuit", "outdoor temperature": "TemperatureSensor", "heat pump": "HeatPumpAppliance",
 }
 
 func (b *OutputBinding) allocate(resourceID string) (string, error) {

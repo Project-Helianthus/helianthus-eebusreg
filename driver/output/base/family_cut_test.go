@@ -6,10 +6,97 @@ import (
 	"testing"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/operation"
 )
+
+func TestRoomScalarRequiresFreshQualifiedUniqueOwner(t *testing.T) {
+	const room = "resource:room-1"
+	pack := semreg.PackRef{ID: "helianthus.pack.thermal", Version: "1.0.0"}
+	for _, test := range []struct {
+		name   string
+		change func(*semreg.FactCandidate, *semdriver.SettingRoute)
+		second bool
+	}{
+		{name: "exact source"},
+		{name: "stale observation", change: func(fact *semreg.FactCandidate, _ *semdriver.SettingRoute) {
+			fact.Quality.Freshness = semreg.FreshnessStale
+		}},
+		{name: "unqualified observation", change: func(fact *semreg.FactCandidate, _ *semdriver.SettingRoute) {
+			fact.Quality.Qualification = semreg.QualificationCandidate
+		}},
+		{name: "binding", change: func(fact *semreg.FactCandidate, _ *semdriver.SettingRoute) {
+			id := semreg.NativeBindingID("binding:elsewhere")
+			fact.BindingID = &id
+		}},
+		{name: "source", change: func(fact *semreg.FactCandidate, _ *semdriver.SettingRoute) {
+			id := semreg.SourceID("source:elsewhere")
+			fact.Origin.SourceID = &id
+		}},
+		{name: "source epoch", change: func(fact *semreg.FactCandidate, _ *semdriver.SettingRoute) {
+			id := semreg.SourceEpochID("epoch:elsewhere")
+			fact.SourceEpochID = &id
+		}},
+		{name: "older generation", change: func(fact *semreg.FactCandidate, _ *semdriver.SettingRoute) {
+			generation := semreg.Uint64("3")
+			fact.DriverGeneration = &generation
+		}},
+		{name: "conflicting owners", second: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			snapshot := settingSnapshot(room, "11", "12", "13", "4", pack)
+			capability := snapshot.Capabilities[0]
+			source := semreg.SourceID("source:room")
+			subject := semdriver.NodeRef{Bridge: "bridge:room", ID: room}
+			key := semreg.FactKey{PackID: pack.ID, PackVersion: pack.Version, FactID: roomScalarElement,
+				Dimensions: []semreg.Dimension{{ID: "thermal.dimension.room", Value: textValue(room)}},
+			}
+			element := semdriver.Element{Subject: subject, Key: key}
+			route := semdriver.SettingRoute{
+				For: element, Owner: semdriver.SourceRef{For: element, Producer: subject, PathKey: "primary"},
+				Operation: semreg.DefinitionRef{Pack: pack, ID: "thermal.room.operation_set_temperature", Version: pack.Version},
+				Route: operation.Route{
+					CapabilityInstance: capability.InstanceID, ServiceInstance: capability.ServiceInstance,
+					BindingID: capability.BindingID, SourceID: source, SourceEpochID: capability.SourceEpochID, DriverGeneration: capability.DriverGeneration,
+				},
+			}
+			fact := semreg.FactCandidate{
+				Key: key, BindingID: &capability.BindingID, SourceEpochID: &capability.SourceEpochID,
+				DriverGeneration: &capability.DriverGeneration, Origin: semreg.OriginRef{SourceID: &source},
+				Value: quantityPointer("293", 0, "unit.kelvin"),
+				Quality: semreg.Quality{Assertion: semreg.AssertionObserved, Promotion: semreg.PromotionPromoted,
+					Qualification: semreg.QualificationQualified, Validity: semreg.ValidityGood,
+					Freshness: semreg.FreshnessFresh, Availability: semreg.AvailabilityAvailable},
+			}
+			if test.change != nil {
+				test.change(&fact, &route)
+			}
+			routes := []semdriver.SettingRoute{route}
+			if test.second {
+				other := route
+				other.Owner.PathKey = "other"
+				other.Owner.Producer.ID = "resource:other"
+				routes = append(routes, other)
+			}
+			lens := graph.LensFact{Subject: room, Key: key, Definition: semreg.DefinitionRef{Pack: pack, ID: key.FactID, Version: pack.Version},
+				Candidates: []semreg.FactCandidate{fact}}
+			results := []eebusruntime.LensResult{{ResourceID: room, Family: "room", RuntimeEnabled: true, LensAdmitted: true}}
+			captures := map[string]operations.Capture{room: {Snapshot: snapshot}}
+			actual := admittedRoomScalars(routes, captures, results, map[string][]graph.LensFact{room: {lens}})
+			setpoint, attempted := actual[room]
+			want := test.change == nil && !test.second
+			if !attempted || (setpoint != nil) != want {
+				t.Fatalf("scalar observation present=%t, attempted=%t, expected admitted=%t", setpoint != nil, attempted, want)
+			}
+			if want && (setpoint.Route != route.Route || setpoint.Owner.Producer != subject || setpoint.Owner.PathKey != "primary") {
+				t.Fatalf("captured the wrong scalar owner: %+v", setpoint)
+			}
+		})
+	}
+}
 
 func TestOutputCutReconcilesInverterParent(t *testing.T) {
 	node := openFeedNode(t, 4782, feedTokenB)
@@ -280,5 +367,123 @@ func TestVehicleCoordinationCutKeepsTypedSelectors(t *testing.T) {
 	session.retain(semdriver.SemanticCut{Ref: nextRef}, next)
 	if facts, _, _, _, _ := session.vehicleFor(result); len(facts) != 0 {
 		t.Fatal("earlier lens result accessed the replacement cut")
+	}
+}
+
+func TestOutputCutBatterySOCRequiresUnambiguousPack(t *testing.T) {
+	const battery, otherBattery, pack, otherPack = "battery", "other-battery", "pack", "other-pack"
+	ref := cutRef("battery-pack-soc", graph.CutComplete)
+	resources := []graph.LensResource{
+		lensResource(battery, "resource.battery", "asset-battery"),
+		lensResource(otherBattery, "resource.battery", "asset-other-battery"),
+		lensResource(pack, "resource.battery_pack", "asset-pack"),
+		lensResource(otherPack, "resource.battery_pack", "asset-other-pack"),
+	}
+	storage := semreg.PackRef{ID: "helianthus.pack.storage", Version: "1.1.0"}
+	link := func(from, to string) graph.LensRelation {
+		relation := qualifiedRelation("storage.relation.battery_pack", from, to, "asset-battery", graph.CoreContains)
+		relation.Definition = semreg.PackElement(semreg.DefinitionRef{Pack: storage, ID: "storage.relation.battery_pack", Version: "1.1.0"})
+		relation.Orientation = graph.OrientationAsCore
+		return relation
+	}
+	soc := func(subject, value string) graph.LensFact {
+		fact := powerFact(subject, "", value, "1.1.0")
+		fact.Definition = semreg.DefinitionRef{Pack: storage, ID: "storage.state.soc", Version: "1.1.0"}
+		fact.Key = semreg.FactKey{PackID: storage.ID, PackVersion: storage.Version, FactID: "storage.state.soc",
+			Dimensions: []semreg.Dimension{{ID: "storage.dimension.pack", Value: textValue(subject)}}}
+		fact.Candidates[0].Value = quantityPointer(value, -1, "unit.ratio")
+		return fact
+	}
+	for _, tc := range []struct {
+		name        string
+		links       []graph.LensRelation
+		coefficient string
+	}{
+		{"separate packs", []graph.LensRelation{link(battery, pack), link(otherBattery, otherPack)}, "5"},
+		{"two packs for battery", []graph.LensRelation{link(battery, pack), link(battery, otherPack)}, ""},
+		{"pack shared by two batteries", []graph.LensRelation{link(battery, pack), link(otherBattery, pack)}, ""},
+		{"sibling only", []graph.LensRelation{link(otherBattery, pack)}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			topology := graph.LensResult{Cut: ref, Resources: resources, Relations: tc.links}
+			energy := graph.LensResult{Cut: ref, Resources: resources, Facts: []graph.LensFact{soc(pack, "5"), soc(otherPack, "7")}}
+			script := newFeedScript(ref)
+			script.setLens(ref, lensHierarchy, topology)
+			script.setLens(ref, lensComposition, topology)
+			script.setLens(ref, lensEnergy, energy)
+			prepared := mustPrepare(t, script, ref, true)
+			result, ok := resultByID(prepared.results, battery)
+			if !ok {
+				t.Fatal("battery disappeared")
+			}
+			if tc.coefficient == "" {
+				if len(result.Facts) != 0 {
+					t.Fatalf("ambiguous or unrelated pack supplied %+v", result.Facts)
+				}
+			} else if len(result.Facts) != 1 || result.Facts[0].Element != "storage.state.soc" ||
+				result.Facts[0].Value.Coefficient != tc.coefficient || result.Facts[0].Value.Exponent != -1 || result.Facts[0].Unit != "unit.ratio" {
+				t.Fatalf("battery SOC = %+v", result.Facts)
+			}
+		})
+	}
+}
+
+func TestOutputEnergyFactUsesExactPackScope(t *testing.T) {
+	const subject = "inverter"
+	resource := lensResource(subject, "resource.inverter", "asset-inverter")
+	row := outputEnergyFacts["resource.inverter"]
+	for _, tc := range []struct {
+		name      string
+		mutate    func(*graph.LensFact)
+		qualifies bool
+		unknown   bool
+	}{
+		{name: "exact", qualifies: true},
+		{name: "different subject", mutate: func(f *graph.LensFact) { f.Subject = "other-inverter" }},
+		{name: "different definition pack", mutate: func(f *graph.LensFact) { f.Definition.Pack.ID = "helianthus.pack.storage" }},
+		{name: "different definition pack version", mutate: func(f *graph.LensFact) { f.Definition.Pack.Version = "2.0.0" }},
+		{name: "different definition ID", mutate: func(f *graph.LensFact) { f.Definition.ID = "pv.ac.power_factor" }},
+		{name: "different definition version", mutate: func(f *graph.LensFact) { f.Definition.Version = "2.0.0" }},
+		{name: "different key pack", mutate: func(f *graph.LensFact) { f.Key.PackID = "helianthus.pack.storage" }},
+		{name: "different key pack version", mutate: func(f *graph.LensFact) { f.Key.PackVersion = "2.0.0" }},
+		{name: "different key ID", mutate: func(f *graph.LensFact) { f.Key.FactID = "pv.ac.power_factor" }},
+		{name: "different dimension ID", mutate: func(f *graph.LensFact) { f.Key.Dimensions[0].ID = "pv.dimension.array" }},
+		{name: "different dimension value", mutate: func(f *graph.LensFact) { f.Key.Dimensions[0].Value = textValue("other-inverter") }},
+		{name: "wrong dimension value type", mutate: func(f *graph.LensFact) { f.Key.Dimensions[0].Value.Kind = semreg.ValueSymbol }},
+		{name: "absent dimension", mutate: func(f *graph.LensFact) { f.Key.Dimensions = nil }},
+		{name: "omitted fact asset", mutate: func(f *graph.LensFact) { f.AssetID = "asset-omitted" }},
+		{name: "explicit invalidation", qualifies: true, unknown: true, mutate: func(f *graph.LensFact) { f.Candidates = nil }},
+		{name: "expired", qualifies: true, unknown: true, mutate: func(f *graph.LensFact) { f.Candidates[0].Quality.Freshness = semreg.FreshnessExpired }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fact := powerFact(subject, "", "50", "1.0.0")
+			fact.Definition = semreg.DefinitionRef{Pack: semreg.PackRef{ID: "helianthus.pack.pv", Version: "1.0.0"}, ID: "pv.ac.frequency", Version: "1.0.0"}
+			fact.Key = semreg.FactKey{PackID: "helianthus.pack.pv", PackVersion: "1.0.0", FactID: "pv.ac.frequency",
+				Dimensions: []semreg.Dimension{{ID: "pv.dimension.inverter", Value: textValue(subject)}}}
+			fact.Candidates[0].Value = quantityPointer("50", 0, "unit.hertz")
+			if tc.mutate != nil {
+				tc.mutate(&fact)
+			}
+			page := graph.LensResult{Resources: []graph.LensResource{resource}, Facts: []graph.LensFact{fact}}
+			selected := row.selectFacts(page, subject, "resource.inverter", map[string]struct{}{"asset-omitted": {}})
+			if (len(selected) == 1) != tc.qualifies {
+				t.Fatalf("qualified = %+v, want %t", selected, tc.qualifies)
+			}
+			if !tc.qualifies {
+				return
+			}
+			result, _, _ := convertDraft(draft{id: subject, kind: "resource.inverter", family: "inverter", facts: selected},
+				"", false, true, nil)
+			if len(result.Facts) != 1 || result.Facts[0].Element != "pv.ac.frequency" {
+				t.Fatalf("frequency facts = %+v", result.Facts)
+			}
+			if tc.unknown {
+				if result.Facts[0].Value.Kind != "" || !slices.Contains(result.MissingElements, "pv.ac.frequency") {
+					t.Fatalf("invalidated frequency = %+v", result)
+				}
+			} else if result.Facts[0].Unit != "unit.hertz" || result.Facts[0].Value.Coefficient != "50" {
+				t.Fatalf("frequency = %+v", result.Facts[0])
+			}
+		})
 	}
 }

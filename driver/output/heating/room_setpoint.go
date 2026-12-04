@@ -19,6 +19,37 @@ type roomSetpoints struct {
 	targets      map[model.SetpointIdType]roomSetpointTarget
 }
 
+func (data *roomSetpoints) addScalar(hvac *roomModeFeature, scalar eebusfacade.RoomScalarSetpoint) bool {
+	value := inCelsius(scalar.Value)
+	if value == nil {
+		return false
+	}
+	identity := roomSetpointIdentity{
+		binding: scalar.Route.BindingID, source: scalar.Route.SourceID,
+		producer: scalar.Owner.Producer, path: scalar.Owner.PathKey,
+	}
+	id, retained := hvac.setpointIDs[identity]
+	if !retained {
+		used := make(map[model.SetpointIdType]bool, len(hvac.setpointIDs))
+		for _, existing := range hvac.setpointIDs {
+			used[existing] = true
+		}
+		id = 1
+		for used[id] {
+			id++
+		}
+		hvac.setpointIDs[identity] = id
+	}
+	data.targets[id] = roomSetpointTarget{function: "scalar"}
+	data.descriptions.SetpointDescriptionData = append(data.descriptions.SetpointDescriptionData, model.SetpointDescriptionDataType{
+		SetpointId: &id, ScopeType: ptr(roomTemperature), Unit: ptr(celsius), SetpointType: ptr(model.SetpointTypeTypeValueAbsolute),
+	})
+	data.values.SetpointData = append(data.values.SetpointData, model.SetpointDataType{
+		SetpointId: &id, Value: value, IsSetpointChangeable: ptr(true),
+	})
+	return true
+}
+
 func roomSetpointID(selector semreg.Value) (model.SetpointIdType, bool) {
 	if selector.Kind != semreg.ValueQuantity || selector.Quantity == nil || selector.Quantity.Unit != "unit.one" {
 		return 0, false
