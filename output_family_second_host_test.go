@@ -55,6 +55,8 @@ var familyEntities = []familyEntity{
 func TestFamilySecondHost(t *testing.T) {
 	var before map[string]familyPlacement
 	var beforeWire map[string][][]uint
+	var beforeRooms map[string]familyRoomReadback
+	var beforeMeasurements []familyMeasurementReadback
 	stateRoot := t.TempDir()
 	for _, lifecycle := range []string{"initial", "restart"} {
 		t.Run(lifecycle, func(t *testing.T) {
@@ -76,8 +78,9 @@ func TestFamilySecondHost(t *testing.T) {
 			t.Run("committed_cut", func(t *testing.T) {
 				assertFamilyCut(t, ctx, startup.session)
 			})
+			var rooms map[string]familyRoomReadback
 			t.Run("room_settings", func(t *testing.T) {
-				assertFamilyRoomSettings(t, ctx, peer, service, current, owners, startup.session, true)
+				rooms = assertFamilyRoomSettings(t, ctx, peer, service, current, owners, startup.session, true)
 			})
 			t.Run("heat_pump", func(t *testing.T) {
 				assertSecondHostHeatPump(t, ctx, factory, startup.binding, owners, factory.runtime.GridGuard(t))
@@ -85,9 +88,25 @@ func TestFamilySecondHost(t *testing.T) {
 			t.Run("battery_control", func(t *testing.T) {
 				assertFamilyBatteryControl(t, ctx, peer, current["resource:hybrid-inverter"].wire, owners, startup.session)
 			})
+			var measurements []familyMeasurementReadback
 			t.Run("measurements", func(t *testing.T) {
-				assertFamilyMeasurements(t, peer, current)
+				measurements = assertFamilyMeasurements(t, peer, current)
 			})
+			if lifecycle == "initial" {
+				beforeRooms, beforeMeasurements = rooms, measurements
+				return
+			}
+			for resource, initial := range beforeRooms {
+				if restarted, exists := rooms[resource]; !exists || !reflect.DeepEqual(initial, restarted) {
+					t.Errorf("room %s readback changed between lifecycles: %+v, %+v", resource, initial, restarted)
+				}
+			}
+			if !slices.Equal(beforeMeasurements, measurements) {
+				t.Errorf("measurement readback changed between lifecycles: %+v, %+v", beforeMeasurements, measurements)
+			}
+			if !t.Failed() {
+				t.Logf("matched %d measurement mappings and %d room setpoint and mode readbacks across lifecycles", len(measurements), len(rooms))
+			}
 		})
 	}
 }
@@ -602,8 +621,15 @@ func (input familyInput) Resume(ctx context.Context, cursor semdriver.Cursor, fi
 	return input.SemanticInput.Resume(ctx, cursor, filter)
 }
 
-func assertFamilyMeasurements(t *testing.T, peer *vehicleReader, placements map[string]familyPlacement) {
+type familyMeasurementReadback struct {
+	resource, scope, unit string
+	feature, id           uint
+	value                 float64
+}
+
+func assertFamilyMeasurements(t *testing.T, peer *vehicleReader, placements map[string]familyPlacement) []familyMeasurementReadback {
 	t.Helper()
+	var readback []familyMeasurementReadback
 	for _, expected := range []struct {
 		resource, scope, unit string
 		value                 float64
@@ -642,7 +668,8 @@ func assertFamilyMeasurements(t *testing.T, peer *vehicleReader, placements map[
 			t.Errorf("%s missing %s in %s: %+v", expected.resource, expected.scope, expected.unit, descriptions)
 			continue
 		}
-		id := descriptions.MeasurementDescriptionData[index].MeasurementId
+		description := descriptions.MeasurementDescriptionData[index]
+		id := description.MeasurementId
 		var measurements struct {
 			MeasurementData []struct {
 				MeasurementId uint
@@ -654,7 +681,15 @@ func assertFamilyMeasurements(t *testing.T, peer *vehicleReader, placements map[
 		}
 		peer.read(t, address, "measurementListData", &measurements)
 		for _, row := range measurements.MeasurementData {
-			if row.MeasurementId == id && row.Value != nil && math.Abs(row.Value.Number*math.Pow10(row.Value.Scale)-expected.value) < 1e-8 {
+			if row.MeasurementId != id || row.Value == nil {
+				continue
+			}
+			value := row.Value.Number * math.Pow10(row.Value.Scale)
+			if math.Abs(value-expected.value) < 1e-8 {
+				readback = append(readback, familyMeasurementReadback{
+					resource: expected.resource, scope: description.ScopeType, unit: description.Unit,
+					feature: address.Feature, id: id, value: value,
+				})
 				id = 0
 				break
 			}
@@ -663,17 +698,25 @@ func assertFamilyMeasurements(t *testing.T, peer *vehicleReader, placements map[
 			t.Errorf("%s missing %g %s: %+v", expected.resource, expected.value, expected.unit, measurements)
 		}
 	}
+	return readback
+}
+
+type familyRoomReadback struct {
+	setpointFeature, modeFeature uint
+	mode                         int
+	setpoints                    offlinepeer.SetpointListData
 }
 
 func assertFamilyRoomSettings(t *testing.T, ctx context.Context, peer *vehicleReader, service *eebusservicebridge.Service,
 	placements map[string]familyPlacement, owners *eebusruntime.SecondHostPowerOwnerFactory, session semdriver.Session, withScalar bool,
-) {
+) map[string]familyRoomReadback {
 	t.Helper()
 	cut, err := session.SemanticInput().Capture(ctx, semdriver.Filter{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	scoped := session.(familySession).calls
+	readback := map[string]familyRoomReadback{}
 	for _, room := range []struct {
 		id                        string
 		wireTemp, mode, writeTemp int
@@ -698,6 +741,12 @@ func assertFamilyRoomSettings(t *testing.T, ctx context.Context, peer *vehicleRe
 		}
 		var observed offlinepeer.SetpointListData
 		peer.read(t, address, "setpointListData", &observed)
+		if len(modes.HvacSystemFunctionData) == 1 {
+			readback[room.id] = familyRoomReadback{
+				setpointFeature: address.Feature, modeFeature: hvac.Feature,
+				mode: modes.HvacSystemFunctionData[0].CurrentOperationModeID, setpoints: observed,
+			}
+		}
 		scalar := withScalar || room.id == "resource:family-room-a"
 		id := offlinepeer.SetpointID(room.scalarID)
 		found := false
@@ -754,6 +803,7 @@ func assertFamilyRoomSettings(t *testing.T, ctx context.Context, peer *vehicleRe
 			t.Errorf("%s acknowledgements changed observed native readback", room.id)
 		}
 	}
+	return readback
 }
 
 func assertFamilyScalarRange(t *testing.T, cut semdriver.SemanticCut, room string) {
