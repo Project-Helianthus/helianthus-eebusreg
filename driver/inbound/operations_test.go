@@ -302,6 +302,38 @@ func TestInvokeRefusesABlockedSend(t *testing.T) {
 	}
 }
 
+func TestExecutorSelectsTheRegisteredSettingArgument(t *testing.T) {
+	remote := writableRoom(6, "feature.room.setpoint", 4)
+	var sentValues []string
+	remote.Command = func(_, _, _, _, value string) error {
+		sentValues = append(sentValues, value)
+		return nil
+	}
+	result, session := publish(t, heatingScope("instance.heating"), remote)
+	route := onlyRoute(t, result, roomSetpointOperation)
+	executor := executorFor(t, session, route)
+	value := quantityValue("29415", -2, "unit.kelvin")
+	unrelated := semreg.TypedField{ID: "energy.series.slot_duration", Value: quantityValue("3", 2, "unit.second")}
+	for _, args := range [][]semreg.TypedField{
+		{unrelated},
+		{{ID: route.For.Key.FactID, Value: value}, {ID: route.For.Key.FactID, Value: value}},
+	} {
+		dispatch := dispatchFor(route, value)
+		dispatch.Request.Arguments = args
+		completion, err := executor.Execute(context.Background(), dispatch)
+		if err != nil || completion.Outcome != operation.OutcomeFailedNoContact || len(sentValues) != 0 {
+			t.Fatalf("ambiguous or missing setting argument sent %v, completion %+v, error %v", sentValues, completion, err)
+		}
+	}
+	dispatch := dispatchFor(route, value)
+	dispatch.Request.Arguments = append([]semreg.TypedField{unrelated}, dispatch.Request.Arguments...)
+	completion, err := executor.Execute(context.Background(), dispatch)
+	if err != nil || completion.Outcome != operation.OutcomeAcknowledgedUnverified ||
+		len(sentValues) != 1 || sentValues[0] != "29415" {
+		t.Fatalf("selected setting sent %v, completion %+v, error %v", sentValues, completion, err)
+	}
+}
+
 func TestMissingFeatureDoesNotSend(t *testing.T) {
 	var calls int
 	reading := mode("room_mode", "on")

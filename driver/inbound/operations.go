@@ -662,7 +662,7 @@ func (p *Publisher) bindExecutors(session driver.Session, tx driver.PublicationT
 		if err := tx.DeclareSettingRoute(owned); err != nil {
 			return err
 		}
-		executor := nativeExecutor{publisher: p, session: session, path: route.Owner.PathKey}
+		executor := nativeExecutor{publisher: p, session: session, path: route.Owner.PathKey, argument: route.For.Key.FactID}
 		if route.Limits != nil {
 			executor.limitProof = route.Limits.Evidence[0].Digest
 		}
@@ -763,11 +763,26 @@ type nativeExecutor struct {
 	publisher  *Publisher
 	session    driver.Session
 	path       string
+	argument   semreg.DefinitionID
 	limitProof semreg.Digest
 }
 
 func (e nativeExecutor) Execute(ctx context.Context, dispatch driver.Dispatch) (driver.Completion, error) {
-	if ctx.Err() != nil || !guardMatches(dispatch) || len(dispatch.Request.Arguments) == 0 {
+	if ctx.Err() != nil || !guardMatches(dispatch) {
+		return notSent(dispatch.AdmittedAt)
+	}
+	var selected *semreg.TypedField
+	for i := range dispatch.Request.Arguments {
+		field := &dispatch.Request.Arguments[i]
+		if field.ID != e.argument {
+			continue
+		}
+		if selected != nil {
+			return notSent(dispatch.AdmittedAt)
+		}
+		selected = field
+	}
+	if selected == nil {
 		return notSent(dispatch.AdmittedAt)
 	}
 	e.publisher.pass <- struct{}{}
@@ -790,11 +805,11 @@ func (e nativeExecutor) Execute(ctx context.Context, dispatch driver.Dispatch) (
 	if blocked {
 		return notSent(dispatch.AdmittedAt)
 	}
-	value := commandedText(dispatch.Request.Arguments[0].Value)
+	value := commandedText(selected.Value)
 	if err := command("semreg", target.operation, target.feature, target.entity, value); err != nil {
 		return notSent(dispatch.AdmittedAt)
 	}
-	_ = e.publisher.applyCommanded(ctx, e.session, e.path, dispatch.Request.Arguments[0].Value)
+	_ = e.publisher.applyCommanded(ctx, e.session, e.path, selected.Value)
 	return sent(dispatch.AdmittedAt, target.operation, value)
 }
 
