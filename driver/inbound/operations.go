@@ -174,7 +174,7 @@ func (w *world) admitCommands(remote Remote) {
 				w.note(remote.Device, "command_subject_missing:"+token)
 				continue
 			}
-			w.note(remote.Device, "command_target_unqualified:evse.operation.set_allocated_current_phase:LoadControl")
+			w.note(remote.Device, "command_implementation_pending:evse.operation.set_allocated_current_phase:LoadControl")
 		case "self_consumption":
 			nodes := w.kindNodes(remote.Device, "resource.phase")
 			if len(nodes) == 0 {
@@ -194,7 +194,7 @@ func (w *world) admitCommands(remote Remote) {
 				}
 				nodes = []placedNode{node}
 			}
-			w.note(remote.Device, "command_target_unqualified:energy.operation.modify_series_slot:TimeSeries")
+			w.note(remote.Device, "command_implementation_pending:energy.operation.modify_series_slot:TimeSeries")
 			for _, node := range nodes {
 				w.addCommand(remote, token, "energy.operation.write_incentive_slot", "IncentiveTable", node)
 			}

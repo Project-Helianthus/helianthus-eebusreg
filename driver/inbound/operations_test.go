@@ -400,12 +400,17 @@ func TestCommandUseCasesNeedTheirSubject(t *testing.T) {
 		t.Fatalf("incentive argument = %s", incentive.For.Key.FactID)
 	}
 	gaps := gapSet(result)
-	for _, gap := range []string{
-		"device.charger:command_target_unqualified:evse.operation.set_allocated_current_phase:LoadControl",
-		"device.charger:command_target_unqualified:energy.operation.modify_series_slot:TimeSeries",
+	for _, target := range []string{
+		"evse.operation.set_allocated_current_phase:LoadControl",
+		"energy.operation.modify_series_slot:TimeSeries",
 	} {
-		if !gaps[gap] {
-			t.Fatalf("missing %s in %v", gap, result.Gaps)
+		pending := "device.charger:command_implementation_pending:" + target
+		if !gaps[pending] {
+			t.Fatalf("missing %s in %v", pending, result.Gaps)
+		}
+		unqualified := "device.charger:command_target_unqualified:" + target
+		if gaps[unqualified] {
+			t.Fatalf("reported target qualification without native evidence: %v", result.Gaps)
 		}
 	}
 	missing := heatingRemote()
