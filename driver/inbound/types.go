@@ -1,6 +1,7 @@
 package inbound
 
 import (
+	"context"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 )
@@ -40,6 +41,20 @@ type Remote struct {
 	// Command is called only when a registered operation is invoked.
 	// kind is semreg or namespace. A nil Command sends nothing.
 	Command func(kind, operation, feature, entity, value string) error
+}
+
+// scopedCommand carries a qualified native setting and its exact invocation target.
+type scopedCommand struct {
+	Operation string
+	Feature   string
+	Entity    []uint64
+	Connector []uint64
+	Phase     string
+	Series    uint64
+	Observed  int64
+	Slot      *uint64
+	Current   *semreg.Quantity
+	Execute   func(context.Context, []semreg.TypedField) bool
 }
 
 // Entity is one native entity of a remote. Address is the native entity

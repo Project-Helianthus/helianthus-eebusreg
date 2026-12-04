@@ -49,12 +49,16 @@ func TestQualifiedAggregateEnergyKeepsSignedNativeEvidence(t *testing.T) {
 	}
 
 	remote.Entities[0].Readings[0].Generation--
+	remote.Entities[0].Readings = append(remote.Entities[0].Readings, measure("yieldTotal", "5", "Wh", ""))
 	remote.Entities[1].Readings[0].EnergyDirection = "produce"
 	remote.Entities[1].Readings[1].Text = "3"
+	remote.Entities[1].Readings = append(remote.Entities[1].Readings, measure("energyDischarged", "7", "Wh", ""))
 	result, _ = publish(t, electricalScope("instance.unqualified_aggregate"), remote)
 	denyFact(t, result, "pv.energy.generated", "-2")
+	denyFact(t, result, "pv.vapd.ac_yield_total", "5")
 	denyFact(t, result, "storage.system.energy_charged", "4")
 	denyFact(t, result, "storage.system.energy_discharged", "3")
+	denyFact(t, result, "storage.system.energy_discharged", "7")
 	if os.Getenv("MANIFEST_CASE") == "vapd" {
 		t.Logf("MANIFEST_FIELD field=stale_generation.pv.energy.generated.present expected=%s observed=%v", "false", manifestHasFact(result, "pv.energy.generated"))
 	}
@@ -63,5 +67,4 @@ func TestQualifiedAggregateEnergyKeepsSignedNativeEvidence(t *testing.T) {
 		t.Logf("MANIFEST_FIELD field=refused_energy.storage.system.energy_charged.present expected=%s observed=%v", "false", manifestHasFact(result, "storage.system.energy_charged"))
 		t.Logf("MANIFEST_FIELD field=refused_energy.storage.system.energy_discharged.present expected=%s observed=%v", "false", manifestHasFact(result, "storage.system.energy_discharged"))
 	}
-
 }

@@ -152,6 +152,123 @@ func TestManagedRoomSetpointDriverHandoff(t *testing.T) {
 	}
 }
 
+type gridMonitoringSession struct {
+	roomSetpointSession
+}
+
+func (session *gridMonitoringSession) ResourceIdentity() semdriver.ResourceIdentity { return session }
+func (session *gridMonitoringSession) Publisher() semdriver.Publisher               { return session }
+func (session *gridMonitoringSession) Allocate(key semdriver.NodeKey) (semreg.ResourceID, error) {
+	return semreg.ResourceID("resource.grid-driver/" + string(key.Kind)), nil
+}
+
+func TestManagedGridFeedInDriverHandoff(t *testing.T) {
+	session := &gridMonitoringSession{}
+	session.root = semdriver.NodeRef{Bridge: "bridge.grid", ID: "resource.grid-driver"}
+	session.PairingSessionSurface = eebusservicebridge.NewPairingSessionSurface(session)
+	monitoring := &peerMonitoring{}
+	if err := monitoring.start(session); err != nil {
+		t.Fatal(err)
+	}
+	notice := eebusfacade.RemoteSourceNotice{
+		Kind: eebusfacade.RemoteSourceQualifiedReadings, SKI: strings.Repeat("a", 40), Generation: 4,
+		AggregateEnergy: []eebusfacade.QualifiedAggregateEnergy{{
+			Device: "test-grid-device", Entity: []uint64{3}, Actor: "GridConnectionPoint",
+			EntityType: "GridConnectionPointOfPremises", Field: "energyFeedIn", Unit: "Wh",
+			ObservedAt: time.Now(), Carrier: "reply",
+			Direction: eebusfacade.AggregateDirection{
+				Session: 4, MeasurementFeature: 7, MeasurementID: 4, ElectricalFeature: 8,
+				ConnectionID: 2, ParameterID: 9, Coefficient: -2, PositiveDirection: "consume",
+			},
+		}},
+	}
+	expect := func(availability semreg.Availability) {
+		t.Helper()
+		var meter semreg.ResourceID
+		for _, resource := range session.batch.ResourceUpserts {
+			if resource.Kind == "resource.meter" {
+				meter = resource.ResourceID
+			}
+		}
+		for _, candidate := range session.batch.FactUpserts {
+			if candidate.Key.FactID != "infrastructure.energy.export" {
+				continue
+			}
+			dimensions := candidate.Key.Dimensions
+			if meter == "" || len(dimensions) != 1 || dimensions[0].Value.Text == nil ||
+				*dimensions[0].Value.Text != string(meter) {
+				t.Fatalf("managed export owner = %+v, want meter %s", candidate.Key, meter)
+			}
+			if candidate.Value == nil || candidate.Value.Quantity == nil ||
+				candidate.Value.Quantity.Unit != "unit.joule" ||
+				candidate.Value.Quantity.Number != (semreg.Decimal{Coefficient: "72", Exponent10: 2}) ||
+				candidate.Quality.Availability != availability {
+				t.Fatalf("managed export = %+v, want 7200 J with availability %s", candidate, availability)
+			}
+			return
+		}
+		t.Fatal("managed export missing")
+	}
+	if err := monitoring.source(notice); err != nil {
+		t.Fatal(err)
+	}
+	expect(semreg.AvailabilityAvailable)
+	notice.AggregateEnergy[0].Direction.Session = 3
+	if err := monitoring.source(notice); err != nil {
+		t.Fatal(err)
+	}
+	expect(semreg.AvailabilityUnavailable)
+}
+
+func TestManagedChargingCommandDriverHandoff(t *testing.T) {
+	session := &gridMonitoringSession{}
+	session.root = semdriver.NodeRef{Bridge: "bridge.charging", ID: "resource.charging-driver"}
+	session.PairingSessionSurface = eebusservicebridge.NewPairingSessionSurface(session)
+	monitoring := &peerMonitoring{}
+	if err := monitoring.start(session); err != nil {
+		t.Fatal(err)
+	}
+	slot := uint64(3)
+	calls := 0
+	execute := func(context.Context, []semreg.TypedField) bool { calls++; return false }
+	notice := eebusfacade.RemoteSourceNotice{
+		Kind: eebusfacade.RemoteSourceQualifiedReadings, SKI: "synthetic-ev", Generation: 4,
+		Commands: []eebusfacade.QualifiedInboundCommand{
+			{Device: "synthetic-station", Entity: []uint64{2}, EntityType: "EV", Connector: []uint64{1},
+				Operation: "evse.operation.set_allocated_current_phase", Feature: "LoadControl/4/7/a", Phase: "a",
+				Current: &semreg.Quantity{Number: semreg.Decimal{Coefficient: "12"}, Unit: "unit.ampere"}, Execute: execute},
+			{Device: "synthetic-station", Entity: []uint64{2}, EntityType: "EV", Connector: []uint64{1},
+				Operation: "energy.operation.modify_series_slot", Feature: "TimeSeries/5/7/3", Slot: &slot, Execute: execute},
+		},
+	}
+	if err := monitoring.source(notice); err != nil {
+		t.Fatal(err)
+	}
+	if len(session.routes) != 2 || calls != 0 {
+		t.Fatalf("managed command handoff routes = %+v, calls = %d", session.routes, calls)
+	}
+	for _, route := range session.routes {
+		switch route.Operation.ID {
+		case "evse.operation.set_allocated_current_phase":
+			if route.For.Key.FactID != "evse.limit.allocated_current_phase" || len(route.For.Key.Dimensions) != 1 {
+				t.Fatalf("phase route = %+v", route)
+			}
+		case "energy.operation.modify_series_slot":
+			if route.For.Key.FactID != "energy.series.slot_power_maximum" || len(route.For.Key.Dimensions) != 3 {
+				t.Fatalf("series route = %+v", route)
+			}
+		default:
+			t.Fatalf("unexpected route = %+v", route)
+		}
+	}
+	if err := monitoring.source(eebusfacade.RemoteSourceNotice{Kind: notice.Kind, SKI: notice.SKI, Generation: notice.Generation}); err != nil {
+		t.Fatal(err)
+	}
+	if len(session.routes) != 0 || calls != 0 {
+		t.Fatalf("unqualified notice left routes %+v or sent a command", session.routes)
+	}
+}
+
 func (session *roomSetpointSession) StageSample(sample semdriver.Sample) error {
 	session.samples = append(session.samples, sample)
 	return nil

@@ -136,6 +136,68 @@ func gridRemote() Remote {
 	}
 }
 
+func TestGridDirectionalFeedIn(t *testing.T) {
+	remote := gridRemote()
+	grid := &remote.Entities[0]
+	grid.Type, grid.Actor = "CEM", "GridConnectionPoint"
+	feedIn := measure("energyFeedIn", "-2", "Wh", "")
+	feedIn.EnergyDirection = "consume"
+	feedIn.Feature = "measurement/7/4"
+	feedIn.Generation = remote.Generation
+	grid.Readings[3] = feedIn
+	result, _ := publish(t, electricalScope("instance.grid_direction"), remote)
+	exported := requireFact(t, result, "resource.meter", "infrastructure.energy.export", "-2")
+	requireQuantity(t, exported, "72", 2, "unit.joule")
+	imported := requireFact(t, result, "resource.meter", "infrastructure.energy.import", "4")
+	if exported.SubjectSlot != imported.SubjectSlot || exported.NativeUnit != "Wh" {
+		t.Fatalf("feed-in owner or native unit: %+v", exported)
+	}
+	for _, tc := range []struct {
+		text string
+		gap  string
+	}{
+		{"2", "nonpositive_energy:energyFeedIn"},
+		{"invalid", "decimal:energyFeedIn"},
+	} {
+		grid.Readings[3].Text = tc.text
+		result, _ := publish(t, electricalScope("instance.grid_direction"), remote)
+		denyFact(t, result, "infrastructure.energy.export", tc.text)
+		if !gapSet(result)["device.grid:"+tc.gap] {
+			t.Fatalf("feed-in %q gaps: %v", tc.text, result.Gaps)
+		}
+		requireQuantity(t, requireFact(t, result, "resource.meter", "infrastructure.energy.import", "4"), "144", 2, "unit.joule")
+	}
+}
+
+func TestManagedGridFeedInRank(t *testing.T) {
+	for _, tc := range []struct {
+		name, entity, rank, path string
+		priority                 int32
+	}{
+		{"default CEM", "CEM", "", "rank/producer/", PriorityProducer},
+		{"explicit relayed CEM", "CEM", "relayed", "rank/relayed/", PriorityRelayed},
+		{"direct meter", "GridConnectionPointOfPremises", "", "rank/producer/", PriorityProducer},
+		{"explicit", "CEM", "secondary", "rank/secondary/", PrioritySecondary},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			remote := gridRemote()
+			grid := &remote.Entities[0]
+			grid.Type, grid.Actor = tc.entity, "GridConnectionPoint"
+			feedIn := measure("energyFeedIn", "-2", "Wh", "")
+			feedIn.Rank = tc.rank
+			feedIn.EnergyDirection = "consume"
+			feedIn.Feature = "measurement/7/4"
+			feedIn.Generation = remote.Generation
+			grid.Readings[3] = feedIn
+			result, _ := publish(t, electricalScope("instance.grid_direction"), remote)
+			fact := requireFact(t, result, "resource.meter", "infrastructure.energy.export", "-2")
+			if fact.Priority != tc.priority || !strings.HasPrefix(fact.Path, tc.path) {
+				t.Fatalf("feed-in priority %d path %q, want %d and %q", fact.Priority, fact.Path, tc.priority, tc.path)
+			}
+		})
+	}
+}
+
 func TestGridRejectsSignedQuantities(t *testing.T) {
 	remote := Remote{
 		Device: "device.grid", SKI: "synthetic-ship-ski", Ready: true, Generation: 4,
