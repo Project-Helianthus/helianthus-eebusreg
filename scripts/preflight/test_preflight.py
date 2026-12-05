@@ -663,6 +663,38 @@ class RoutingTest(BaselineCase):
         self.assertEqual(changes[2], ("R", "driver/rows/inbound/helper.go"))
 
 
+class SameRepositorySelectionTest(unittest.TestCase):
+    def test_selects_only_sealed_destinations_in_a_same_repository_union(self):
+        repository = "eebusreg"
+        added = "driver/rows/inbound/command_test.go"
+        modified = "driver/rows/inbound/retained_test.go"
+        donor_only = "driver/examples/peer/donor_test.go"
+        unsealed = "driver/rows/inbound/unsealed_test.go"
+        records = [
+            {"kind": "case", "repository": repo, "path": path, "test": test}
+            for repo, path, test in (
+                (repository, added, "TestCommand"),
+                (repository, modified, "TestRetained"),
+                ("gateway", donor_only, "TestDonor"),
+                (repository, unsealed, "TestUnsealed"),
+            )
+        ]
+        manifest = {
+            "donor": {"repository": repository},
+            "paths": [{"repository": repository, "paths": [added, modified, donor_only]}],
+            "destinations": records,
+        }
+        loaded = [("same-repository.json", manifest)]
+        selected = ("same-repository.json", manifest)
+        self.assertEqual(routing.select_manifest(loaded, [added]), selected)
+        self.assertEqual(routing.select_manifest(loaded, [added, modified]), selected)
+        for uncovered in (donor_only, unsealed):
+            with self.subTest(path=uncovered):
+                self.assertEqual(routing.select_manifest(loaded, [added, uncovered]), (None, None))
+        sealed = routing.destination_sealed(manifest, routing.THIS_REPOSITORY)
+        self.assertFalse(routing.proven_additive([("A", added), ("M", modified)], sealed))
+
+
 class WorkflowTest(BaselineCase):
     def text(self, name):
         return (REPO / name).read_text(encoding="utf-8")
