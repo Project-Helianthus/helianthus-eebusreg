@@ -2,9 +2,11 @@ package offlinepeer
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
@@ -30,12 +32,13 @@ func CaptureFamilySession(ready <-chan struct{}, settled chan<- struct{}, mark f
 
 type familySession struct {
 	initialCutSession
-	settled chan<- struct{}
-	mark    func(string)
-	capture atomic.Bool
-	once    sync.Once
-	mu      sync.Mutex
-	results []semdriver.OperationResult
+	settled    chan<- struct{}
+	mark       func(string)
+	capture    atomic.Bool
+	once       sync.Once
+	mu         sync.Mutex
+	results    []semdriver.OperationResult
+	roomWrites []string
 }
 
 // FamilyScopedResults returns the scoped invocation snapshot function for a
@@ -49,6 +52,14 @@ func FamilyScopedResults(session semdriver.Session) func() []semdriver.Operation
 	}
 }
 
+// FamilyKeyedRoomWrites returns the recorded scoped outcomes for keyed room writes.
+func FamilyKeyedRoomWrites(session semdriver.Session) []string {
+	fixture := session.(*familySession)
+	fixture.mu.Lock()
+	defer fixture.mu.Unlock()
+	return slices.Clone(fixture.roomWrites)
+}
+
 func (s *familySession) ScopedOperations() semdriver.ScopedOperations {
 	return familyOperations{ScopedOperations: s.initialCutSession.ScopedOperations(), fixture: s}
 }
@@ -59,10 +70,22 @@ type familyOperations struct {
 }
 
 func (ops familyOperations) Invoke(ctx context.Context, request semdriver.OperationRequest) (semdriver.OperationResult, error) {
+	started := time.Now()
+	deadline, hasDeadline := ctx.Deadline()
 	result, err := ops.ScopedOperations.Invoke(ctx, request)
 	ops.fixture.mu.Lock()
 	defer ops.fixture.mu.Unlock()
 	ops.fixture.results = append(ops.fixture.results, result)
+	if request.Operation.ID == "thermal.room.operation_set_heating_setpoint" {
+		var remaining time.Duration
+		if hasDeadline {
+			remaining = deadline.Sub(started)
+		}
+		ops.fixture.roomWrites = append(ops.fixture.roomWrites, fmt.Sprintf(
+			"binding=%s status=%s outcome=%s delivery=%s ack=%s reason=%q invoke_err=%v ctx_err=%v timeout=%s deadline_present=%t remaining_at_entry=%s",
+			request.BindingID, result.Status, result.KernelOutcome, result.Delivery, result.Acknowledgement,
+			result.Reason, err, ctx.Err(), request.Timeout, hasDeadline, remaining))
+	}
 	return result, err
 }
 

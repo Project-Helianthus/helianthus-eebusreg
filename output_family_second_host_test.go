@@ -108,6 +108,13 @@ func TestFamilySecondHost(t *testing.T) {
 			t.Run("room_settings", func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), familyPhaseTimeout)
 				defer cancel()
+				defer func() {
+					keyed := offlinepeer.FamilyKeyedRoomWrites(startup.session)
+					t.Logf("room settings: %d scoped keyed writes, %d owner dispatches", len(keyed), len(owners.PeerDispatches("rooms")))
+					for _, write := range keyed {
+						t.Log(write)
+					}
+				}()
 				rooms = assertFamilyRoomSettings(t, ctx, peer, current, owners, startup.session, true)
 			})
 			t.Run("heat_pump", func(t *testing.T) {
