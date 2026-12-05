@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"reflect"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -242,6 +243,14 @@ func startSecondHostFamilies(t *testing.T, ctx context.Context, stateRoot string
 	configure ...func(*eebusruntime.SecondHostPowerOwnerFactory),
 ) (*secondHostPeerFactory, secondHostPeerStartup, *eebusruntime.SecondHostPowerOwnerFactory) {
 	t.Helper()
+	begin := time.Now()
+	var phaseMu sync.Mutex
+	phases := make(map[string]time.Duration)
+	mark := func(phase string) {
+		phaseMu.Lock()
+		defer phaseMu.Unlock()
+		phases[phase] = time.Since(begin).Round(time.Millisecond)
+	}
 	factory := newSecondHostPeerFactory(t)
 	owners := eebusruntime.NewSecondHostFamilyOwners(t, withScalar)
 	for _, configureOwner := range configure {
@@ -249,7 +258,7 @@ func startSecondHostFamilies(t *testing.T, ctx context.Context, stateRoot string
 	}
 	ready := make(chan struct{})
 	settled := make(chan struct{})
-	factory.wrapSession = offlinepeer.CaptureFamilySession(ready, settled)
+	factory.wrapSession = offlinepeer.CaptureFamilySession(ready, settled, mark)
 	raw, err := json.Marshal(eebusruntime.Config{
 		Enabled: true, StateRoot: stateRoot, Interface: "offline-peer",
 		ListenAddress: netip.MustParseAddrPort("192.0.2.10:4814"), PairingPolicy: eebusruntime.PairingPolicyClosed,
@@ -285,15 +294,44 @@ func startSecondHostFamilies(t *testing.T, ctx context.Context, stateRoot string
 		if err := site.WaitInitial(ctx); err != nil {
 			t.Fatal(err)
 		}
+		mark("owners ready")
 		close(ready)
 		select {
 		case <-settled:
 		case <-ctx.Done():
+			phaseMu.Lock()
+			t.Logf("family startup elapsed markers at timeout: %v", phases)
+			phaseMu.Unlock()
+			logFamilyOutputAtTimeout(t, startup.binding)
 			t.Fatal("output did not settle the initial cut", ctx.Err())
 		}
 		return factory, startup, owners
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 		return nil, secondHostPeerStartup{}, nil
+	}
+}
+
+func logFamilyOutputAtTimeout(t *testing.T, binding *eebusruntime.OutputBinding) {
+	t.Helper()
+	published := make(chan int, 1)
+	go func() {
+		count := 0
+		for _, entity := range familyEntities {
+			if binding.EntityPresent(entity.resource) {
+				count++
+			}
+		}
+		published <- count
+	}()
+	// A stuck output may hold the binding lock. Limit the wait for diagnostics
+	// independently of the already-expired startup deadline.
+	timer := time.NewTimer(250 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case count := <-published:
+		t.Logf("family output after timeout: %d/%d expected entities present", count, len(familyEntities))
+	case <-timer.C:
+		t.Log("family output after timeout: binding state read timed out")
 	}
 }
