@@ -3,6 +3,7 @@ package eebusruntime_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -75,6 +76,27 @@ func TestBatteryMonitoringRetainsSOCWhenInverterReparents(t *testing.T) {
 }
 
 const familyPhaseTimeout = 30 * time.Second
+
+func TestFamilySecondHostReadinessRequiresPublication(t *testing.T) {
+	firstResume := make(chan struct{})
+	close(firstResume)
+	ctx, cancel := context.WithTimeout(context.Background(), familyPhaseTimeout)
+	defer cancel()
+	if err := waitFamilyOutputReady(ctx, firstResume, func(string) bool { return true }); err != nil {
+		t.Fatalf("complete publication: %v", err)
+	}
+	for _, entity := range familyEntities {
+		t.Run(entity.resource, func(t *testing.T) {
+			err := waitFamilyOutputReady(ctx, firstResume, func(resource string) bool {
+				return resource != entity.resource
+			})
+			want := fmt.Sprintf("initial family output is missing entity %q", entity.resource)
+			if err == nil || err.Error() != want {
+				t.Fatalf("readiness with one unpublished entity: got %v, want %q", err, want)
+			}
+		})
+	}
+}
 
 func TestFamilySecondHost(t *testing.T) {
 	var before map[string]familyPlacement
@@ -301,9 +323,9 @@ func startSecondHostFamiliesWithClock(t *testing.T, ctx context.Context, stateRo
 	for _, configureOwner := range configure {
 		configureOwner(owners)
 	}
-	ready := make(chan struct{})
-	settled := make(chan struct{})
-	factory.wrapSession = offlinepeer.CaptureFamilySession(ready, settled, mark)
+	ownersReady := make(chan struct{})
+	firstResume := make(chan struct{})
+	factory.wrapSession = offlinepeer.CaptureFamilySession(ownersReady, firstResume, mark)
 	raw, err := json.Marshal(eebusruntime.Config{
 		Enabled: true, StateRoot: stateRoot, Interface: "offline-peer",
 		ListenAddress: netip.MustParseAddrPort("192.0.2.10:4814"), PairingPolicy: eebusruntime.PairingPolicyClosed,
@@ -347,21 +369,35 @@ func startSecondHostFamiliesWithClock(t *testing.T, ctx context.Context, stateRo
 			clock.Hold()
 		}
 		mark("owners ready")
-		close(ready)
-		select {
-		case <-settled:
-		case <-ctx.Done():
+		close(ownersReady)
+		if err := waitFamilyOutputReady(ctx, firstResume, startup.binding.EntityPresent); err != nil {
 			phaseMu.Lock()
-			t.Logf("family startup elapsed markers at timeout: %v", phases)
+			t.Logf("family startup elapsed markers: %v", phases)
 			phaseMu.Unlock()
-			logFamilyOutputAtTimeout(t, startup.binding)
-			t.Fatal("output did not settle the initial cut", ctx.Err())
+			if ctx.Err() != nil {
+				logFamilyOutputAtTimeout(t, startup.binding)
+			}
+			t.Fatal(err)
 		}
 		return factory, startup, owners
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 		return nil, secondHostPeerStartup{}, nil
 	}
+}
+
+func waitFamilyOutputReady(ctx context.Context, firstResume <-chan struct{}, entityPresent func(string) bool) error {
+	select {
+	case <-firstResume:
+	case <-ctx.Done():
+		return fmt.Errorf("output did not settle the initial cut: %w", ctx.Err())
+	}
+	for _, entity := range familyEntities {
+		if !entityPresent(entity.resource) {
+			return fmt.Errorf("initial family output is missing entity %q", entity.resource)
+		}
+	}
+	return nil
 }
 
 func logFamilyOutputAtTimeout(t *testing.T, binding *eebusruntime.OutputBinding) {
