@@ -19,8 +19,12 @@ func FamilyThermalValidator() semreg.PackValidator {
 }
 
 // CaptureFamilySession waits for the fixture's owners, signals the first resume
-// after startup capture, and records the real scoped operation results.
+// after startup capture, and records the real scoped operation results. The
+// optional marker reports startup phases.
 func CaptureFamilySession(ready <-chan struct{}, settled chan<- struct{}, mark func(string)) func(semdriver.Session) semdriver.Session {
+	if mark == nil {
+		mark = func(string) {}
+	}
 	return func(session semdriver.Session) semdriver.Session {
 		return &familySession{
 			initialCutSession: initialCutSession{fixtureHostSession: session.(fixtureHostSession), ready: ready},

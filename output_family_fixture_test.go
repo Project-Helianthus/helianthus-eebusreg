@@ -2,11 +2,20 @@ package eebusruntime
 
 import (
 	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"reflect"
 	"slices"
+	"strconv"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/runtime/call"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/operation"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/packs/evse"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/packs/infrastructure"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/packs/pv"
@@ -420,4 +429,158 @@ func familyRoomRoute(batch *semreg.PublicationBatch, plant routerPlant, operatio
 		ActivationEvidence: []semreg.EvidenceRef{routerEvidence(plant.operation)},
 	})
 	return route
+}
+
+// FamilyRoomClock holds the mixed-family proof at one observation instant
+// after owner publication. Context deadlines still run on real time.
+type FamilyRoomClock struct {
+	start time.Time
+	wall  func() time.Time
+	held  atomic.Pointer[time.Time]
+}
+
+func NewFamilyRoomClock() *FamilyRoomClock {
+	return &FamilyRoomClock{start: time.Now(), wall: time.Now}
+}
+
+// Hold preserves the owner-ready observation instant for the rest of the proof.
+func (c *FamilyRoomClock) Hold() {
+	at := c.wall()
+	c.held.CompareAndSwap(nil, &at)
+}
+
+func (c *FamilyRoomClock) Now() time.Time {
+	if at := c.held.Load(); at != nil {
+		return *at
+	}
+	return c.wall()
+}
+
+func (c *FamilyRoomClock) Sample() (uint64, error) {
+	return uint64(time.Since(c.start)), nil
+}
+
+type familyRoomAnchor struct {
+	Start  time.Time
+	Sample uint64
+}
+
+func (c *FamilyRoomClock) Anchor(sample uint64) ([]byte, error) {
+	return json.Marshal(familyRoomAnchor{Start: c.start, Sample: sample})
+}
+
+func (c *FamilyRoomClock) Elapsed(raw []byte, sample uint64) (uint64, error) {
+	var anchor familyRoomAnchor
+	if err := json.Unmarshal(raw, &anchor); err != nil {
+		return 0, err
+	}
+	if !anchor.Start.Equal(c.start) || sample < anchor.Sample {
+		return 0, errors.New("room fixture clock continuity unavailable")
+	}
+	return sample - anchor.Sample, nil
+}
+
+type familyRoomAdmissionCut struct{ cut semdriver.SemanticCut }
+
+func (p familyRoomAdmissionCut) Capture(context.Context, semdriver.Filter) (semdriver.SemanticCut, error) {
+	return p.cut, nil
+}
+
+func TestSecondHostRoomObservationFreshness(t *testing.T) {
+	owner := newSecondHostRoomOwner(t, true)
+	// Keep the fixture's policy and evaluate relative to its original receipt.
+	snap := owner.plant.snapshot
+	rooms := 0
+	for _, setting := range owner.additionalSettings {
+		if setting.Operation.ID != "thermal.room.operation_set_heating_setpoint" {
+			continue
+		}
+		rooms++
+		route := setting.Route
+		key := setting.For.Key
+		capabilityIndex := slices.IndexFunc(snap.Capabilities, func(c semreg.CapabilityInstance) bool {
+			return c.InstanceID == route.CapabilityInstance
+		})
+		factIndex := slices.IndexFunc(snap.Facts, func(f semreg.FactEnvelope) bool {
+			return reflect.DeepEqual(f.Key, key)
+		})
+		if capabilityIndex < 0 || factIndex < 0 || len(snap.Facts[factIndex].Candidates) != 1 {
+			t.Fatalf("missing exact room capability or observation for %s", setting.For.Subject.ID)
+		}
+		capability := snap.Capabilities[capabilityIndex]
+		candidate := snap.Facts[factIndex].Candidates[0]
+		if *candidate.BindingID != route.BindingID || *candidate.Origin.SourceID != route.SourceID ||
+			*candidate.SourceEpochID != route.SourceEpochID || *candidate.DriverGeneration != route.DriverGeneration {
+			t.Fatal("candidate and route owner differ")
+		}
+		selector := key.Dimensions[0].Value
+		req := semdriver.OperationRequest{
+			AssetID: snap.AssetID, BindingID: route.BindingID, CapabilityInstanceID: route.CapabilityInstance, Operation: setting.Operation,
+			Arguments:                []semreg.TypedField{{ID: "thermal.room.key_heating_setpoint", Value: selector}, {ID: key.FactID, Value: *routerSettingQuantity("29515", -2, "unit.kelvin")}},
+			ExpectedSemanticRevision: snap.Revisions.Semantic, ExpectedCapabilityRevision: snap.Revisions.Capabilities,
+			ExpectedCapabilityInstanceRevision: capability.Revision, ExpectedDriverGeneration: route.DriverGeneration, ExpectedSourceEpochID: route.SourceEpochID,
+			Timeout: 10 * time.Second, Preconditions: []operation.Precondition{},
+		}
+		t.Logf("room %s selector %s binding %s capability %s source %s epoch %s generation %s freshness %s",
+			setting.For.Subject.ID, selector.Quantity.Number.Coefficient, req.BindingID, req.CapabilityInstanceID, route.SourceID,
+			route.SourceEpochID, route.DriverGeneration, candidate.FreshnessPolicy.FreshForNS)
+		receipt, err := strconv.ParseInt(string(candidate.Times.ReceivedAt.UnixNanoseconds), 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		received := time.Unix(0, receipt)
+		for _, check := range []struct {
+			hold, wrongKey bool
+			reason         string
+		}{
+			{true, false, ""},
+			{false, false, call.ReasonRouteMismatch},
+			{true, true, call.ReasonNoRoute},
+		} {
+			wall := received.Add(time.Second)
+			clock := &FamilyRoomClock{wall: func() time.Time { return wall }}
+			if check.hold {
+				clock.Hold()
+			}
+			wall = received.Add(30 * time.Second)
+			router, err := call.NewRouter(call.Config{
+				Capture: familyRoomAdmissionCut{semdriver.SemanticCut{Snapshots: []semreg.Snapshot{snap}, SettingRoutes: []semdriver.SettingRoute{setting}}},
+				Owner:   call.NewIntentOwner("runtime:host"), Now: clock.Now,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			executor := &routerExec{}
+			cleanup, err := router.ScopeOf(call.Scope{Instance: "rooms", Generation: 1, Producer: setting.Owner.Producer}).RegisterExecutor(setting, executor)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(cleanup)
+			request := req
+			if check.wrongKey {
+				request.Arguments = slices.Clone(req.Arguments)
+				request.Arguments[0].Value = routerQuantity("", "3", "unit.one").Value
+			}
+			got, err := router.Invoke(context.Background(), request)
+			t.Logf("age %s wrong selector %t result=%s/%s/%s reason=%q calls=%d err=%v",
+				clock.Now().Sub(received), check.wrongKey, got.Status, got.KernelOutcome, got.Delivery, got.Reason, executor.count(), err)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if check.reason == "" {
+				if executor.count() != 1 || got.KernelOutcome != operation.OutcomeAcknowledgedUnverified {
+					t.Fatalf("want one acknowledged dispatch")
+				}
+				dispatch := executor.last()
+				if dispatch.Route != route || !reflect.DeepEqual(dispatch.ExpectedEffect.Fact, setting.For.Key) {
+					t.Fatalf("admission changed exact route or key")
+				}
+			} else if got.Reason != check.reason || got.KernelOutcome != operation.OutcomeRejected || got.Delivery != operation.DeliveryNotSent || executor.count() != 0 {
+				t.Fatalf("want %s with zero sends", check.reason)
+			}
+		}
+	}
+	if rooms != 2 {
+		t.Fatalf("replayed %d keyed room owners, want 2", rooms)
+	}
 }
