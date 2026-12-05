@@ -28,25 +28,36 @@ type releasedCommand struct {
 
 func TestReleasedCommandBindings(t *testing.T) {
 	dir := os.Getenv("BB05_COMMAND_OPERANDS")
-	if dir == "" {
+	manifestCase := os.Getenv("MANIFEST_CASE")
+	if manifestCase == "" && dir == "" {
 		t.Skip("set BB05_COMMAND_OPERANDS to the directory of released command operands")
 	}
 	cases := []struct {
 		name string
+		row  string
 		run  func(*testing.T, operandObject, operandObject) (operandObject, operandObject)
 	}{
-		{"phase-obligation", replayPhaseObligation},
-		{"cevc-time-series", replayMaximumSeries},
-		{"cevc-tariff", replayIncentiveTariff},
+		{"phase-obligation", "eebus.remote.opev_oscev", replayPhaseObligation},
+		{"cevc-time-series", "eebus.remote.cevc.time_series", replayMaximumSeries},
+		{"cevc-tariff", "eebus.remote.cevc.incentive_table", replayIncentiveTariff},
 	}
 	for _, tc := range cases {
+		if manifestCase != "" && manifestCase != tc.name {
+			continue
+		}
 		t.Run(tc.name, func(t *testing.T) {
-			data, err := os.ReadFile(filepath.Join(dir, tc.name+".json"))
-			if err != nil {
-				t.Fatal(err)
-			}
 			var released releasedCommand
-			decodeOperand(t, data, &released)
+			if manifestCase == "" {
+				data, err := os.ReadFile(filepath.Join(dir, tc.name+".json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				decodeOperand(t, data, &released)
+			} else {
+				released.Case = manifestCase
+				released.Inputs = map[string]string{"raw": os.Getenv("MANIFEST_RAW"), "state": os.Getenv("MANIFEST_STATE")}
+				decodeOperand(t, []byte(os.Getenv("MANIFEST_PINNED_FIELDS")), &released.Fields)
+			}
 			if released.Case != tc.name {
 				t.Fatalf("operand case = %q", released.Case)
 			}
@@ -55,28 +66,52 @@ func TestReleasedCommandBindings(t *testing.T) {
 			decodeOperand(t, []byte(released.Inputs["state"]), &state)
 			selectors, fields := tc.run(t, raw, state)
 			t.Run("compare", func(t *testing.T) {
-				for key, actual := range selectors {
-					if !reflect.DeepEqual(actual, released.Selectors[key]) {
-						t.Errorf("selector %s: observed %v, released %v", key, actual, released.Selectors[key])
+				if manifestCase != "" {
+					t.Logf("MANIFEST_RESULT case=%s row=%s assertion=%s", released.Case, tc.row, tc.name)
+					t.Log("MANIFEST_INPUT " + commandMarkerJSON(t, map[string]string{
+						"raw": commandMarkerJSON(t, raw), "state": commandMarkerJSON(t, state),
+						"qualifiers": "", "clock": "",
+					}))
+				} else {
+					for key, actual := range selectors {
+						if !reflect.DeepEqual(actual, released.Selectors[key]) {
+							t.Errorf("selector %s: observed %v, released %v", key, actual, released.Selectors[key])
+						}
 					}
-				}
-				for key := range released.Selectors {
-					if _, ok := selectors[key]; !ok {
-						t.Errorf("selector %s: unsupported or unobserved", key)
+					for key := range released.Selectors {
+						if _, ok := selectors[key]; !ok {
+							t.Errorf("selector %s: unsupported or unobserved", key)
+						}
 					}
 				}
 				for key, want := range released.Fields {
 					actual, ok := fields[key]
-					switch {
-					case !ok:
+					if !ok {
 						t.Errorf("%s: unsupported or unobserved (released %s)", key, want)
-					case fmt.Sprint(actual) != want:
-						t.Errorf("%s: observed %v, released %s", key, actual, want)
+						continue
+					}
+					observed := fmt.Sprint(actual)
+					if observed != want {
+						t.Errorf("%s: observed %s, released %s", key, observed, want)
+					}
+					if manifestCase != "" {
+						t.Log("MANIFEST_FIELD " + commandMarkerJSON(t, map[string]string{
+							"field": key, "expected": want, "observed": observed,
+						}))
 					}
 				}
 			})
 		})
 	}
+}
+
+func commandMarkerJSON(t *testing.T, value any) string {
+	t.Helper()
+	data, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
 }
 
 func decodeOperand(t *testing.T, data []byte, target any) {
