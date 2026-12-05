@@ -480,12 +480,6 @@ func (c *FamilyRoomClock) Elapsed(raw []byte, sample uint64) (uint64, error) {
 	return sample - anchor.Sample, nil
 }
 
-type familyRoomAdmissionCut struct{ cut semdriver.SemanticCut }
-
-func (p familyRoomAdmissionCut) Capture(context.Context, semdriver.Filter) (semdriver.SemanticCut, error) {
-	return p.cut, nil
-}
-
 func TestSecondHostRoomObservationFreshness(t *testing.T) {
 	owner := newSecondHostRoomOwner(t, true)
 	// Keep the fixture's policy and evaluate relative to its original receipt.
@@ -544,8 +538,10 @@ func TestSecondHostRoomObservationFreshness(t *testing.T) {
 			}
 			wall = received.Add(30 * time.Second)
 			router, err := call.NewRouter(call.Config{
-				Capture: familyRoomAdmissionCut{semdriver.SemanticCut{Snapshots: []semreg.Snapshot{snap}, SettingRoutes: []semdriver.SettingRoute{setting}}},
-				Owner:   call.NewIntentOwner("runtime:host"), Now: clock.Now,
+				Capture: &routerCapture{cuts: map[string]semdriver.SemanticCut{
+					string(snap.AssetID): {Snapshots: []semreg.Snapshot{snap}, SettingRoutes: []semdriver.SettingRoute{setting}},
+				}},
+				Owner: call.NewIntentOwner("runtime:host"), Now: clock.Now,
 			})
 			if err != nil {
 				t.Fatal(err)
