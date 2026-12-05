@@ -19,6 +19,7 @@ var exportInventoryFiles embed.FS
 var exportInventoryNames = []string{
 	"driver.txt",
 	"evidence.txt",
+	"inbound_rows.txt",
 	"lifecycle_native_runtime_second.txt",
 	"lifecycle_operator_admin_first.txt",
 	"lifecycle_runtime.txt",
@@ -44,6 +45,7 @@ var exportInventoryNames = []string{
 
 var exportInventoryPackages = map[string]string{
 	"driver.txt":                          "driver/examples/peer",
+	"inbound_rows.txt":                    "driver/rows/inbound",
 	"evidence.txt":                        "eebusevidence",
 	"lifecycle_native_runtime_second.txt": ".",
 	"lifecycle_operator_admin_first.txt":  ".",

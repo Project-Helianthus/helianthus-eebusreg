@@ -1,6 +1,8 @@
 package inbound
 
 import (
+	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 
@@ -8,7 +10,8 @@ import (
 )
 
 func TestGridPublication(t *testing.T) {
-	result, session := publish(t, electricalScope("instance.grid"), gridRemote())
+	remote := gridRemote()
+	result, session := publish(t, electricalScope("instance.grid"), remote)
 	assertNoAccuracy(t, result)
 	pcc := requireFact(t, result, "resource.grid_connection", "infrastructure.power.pcc", "-2500")
 	requireQuantity(t, pcc, "-25", 2, "unit.watt")
@@ -63,6 +66,31 @@ func TestGridPublication(t *testing.T) {
 		t.Fatalf("configuration relation was inferred: %+v", result.Links)
 	}
 	assertGridAnchors(t, session.batches[0])
+	if os.Getenv("MANIFEST_CASE") == "mgcp" {
+		entity := remote.Entities[0]
+		logMonitoringInput(t, "normalized_grid", remote, entity, monitoringReadings(entity, "power", "frequency", "powerLimitationFactor", "energyFeedIn", "energyConsumed"), nil)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.power.pcc.subject expected=%s observed=%v", "resource.grid_connection", pcc.SubjectKind)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.power.pcc.coefficient expected=%s observed=%v", "-25", pcc.Coefficient)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.power.pcc.exponent expected=%s observed=%v", "2", pcc.Exponent)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.power.pcc.unit expected=%s observed=%v", "unit.watt", pcc.Unit)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.ac.frequency.subject expected=%s observed=%v", "resource.grid_connection", frequency.SubjectKind)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.ac.frequency.coefficient expected=%s observed=%v", "5", frequency.Coefficient)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.ac.frequency.exponent expected=%s observed=%v", "1", frequency.Exponent)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.ac.frequency.unit expected=%s observed=%v", "unit.hertz", frequency.Unit)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.limit.pv_curtailment_factor.subject expected=%s observed=%v", "resource.grid_connection", limit.SubjectKind)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.limit.pv_curtailment_factor.coefficient expected=%s observed=%v", "5", limit.Coefficient)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.limit.pv_curtailment_factor.exponent expected=%s observed=%v", "-1", limit.Exponent)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.limit.pv_curtailment_factor.unit expected=%s observed=%v", "unit.ratio", limit.Unit)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.energy.export.subject expected=%s observed=%v", "resource.meter", exported.SubjectKind)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.energy.export.coefficient expected=%s observed=%v", "108", exported.Coefficient)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.energy.export.exponent expected=%s observed=%v", "2", exported.Exponent)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.energy.export.unit expected=%s observed=%v", "unit.joule", exported.Unit)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.energy.import.subject expected=%s observed=%v", "resource.meter", imported.SubjectKind)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.energy.import.coefficient expected=%s observed=%v", "144", imported.Coefficient)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.energy.import.exponent expected=%s observed=%v", "2", imported.Exponent)
+		t.Logf("MANIFEST_FIELD field=normalized_grid.infrastructure.energy.import.unit expected=%s observed=%v", "unit.joule", imported.Unit)
+	}
+
 }
 
 func assertPhaseQuantity(t *testing.T, result Result, entity, phase, id, native, coefficient string, exponent int32, unit string) {
@@ -126,6 +154,15 @@ func TestGridRejectsSignedQuantities(t *testing.T) {
 	if !gaps["device.grid:negative_energy:energyFeedIn"] || !gaps["device.grid:signed_current_not_admitted:b"] {
 		t.Fatalf("gaps = %+v", result.Gaps)
 	}
+	if os.Getenv("MANIFEST_CASE") == "mgcp" {
+		entity := remote.Entities[0]
+		logMonitoringInput(t, "signed_refusal", remote, entity, monitoringReadings(entity, "energyFeedIn", "currentPerPhase"), nil)
+		t.Logf("MANIFEST_FIELD field=signed_refusal.infrastructure.energy.export.present expected=%s observed=%v", "false", manifestHasFact(result, "infrastructure.energy.export"))
+		t.Logf("MANIFEST_FIELD field=signed_refusal.infrastructure.ac.current.present expected=%s observed=%v", "false", manifestHasFact(result, "infrastructure.ac.current"))
+		t.Logf("MANIFEST_FIELD field=signed_refusal.gap.negative_energy:energyFeedIn expected=%s observed=%v", "true", gaps["device.grid:negative_energy:energyFeedIn"])
+		t.Logf("MANIFEST_FIELD field=signed_refusal.gap.signed_current_not_admitted:b expected=%s observed=%v", "true", gaps["device.grid:signed_current_not_admitted:b"])
+	}
+
 }
 
 func TestInverterPhases(t *testing.T) {
@@ -158,4 +195,54 @@ func TestInverterPhases(t *testing.T) {
 			t.Fatalf("basis = %s", relation.BasisClass)
 		}
 	}
+}
+
+func manifestHasFact(result Result, id string) bool {
+	for _, fact := range result.Facts {
+		if fact.FactID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// monitoringReadings selects the native operands for a scenario in comparison order.
+func monitoringReadings(entity Entity, fields ...string) []Reading {
+	var readings []Reading
+	for _, field := range fields {
+		for _, reading := range entity.Readings {
+			if reading.Field == field {
+				readings = append(readings, reading)
+			}
+		}
+	}
+	return readings
+}
+
+func logMonitoringInput(t *testing.T, scenario string, remote Remote, entity Entity, readings []Reading, readySequence []bool) {
+	t.Helper()
+	rawReadings := make([][]string, 0, len(readings))
+	for _, reading := range readings {
+		values := []string{reading.Field, reading.Text, reading.Unit}
+		if reading.Phase != "" {
+			values = append(values, reading.Phase)
+		}
+		if reading.EnergyDirection != "" {
+			values = append(values, reading.EnergyDirection)
+		}
+		rawReadings = append(rawReadings, values)
+	}
+	raw := map[string]any{"readings": rawReadings}
+	if len(readySequence) != 0 {
+		raw["ready_sequence"] = readySequence
+	}
+	state := map[string]any{"entity": entity.Address, "generation": remote.Generation, "ready": remote.Ready}
+	if len(readings) != 0 && readings[0].Feature != "" {
+		state["feature"], state["reading_generation"] = readings[0].Feature, readings[0].Generation
+	}
+	data, err := json.Marshal(map[string]any{"scenario": scenario, "raw": raw, "state": state})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Log("MANIFEST_MONITORING_INPUT " + string(data))
 }
