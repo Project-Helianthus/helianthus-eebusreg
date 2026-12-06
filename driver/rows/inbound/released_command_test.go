@@ -9,6 +9,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/manifestresult"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	"github.com/Project-Helianthus/helianthus-spine-go/model"
 )
@@ -68,6 +69,12 @@ func TestReleasedCommandBindings(t *testing.T) {
 			t.Run("compare", func(t *testing.T) {
 				if manifestCase != "" {
 					t.Logf("MANIFEST_RESULT case=%s row=%s assertion=%s", released.Case, tc.row, tc.name)
+					if receipt := manifestresult.New(released.Case); receipt != nil {
+						for key, actual := range fields {
+							receipt.Observe(key, fmt.Sprint(actual))
+						}
+						receipt.Record(t)
+					}
 					t.Log("MANIFEST_INPUT " + commandMarkerJSON(t, map[string]string{
 						"raw": commandMarkerJSON(t, raw), "state": commandMarkerJSON(t, state),
 						"qualifiers": "", "clock": "",

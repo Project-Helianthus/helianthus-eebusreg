@@ -14,6 +14,7 @@ import (
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/inbound"
 	rows "github.com/Project-Helianthus/helianthus-eebusreg/driver/rows/inbound"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/manifestresult"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/host"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
@@ -433,16 +434,18 @@ func checkManagedChargingInverse(t *testing.T, instance string, request semdrive
 	if err := json.Unmarshal([]byte(os.Getenv("MANIFEST_PINNED_FIELDS")), &expected); err != nil {
 		t.Fatal(err)
 	}
+	receipt := manifestresult.New(caseID)
 	for field, observed := range fields {
 		var expectedValue any = expected[field]
 		switch observed.(type) {
 		case map[string]any, []map[string]any:
 			expectedValue = json.RawMessage(expected[field])
 		}
-		t.Logf("MANIFEST_FIELD %s", encode(map[string]any{"field": field, "expected": expectedValue, "observed": observed}))
+		receipt.Logf(t, "MANIFEST_FIELD %s", encode(map[string]any{"field": field, "expected": expectedValue, "observed": observed}))
 	}
 	t.Logf("MANIFEST_INPUT raw=%s state=%s", raw, state)
 	t.Logf("MANIFEST_RESULT case=%s row=%s assertion=%s", caseID, os.Getenv("MANIFEST_ROW"), os.Getenv("MANIFEST_ASSERTION"))
+	receipt.Record(t)
 }
 
 type chargingSessionClock struct{ time.Time }

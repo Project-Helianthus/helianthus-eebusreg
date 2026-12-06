@@ -9,6 +9,7 @@ import (
 
 	"github.com/Project-Helianthus/helianthus-eebus-go/usecases/cem/vabd"
 	"github.com/Project-Helianthus/helianthus-eebus-go/usecases/cem/vapd"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/manifestresult"
 	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	spinemodel "github.com/Project-Helianthus/helianthus-spine-go/model"
 	"github.com/Project-Helianthus/helianthus-spine-go/spine"
@@ -117,7 +118,7 @@ func TestRemoteUseCasesVisualization(t *testing.T) {
 		"vabd": string(spinemodel.UseCaseNameTypeVisualizationOfAggregatedBatteryData),
 		"vapd": string(spinemodel.UseCaseNameTypeVisualizationOfAggregatedPhotovoltaicData),
 	}[caseID]
-	witness := &evseCCWitness{raw: map[string]any{}, state: map[string]any{}}
+	witness := &evseCCWitness{raw: map[string]any{}, state: map[string]any{}, receipt: manifestresult.New(caseID)}
 
 	t.Run("serves every battery and photovoltaic scenario", func(t *testing.T) {
 		rig := newVisualizationRig(t, "v1", strings.Repeat("e", 40), scenarioRange(4), scenarioRange(3))
@@ -151,11 +152,11 @@ func TestRemoteUseCasesVisualization(t *testing.T) {
 			}
 			if (caseID == "vabd" && expected.entity == battery) || (caseID == "vapd" && expected.entity == pv) {
 				prefix := fmt.Sprintf("live.s%d.%s", expected.scenario, expected.name)
-				t.Logf("MANIFEST_FIELD field=%s.kind expected=number observed=%s", prefix, observation.Kind)
-				t.Logf("MANIFEST_FIELD field=%s.value expected=%.15g observed=%.15g", prefix, expected.number, observation.Number)
-				t.Logf("MANIFEST_FIELD field=%s.unit expected=%s observed=%s", prefix, expected.unit, observation.Unit)
-				t.Logf("MANIFEST_FIELD field=%s.source expected=reply observed=%s", prefix, observation.Source)
-				t.Logf("MANIFEST_FIELD field=%s.stale expected=false observed=%t", prefix, observation.Stale)
+				witness.result().Logf(t, "MANIFEST_FIELD field=%s.kind expected=number observed=%s", prefix, observation.Kind)
+				witness.result().Logf(t, "MANIFEST_FIELD field=%s.value expected=%.15g observed=%.15g", prefix, expected.number, observation.Number)
+				witness.result().Logf(t, "MANIFEST_FIELD field=%s.unit expected=%s observed=%s", prefix, expected.unit, observation.Unit)
+				witness.result().Logf(t, "MANIFEST_FIELD field=%s.source expected=reply observed=%s", prefix, observation.Source)
+				witness.result().Logf(t, "MANIFEST_FIELD field=%s.stale expected=false observed=%t", prefix, observation.Stale)
 			}
 
 			if observation.Kind != RemoteMonitoringKindNumber || observation.Number != expected.number || observation.Unit != expected.unit ||
@@ -168,7 +169,7 @@ func TestRemoteUseCasesVisualization(t *testing.T) {
 		}
 		if os.Getenv("MANIFEST_CASE") == "vapd" {
 			_, present := observationNamed(entities[pv], 1, "power", "")
-			t.Logf("MANIFEST_FIELD field=live.s1.power.present expected=false observed=%t", present)
+			witness.result().Logf(t, "MANIFEST_FIELD field=live.s1.power.present expected=false observed=%t", present)
 		}
 
 	})
@@ -193,9 +194,9 @@ func TestRemoteUseCasesVisualization(t *testing.T) {
 			_, charged := observationNamed(entities[battery], 2, "energyCharged", "")
 			_, discharged := observationNamed(entities[battery], 3, "energyDischarged", "")
 			soc, _ := observationNamed(entities[battery], 4, "stateOfCharge", "")
-			t.Logf("MANIFEST_FIELD field=unannounced.s2.energyCharged.present expected=false observed=%t", charged)
-			t.Logf("MANIFEST_FIELD field=unannounced.s3.energyDischarged.present expected=false observed=%t", discharged)
-			t.Logf("MANIFEST_FIELD field=unannounced.s4.stateOfCharge.source expected=notify observed=%s", soc.Source)
+			witness.result().Logf(t, "MANIFEST_FIELD field=unannounced.s2.energyCharged.present expected=false observed=%t", charged)
+			witness.result().Logf(t, "MANIFEST_FIELD field=unannounced.s3.energyDischarged.present expected=false observed=%t", discharged)
+			witness.result().Logf(t, "MANIFEST_FIELD field=unannounced.s4.stateOfCharge.source expected=notify observed=%s", soc.Source)
 		}
 
 		bare := newVisualizationRig(t, "v3", strings.Repeat("a", 40), nil, scenarioRange(3))
@@ -206,8 +207,8 @@ func TestRemoteUseCasesVisualization(t *testing.T) {
 			witness.raw["absent"] = map[string]any{"configuration": []any{}, "measurements": []any{}}
 			witness.state["absent"] = manifestUseCaseState(bare.snapshot(), useCase)
 			got := bare.entities()[pv]
-			t.Logf("MANIFEST_FIELD field=absent.observation_count expected=0 observed=%d", len(got.Observations))
-			t.Logf("MANIFEST_FIELD field=absent.scenario_count expected=3 observed=%d", len(got.Scenarios))
+			witness.result().Logf(t, "MANIFEST_FIELD field=absent.observation_count expected=0 observed=%d", len(got.Observations))
+			witness.result().Logf(t, "MANIFEST_FIELD field=absent.scenario_count expected=3 observed=%d", len(got.Scenarios))
 		}
 
 	})
@@ -247,8 +248,8 @@ func TestRemoteUseCasesVisualization(t *testing.T) {
 		if os.Getenv("MANIFEST_CASE") == "vapd" {
 			witness.raw["unannounced_yield"], witness.state["unannounced_yield"] = input, manifestUseCaseState(rig.snapshot(), useCase)
 			_, present := observationNamed(entities[pv], 3, "yieldTotal", "")
-			t.Logf("MANIFEST_FIELD field=unannounced_yield.s2.power.value expected=4200 observed=%g", pvPower.Number)
-			t.Logf("MANIFEST_FIELD field=unannounced_yield.s3.yieldTotal.present expected=false observed=%t", present)
+			witness.result().Logf(t, "MANIFEST_FIELD field=unannounced_yield.s2.power.value expected=4200 observed=%g", pvPower.Number)
+			witness.result().Logf(t, "MANIFEST_FIELD field=unannounced_yield.s3.yieldTotal.present expected=false observed=%t", present)
 		}
 
 		other := newVisualizationRig(t, "v6", strings.Repeat("d", 40), []spinemodel.UseCaseScenarioSupportType{1}, nil)
@@ -291,5 +292,6 @@ func TestRemoteUseCasesVisualization(t *testing.T) {
 		collectMonitoringManifest(t, witness, "./driver/inbound", inboundTests)
 		collectMonitoringManifest(t, witness, "./driver/rows/inbound", leafTest)
 		logUseCaseManifest(t, caseID, "eebus.remote."+caseID, witness.raw, witness.state)
+		witness.result().Record(t)
 	}
 }

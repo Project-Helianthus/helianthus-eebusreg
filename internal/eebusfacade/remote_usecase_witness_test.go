@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/manifestresult"
 	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	spinemodel "github.com/Project-Helianthus/helianthus-spine-go/model"
 	"github.com/Project-Helianthus/helianthus-spine-go/spine"
@@ -245,14 +246,15 @@ func feedChargingElectrical(t *testing.T, rig *chargingRig, classifier spinemode
 
 func TestRemoteUseCasesServeEveryEVSEAndEVScenario(t *testing.T) {
 	rig := newChargingRig(t, "c1", strings.Repeat("c", 40), scenarioRange(2), scenarioRange(8), scenarioRange(3), scenarioRange(4))
-	var witness *evseCCWitness
-	if os.Getenv("MANIFEST_CASE") == "evsecc" {
-		witness = &evseCCWitness{raw: map[string]any{}, state: map[string]any{}}
-	}
 	caseID := os.Getenv("MANIFEST_CASE")
+	receipt := manifestresult.New(caseID)
+	var witness *evseCCWitness
+	if caseID == "evsecc" {
+		witness = &evseCCWitness{raw: map[string]any{}, state: map[string]any{}, receipt: receipt}
+	}
 	var vehicle *evseCCWitness
 	if caseID == "evcc" || caseID == "evsoc" {
-		vehicle = &evseCCWitness{raw: map[string]any{}, state: map[string]any{}}
+		vehicle = &evseCCWitness{raw: map[string]any{}, state: map[string]any{}, receipt: receipt}
 	}
 	electricalInput := feedChargingData(t, rig, spinemodel.CmdClassifierTypeReply, witness, vehicle)
 	remote := rig.snapshot()
@@ -331,20 +333,20 @@ func TestRemoteUseCasesServeEveryEVSEAndEVScenario(t *testing.T) {
 		}
 		if witness != nil && expected.entity == evse && expected.name != "serialNumber" {
 			prefix := fmt.Sprintf("live.s%d.%s", expected.scenario, expected.name)
-			logEVSECCField(t, prefix+".kind", expected.kind, observation.Kind)
-			logEVSECCField(t, prefix+".value", expected.text, observation.Text)
-			logEVSECCField(t, prefix+".source", RemoteMonitoringSourceReply, observation.Source)
-			logEVSECCField(t, prefix+".stale", false, observation.Stale)
+			witness.logEVSECCField(t, prefix+".kind", expected.kind, observation.Kind)
+			witness.logEVSECCField(t, prefix+".value", expected.text, observation.Text)
+			witness.logEVSECCField(t, prefix+".source", RemoteMonitoringSourceReply, observation.Source)
+			witness.logEVSECCField(t, prefix+".stale", false, observation.Stale)
 		}
 		if expected.entity == evsoc && caseID == "evsoc" {
 			for _, field := range manifestNumberFields(useCaseKey{scenario: expected.scenario, name: expected.name}, expected.number, expected.unit, observation) {
-				t.Log(field)
+				receipt.Log(t, field)
 			}
 		}
 		if expected.entity == evcc && caseID == "evcc" && expected.scenario != 4 {
 			if expected.kind == "number" {
 				for _, field := range manifestNumberFields(useCaseKey{scenario: expected.scenario, name: expected.name}, expected.number, expected.unit, observation) {
-					t.Log(field)
+					receipt.Log(t, field)
 				}
 			} else {
 				prefix := fmt.Sprintf("live.s%d.%s", expected.scenario, expected.name)
@@ -352,10 +354,10 @@ func TestRemoteUseCasesServeEveryEVSEAndEVScenario(t *testing.T) {
 				if expected.kind == "boolean" {
 					want, got = expected.flag, observation.Boolean
 				}
-				t.Logf("MANIFEST_FIELD field=%s.kind expected=%s observed=%s", prefix, expected.kind, observation.Kind)
-				t.Logf("MANIFEST_FIELD field=%s.value expected=%v observed=%v", prefix, want, got)
-				t.Logf("MANIFEST_FIELD field=%s.source expected=reply observed=%s", prefix, observation.Source)
-				t.Logf("MANIFEST_FIELD field=%s.stale expected=false observed=%t", prefix, observation.Stale)
+				receipt.Logf(t, "MANIFEST_FIELD field=%s.kind expected=%s observed=%s", prefix, expected.kind, observation.Kind)
+				receipt.Logf(t, "MANIFEST_FIELD field=%s.value expected=%v observed=%v", prefix, want, got)
+				receipt.Logf(t, "MANIFEST_FIELD field=%s.source expected=reply observed=%s", prefix, observation.Source)
+				receipt.Logf(t, "MANIFEST_FIELD field=%s.stale expected=false observed=%t", prefix, observation.Stale)
 			}
 		}
 
@@ -387,15 +389,17 @@ func TestRemoteUseCasesServeEveryEVSEAndEVScenario(t *testing.T) {
 			map[string]any{"absent": map[string]any{"ev_measurements": []any{}}, "live": electricalInput},
 			map[string]any{"absent": state(absent, connected), "live": liveState})
 		for _, field := range witnessFields {
-			t.Log(field)
+			receipt.Log(t, field)
 		}
-		t.Logf("MANIFEST_FIELD field=absent.observation_count expected=0 observed=%d", len(absent.Observations))
+		receipt.Logf(t, "MANIFEST_FIELD field=absent.observation_count expected=0 observed=%d", len(absent.Observations))
+		receipt.Record(t)
 	}
 	if witness != nil {
 		checkAbsentChargingValues(t, witness, nil)
 		checkFailureTextReplacement(t, witness)
 		checkReplyOnlyChargingValues(t, witness, nil)
 		if !t.Failed() {
+			receipt.Record(t)
 			t.Log("MANIFEST_RESULT case=evsecc row=eebus.remote.evsecc assertion=evsecc")
 			t.Log("MANIFEST_INPUT " + manifestJSON(t, map[string]string{
 				"raw": manifestJSON(t, witness.raw), "state": manifestJSON(t, witness.state),
@@ -430,7 +434,7 @@ func checkAbsentChargingValues(t *testing.T, witness, vehicle *evseCCWitness) (R
 		}
 	}
 	if os.Getenv("MANIFEST_CASE") == "evsoc" {
-		t.Logf("MANIFEST_FIELD field=absent.observation_count expected=%s observed=%v", "0", len(entities["EV/evStateOfCharge"].Observations))
+		vehicle.result().Logf(t, "MANIFEST_FIELD field=absent.observation_count expected=%s observed=%v", "0", len(entities["EV/evStateOfCharge"].Observations))
 	}
 
 	remote := rig.snapshot()
@@ -442,8 +446,8 @@ func checkAbsentChargingValues(t *testing.T, witness, vehicle *evseCCWitness) (R
 		witness.raw["partial"] = map[string]any{"classifier": reply, "manufacturer": manifestObject(t, manufacturer)}
 		witness.state["partial"] = manifestUseCaseState(remote, evseCCUseCase)
 		observations := entities["EVSE/"+evseCCUseCase].Observations
-		logEVSECCField(t, "partial.observation_count", 1, len(observations))
-		logEVSECCField(t, "partial.only_observation.text", "only-name", observations[0].Text)
+		witness.logEVSECCField(t, "partial.observation_count", 1, len(observations))
+		witness.logEVSECCField(t, "partial.only_observation.text", "only-name", observations[0].Text)
 	}
 	return entities["EV/measurementOfElectricityDuringEvCharging"], remote.Paired
 }
@@ -518,20 +522,20 @@ func checkReplyOnlyChargingValues(t *testing.T, witness, vehicle *evseCCWitness)
 		}
 		live, _ := observationNamed(before[key], 1, "deviceName", "")
 		kept, _ := observationNamed(disconnected[key], 1, "deviceName", "")
-		logEVSECCField(t, "stale.s1.deviceName.value", "  exact name  ", kept.Text)
-		logEVSECCField(t, "stale.s1.deviceName.source", RemoteMonitoringSourceReply, kept.Source)
-		logEVSECCField(t, "stale.s1.deviceName.stale", true, kept.Stale)
-		logEVSECCField(t, "stale.s1.deviceName.reply_time_retained", true, kept.Updated.Equal(live.Updated))
+		witness.logEVSECCField(t, "stale.s1.deviceName.value", "  exact name  ", kept.Text)
+		witness.logEVSECCField(t, "stale.s1.deviceName.source", RemoteMonitoringSourceReply, kept.Source)
+		witness.logEVSECCField(t, "stale.s1.deviceName.stale", true, kept.Stale)
+		witness.logEVSECCField(t, "stale.s1.deviceName.reply_time_retained", true, kept.Updated.Equal(live.Updated))
 	}
 	if os.Getenv("MANIFEST_CASE") == "evsoc" {
 		const key = "EV/evStateOfCharge"
 		live, _ := observationNamed(before[key], 2, "nominalCapacity", "")
 		kept, _ := observationNamed(disconnected[key], 2, "nominalCapacity", "")
-		t.Logf("MANIFEST_FIELD field=stale_capacity.s2.nominalCapacity.value expected=64000 observed=%g", kept.Number)
-		t.Logf("MANIFEST_FIELD field=stale_capacity.s2.nominalCapacity.unit expected=Wh observed=%s", kept.Unit)
-		t.Logf("MANIFEST_FIELD field=stale_capacity.s2.nominalCapacity.source expected=reply observed=%s", kept.Source)
-		t.Logf("MANIFEST_FIELD field=stale_capacity.s2.nominalCapacity.stale expected=true observed=%t", kept.Stale)
-		t.Logf("MANIFEST_FIELD field=stale_capacity.s2.nominalCapacity.reply_time_retained expected=true observed=%t", kept.Updated.Equal(live.Updated))
+		vehicle.result().Logf(t, "MANIFEST_FIELD field=stale_capacity.s2.nominalCapacity.value expected=64000 observed=%g", kept.Number)
+		vehicle.result().Logf(t, "MANIFEST_FIELD field=stale_capacity.s2.nominalCapacity.unit expected=Wh observed=%s", kept.Unit)
+		vehicle.result().Logf(t, "MANIFEST_FIELD field=stale_capacity.s2.nominalCapacity.source expected=reply observed=%s", kept.Source)
+		vehicle.result().Logf(t, "MANIFEST_FIELD field=stale_capacity.s2.nominalCapacity.stale expected=true observed=%t", kept.Stale)
+		vehicle.result().Logf(t, "MANIFEST_FIELD field=stale_capacity.s2.nominalCapacity.reply_time_retained expected=true observed=%t", kept.Updated.Equal(live.Updated))
 	}
 
 }
@@ -566,9 +570,9 @@ func checkFailureTextReplacement(t *testing.T, witness *evseCCWitness) {
 		before["classifier"], after["classifier"] = notify, reply
 		witness.raw["cleared_error"] = []map[string]any{before, after}
 		witness.state["cleared_error"] = manifestUseCaseState(rig.snapshot(), evseCCUseCase)
-		logEVSECCField(t, "cleared_error.before.s2.lastErrorCode.value", "E-17", text.Text)
-		logEVSECCField(t, "cleared_error.before.s2.lastErrorCode.source", RemoteMonitoringSourceNotify, text.Source)
-		logEVSECCField(t, "cleared_error.after.s2.lastErrorCode.present", false, stillPresent)
+		witness.logEVSECCField(t, "cleared_error.before.s2.lastErrorCode.value", "E-17", text.Text)
+		witness.logEVSECCField(t, "cleared_error.before.s2.lastErrorCode.source", RemoteMonitoringSourceNotify, text.Source)
+		witness.logEVSECCField(t, "cleared_error.after.s2.lastErrorCode.present", false, stillPresent)
 	}
 }
 
@@ -601,8 +605,8 @@ func checkEVRemoval(t *testing.T, vehicle *evseCCWitness) {
 	if os.Getenv("MANIFEST_CASE") == "evcc" {
 		_, evPresent := entities["EV/evCommissioningAndConfiguration"]
 		_, evsePresent := entities["EVSE/evseCommissioningAndConfiguration"]
-		t.Logf("MANIFEST_FIELD field=removed.ev.present expected=false observed=%t", evPresent)
-		t.Logf("MANIFEST_FIELD field=removed.evse.present expected=true observed=%t", evsePresent)
+		vehicle.result().Logf(t, "MANIFEST_FIELD field=removed.ev.present expected=false observed=%t", evPresent)
+		vehicle.result().Logf(t, "MANIFEST_FIELD field=removed.evse.present expected=true observed=%t", evsePresent)
 	}
 
 }
@@ -626,7 +630,7 @@ func checkNominalCapacityReads(t *testing.T, vehicle *evseCCWitness) {
 		t.Fatalf("characteristic reads = %d, want 1: %+v", got, rig.sender.snapshot())
 	}
 	if os.Getenv("MANIFEST_CASE") == "evsoc" {
-		t.Logf("MANIFEST_FIELD field=nominal_capacity_reads.initial.count expected=%s observed=%v", "1", reads())
+		vehicle.result().Logf(t, "MANIFEST_FIELD field=nominal_capacity_reads.initial.count expected=%s observed=%v", "1", reads())
 	}
 
 	data := &spinemodel.NodeManagementUseCaseDataType{}
@@ -636,7 +640,7 @@ func checkNominalCapacityReads(t *testing.T, vehicle *evseCCWitness) {
 		t.Fatalf("a repeated announcement sent a duplicate read: %d", got)
 	}
 	if os.Getenv("MANIFEST_CASE") == "evsoc" {
-		t.Logf("MANIFEST_FIELD field=nominal_capacity_reads.repeat_notify.count expected=%s observed=%v", "1", reads())
+		vehicle.result().Logf(t, "MANIFEST_FIELD field=nominal_capacity_reads.repeat_notify.count expected=%s observed=%v", "1", reads())
 	}
 
 	initialSession, _ := rig.sessions.get(rig.ski)
@@ -655,7 +659,7 @@ func checkNominalCapacityReads(t *testing.T, vehicle *evseCCWitness) {
 		t.Fatalf("reads after reconnect = %d, want 2", got)
 	}
 	if os.Getenv("MANIFEST_CASE") == "evsoc" {
-		t.Logf("MANIFEST_FIELD field=nominal_capacity_reads.reconnect_reply.count expected=%s observed=%v", "2", reads())
+		vehicle.result().Logf(t, "MANIFEST_FIELD field=nominal_capacity_reads.reconnect_reply.count expected=%s observed=%v", "2", reads())
 	}
 
 }
@@ -692,8 +696,15 @@ func TestRemoteUseCasesChargingKeyVariesEntityUseCaseScenarioAndPhase(t *testing
 const evseCCUseCase = "evseCommissioningAndConfiguration"
 
 type evseCCWitness struct {
-	raw   map[string]any
-	state map[string]any
+	raw, state map[string]any
+	receipt    *manifestresult.Result
+}
+
+func (w *evseCCWitness) result() *manifestresult.Result {
+	if w == nil {
+		return nil
+	}
+	return w.receipt
 }
 
 func manifestJSON(t *testing.T, value any) string {
@@ -715,9 +726,9 @@ func manifestObject(t *testing.T, value any) map[string]any {
 	return fields
 }
 
-func logEVSECCField(t *testing.T, field string, expected, observed any) {
+func (w *evseCCWitness) logEVSECCField(t *testing.T, field string, expected, observed any) {
 	t.Helper()
-	t.Log("MANIFEST_FIELD " + manifestJSON(t, map[string]string{
+	w.result().Log(t, "MANIFEST_FIELD "+manifestJSON(t, map[string]string{
 		"field": field, "expected": fmt.Sprint(expected), "observed": fmt.Sprint(observed),
 	}))
 }
@@ -828,6 +839,7 @@ func checkVehicleManifest(t *testing.T, caseID string, vehicle *evseCCWitness, r
 	collectChargerManifest(t, vehicle)
 	if !t.Failed() {
 		logUseCaseManifest(t, caseID, "eebus.remote."+caseID, vehicle.raw, vehicle.state)
+		vehicle.result().Record(t)
 	}
 }
 
@@ -846,7 +858,7 @@ func collectChargerManifest(t *testing.T, vehicle *evseCCWitness) {
 	}
 	for _, line := range strings.Split(string(output), "\n") {
 		if _, field, ok := strings.Cut(line, "MANIFEST_FIELD "); ok {
-			t.Log("MANIFEST_FIELD " + field)
+			vehicle.result().Log(t, "MANIFEST_FIELD "+field)
 		}
 		if _, payload, ok := strings.Cut(line, "MANIFEST_CHARGER_INPUT "); ok {
 			if err := json.Unmarshal([]byte(payload), &input); err != nil {
@@ -874,7 +886,7 @@ func collectMonitoringManifest(t *testing.T, witness *evseCCWitness, target, tes
 	}
 	for _, line := range strings.Split(string(output), "\n") {
 		if _, field, ok := strings.Cut(line, "MANIFEST_FIELD "); ok {
-			t.Log("MANIFEST_FIELD " + field)
+			witness.result().Log(t, "MANIFEST_FIELD "+field)
 		}
 		if _, payload, ok := strings.Cut(line, "MANIFEST_MONITORING_INPUT "); ok {
 			var input struct {
