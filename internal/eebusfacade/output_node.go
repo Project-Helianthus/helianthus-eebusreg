@@ -9,6 +9,7 @@ import (
 	"github.com/Project-Helianthus/helianthus-eebus-go/features/server"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusservicebridge"
 	shipcert "github.com/Project-Helianthus/helianthus-ship-go/cert"
+	shipmodel "github.com/Project-Helianthus/helianthus-ship-go/model"
 	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	spinemodel "github.com/Project-Helianthus/helianthus-spine-go/model"
 	"github.com/Project-Helianthus/helianthus-spine-go/spine"
@@ -47,21 +48,20 @@ func (session *outputSession) adopt(service *eebusservicebridge.Service) {
 	session.service = service
 }
 
-func (session *outputSession) release(service runtimeService) {
+func (session *outputSession) detach(service runtimeService) *OutputNode {
 	if session == nil {
-		return
+		return nil
 	}
 	concrete, _ := service.(*eebusservicebridge.Service)
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	if concrete == nil || session.service != concrete {
-		return
+		return nil
 	}
-	if session.node != nil {
-		session.node.stopHeartbeats()
-	}
+	node := session.node
 	session.service = nil
 	session.node = nil
+	return node
 }
 
 func (session *outputSession) open() (*OutputNode, error) {
@@ -143,16 +143,21 @@ func (backend *serviceBackend) openOutput() (*OutputNode, error) {
 }
 
 func (backend *serviceBackend) releaseOutput() {
-	if backend == nil {
-		return
-	}
 	backend.mu.Lock()
-	defer backend.mu.Unlock()
-	if backend.output == nil {
+	node := backend.output.detach(backend.service)
+	started := backend.serviceStarted
+	backend.output = nil
+	backend.mu.Unlock()
+	if node == nil {
 		return
 	}
-	backend.output.release(backend.service)
-	backend.output = nil
+	if !started {
+		node.stopHeartbeats()
+		return
+	}
+	for peer := range node.withdrawEntities() {
+		node.service.DisconnectSKI(peer, string(shipmodel.ConnectionCloseReasonTypeUnspecific))
+	}
 }
 
 func (backend *serviceBackend) replaceOutput(service runtimeService) {
@@ -181,7 +186,7 @@ func (acquisition *runtimeAcquisition) releaseOutput() {
 	if acquisition == nil || acquisition.output == nil {
 		return
 	}
-	acquisition.output.release(acquisition.service)
+	acquisition.output.detach(acquisition.service).stopHeartbeats()
 }
 
 func (acquisition *runtimeAcquisition) takeOutput() *outputSession {
@@ -336,15 +341,42 @@ func (n *OutputNode) RemoveEntity(address string) error {
 	if device == nil {
 		return errOutputNode
 	}
+	n.removeEntityLocked(device, entity, address, true)
+	return nil
+}
+
+func (n *OutputNode) withdrawEntities() map[string]struct{} {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	device := n.device()
+	if len(n.byLetter) == 0 || device == nil {
+		return nil
+	}
+	letters := n.lettersLocked()
+	sort.SliceStable(letters, func(i, j int) bool {
+		return len(n.byLetter[letters[i]].Address().Entity) > len(n.byLetter[letters[j]].Address().Entity)
+	})
+	for _, address := range letters {
+		n.removeEntityLocked(device, n.byLetter[address], address, false)
+	}
+	peers := make(map[string]struct{})
+	for _, subscription := range device.SubscriptionManager().SubscriptionsOnFeature(*device.NodeManagement().Address()) {
+		peers[subscription.ClientFeature.Device().Ski()] = struct{}{}
+	}
+	return peers
+}
+
+func (n *OutputNode) removeEntityLocked(device spineapi.DeviceLocalInterface, entity spineapi.EntityLocalInterface, address string, releaseSubscriptions bool) {
 	n.stopHeartbeatLocked(entity)
 	n.dropVehiclePeerWatchLocked(address)
-	n.releaseOutputSubscriptions(entity)
+	if releaseSubscriptions {
+		n.releaseOutputSubscriptions(entity)
+	} else {
+		dropLiveOutputSubscriptions(device, entity)
+	}
 	device.RemoveEntity(entity)
 	delete(n.byLetter, address)
-	if n.useCases != nil {
-		delete(n.useCases, address)
-	}
-	return nil
+	delete(n.useCases, address)
 }
 
 // EntityOnDevice reports whether the local device still has the entity for address.

@@ -73,6 +73,19 @@ func (n *OutputNode) releaseOutputSubscriptions(entity spineapi.EntityLocalInter
 	}
 }
 
+func dropLiveOutputSubscriptions(device spineapi.DeviceLocalInterface, entity spineapi.EntityLocalInterface) {
+	manager := device.SubscriptionManager()
+	for _, feature := range entity.Features() {
+		for _, entry := range manager.SubscriptionsOnFeature(*feature.Address()) {
+			client := entry.ClientFeature
+			del := spine.NewNodeManagementSubscriptionDeleteCallType(client.Address(), feature.Address())
+			if err := manager.RemoveSubscription(*del.SubscriptionDelete, client.Device()); err != nil {
+				slog.Error("remove live eeBUS output subscription", "error", err)
+			}
+		}
+	}
+}
+
 func (n *OutputNode) outputSubscriptionSessionLocked() *session.Instance {
 	bridge := n.subscriptions
 	if bridge == nil || bridge.local != n.device() {
