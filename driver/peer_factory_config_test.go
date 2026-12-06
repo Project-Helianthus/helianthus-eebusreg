@@ -219,16 +219,16 @@ func TestMapEEBusRuntimeConfig_ResolvesOneUniqueAddressInsideSubnetUnion(t *test
 		name          string
 		interfaceName string
 		subnets       []string
-		addresses     []netip.Addr
+		addresses     []net.Addr
 		want          netip.Addr
 	}{
 		{
 			name:          "portable IPv4",
 			interfaceName: "en0",
 			subnets:       []string{"192.0.2.0/24"},
-			addresses: []netip.Addr{
-				netip.MustParseAddr("198.51.100.10"),
-				netip.MustParseAddr("192.0.2.42"),
+			addresses: []net.Addr{
+				&net.IPNet{IP: net.ParseIP("198.51.100.10"), Mask: net.CIDRMask(24, 32)},
+				&net.IPAddr{IP: net.ParseIP("::ffff:192.0.2.42"), Zone: "stale0"},
 			},
 			want: netip.MustParseAddr("192.0.2.42"),
 		},
@@ -236,9 +236,9 @@ func TestMapEEBusRuntimeConfig_ResolvesOneUniqueAddressInsideSubnetUnion(t *test
 			name:          "deduplicated address and overlapping prefixes",
 			interfaceName: "en0",
 			subnets:       []string{"192.0.2.0/24", "192.0.2.0/25", "192.0.2.0/24"},
-			addresses: []netip.Addr{
-				netip.MustParseAddr("192.0.2.42"),
-				netip.MustParseAddr("192.0.2.42"),
+			addresses: []net.Addr{
+				&net.IPNet{IP: net.IPv4(192, 0, 2, 42).To4(), Mask: net.CIDRMask(24, 32)},
+				&net.IPAddr{IP: net.ParseIP("::ffff:192.0.2.42")},
 			},
 			want: netip.MustParseAddr("192.0.2.42"),
 		},
@@ -246,36 +246,43 @@ func TestMapEEBusRuntimeConfig_ResolvesOneUniqueAddressInsideSubnetUnion(t *test
 			name:          "IPv4 /31 endpoint remains a host",
 			interfaceName: "en0",
 			subnets:       []string{"192.0.2.0/31"},
-			addresses:     []netip.Addr{netip.MustParseAddr("192.0.2.0")},
+			addresses:     []net.Addr{&net.IPAddr{IP: net.ParseIP("192.0.2.0")}},
 			want:          netip.MustParseAddr("192.0.2.0"),
 		},
 		{
 			name:          "IPv4 /31 host survives an earlier overlapping network classification",
 			interfaceName: "en0",
 			subnets:       []string{"192.0.2.0/24", "192.0.2.0/31"},
-			addresses:     []netip.Addr{netip.MustParseAddr("192.0.2.0")},
+			addresses:     []net.Addr{&net.IPAddr{IP: net.ParseIP("192.0.2.0")}},
 			want:          netip.MustParseAddr("192.0.2.0"),
 		},
 		{
 			name:          "IPv4 /31 host survives a later overlapping network classification",
 			interfaceName: "en0",
 			subnets:       []string{"192.0.2.0/31", "192.0.2.0/24"},
-			addresses:     []netip.Addr{netip.MustParseAddr("192.0.2.0")},
+			addresses:     []net.Addr{&net.IPAddr{IP: net.ParseIP("192.0.2.0")}},
 			want:          netip.MustParseAddr("192.0.2.0"),
 		},
 		{
 			name:          "IPv4 /32 endpoint remains a host",
 			interfaceName: "en0",
 			subnets:       []string{"192.0.2.42/32"},
-			addresses:     []netip.Addr{netip.MustParseAddr("192.0.2.42")},
+			addresses:     []net.Addr{&net.IPAddr{IP: net.ParseIP("192.0.2.42")}},
 			want:          netip.MustParseAddr("192.0.2.42"),
 		},
 		{
 			name:          "IPv6 link-local zone is preserved",
 			interfaceName: "en0",
 			subnets:       []string{"fe80::/64"},
-			addresses:     []netip.Addr{netip.MustParseAddr("fe80::1234%en0")},
+			addresses:     []net.Addr{&net.IPAddr{IP: net.ParseIP("fe80::1234"), Zone: "stale0"}},
 			want:          netip.MustParseAddr("fe80::1234%en0"),
+		},
+		{
+			name:          "global IPv6 loses a spurious zone",
+			interfaceName: "en1",
+			subnets:       []string{"2001:db8::/64"},
+			addresses:     []net.Addr{&net.IPAddr{IP: net.ParseIP("2001:db8::42"), Zone: "stale0"}},
+			want:          netip.MustParseAddr("2001:db8::42"),
 		},
 	}
 
@@ -284,17 +291,19 @@ func TestMapEEBusRuntimeConfig_ResolvesOneUniqueAddressInsideSubnetUnion(t *test
 			cfg := validPeerBindConfig()
 			cfg.Interfaces = []string{test.interfaceName}
 			cfg.Subnets = test.subnets
-			probe := &eebusResolverProbe{addresses: test.addresses}
-
-			got, err := mapEEBusRuntimeConfig(cfg, eebusInterfaceAddressResolver(probe.resolve))
+			var calls []string
+			got, err := mapEEBusRuntimeConfig(cfg, func(name string) ([]netip.Addr, error) {
+				calls = append(calls, name)
+				return convertEEBusInterfaceAddresses(name, test.addresses)
+			})
 			if err != nil {
 				t.Fatalf("map enabled config: %v", err)
 			}
 			if want := netip.AddrPortFrom(test.want, cfg.ListenPort); got.ListenAddress != want {
 				t.Fatalf("ListenAddress = %v; want %v", got.ListenAddress, want)
 			}
-			if wantCalls := []string{test.interfaceName}; !reflect.DeepEqual(probe.calls, wantCalls) {
-				t.Fatalf("resolver calls = %v; want %v", probe.calls, wantCalls)
+			if wantCalls := []string{test.interfaceName}; !reflect.DeepEqual(calls, wantCalls) {
+				t.Fatalf("resolver calls = %v; want %v", calls, wantCalls)
 			}
 		})
 	}
@@ -345,6 +354,37 @@ func TestMapEEBusRuntimeConfig_RejectsInvalidOrAmbiguousResolvedAddress(t *testi
 	}
 }
 
+func TestMapEEBusRuntimeConfig_RejectsRawAddressesWithoutOneHost(t *testing.T) {
+	tests := []struct {
+		name string
+		ips  []string
+		want string
+	}{
+		{"empty interface", nil, "eeBUS interface resolved 0 unique valid addresses in configured subnets; want exactly one"},
+		{"outside subnet", []string{"198.51.100.10"}, "eeBUS interface resolved 0 unique valid addresses in configured subnets; want exactly one"},
+		{"network and directed broadcast", []string{"192.0.2.0", "192.0.2.255"}, "eeBUS interface resolved 0 unique valid addresses in configured subnets; want exactly one"},
+		{"two distinct hosts", []string{"192.0.2.42", "192.0.2.43"}, "eeBUS interface resolved 2 unique valid addresses in configured subnets; want exactly one"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := validPeerBindConfig()
+			var raw []net.Addr
+			for _, ip := range test.ips {
+				raw = append(raw, &net.IPAddr{IP: net.ParseIP(ip)})
+			}
+			got, err := mapEEBusRuntimeConfig(cfg, func(name string) ([]netip.Addr, error) {
+				return convertEEBusInterfaceAddresses(name, raw)
+			})
+			if err == nil || err.Error() != test.want {
+				t.Fatalf("mapping error = %v; want %q", err, test.want)
+			}
+			if !reflect.DeepEqual(got, eebusruntime.Config{}) {
+				t.Fatalf("runtime config on error = %+v; want zero value", got)
+			}
+		})
+	}
+}
+
 func TestMapEEBusRuntimeConfig_PreservesResolverError(t *testing.T) {
 	cfg := validPeerBindConfig()
 	wantErr := errors.New("interface address lookup failed")
@@ -370,29 +410,39 @@ func TestMapEEBusRuntimeConfig_ValidationPrecedenceIsDeterministic(t *testing.T)
 	cfg.Subnets = nil
 	cfg.PairingWindowMode = ""
 	cfg.CertificatePath = "/tmp/unsupported.pem"
+	cfg.RemoteSKIAllowlist = []string{"abcd"}
 	resolverErr := errors.New("later resolver error")
 	probe := &eebusResolverProbe{err: resolverErr}
 
-	var firstError string
-	for attempt := 0; attempt < 5; attempt++ {
+	steps := []struct {
+		want string
+		fix  func()
+	}{
+		{"enabled eeBUS configuration requires a state root", func() { cfg.StateRoot = testEEBusStateRoot }},
+		{"enabled eeBUS configuration requires a non-zero listen port", func() { cfg.ListenPort = 4712 }},
+		{"enabled eeBUS configuration requires exactly one interface", func() { cfg.Interfaces = []string{"en0"} }},
+		{"enabled eeBUS configuration requires at least one subnet", func() { cfg.Subnets = []string{"192.0.2.0/24"} }},
+		{"enabled eeBUS configuration requires closed pairing", func() { cfg.PairingWindowMode = eebusruntime.PairingPolicyClosed }},
+		{"enabled eeBUS configuration does not accept legacy credential paths", func() { cfg.CertificatePath = "" }},
+		{"invalid eeBUS remote configuration index=0 reason=ski_invalid", func() { cfg.RemoteSKIAllowlist = nil }},
+	}
+	for _, step := range steps {
 		got, err := mapEEBusRuntimeConfig(cfg, eebusInterfaceAddressResolver(probe.resolve))
-		if err == nil {
-			t.Fatal("map multiply-invalid config error = nil; want rejection")
-		}
-		if errors.Is(err, resolverErr) {
-			t.Fatalf("validation error %q was masked by resolver", err)
-		}
-		if attempt == 0 {
-			firstError = err.Error()
-		} else if err.Error() != firstError {
-			t.Fatalf("attempt %d error = %q; first error was %q", attempt, err, firstError)
+		if err == nil || err.Error() != step.want {
+			t.Fatalf("mapping error = %v; want %q", err, step.want)
 		}
 		if want := (eebusruntime.Config{}); !reflect.DeepEqual(got, want) {
 			t.Fatalf("runtime config on error = %+v; want zero value", got)
 		}
+		step.fix()
 	}
 	if len(probe.calls) != 0 {
 		t.Fatalf("resolver calls = %v; want none", probe.calls)
+	}
+	_, err := mapEEBusRuntimeConfig(cfg, probe.resolve)
+	if !errors.Is(err, resolverErr) || !reflect.DeepEqual(probe.calls, []string{"en0"}) {
+		t.Fatalf("after correcting configuration: resolver calls = %v, error = %v; want [en0] and %v",
+			probe.calls, err, resolverErr)
 	}
 }
 
@@ -443,36 +493,30 @@ func TestConvertEEBusInterfaceAddresses(t *testing.T) {
 	}
 }
 
-func TestConvertEEBusInterfaceAddressesRejectsUnknownType(t *testing.T) {
-	got, err := convertEEBusInterfaceAddresses("fixture0", []net.Addr{
-		&net.IPAddr{IP: net.ParseIP("192.0.2.42")},
-		unknownPeerAddress{},
-	})
-	if err == nil {
-		t.Fatal("unknown net.Addr conversion error = nil; want rejection")
-	}
-	if got != nil {
-		t.Fatalf("addresses after unknown type = %v; want nil fail-closed result", got)
-	}
-}
-
-func TestConvertEEBusInterfaceAddressesRejectsTypedNil(t *testing.T) {
+func TestConvertEEBusInterfaceAddressesReturnsFirstErrorWithoutPartialResult(t *testing.T) {
 	tests := []struct {
 		name string
-		addr net.Addr
+		bad  net.Addr
+		next net.Addr
+		want string
 	}{
-		{name: "nil IPNet", addr: (*net.IPNet)(nil)},
-		{name: "nil IPAddr", addr: (*net.IPAddr)(nil)},
+		{"nil IPNet", (*net.IPNet)(nil), unknownPeerAddress{}, "eeBUS interface address 1 is a nil *net.IPNet"},
+		{"nil IPAddr", (*net.IPAddr)(nil), (*net.IPNet)(nil), "eeBUS interface address 1 is a nil *net.IPAddr"},
+		{"unknown type", unknownPeerAddress{}, &net.IPAddr{}, "eeBUS interface address 1 has unsupported type driver.unknownPeerAddress"},
+		{"malformed IPAddr", &net.IPAddr{IP: net.IP{1, 2, 3}}, (*net.IPAddr)(nil), "eeBUS interface address 1 has invalid IP bytes"},
+		{"malformed IPNet", &net.IPNet{IP: net.IP{1, 2, 3}}, (*net.IPAddr)(nil), "eeBUS interface address 1 has invalid IP bytes"},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			got, err := convertEEBusInterfaceAddresses("fixture0", []net.Addr{test.addr})
-			if err == nil {
-				t.Fatal("typed-nil conversion error = nil; want rejection")
+			got, err := convertEEBusInterfaceAddresses("fixture0", []net.Addr{
+				&net.IPAddr{IP: net.ParseIP("192.0.2.42")}, test.bad, test.next,
+			})
+			if err == nil || err.Error() != test.want {
+				t.Fatalf("conversion error = %v; want %q", err, test.want)
 			}
 			if got != nil {
-				t.Fatalf("addresses after typed nil = %v; want nil fail-closed result", got)
+				t.Fatalf("addresses after conversion error = %v; want nil fail-closed result", got)
 			}
 		})
 	}
