@@ -170,6 +170,9 @@ type remoteUseCases struct {
 	clients         []remoteUseCaseClient
 	remotes         map[string]*remoteRetainedRemote
 	deferred        deferredRemoteObservations
+	commandData     map[string]map[string]inboundCommandObservation
+	commandRequests map[string]map[string]inboundCommandRequest
+	commandResults  bool
 }
 
 func registerRemoteUseCases(
@@ -265,50 +268,6 @@ func remoteEntityKey(address []spinemodel.AddressEntityType) ([]uint64, string) 
 	return out, strings.Join(parts, ".")
 }
 
-func (useCases *remoteUseCases) HandleEvent(payload spineapi.EventPayload) {
-	if payload.EventType == spineapi.EventTypeEntityChange && payload.ChangeType == spineapi.ElementChangeRemove {
-		useCases.entityRemoved(payload)
-		return
-	}
-	if payload.EventType == spineapi.EventTypeEntityChange && !isNilRawRuntimeValue(payload.Entity) &&
-		payload.Entity.EntityType() == spinemodel.EntityTypeTypeHvacRoom && useCases.publish != nil && useCases.owns(payload) {
-		useCases.publish(useCases, strings.ToLower(strings.TrimSpace(payload.Ski)))
-	}
-	if payload.EventType != spineapi.EventTypeDataChange || payload.CmdClassifier == nil {
-		return
-	}
-	source := ""
-	switch *payload.CmdClassifier {
-	case spinemodel.CmdClassifierTypeReply:
-		source = RemoteMonitoringSourceReply
-	case spinemodel.CmdClassifierTypeNotify:
-		source = RemoteMonitoringSourceNotify
-	default:
-		return
-	}
-	useCases.mu.Lock()
-	stopped := useCases.stopped
-	useCases.mu.Unlock()
-	if stopped || !useCases.owns(payload) {
-		return
-	}
-	ski := strings.ToLower(strings.TrimSpace(payload.Ski))
-	if useCases.revoked != nil && useCases.revoked(ski) {
-		useCases.mu.Lock()
-		delete(useCases.remotes, ski)
-		useCases.mu.Unlock()
-		return
-	}
-	entities, connected := useCases.record(ski, payload, source)
-	if !connected {
-		return
-	}
-	for _, entity := range entities {
-		useCases.requestCharacteristics(entity)
-	}
-	useCases.publishReadings(ski, payload)
-}
-
 func (useCases *remoteUseCases) entityRemoved(payload spineapi.EventPayload) {
 	ski := strings.ToLower(strings.TrimSpace(payload.Ski))
 	if !useCases.owns(payload) || isNilRawRuntimeValue(payload.Entity) || payload.Entity.Address() == nil {
@@ -352,6 +311,9 @@ func (value remoteRetainedValue) asText(text string) remoteRetainedValue {
 }
 
 func (entity *remoteRetainedEntity) record(payload spineapi.EventPayload, value remoteRetainedValue) {
+	if isGridFeedInEntity(entity.entityType) {
+		value.measurementFeature = entity.recordGridFeedInEvidence(payload, value.session)
+	}
 	if entity.entityType == string(spinemodel.EntityTypeTypeBattery) {
 		entity.recordBatteryMeasurement(payload, value)
 	}
@@ -376,6 +338,30 @@ func (entity *remoteRetainedEntity) record(payload spineapi.EventPayload, value 
 	default:
 		entity.recordElectricalAndText(data, value)
 	}
+}
+
+func isGridFeedInEntity(entityType string) bool {
+	return entityType == string(spinemodel.EntityTypeTypeGridConnectionPointOfPremises) ||
+		entityType == string(spinemodel.EntityTypeTypeCEM)
+}
+
+func (entity *remoteRetainedEntity) recordGridFeedInEvidence(payload spineapi.EventPayload, session uint64) *spinemodel.AddressFeatureType {
+	feature := payload.Feature
+	if isNilRawRuntimeValue(feature) || feature.Address() == nil || feature.Address().Feature == nil ||
+		feature.Role() != spinemodel.RoleTypeServer ||
+		!sameRawRuntimeValue(payload.Device.FeatureByAddress(feature.Address()), feature) ||
+		!sameRawRuntimeValue(feature.Entity(), payload.Entity) {
+		return nil
+	}
+	id := *feature.Address().Feature
+	switch feature.Type() {
+	case spinemodel.FeatureTypeTypeMeasurement:
+		entity.aggregate.recordMeasurementFeature(id, payload, session)
+		return &id
+	case spinemodel.FeatureTypeTypeElectricalConnection:
+		entity.aggregate.recordConnectionFeature(id, payload, session)
+	}
+	return nil
 }
 
 func remoteSortedKeys[K cmp.Ordered, V any](items map[K]V) []K {
@@ -613,6 +599,13 @@ func (useCases *remoteUseCases) recordAnnouncements(
 }
 
 func remoteUseCaseKnown(name spinemodel.UseCaseNameType, actor spinemodel.UseCaseActorType) bool {
+	if actor == spinemodel.UseCaseActorTypeEV || actor == spinemodel.UseCaseActorTypeEVSE {
+		switch name {
+		case spinemodel.UseCaseNameTypeOverloadProtectionByEVChargingCurrentCurtailment,
+			spinemodel.UseCaseNameTypeOptimizationOfSelfConsumptionDuringEVCharging, spinemodel.UseCaseNameTypeCoordinatedEVCharging:
+			return true
+		}
+	}
 	for _, rule := range remoteUseCaseRules {
 		if rule.useCase == name && rule.actor == actor {
 			return true

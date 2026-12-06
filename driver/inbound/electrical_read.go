@@ -45,9 +45,10 @@ func (w *world) applyElectrical(remote Remote, entity Entity, reading Reading, u
 	if manufacturerField(reading.Field) {
 		return w.applyManufacturer(remote, entity, reading, updated)
 	}
-	row, ok := findElectricalRow(electricalEntityType(entity), reading.Field)
-	if reading.EnergyDirection != "" {
-		row, ok = qualifiedAggregateEnergyRow(entity, reading, remote.Generation)
+	row, managed := directionalEnergyRow(entity, reading.Field)
+	ok := managed && currentEnergyDirection(reading, remote.Generation)
+	if !managed && reading.EnergyDirection == "" {
+		row, ok = findElectricalRow(electricalEntityType(entity), reading.Field)
 	}
 	if !ok {
 		if reading.Field != "" {
@@ -180,7 +181,11 @@ func (w *world) observationOf(remote Remote, row elecRow, reading Reading) (obse
 		return w.scaledValue(remote, row, reading, 3600, 1)
 	case "negative_watt_hour_magnitude":
 		number, err := scaleDecimal(reading.Text, -3600, 1)
-		if err != nil || strings.HasPrefix(number.Coefficient, "-") {
+		if err != nil {
+			w.note(remote.Device, "decimal:"+reading.Field)
+			return observationValue{}, false
+		}
+		if strings.HasPrefix(number.Coefficient, "-") {
 			w.note(remote.Device, "nonpositive_energy:"+reading.Field)
 			return observationValue{}, false
 		}

@@ -3,6 +3,8 @@ package inbound
 import (
 	"context"
 	"errors"
+	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,16 +24,29 @@ type writeCall struct {
 type commandRoute struct {
 	token, operation, feature, slot, device, ski, entity, path string
 	generation                                                 uint64
+	scoped                                                     *scopedCommand
 }
 
 type callTarget struct {
 	ski, operation, feature, entity, path, kind string
 	generation                                  uint64
+	scoped                                      *scopedCommand
 }
 
 type opSpec struct {
 	argument, capability, service string
 }
+
+const (
+	phaseAllocation     = "evse.operation.set_allocated_current_phase"
+	phaseRecommendation = "evse.operation.set_recommended_current_phase"
+	modifySeriesSlot    = "energy.operation.modify_series_slot"
+	withdrawCurveSlot   = "evse.operation.change_vehicle_power_curve"
+	curveSlotKey        = "evse.coordination.key.series_slot"
+	curveSlotPresent    = "evse.coordination.curve.slot_present"
+	curveSeriesDim      = "evse.dimension.coordination_series"
+	curveSlotDim        = "evse.dimension.coordination_series_slot"
+)
 
 var operationSpecs = map[string]opSpec{
 	roomSetpointOperation:                          {"thermal.room.setpoint_temperature_setpoint", "thermal.room.capability_set_temperature", "thermal.service.room"},
@@ -42,8 +57,10 @@ var operationSpecs = map[string]opSpec{
 	"thermal.operation.set_zone_mode":              {"thermal.mode.zone", "thermal.capability.set_zone_mode", "thermal.service.zone"},
 	"thermal.operation.set_overrun_one_time_dhw":   {"thermal.overrun.one_time_dhw", "thermal.capability.set_overrun_one_time_dhw", "thermal.service.system"},
 	"evse.operation.set_allocated_current":         {"evse.limit.allocated_current", "evse.capability.set_allocated_current", "evse.service.connector"},
+	phaseAllocation:                                {"evse.limit.allocated_current_phase", "evse.capability.set_allocated_current_phase", "evse.service.phase"},
+	withdrawCurveSlot:                              {"evse.coordination.curve.slots_present", "evse.capability.change_vehicle_power_curve", "evse.service.vehicle"},
+	modifySeriesSlot:                               {"energy.series.slot_power_maximum", "energy.capability.modify_series_slot", "energy.service.subject"},
 	"evse.operation.set_recommended_current_phase": {"evse.limit.recommended_current_phase", "evse.capability.set_recommended_current_phase", "evse.service.phase"},
-	"energy.operation.modify_series_slot":          {"energy.series.slot_power_nominal", "energy.capability.modify_series_slot", "energy.service.subject"},
 	"energy.operation.write_incentive_slot":        {"energy.incentive.incentive_value", "energy.capability.write_incentive_slot", "energy.service.tariff"},
 }
 
@@ -58,14 +75,6 @@ func operationArgument(id string) string {
 		return ""
 	}
 	return spec.argument
-}
-
-func featureBinding(scope Scope, device, operationID, feature, slot string) semreg.NativeBindingID {
-	return semreg.NativeBindingID(opaqueID("feature.", scope.Installation, scope.Instance, device, operationID, feature, slot))
-}
-
-func subjectBinding(scope Scope, device, slot string) semreg.NativeBindingID {
-	return semreg.NativeBindingID(opaqueID("subject.", scope.Installation, scope.Instance, device, slot))
 }
 
 func factSubject(id string) (semreg.GraphFactSubject, bool) {
@@ -166,12 +175,15 @@ func (w *world) admitCommands(remote Remote) {
 	for _, token := range remote.Commands {
 		switch token {
 		case "overload_protection":
-			node, ok := w.oneKind(remote.Device, "resource.connector")
-			if !ok {
+			phases := w.kindNodes(remote.Device, "resource.phase")
+			if !slices.ContainsFunc(phases, func(phase placedNode) bool {
+				parent, live := w.liveNode(phase.parentSlot)
+				return live && parent.kind == "resource.connector"
+			}) {
 				w.note(remote.Device, "command_subject_missing:"+token)
 				continue
 			}
-			w.addCommand(remote, token, "evse.operation.set_allocated_current", "LoadControl", node)
+			w.note(remote.Device, "command_implementation_pending:evse.operation.set_allocated_current_phase:LoadControl")
 		case "self_consumption":
 			nodes := w.kindNodes(remote.Device, "resource.phase")
 			if len(nodes) == 0 {
@@ -191,8 +203,8 @@ func (w *world) admitCommands(remote Remote) {
 				}
 				nodes = []placedNode{node}
 			}
+			w.note(remote.Device, "command_implementation_pending:energy.operation.modify_series_slot:TimeSeries")
 			for _, node := range nodes {
-				w.addCommand(remote, token, "energy.operation.modify_series_slot", "PowerLimits", node)
 				w.addCommand(remote, token, "energy.operation.write_incentive_slot", "IncentiveTable", node)
 			}
 		default:
@@ -323,7 +335,7 @@ func (w *world) indexTargets() {
 	for _, command := range w.commands {
 		w.targets[command.path] = callTarget{
 			ski: command.ski, operation: command.operation, feature: command.feature, entity: command.entity,
-			path: command.path, kind: "semreg", generation: command.generation,
+			path: command.path, kind: "semreg", generation: command.generation, scoped: command.scoped,
 		}
 	}
 }
@@ -347,6 +359,7 @@ type attachedBatch struct {
 	services     []semreg.ServiceInstance
 	capabilities []semreg.CapabilityInstance
 	links        []semreg.IdentityLink
+	withdrawals  []semreg.CandidateID
 }
 
 func (a attachedBatch) apply(batch *semreg.PublicationBatch) {
@@ -370,6 +383,7 @@ func (a attachedBatch) apply(batch *semreg.PublicationBatch) {
 	if len(a.facts) > 0 {
 		batch.FactUpserts = a.facts
 	}
+	batch.FactWithdrawals = append(batch.FactWithdrawals, a.withdrawals...)
 	if len(a.bindings) > 0 {
 		batch.BindingUpserts = a.bindings
 	}
@@ -399,9 +413,49 @@ func publicationRecords(scope Scope, current *world) (attachedBatch, error) {
 			bindings[id] = binding
 		}
 	}
+	for _, command := range current.commands {
+		if command.scoped == nil {
+			continue
+		}
+		id := featureBinding(scope, command.device, command.operation, command.feature, command.slot)
+		if _, published := extra[id]; published {
+			if err := putLink(links, id, ids[command.slot], command.device); err != nil {
+				return attachedBatch{}, err
+			}
+			if command.operation == withdrawCurveSlot {
+				fact, err := curveSlotCandidate(scope, command, ids[command.slot])
+				if err != nil {
+					return attachedBatch{}, err
+				}
+				facts = append(facts, fact)
+			}
+		}
+	}
+	sort.Slice(facts, func(i, j int) bool { return facts[i].CandidateID < facts[j].CandidateID })
 	return attachedBatch{
-		facts: facts, bindings: sortedBindings(bindings), services: services, capabilities: capabilities, links: sortedLinks(links),
+		withdrawals: current.curveWithdrawals,
+		facts:       facts, bindings: sortedBindings(bindings), services: services, capabilities: capabilities, links: sortedLinks(links),
 	}, nil
+}
+
+func curveSlotCandidate(scope Scope, command commandRoute, vehicle semreg.ResourceID) (semreg.FactCandidate, error) {
+	series, err := seriesIndexDimension(curveSeriesDim, command.scoped.Series)
+	if err != nil {
+		return semreg.FactCandidate{}, err
+	}
+	slot, err := seriesIndexDimension(curveSlotDim, *command.scoped.Slot)
+	if err != nil {
+		return semreg.FactCandidate{}, err
+	}
+	sample, err := sampleOf(scope, placedFact{
+		path: command.path, device: command.device, slot: command.slot, fact: curveSlotKey,
+		feature: command.feature, operation: command.operation, generation: command.generation,
+		native: strconv.FormatUint(*command.scoped.Slot, 10), unit: "unit.one", quantity: slot.Value.Quantity,
+		availability: semreg.AvailabilityAvailable, freshness: semreg.FreshnessFresh,
+		observed: command.scoped.Observed, revision: uint64(command.scoped.Observed), policy: "policy.eebus_aggregate",
+	}, driver.Source{}, vehicle)
+	sample.Candidate.Key.Dimensions = append([]semreg.Dimension{series, slot}, sample.Candidate.Key.Dimensions...)
+	return sample.Candidate, err
 }
 
 func factRecords(scope Scope, current *world, ids map[string]semreg.ResourceID) ([]semreg.FactCandidate, map[semreg.NativeBindingID]semreg.NativeBinding, map[semreg.NativeBindingID]semreg.IdentityLink, error) {
@@ -447,7 +501,7 @@ func operationConstraints(operationID, argument string, value *semreg.Value) ([]
 		choice, ok := observedRoomChoice(value)
 		return []semreg.TypedField{choice}, ok
 	}
-	if strings.HasPrefix(operationID, "energy.") {
+	if operationID == withdrawCurveSlot || strings.HasPrefix(operationID, "energy.") {
 		return []semreg.TypedField{}, true
 	}
 	if value == nil {
@@ -480,7 +534,7 @@ func operationRecords(scope Scope, current *world, ids map[string]semreg.Resourc
 	services := map[semreg.ServiceInstanceID]semreg.ServiceInstance{}
 	capabilities := map[semreg.CapabilityInstanceID]semreg.CapabilityInstance{}
 	bindings := map[semreg.NativeBindingID]semreg.NativeBinding{}
-	add := func(device, slot, operationID, feature string, generation uint64, value *semreg.Value) error {
+	add := func(device, slot, operationID, feature string, generation uint64, value *semreg.Value, selector string) error {
 		spec, ok := operationSpec(operationID)
 		node, placed := current.nodes[slot]
 		if !ok || !placed || ids[slot] == "" || generation == 0 || feature == "" || !serviceAdmitted(spec.service, node) {
@@ -498,8 +552,7 @@ func operationRecords(scope Scope, current *world, ids map[string]semreg.Resourc
 		if err != nil {
 			return err
 		}
-		serviceID := semreg.ServiceInstanceID(opaqueID("service.", operationID, slot))
-		capabilityID := semreg.CapabilityInstanceID(opaqueID("capability.", operationID, slot))
+		serviceID, capabilityID := settingInstances(operationID, slot, selector)
 		resource := ids[slot]
 		if _, ok := services[serviceID]; !ok {
 			services[serviceID] = semreg.ServiceInstance{
@@ -530,12 +583,20 @@ func operationRecords(scope Scope, current *world, ids map[string]semreg.Resourc
 		if !current.routableFact(fact) || !admittedSample(fact) {
 			continue
 		}
-		if err := add(fact.device, fact.slot, fact.operation, fact.feature, fact.generation, factValue(fact)); err != nil {
+		if err := add(fact.device, fact.slot, fact.operation, fact.feature, fact.generation, factValue(fact), ""); err != nil {
 			return nil, nil, nil, err
 		}
 	}
 	for _, command := range current.commands {
-		if err := add(command.device, command.slot, command.operation, command.feature, command.generation, nil); err != nil {
+		var value *semreg.Value
+		selector := ""
+		if command.scoped != nil {
+			selector = command.feature
+			if command.scoped.Current != nil {
+				value = &semreg.Value{Kind: semreg.ValueQuantity, Quantity: command.scoped.Current}
+			}
+		}
+		if err := add(command.device, command.slot, command.operation, command.feature, command.generation, value, selector); err != nil {
 			return nil, nil, nil, err
 		}
 	}
@@ -553,34 +614,6 @@ func putDeviceBindings(scope Scope, current *world, bindings map[semreg.NativeBi
 		}
 	}
 	return nil
-}
-
-func putLink(links map[semreg.NativeBindingID]semreg.IdentityLink, id semreg.NativeBindingID, resource semreg.ResourceID, device string) error {
-	if _, ok := links[id]; ok || resource == "" {
-		return nil
-	}
-	proof, err := proofFor(device, string(resource))
-	if err != nil {
-		return err
-	}
-	subject := resource
-	links[id] = semreg.IdentityLink{
-		AssetID: "asset.pending", BindingID: id, State: semreg.LinkQualified,
-		Basis: []semreg.EvidenceRef{proof}, Revision: "1", Resource: &subject,
-	}
-	return nil
-}
-
-func sortedLinks(in map[semreg.NativeBindingID]semreg.IdentityLink) []semreg.IdentityLink {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([]semreg.IdentityLink, 0, len(in))
-	for _, link := range in {
-		out = append(out, link)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].BindingID < out[j].BindingID })
-	return out
 }
 
 func sourceDescriptor() (semreg.SourceDescriptor, error) {
@@ -659,7 +692,7 @@ func (p *Publisher) bindExecutors(session driver.Session, tx driver.PublicationT
 		if err := tx.DeclareSettingRoute(owned); err != nil {
 			return err
 		}
-		executor := nativeExecutor{publisher: p, session: session, path: route.Owner.PathKey}
+		executor := nativeExecutor{publisher: p, session: session, path: route.Owner.PathKey, argument: route.For.Key.FactID, setting: route.For.Key, operation: route.Operation.ID}
 		if route.Limits != nil {
 			executor.limitProof = route.Limits.Evidence[0].Digest
 		}
@@ -760,17 +793,34 @@ type nativeExecutor struct {
 	publisher  *Publisher
 	session    driver.Session
 	path       string
+	argument   semreg.DefinitionID
 	limitProof semreg.Digest
+	setting    semreg.FactKey
+	operation  semreg.DefinitionID
 }
 
 func (e nativeExecutor) Execute(ctx context.Context, dispatch driver.Dispatch) (driver.Completion, error) {
-	if ctx.Err() != nil || !guardMatches(dispatch) || len(dispatch.Request.Arguments) == 0 {
+	if ctx.Err() != nil || !guardMatches(dispatch) {
+		return notSent(dispatch.AdmittedAt)
+	}
+	var selected *semreg.TypedField
+	for i := range dispatch.Request.Arguments {
+		field := &dispatch.Request.Arguments[i]
+		if field.ID != e.argument {
+			continue
+		}
+		if selected != nil {
+			return notSent(dispatch.AdmittedAt)
+		}
+		selected = field
+	}
+	if selected == nil && e.operation != phaseAllocation && e.operation != phaseRecommendation {
 		return notSent(dispatch.AdmittedAt)
 	}
 	e.publisher.pass <- struct{}{}
 	target, ok := e.publisher.world.targets[e.path]
 	command := e.publisher.commands[target.ski]
-	blocked := !ok || command == nil
+	blocked := !ok || (command == nil && target.scoped == nil)
 	if e.limitProof != "" {
 		limits := e.publisher.world.currentRoomSetpointLimits(e.publisher.world.facts[e.path])
 		blocked = blocked || limits == nil || limits.Evidence[0].Digest != e.limitProof
@@ -787,11 +837,39 @@ func (e nativeExecutor) Execute(ctx context.Context, dispatch driver.Dispatch) (
 	if blocked {
 		return notSent(dispatch.AdmittedAt)
 	}
-	value := commandedText(dispatch.Request.Arguments[0].Value)
+	if target.scoped != nil {
+		effect := e.setting
+		if e.operation == phaseAllocation || e.operation == phaseRecommendation {
+			effect.FactID += "_active"
+		}
+		rule := strings.Replace(string(e.operation), ".operation.", ".effect.", 1)
+		if e.operation == withdrawCurveSlot {
+			effect.FactID = curveSlotPresent
+			slot, err := seriesIndexDimension(curveSlotDim, *target.scoped.Slot)
+			if err != nil || len(effect.Dimensions) != 2 || dispatch.ExpectedEffect.Operator != semreg.PredicateEqual ||
+				dispatch.ExpectedEffect.Expected.Boolean == nil || *dispatch.ExpectedEffect.Expected.Boolean {
+				return notSent(dispatch.AdmittedAt)
+			}
+			effect.Dimensions = append([]semreg.Dimension{effect.Dimensions[0], slot}, effect.Dimensions[1:]...)
+		}
+		if dispatch.Request.Operation.ID != e.operation || dispatch.ExpectedEffect.Rule != thermalRef(rule) ||
+			!reflect.DeepEqual(dispatch.ExpectedEffect.Fact, effect) ||
+			!target.scoped.Execute(ctx, dispatch.Request.Arguments) {
+			return notSent(dispatch.AdmittedAt)
+		}
+		result, err := sent(dispatch.AdmittedAt, target.operation, "native write")
+		result.Outcome = operation.OutcomeIndeterminate
+		result.Acknowledgement = nil
+		return result, err
+	}
+	if selected == nil {
+		return notSent(dispatch.AdmittedAt)
+	}
+	value := commandedText(selected.Value)
 	if err := command("semreg", target.operation, target.feature, target.entity, value); err != nil {
 		return notSent(dispatch.AdmittedAt)
 	}
-	_ = e.publisher.applyCommanded(ctx, e.session, e.path, dispatch.Request.Arguments[0].Value)
+	_ = e.publisher.applyCommanded(ctx, e.session, e.path, selected.Value)
 	return sent(dispatch.AdmittedAt, target.operation, value)
 }
 

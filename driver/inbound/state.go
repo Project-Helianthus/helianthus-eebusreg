@@ -1,18 +1,22 @@
 package inbound
 
-import semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+import (
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	"slices"
+)
 
 type world struct {
-	nodes     map[string]placedNode
-	facts     map[string]placedFact
-	extras    map[string]map[string]string
-	notes     []note
-	stopped   map[string]map[uint64]struct{}
-	revoked   map[string]struct{}
-	withdrawn []builtLink
-	writes    map[string]writeCall
-	commands  []commandRoute
-	targets   map[string]callTarget
+	nodes            map[string]placedNode
+	facts            map[string]placedFact
+	extras           map[string]map[string]string
+	notes            []note
+	stopped          map[string]map[uint64]struct{}
+	revoked          map[string]struct{}
+	withdrawn        []builtLink
+	writes           map[string]writeCall
+	commands         []commandRoute
+	curveWithdrawals []semreg.CandidateID
+	targets          map[string]callTarget
 }
 
 type note struct {
@@ -164,4 +168,10 @@ func (w *world) clearDevice(device string) {
 	}
 	w.notes = append([]note(nil), kept...)
 	w.clearOperations(device)
+}
+
+func (w *world) dropScopedCommands(ski string, generation uint64) {
+	w.commands = slices.DeleteFunc(w.commands, func(route commandRoute) bool {
+		return route.scoped != nil && route.ski == ski && route.generation == generation
+	})
 }

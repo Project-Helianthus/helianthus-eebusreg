@@ -1,6 +1,8 @@
 package inbound
 
 import (
+	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -67,6 +69,14 @@ func deviceBinding(scope Scope, device string) (semreg.SourceID, semreg.SourceEp
 		semreg.NativeBindingID(opaqueID("binding.", scope.Installation, scope.Instance, device))
 }
 
+func featureBinding(scope Scope, device, operationID, feature, slot string) semreg.NativeBindingID {
+	return semreg.NativeBindingID(opaqueID("feature.", scope.Installation, scope.Instance, device, operationID, feature, slot))
+}
+
+func subjectBinding(scope Scope, device, slot string) semreg.NativeBindingID {
+	return semreg.NativeBindingID(opaqueID("subject.", scope.Installation, scope.Instance, device, slot))
+}
+
 func (w *world) links() []builtLink {
 	systems := map[string]placedNode{}
 	entities := map[string]placedNode{}
@@ -86,6 +96,23 @@ func (w *world) links() []builtLink {
 		out = append(out, membership(node, systems, entities)...)
 	}
 	out = append(out, electricalLinks(w.nodes)...)
+	for _, command := range w.commands {
+		if command.operation != withdrawCurveSlot {
+			continue
+		}
+		// Only a native parent establishes a vehicle link from discovery.
+		// Separate entities need a qualified topology relation from configuration.
+		owner, vehicle := command.scoped.Connector, command.scoped.Entity
+		if len(owner) >= len(vehicle) || !slices.Equal(owner, vehicle[:len(owner)]) {
+			continue
+		}
+		connector := entitySlot(command.device, entityText(owner)) + "/connector"
+		if _, live := w.liveNode(connector); live {
+			if _, live := w.liveNode(command.slot); live {
+				out = append(out, builtLink{relation: "evse.relation.connector_vehicle", from: connector, to: command.slot, basis: string(semreg.RelationGateRule)})
+			}
+		}
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].relation != out[j].relation {
 			return out[i].relation < out[j].relation
@@ -96,6 +123,34 @@ func (w *world) links() []builtLink {
 		return out[i].to < out[j].to
 	})
 	return dedupeLinks(out)
+}
+
+func putLink(links map[semreg.NativeBindingID]semreg.IdentityLink, id semreg.NativeBindingID, resource semreg.ResourceID, device string) error {
+	if _, ok := links[id]; ok || resource == "" {
+		return nil
+	}
+	proof, err := proofFor(device, string(resource))
+	if err != nil {
+		return err
+	}
+	subject := resource
+	links[id] = semreg.IdentityLink{
+		AssetID: "asset.pending", BindingID: id, State: semreg.LinkQualified,
+		Basis: []semreg.EvidenceRef{proof}, Revision: "1", Resource: &subject,
+	}
+	return nil
+}
+
+func sortedLinks(in map[semreg.NativeBindingID]semreg.IdentityLink) []semreg.IdentityLink {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]semreg.IdentityLink, 0, len(in))
+	for _, link := range in {
+		out = append(out, link)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].BindingID < out[j].BindingID })
+	return out
 }
 
 func membership(node placedNode, systems, entities map[string]placedNode) []builtLink {
@@ -374,9 +429,41 @@ func (w *world) routes(scope Scope, ids map[string]semreg.ResourceID) ([]driver.
 		if command.generation == 0 || ids[command.slot] == "" || argument == "" {
 			continue
 		}
-		routes = append(routes, settingRoute(scope, ids, command.device, command.slot, argument, command.operation, command.feature, command.path, command.generation))
+		route := settingRoute(scope, ids, command.device, command.slot, argument, command.operation, command.feature, command.path, command.generation)
+		if command.scoped != nil {
+			spec, _ := operationSpec(command.operation)
+			if !serviceAdmitted(spec.service, w.nodes[command.slot]) {
+				continue
+			}
+			route.Route.ServiceInstance, route.Route.CapabilityInstance = settingInstances(command.operation, command.slot, command.feature)
+			switch command.operation {
+			case modifySeriesSlot:
+				slot, err := parseDecimal(strconv.FormatUint(*command.scoped.Slot, 10))
+				if err != nil {
+					return nil, err
+				}
+				route.For.Key.Dimensions = append([]semreg.Dimension{
+					{ID: "energy.dimension.series", Value: semreg.Value{Kind: semreg.ValueSymbol, Symbol: &semreg.Symbol{Namespace: "energy.dimension.series", Token: "consumption_limit_curve", Known: true}}},
+					{ID: "energy.dimension.slot", Value: semreg.Value{Kind: semreg.ValueQuantity, Quantity: &semreg.Quantity{Number: slot, Unit: "unit.one"}}},
+				}, route.For.Key.Dimensions...)
+				route.Owner.For = route.For
+			case withdrawCurveSlot:
+				series, err := seriesIndexDimension(curveSeriesDim, command.scoped.Series)
+				if err != nil {
+					return nil, err
+				}
+				route.For.Key.Dimensions = append([]semreg.Dimension{series}, route.For.Key.Dimensions...)
+				route.Owner.For = route.For
+			}
+		}
+		routes = append(routes, route)
 	}
 	return routes, nil
+}
+
+func seriesIndexDimension(id semreg.DefinitionID, index uint64) (semreg.Dimension, error) {
+	number, err := parseDecimal(strconv.FormatUint(index, 10))
+	return semreg.Dimension{ID: id, Value: semreg.Value{Kind: semreg.ValueQuantity, Quantity: &semreg.Quantity{Number: number, Unit: "unit.one"}}}, err
 }
 
 func copyRoomSetpointLimits(limits *driver.ValueLimits) *driver.ValueLimits {
@@ -389,6 +476,14 @@ func copyRoomSetpointLimits(limits *driver.ValueLimits) *driver.ValueLimits {
 	}
 	copy.Evidence = append([]semreg.EvidenceRef(nil), limits.Evidence...)
 	return &copy
+}
+
+func settingInstances(operationID, slot, selector string) (semreg.ServiceInstanceID, semreg.CapabilityInstanceID) {
+	parts := []string{operationID, slot}
+	if selector != "" {
+		parts = append(parts, selector)
+	}
+	return semreg.ServiceInstanceID(opaqueID("service.", parts...)), semreg.CapabilityInstanceID(opaqueID("capability.", parts...))
 }
 
 func settingRoute(scope Scope, ids map[string]semreg.ResourceID, device, slot, elementFact, operationID, feature, path string, generation uint64) driver.SettingRoute {
@@ -479,4 +574,60 @@ func uniqueSorted(values []string) []string {
 		}
 	}
 	return out
+}
+
+func (w *world) admitScopedCommands(remote Remote, commands []scopedCommand) {
+	if _, stopped := w.stopped[remote.SKI][remote.Generation]; stopped {
+		return
+	}
+	for _, command := range commands {
+		if command.Execute == nil || command.Feature == "" {
+			continue
+		}
+		entity := entityText(command.Entity)
+		node, ok := w.liveNode(entitySlot(remote.Device, entity))
+		if !ok || node.ski != remote.SKI {
+			continue
+		}
+		owner := entityText(command.Connector)
+		if (node.kind != "resource.vehicle" && node.kind != "resource.evse") || owner == "" ||
+			(node.kind == "resource.evse" && owner != entity) {
+			continue
+		}
+		connector, ok := w.liveNode(entitySlot(remote.Device, owner) + "/connector")
+		if !ok || connector.kind != "resource.connector" || connector.ski != remote.SKI {
+			continue
+		}
+
+		subject := connector
+		switch command.Operation {
+		case phaseAllocation, phaseRecommendation:
+			if command.Current == nil || command.Current.Unit != "unit.ampere" || command.Current.Validate() != nil ||
+				strings.HasPrefix(command.Current.Number.Coefficient, "-") ||
+				(command.Phase != "a" && command.Phase != "b" && command.Phase != "c") {
+				continue
+			}
+			subject, ok = w.ensurePhase(remote, connector, command.Phase)
+			if !ok {
+				continue
+			}
+		case modifySeriesSlot:
+			if command.Slot == nil {
+				continue
+			}
+		case withdrawCurveSlot:
+			if node.kind != "resource.vehicle" || command.Slot == nil || command.Observed <= 0 {
+				continue
+			}
+			subject = node
+		default:
+			continue
+		}
+		feature := fmt.Sprintf("%d/%s", remote.Generation, command.Feature)
+		path := fmt.Sprintf("command/%s/%s/%s", command.Operation, subject.slot, feature)
+		w.commands = append(w.commands, commandRoute{
+			operation: command.Operation, feature: feature, slot: subject.slot, device: remote.Device, ski: remote.SKI,
+			entity: entity, path: path, generation: remote.Generation, scoped: &command,
+		})
+	}
 }

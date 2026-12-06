@@ -53,12 +53,16 @@ func TestQualifiedAggregateEnergyKeepsSignedNativeEvidence(t *testing.T) {
 	}
 
 	remote.Entities[0].Readings[0].Generation--
+	remote.Entities[0].Readings = append(remote.Entities[0].Readings, measure("yieldTotal", "5", "Wh", ""))
 	remote.Entities[1].Readings[0].EnergyDirection = "produce"
 	remote.Entities[1].Readings[1].Text = "3"
+	remote.Entities[1].Readings = append(remote.Entities[1].Readings, measure("energyDischarged", "7", "Wh", ""))
 	result, _ = publish(t, electricalScope("instance.unqualified_aggregate"), remote)
 	denyFact(t, result, "pv.energy.generated", "-2")
+	denyFact(t, result, "pv.vapd.ac_yield_total", "5")
 	denyFact(t, result, "storage.system.energy_charged", "4")
 	denyFact(t, result, "storage.system.energy_discharged", "3")
+	denyFact(t, result, "storage.system.energy_discharged", "7")
 	if os.Getenv("MANIFEST_CASE") == "vapd" {
 		entity := remote.Entities[0]
 		logMonitoringInput(t, "stale_generation", remote, entity, entity.Readings, nil)
