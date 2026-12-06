@@ -69,6 +69,14 @@ func deviceBinding(scope Scope, device string) (semreg.SourceID, semreg.SourceEp
 		semreg.NativeBindingID(opaqueID("binding.", scope.Installation, scope.Instance, device))
 }
 
+func featureBinding(scope Scope, device, operationID, feature, slot string) semreg.NativeBindingID {
+	return semreg.NativeBindingID(opaqueID("feature.", scope.Installation, scope.Instance, device, operationID, feature, slot))
+}
+
+func subjectBinding(scope Scope, device, slot string) semreg.NativeBindingID {
+	return semreg.NativeBindingID(opaqueID("subject.", scope.Installation, scope.Instance, device, slot))
+}
+
 func (w *world) links() []builtLink {
 	systems := map[string]placedNode{}
 	entities := map[string]placedNode{}
@@ -115,6 +123,34 @@ func (w *world) links() []builtLink {
 		return out[i].to < out[j].to
 	})
 	return dedupeLinks(out)
+}
+
+func putLink(links map[semreg.NativeBindingID]semreg.IdentityLink, id semreg.NativeBindingID, resource semreg.ResourceID, device string) error {
+	if _, ok := links[id]; ok || resource == "" {
+		return nil
+	}
+	proof, err := proofFor(device, string(resource))
+	if err != nil {
+		return err
+	}
+	subject := resource
+	links[id] = semreg.IdentityLink{
+		AssetID: "asset.pending", BindingID: id, State: semreg.LinkQualified,
+		Basis: []semreg.EvidenceRef{proof}, Revision: "1", Resource: &subject,
+	}
+	return nil
+}
+
+func sortedLinks(in map[semreg.NativeBindingID]semreg.IdentityLink) []semreg.IdentityLink {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]semreg.IdentityLink, 0, len(in))
+	for _, link := range in {
+		out = append(out, link)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].BindingID < out[j].BindingID })
+	return out
 }
 
 func membership(node placedNode, systems, entities map[string]placedNode) []builtLink {

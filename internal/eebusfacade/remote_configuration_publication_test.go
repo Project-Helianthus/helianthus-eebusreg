@@ -503,28 +503,13 @@ type chargingSeriesReadback struct {
 	readFunction          spinemodel.FunctionType
 }
 
-func chargingCommandPeer(t *testing.T, ctx context.Context, now func() time.Time, readback *chargingSeriesReadback, selectedInverse bool) (inbound.Remote, []QualifiedInboundCommand, spineapi.EntityRemoteInterface, func() []spinemodel.CmdType, *useCaseSessions) {
-	t.Helper()
-	const ski = "synthetic-ev"
+func seedChargingCommandFeatures(ev spineapi.EntityLocalInterface, selectedInverse bool) {
 	const (
 		limits             = spinemodel.FunctionTypeLoadControlLimitListData
 		limitDescriptions  = spinemodel.FunctionTypeLoadControlLimitDescriptionListData
 		series             = spinemodel.FunctionTypeTimeSeriesListData
 		seriesDescriptions = spinemodel.FunctionTypeTimeSeriesDescriptionListData
 	)
-	address := []spinemodel.AddressEntityType{1, 2}
-	connectorAddress := []spinemodel.AddressEntityType{1}
-	peerAddress := "d:_n:synthetic-ev"
-	if selectedInverse {
-		address = []spinemodel.AddressEntityType{1}
-		connectorAddress = []spinemodel.AddressEntityType{2}
-		peerAddress = "d:_n:cevc-peer"
-	}
-	local := spine.NewDeviceLocal("", "", "", "", "d:_n:synthetic-cem", spinemodel.DeviceTypeTypeEnergyManagementSystem, "")
-	peer := spine.NewDeviceLocal("", "", "", "", peerAddress, spinemodel.DeviceTypeTypeChargingStation, "")
-	cem := spine.NewEntityLocal(local, spinemodel.EntityTypeTypeCEM, []spinemodel.AddressEntityType{1}, 0)
-	ev := spine.NewEntityLocal(peer, spinemodel.EntityTypeTypeEV, address, 0)
-	local.AddEntity(cem)
 	seed := func(kind spinemodel.FeatureTypeType, fn spinemodel.FunctionType, current any, desc spinemodel.FunctionType, catalog any) {
 		id := ev.NextFeatureId()
 		if selectedInverse && kind == spinemodel.FeatureTypeTypeTimeSeries {
@@ -591,6 +576,26 @@ func chargingCommandPeer(t *testing.T, ctx context.Context, now func() time.Time
 		TimeSeriesDescriptionData: []spinemodel.TimeSeriesDescriptionDataType{{TimeSeriesId: &seriesID,
 			TimeSeriesType: util.Ptr(spinemodel.TimeSeriesTypeTypeConstraints), TimeSeriesWriteable: util.Ptr(true), Unit: util.Ptr(spinemodel.UnitOfMeasurementTypeW)}},
 	})
+}
+
+func chargingCommandPeer(t *testing.T, ctx context.Context, now func() time.Time, readback *chargingSeriesReadback, selectedInverse bool) (inbound.Remote, []QualifiedInboundCommand, spineapi.EntityRemoteInterface, func() []spinemodel.CmdType, *useCaseSessions) {
+	t.Helper()
+	const ski = "synthetic-ev"
+	const series = spinemodel.FunctionTypeTimeSeriesListData
+	address := []spinemodel.AddressEntityType{1, 2}
+	connectorAddress := []spinemodel.AddressEntityType{1}
+	peerAddress := "d:_n:synthetic-ev"
+	if selectedInverse {
+		address = []spinemodel.AddressEntityType{1}
+		connectorAddress = []spinemodel.AddressEntityType{2}
+		peerAddress = "d:_n:cevc-peer"
+	}
+	local := spine.NewDeviceLocal("", "", "", "", "d:_n:synthetic-cem", spinemodel.DeviceTypeTypeEnergyManagementSystem, "")
+	peer := spine.NewDeviceLocal("", "", "", "", peerAddress, spinemodel.DeviceTypeTypeChargingStation, "")
+	cem := spine.NewEntityLocal(local, spinemodel.EntityTypeTypeCEM, []spinemodel.AddressEntityType{1}, 0)
+	ev := spine.NewEntityLocal(peer, spinemodel.EntityTypeTypeEV, address, 0)
+	local.AddEntity(cem)
+	seedChargingCommandFeatures(ev, selectedInverse)
 	peer.AddEntity(ev)
 	peer.AddEntity(spine.NewEntityLocal(peer, spinemodel.EntityTypeTypeEVSE, connectorAddress, 0))
 	toPeer, toLocal := &powerLimitSink{}, &powerLimitSink{}
