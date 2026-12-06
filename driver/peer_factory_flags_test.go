@@ -1,6 +1,9 @@
 package driver
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"flag"
 	"io"
 	"net"
@@ -12,6 +15,51 @@ import (
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 )
+
+func TestBindFlagsRegistersHelpAndKeepsInvocationsIndependent(t *testing.T) {
+	factory := NewFactory()
+	first := flag.NewFlagSet("first", flag.ContinueOnError)
+	second := flag.NewFlagSet("second", flag.ContinueOnError)
+	var help bytes.Buffer
+	first.SetOutput(&help)
+	readFirst, readSecond := factory.BindFlags(first), factory.BindFlags(second)
+	if err := first.Parse([]string{"-help"}); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("help error = %v; want flag.ErrHelp", err)
+	}
+	want := []string{
+		"eebus-certificate-path", "eebus-discovery-enabled", "eebus-enabled", "eebus-interfaces",
+		"eebus-listen-port", "eebus-pairing-window-mode", "eebus-private-key-path",
+		"eebus-remote-ski-allowlist", "eebus-state-root", "eebus-subnets", "eebus-trust-store-path",
+	}
+	var names []string
+	first.VisitAll(func(item *flag.Flag) { names = append(names, item.Name) })
+	if !reflect.DeepEqual(names, want) {
+		t.Fatalf("registered flag names = %v; want %v", names, want)
+	}
+	var helpNames []string
+	for _, line := range strings.Split(help.String(), "\n") {
+		if strings.HasPrefix(line, "  -") {
+			helpNames = append(helpNames, strings.TrimPrefix(strings.Fields(line)[0], "-"))
+		}
+	}
+	if !reflect.DeepEqual(helpNames, want) {
+		t.Fatalf("help flag names = %v; want %v", helpNames, want)
+	}
+
+	defaults := parsedPeerFlags(t, readSecond)
+	if !reflect.DeepEqual(parsedPeerFlags(t, readFirst), defaults) {
+		t.Fatal("flag registrations disagree on defaults")
+	}
+	if err := first.Parse([]string{"-eebus-enabled", "-eebus-listen-port", "4712", "-eebus-interfaces", "fixture0"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := parsedPeerFlags(t, readFirst); !got.Enabled || *got.ListenPort != 4712 || !reflect.DeepEqual(*got.Interfaces, []string{"fixture0"}) {
+		t.Fatalf("first FlagSet did not retain its parsed values: %+v", got)
+	}
+	if got := parsedPeerFlags(t, readSecond); !reflect.DeepEqual(got, defaults) {
+		t.Fatalf("parsing first FlagSet changed second FlagSet: before=%+v after=%+v", defaults, got)
+	}
+}
 
 func TestBindFlagsNormalizesExplicitValues(t *testing.T) {
 	fs := flag.NewFlagSet("gateway-test", flag.ContinueOnError)
@@ -104,8 +152,9 @@ func TestBindFlagsRejectsInvalidValuesWithoutMutation(t *testing.T) {
 			fs.SetOutput(io.Discard)
 			read := NewFactory().BindFlags(fs)
 			before := parsedPeerFlags(t, read)
-			if err := fs.Parse(test.args); err == nil {
-				t.Fatalf("Parse(%q) error = nil; want deterministic rejection", test.args)
+			wantError := "invalid " + strings.TrimPrefix(test.args[0], "-")
+			if err := fs.Parse(test.args); err == nil || !strings.Contains(err.Error(), wantError) {
+				t.Fatalf("Parse(%q) error = %v; want %q", test.args, err, wantError)
 			}
 			got := parsedPeerFlags(t, read)
 			if !reflect.DeepEqual(got, before) {
@@ -146,18 +195,18 @@ func parsedPeerFlags(t *testing.T, read func() (bool, semdriver.Config)) peerRun
 
 func TestBindFlagsPlansExactNativeAddress(t *testing.T) {
 	for _, test := range []struct {
-		name, subnet, address, want string
+		name, intf, subnet, port, address, want string
 	}{
-		{"mapped IPv4", "192.0.2.0/31", "::ffff:192.0.2.1", "192.0.2.1:4712"},
-		{"link-local IPv6", "fe80::/64", "fe80::42", "[fe80::42%fixture0]:4712"},
+		{"mapped IPv4", "fixture0", "192.0.2.0/31", "4712", "::ffff:192.0.2.1", "192.0.2.1:4712"},
+		{"link-local IPv6", "fixture1", "fe80::/64", "4713", "fe80::42", "[fe80::42%fixture1]:4713"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			factory := NewFactory()
 			fs := flag.NewFlagSet("native-fixture", flag.ContinueOnError)
 			bound := factory.BindFlags(fs)
 			if err := fs.Parse([]string{
-				"-eebus-enabled", "-eebus-interfaces", "fixture0",
-				"-eebus-subnets", test.subnet, "-eebus-listen-port", "4712",
+				"-eebus-enabled", "-eebus-interfaces", test.intf,
+				"-eebus-subnets", test.subnet, "-eebus-listen-port", test.port,
 				"-eebus-state-root", t.TempDir(), "-eebus-remote-ski-allowlist", "",
 			}); err != nil {
 				t.Fatal(err)
@@ -167,16 +216,20 @@ func TestBindFlagsPlansExactNativeAddress(t *testing.T) {
 			calls := 0
 			plans, err := factory.plan(cfg, func(name string) ([]netip.Addr, error) {
 				calls++
-				if name != "fixture0" {
-					t.Fatalf("selected interface %q", name)
+				if name != test.intf {
+					t.Fatalf("selected interface %q; want %q", name, test.intf)
 				}
 				return convertEEBusInterfaceAddresses(name, []net.Addr{&net.IPAddr{IP: net.ParseIP(test.address), Zone: "ignored"}})
 			})
 			if err != nil || len(plans) != 1 || !enabled || calls != 1 {
 				t.Fatalf("plan=%v error=%v enabled=%t resolver calls=%d", plans, err, enabled, calls)
 			}
-			planned := factory.planned["fixture"]
-			if planned.ListenAddress.String() != test.want || planned.Interface != "fixture0" || planned.Remotes == nil || len(planned.Remotes) != 0 {
+			instance, err := factory.Construct(context.Background(), plans[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			planned := instance.(*peerInstance).config
+			if planned.ListenAddress != netip.MustParseAddrPort(test.want) || planned.Interface != test.intf || planned.Remotes == nil || len(planned.Remotes) != 0 {
 				t.Fatalf("planned address %s, interface %q, remotes %#v", planned.ListenAddress, planned.Interface, planned.Remotes)
 			}
 		})
@@ -185,7 +238,26 @@ func TestBindFlagsPlansExactNativeAddress(t *testing.T) {
 
 func TestBindFlagsDisabledPlansWithoutResolving(t *testing.T) {
 	factory := NewFactory()
-	bound := factory.BindFlags(flag.NewFlagSet("disabled-fixture", flag.ContinueOnError))
+	fs := flag.NewFlagSet("disabled-fixture", flag.ContinueOnError)
+	bound := factory.BindFlags(fs)
+	defaults := parsedPeerFlags(t, bound)
+	if defaults.ListenPort == nil || *defaults.ListenPort != 0 || defaults.PairingPolicy != eebusruntime.PairingPolicyClosed ||
+		defaults.Interfaces == nil || *defaults.Interfaces == nil || len(*defaults.Interfaces) != 0 ||
+		defaults.Subnets == nil || *defaults.Subnets == nil || len(*defaults.Subnets) != 0 ||
+		defaults.RemoteSKIAllowlist == nil || *defaults.RemoteSKIAllowlist == nil || len(*defaults.RemoteSKIAllowlist) != 0 {
+		t.Fatalf("unexpected disabled flag defaults: %+v", defaults)
+	}
+	if err := fs.Parse([]string{
+		"-eebus-enabled=false", "-eebus-listen-port=0", "-eebus-state-root=", "-eebus-discovery-enabled=false",
+		"-eebus-interfaces=", "-eebus-subnets=", "-eebus-remote-ski-allowlist=",
+		"-eebus-certificate-path=", "-eebus-private-key-path=", "-eebus-trust-store-path=",
+		"-eebus-pairing-window-mode=closed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := parsedPeerFlags(t, bound); !reflect.DeepEqual(got, defaults) {
+		t.Fatalf("explicit inert flags = %+v; want defaults %+v", got, defaults)
+	}
 	enabled, cfg := bound()
 	cfg.Instance = "disabled-fixture"
 	var calls int
@@ -198,5 +270,52 @@ func TestBindFlagsDisabledPlansWithoutResolving(t *testing.T) {
 	}
 	if got := factory.planned["disabled-fixture"]; !reflect.DeepEqual(got, eebusruntime.Config{}) {
 		t.Fatalf("disabled configuration planned active fields: %+v", got)
+	}
+	instance, err := factory.Construct(context.Background(), plans[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := instance.Start(context.Background(), nil); err != nil {
+		t.Fatalf("start disabled instance: %v", err)
+	}
+	if report := instance.Stop(context.Background()); !report.Confirmed || report.Err != nil {
+		t.Fatalf("stop disabled instance: %+v", report)
+	}
+}
+
+func TestBindFlagsRejectsActiveInvalidConfigBeforeOpening(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"disabled with active discovery", []string{"-eebus-discovery-enabled"}, "disabled eeBUS configuration contains active fields"},
+		{"enabled with relative state root and zero port", []string{"-eebus-enabled", "-eebus-state-root=state"}, "eeBUS state root must be absolute"},
+		{"enabled with legacy credential path", []string{
+			"-eebus-enabled", "-eebus-state-root=" + testEEBusStateRoot, "-eebus-listen-port=4712",
+			"-eebus-interfaces=fixture0", "-eebus-subnets=192.0.2.0/24", "-eebus-certificate-path=/tmp/fixture.pem",
+		}, "enabled eeBUS configuration does not accept legacy credential paths"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			factory := NewFactory()
+			fs := flag.NewFlagSet("invalid-fixture", flag.ContinueOnError)
+			read := factory.BindFlags(fs)
+			if err := fs.Parse(test.args); err != nil {
+				t.Fatalf("expected rejection at planning, got parse error %v", err)
+			}
+			_, cfg := read()
+			cfg.Instance = "invalid-fixture"
+			plans, err := factory.plan(cfg, func(name string) ([]netip.Addr, error) {
+				t.Fatalf("invalid configuration reached interface resolver for %q", name)
+				return nil, nil
+			})
+			if err == nil || err.Error() != test.want || len(plans) != 0 {
+				t.Fatalf("plan = %v, error = %v; want no plan and %q", plans, err, test.want)
+			}
+			if instance, err := factory.Construct(context.Background(), semdriver.InstancePlan{Driver: Kind, Instance: "invalid-fixture"}); err == nil || instance != nil {
+				t.Fatalf("invalid configuration constructed %v, error = %v", instance, err)
+			}
+		})
 	}
 }
