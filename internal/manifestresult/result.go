@@ -1,3 +1,4 @@
+// Package manifestresult writes comparison results for manifest witness tests.
 package manifestresult
 
 import (
@@ -34,11 +35,15 @@ type difference struct {
 	New        *string `json:"new"`
 }
 
+// Result collects the observed fields for one witness case, including repeated values.
+// A nil Result keeps witness logging enabled and skips result collection.
 type Result struct {
 	caseID, dir, pins, donor string
 	observed                 map[string][]string
 }
 
+// New enables collection when result output and pinned fields are configured for caseID.
+// It returns nil when the witness is running without a matching result request.
 func New(caseID string) *Result {
 	dir, pins := os.Getenv("BB05_RESULTS"), os.Getenv("MANIFEST_PINNED_FIELDS")
 	if dir == "" || pins == "" || caseID == "" || caseID != os.Getenv("MANIFEST_CASE") {
@@ -47,17 +52,20 @@ func New(caseID string) *Result {
 	return &Result{caseID: caseID, dir: dir, pins: pins, donor: os.Getenv("BB05_DONOR_SHA"), observed: map[string][]string{}}
 }
 
+// Observe appends a value for field in the order the witness saw it.
 func (r *Result) Observe(field, value string) {
 	if r != nil {
 		r.observed[field] = append(r.observed[field], value)
 	}
 }
 
+// Logf formats a MANIFEST_FIELD marker for Log.
 func (r *Result) Logf(t *testing.T, format string, args ...any) {
 	t.Helper()
 	r.Log(t, fmt.Sprintf(format, args...))
 }
 
+// Log prints a MANIFEST_FIELD marker and captures its observed value when collection is enabled.
 func (r *Result) Log(t *testing.T, marker string) {
 	t.Helper()
 	t.Log(marker)
@@ -96,6 +104,7 @@ func markerObservation(payload string) (string, string, error) {
 	return "", "", fmt.Errorf("invalid manifest field marker: %q", payload)
 }
 
+// Record schedules the result write at test cleanup so the result includes the test's failure status.
 func (r *Result) Record(t *testing.T) {
 	if r == nil {
 		return
