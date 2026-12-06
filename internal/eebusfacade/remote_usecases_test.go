@@ -14,6 +14,7 @@ import (
 	eebusapi "github.com/Project-Helianthus/helianthus-eebus-go/api"
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/inbound"
 	"github.com/Project-Helianthus/helianthus-eebusreg/eebusraw"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/manifestresult"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/host"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
@@ -387,34 +388,37 @@ func TestRemoteUseCasesServeEveryGridAndPowerScenario(t *testing.T) {
 		entity.EntityType != string(spinemodel.EntityTypeTypeGridConnectionPointOfPremises) || len(entity.Scenarios) == 0 {
 		t.Fatalf("entity identity = %+v", entity)
 	}
-	if os.Getenv("MANIFEST_CASE") == "mpc" && !t.Failed() {
-		unannouncedInput, unannounced := checkUseCasesConsumeOnlyAnnouncedScenarios(t)
+	caseID := os.Getenv("MANIFEST_CASE")
+	receipt := manifestresult.New(caseID)
+	if caseID == "mpc" && !t.Failed() {
+		unannouncedInput, unannounced := checkUseCasesConsumeOnlyAnnouncedScenarios(t, receipt)
 		liveState := manifestUseCaseState(remote, power)
 		liveState["functions"] = []spinemodel.FunctionType{
 			spinemodel.FunctionTypeMeasurementDescriptionListData,
 			spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData,
 			spinemodel.FunctionTypeMeasurementListData,
 		}
+		receipt.Record(t)
 		logUseCaseManifest(t, "mpc", "eebus.remote.mpc",
 			map[string]any{"live": input, "unannounced": unannouncedInput},
 			map[string]any{"live": liveState, "unannounced": manifestUseCaseState(unannounced, power)})
 		for _, expected := range want {
 			if expected.key.useCase == power {
 				for _, field := range manifestNumberFields(expected.key, expected.number, expected.unit, got[expected.key]) {
-					t.Log(field)
+					receipt.Log(t, field)
 				}
 			}
 		}
 		for _, entity := range unannounced.Entities {
 			if entity.UseCase == power {
 				_, present := observationNamed(entity, 5, "frequency", "")
-				t.Logf("MANIFEST_FIELD field=unannounced.observation_count expected=1 observed=%d", len(entity.Observations))
-				t.Logf("MANIFEST_FIELD field=unannounced.s5.frequency.present expected=true observed=%t", present)
+				receipt.Logf(t, "MANIFEST_FIELD field=unannounced.observation_count expected=1 observed=%d", len(entity.Observations))
+				receipt.Logf(t, "MANIFEST_FIELD field=unannounced.s5.frequency.present expected=true observed=%t", present)
 			}
 		}
 	}
-	if os.Getenv("MANIFEST_CASE") == "mgcp" && !t.Failed() {
-		unannouncedInput, unannounced := checkUseCasesConsumeOnlyAnnouncedScenarios(t)
+	if caseID == "mgcp" && !t.Failed() {
+		unannouncedInput, unannounced := checkUseCasesConsumeOnlyAnnouncedScenarios(t, receipt)
 		liveState := manifestUseCaseState(remote, grid)
 		liveState["functions"] = []spinemodel.FunctionType{
 			spinemodel.FunctionTypeMeasurementDescriptionListData,
@@ -424,8 +428,9 @@ func TestRemoteUseCasesServeEveryGridAndPowerScenario(t *testing.T) {
 			spinemodel.FunctionTypeDeviceConfigurationKeyValueListData,
 		}
 		witness := &evseCCWitness{
-			raw:   map[string]any{"live": input, "unannounced": unannouncedInput},
-			state: map[string]any{"live": liveState, "unannounced": manifestUseCaseState(unannounced, grid)},
+			raw:     map[string]any{"live": input, "unannounced": unannouncedInput},
+			state:   map[string]any{"live": liveState, "unannounced": manifestUseCaseState(unannounced, grid)},
+			receipt: receipt,
 		}
 		checkGridAbsentValue(t, witness)
 		checkGridRetention(t, witness)
@@ -434,11 +439,12 @@ func TestRemoteUseCasesServeEveryGridAndPowerScenario(t *testing.T) {
 		collectMonitoringManifest(t, witness, "./driver/rows/inbound", "^TestGridFeedInRetainsSignedEvidence$")
 		if !t.Failed() {
 			logUseCaseManifest(t, "mgcp", "eebus.remote.mgcp", witness.raw, witness.state)
+			receipt.Record(t)
 		}
 		for _, expected := range want {
 			if expected.key.useCase == grid {
 				for _, field := range manifestNumberFields(expected.key, expected.number, expected.unit, got[expected.key]) {
-					t.Log(field)
+					receipt.Log(t, field)
 				}
 			}
 		}
@@ -447,10 +453,10 @@ func TestRemoteUseCasesServeEveryGridAndPowerScenario(t *testing.T) {
 }
 
 func TestRemoteUseCasesConsumeOnlyAnnouncedScenarios(t *testing.T) {
-	checkUseCasesConsumeOnlyAnnouncedScenarios(t)
+	checkUseCasesConsumeOnlyAnnouncedScenarios(t, nil)
 }
 
-func checkUseCasesConsumeOnlyAnnouncedScenarios(t *testing.T) (map[string]any, RemoteMonitoringRemote) {
+func checkUseCasesConsumeOnlyAnnouncedScenarios(t *testing.T, receipt *manifestresult.Result) (map[string]any, RemoteMonitoringRemote) {
 	t.Helper()
 	rig := newUseCaseRig(t, "b", strings.Repeat("b", 40), 3,
 		announceBoth([]spinemodel.UseCaseScenarioSupportType{2}, []spinemodel.UseCaseScenarioSupportType{5}))
@@ -472,8 +478,8 @@ func checkUseCasesConsumeOnlyAnnouncedScenarios(t *testing.T) (map[string]any, R
 		for _, entity := range remote.Entities {
 			if entity.UseCase == grid {
 				observation, _ := observationNamed(entity, 2, "power", "")
-				t.Logf("MANIFEST_FIELD field=unannounced.observation_count expected=1 observed=%d", len(entity.Observations))
-				t.Logf("MANIFEST_FIELD field=unannounced.s2.power.source expected=notify observed=%s", observation.Source)
+				receipt.Logf(t, "MANIFEST_FIELD field=unannounced.observation_count expected=1 observed=%d", len(entity.Observations))
+				receipt.Logf(t, "MANIFEST_FIELD field=unannounced.s2.power.source expected=notify observed=%s", observation.Source)
 			}
 		}
 	}
@@ -515,11 +521,11 @@ func checkGridAbsentValue(t *testing.T, witness *evseCCWitness) {
 		witness.state["invalid"] = manifestUseCaseState(remote, grid)
 	}
 	if os.Getenv("MANIFEST_CASE") == "mgcp" {
-		t.Logf("MANIFEST_FIELD field=invalid.observation_count expected=1 observed=%d", len(got))
-		t.Logf("MANIFEST_FIELD field=invalid.s2.power.value expected=0 observed=%g", got[useCaseKey{grid, 2, "power", ""}].Number)
+		witness.result().Logf(t, "MANIFEST_FIELD field=invalid.observation_count expected=1 observed=%d", len(got))
+		witness.result().Logf(t, "MANIFEST_FIELD field=invalid.s2.power.value expected=0 observed=%g", got[useCaseKey{grid, 2, "power", ""}].Number)
 		for _, key := range []useCaseKey{{grid, 4, "energyConsumed", ""}, {grid, 5, "currentPerPhase", ""}, {grid, 7, "frequency", ""}} {
 			_, present := got[key]
-			t.Logf("MANIFEST_FIELD field=invalid.s%d.%s.present expected=false observed=%t", key.scenario, key.name, present)
+			witness.result().Logf(t, "MANIFEST_FIELD field=invalid.s%d.%s.present expected=false observed=%t", key.scenario, key.name, present)
 		}
 	}
 
@@ -619,16 +625,16 @@ func checkGridRetention(t *testing.T, witness *evseCCWitness) {
 		for _, key := range []useCaseKey{powerKey, factorKey} {
 			prefix := fmt.Sprintf("retained.disconnected.s%d.%s", key.scenario, key.name)
 			current, kept := before[key], after[key]
-			t.Logf("MANIFEST_FIELD field=%s.stale expected=true observed=%t", prefix, kept.Stale)
-			t.Logf("MANIFEST_FIELD field=%s.source expected=%s observed=%s", prefix, current.Source, kept.Source)
-			t.Logf("MANIFEST_FIELD field=%s.value_retained expected=true observed=%t", prefix, kept.Number == current.Number)
-			t.Logf("MANIFEST_FIELD field=%s.time_retained expected=true observed=%t", prefix, kept.Updated.Equal(current.Updated))
+			witness.result().Logf(t, "MANIFEST_FIELD field=%s.stale expected=true observed=%t", prefix, kept.Stale)
+			witness.result().Logf(t, "MANIFEST_FIELD field=%s.source expected=%s observed=%s", prefix, current.Source, kept.Source)
+			witness.result().Logf(t, "MANIFEST_FIELD field=%s.value_retained expected=true observed=%t", prefix, kept.Number == current.Number)
+			witness.result().Logf(t, "MANIFEST_FIELD field=%s.time_retained expected=true observed=%t", prefix, kept.Updated.Equal(current.Updated))
 		}
-		t.Logf("MANIFEST_FIELD field=retained.reconnected.s2.power.stale expected=true observed=%t", reconnected[powerKey].Stale)
-		t.Logf("MANIFEST_FIELD field=retained.refreshed.s2.power.value expected=1600 observed=%g", refreshed[powerKey].Number)
-		t.Logf("MANIFEST_FIELD field=retained.refreshed.s2.power.source expected=reply observed=%s", refreshed[powerKey].Source)
-		t.Logf("MANIFEST_FIELD field=retained.refreshed.s2.power.stale expected=false observed=%t", refreshed[powerKey].Stale)
-		t.Logf("MANIFEST_FIELD field=retained.refreshed.s1.powerLimitationFactor.stale expected=true observed=%t", refreshed[factorKey].Stale)
+		witness.result().Logf(t, "MANIFEST_FIELD field=retained.reconnected.s2.power.stale expected=true observed=%t", reconnected[powerKey].Stale)
+		witness.result().Logf(t, "MANIFEST_FIELD field=retained.refreshed.s2.power.value expected=1600 observed=%g", refreshed[powerKey].Number)
+		witness.result().Logf(t, "MANIFEST_FIELD field=retained.refreshed.s2.power.source expected=reply observed=%s", refreshed[powerKey].Source)
+		witness.result().Logf(t, "MANIFEST_FIELD field=retained.refreshed.s2.power.stale expected=false observed=%t", refreshed[powerKey].Stale)
+		witness.result().Logf(t, "MANIFEST_FIELD field=retained.refreshed.s1.powerLimitationFactor.stale expected=true observed=%t", refreshed[factorKey].Stale)
 	}
 
 }

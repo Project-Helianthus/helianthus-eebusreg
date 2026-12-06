@@ -12,6 +12,7 @@ import (
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusservicebridge"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/manifestresult"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 )
@@ -361,11 +362,13 @@ func TestManagedBatterySOCPublishesExactPackOwner(t *testing.T) {
 
 	raw := fmt.Sprintf(`{"measurementDescriptionListData":[{"commodityType":"electricity","measurementId":%d,"measurementType":"percentage","scopeType":"stateOfCharge","unit":"pct"}],"measurementListData":[{"measurementId":%d,"value":{"number":%d,"scale":%d},"valueType":"value"}]}`,
 		measurement, measurement, coefficient, scale)
+	receipt := manifestresult.New("mob-021")
 	t.Log("MANIFEST_RESULT case=mob-021 row=eebus.mob.soc assertion=mob-021")
 	t.Logf(`MANIFEST_INPUT raw=%s state={"partial_read_supported":true,"scenario":2}`, raw)
-	t.Logf("MANIFEST_FIELD field=native.stateOfCharge.value expected=67.39 observed=%g", percent)
-	t.Logf("MANIFEST_FIELD field=native.stateOfCharge.unit expected=pct observed=%s", reading.Unit)
-	t.Logf("MANIFEST_FIELD field=storage.state.soc.coefficient expected=6739 observed=%s", published.Number.Coefficient)
-	t.Logf("MANIFEST_FIELD field=storage.state.soc.exponent expected=-4 observed=%d", published.Number.Exponent10)
-	t.Logf("MANIFEST_FIELD field=storage.state.soc.unit expected=unit.ratio observed=%s", published.Unit)
+	receipt.Logf(t, "MANIFEST_FIELD field=native.stateOfCharge.value expected=67.39 observed=%g", percent)
+	receipt.Logf(t, "MANIFEST_FIELD field=native.stateOfCharge.unit expected=pct observed=%s", reading.Unit)
+	receipt.Logf(t, "MANIFEST_FIELD field=storage.state.soc.coefficient expected=6739 observed=%s", published.Number.Coefficient)
+	receipt.Logf(t, "MANIFEST_FIELD field=storage.state.soc.exponent expected=-4 observed=%d", published.Number.Exponent10)
+	receipt.Logf(t, "MANIFEST_FIELD field=storage.state.soc.unit expected=unit.ratio observed=%s", published.Unit)
+	receipt.Record(t)
 }
