@@ -19,7 +19,7 @@ type visualizationRig struct {
 	battery, pv *spine.EntityRemote
 	feed        func(entity spineapi.EntityRemoteInterface, function spinemodel.FunctionType, data any, classifier spinemodel.CmdClassifierType)
 	entities    func() map[string]RemoteMonitoringEntity
-	fill        func(classifier spinemodel.CmdClassifierType)
+	fill        func(classifier spinemodel.CmdClassifierType) (map[string]any, []spinemodel.FunctionType)
 }
 
 func newVisualizationRig(t *testing.T, name, ski string, batteryScenarios, pvScenarios []spinemodel.UseCaseScenarioSupportType) *visualizationRig {
@@ -55,33 +55,56 @@ func newVisualizationRig(t *testing.T, name, ski string, batteryScenarios, pvSce
 		}
 		return out
 	}
-	rig.fill = func(classifier spinemodel.CmdClassifierType) {
-		rig.feed(rig.battery, spinemodel.FunctionTypeMeasurementDescriptionListData, &spinemodel.MeasurementDescriptionListDataType{
+	rig.fill = func(classifier spinemodel.CmdClassifierType) (map[string]any, []spinemodel.FunctionType) {
+		selected := map[string]spineapi.EntityRemoteInterface{"vabd": rig.battery, "vapd": rig.pv}[os.Getenv("MANIFEST_CASE")]
+		input := map[string]any{"classifier": classifier}
+		var functions []spinemodel.FunctionType
+		var descriptions []spinemodel.MeasurementDescriptionDataType
+		var keys []spinemodel.DeviceConfigurationKeyValueDescriptionDataType
+		feed := func(entity spineapi.EntityRemoteInterface, function spinemodel.FunctionType, data any, class spinemodel.CmdClassifierType) {
+			rig.feed(entity, function, data, class)
+			if entity != selected {
+				return
+			}
+			functions = append(functions, function)
+			switch payload := data.(type) {
+			case *spinemodel.MeasurementDescriptionListDataType:
+				descriptions = payload.MeasurementDescriptionData
+			case *spinemodel.MeasurementListDataType:
+				input["measurements"] = manifestMeasurements(t, descriptions, payload.MeasurementData)
+			case *spinemodel.DeviceConfigurationKeyValueDescriptionListDataType:
+				keys = payload.DeviceConfigurationKeyValueDescriptionData
+			case *spinemodel.DeviceConfigurationKeyValueListDataType:
+				input["configuration"] = []any{manifestConfiguration(keys[0], payload.DeviceConfigurationKeyValueData[0])}
+			}
+		}
+		feed(rig.battery, spinemodel.FunctionTypeMeasurementDescriptionListData, &spinemodel.MeasurementDescriptionListDataType{
 			MeasurementDescriptionData: []spinemodel.MeasurementDescriptionDataType{
 				useCaseDescription(1, spinemodel.MeasurementTypeTypePower, spinemodel.ScopeTypeTypeACPowerTotal, spinemodel.UnitOfMeasurementTypeW),
 				useCaseDescription(2, spinemodel.MeasurementTypeTypeEnergy, spinemodel.ScopeTypeTypeCharge, spinemodel.UnitOfMeasurementTypeWh),
 				useCaseDescription(3, spinemodel.MeasurementTypeTypeEnergy, spinemodel.ScopeTypeTypeDischarge, spinemodel.UnitOfMeasurementTypeWh),
 				useCaseDescription(4, spinemodel.MeasurementTypeTypePercentage, spinemodel.ScopeTypeTypeStateOfCharge, spinemodel.UnitOfMeasurementTypepct),
 			}}, classifier)
-		rig.feed(rig.battery, spinemodel.FunctionTypeMeasurementListData, &spinemodel.MeasurementListDataType{MeasurementData: []spinemodel.MeasurementDataType{
+		feed(rig.battery, spinemodel.FunctionTypeMeasurementListData, &spinemodel.MeasurementListDataType{MeasurementData: []spinemodel.MeasurementDataType{
 			useCaseValue(1, -2500, 0), useCaseValue(2, 8100, 0), useCaseValue(3, 7300, 0), useCaseValue(4, 64, 0),
 		}}, classifier)
-		rig.feed(rig.pv, spinemodel.FunctionTypeMeasurementDescriptionListData, &spinemodel.MeasurementDescriptionListDataType{
+		feed(rig.pv, spinemodel.FunctionTypeMeasurementDescriptionListData, &spinemodel.MeasurementDescriptionListDataType{
 			MeasurementDescriptionData: []spinemodel.MeasurementDescriptionDataType{
 				useCaseDescription(1, spinemodel.MeasurementTypeTypePower, spinemodel.ScopeTypeTypeACPowerTotal, spinemodel.UnitOfMeasurementTypeW),
 				useCaseDescription(2, spinemodel.MeasurementTypeTypeEnergy, spinemodel.ScopeTypeTypeACYieldTotal, spinemodel.UnitOfMeasurementTypeWh),
 			}}, classifier)
-		rig.feed(rig.pv, spinemodel.FunctionTypeMeasurementListData, &spinemodel.MeasurementListDataType{MeasurementData: []spinemodel.MeasurementDataType{
+		feed(rig.pv, spinemodel.FunctionTypeMeasurementListData, &spinemodel.MeasurementListDataType{MeasurementData: []spinemodel.MeasurementDataType{
 			useCaseValue(1, 4200, 0), useCaseValue(2, 91, 6),
 		}}, classifier)
 		key, name := spinemodel.DeviceConfigurationKeyIdType(1), spinemodel.DeviceConfigurationKeyNameTypePeakPowerOfPVSystem
-		rig.feed(rig.pv, spinemodel.FunctionTypeDeviceConfigurationKeyValueDescriptionListData,
+		feed(rig.pv, spinemodel.FunctionTypeDeviceConfigurationKeyValueDescriptionListData,
 			&spinemodel.DeviceConfigurationKeyValueDescriptionListDataType{DeviceConfigurationKeyValueDescriptionData: []spinemodel.DeviceConfigurationKeyValueDescriptionDataType{{KeyId: &key, KeyName: &name}}}, classifier)
 		number, scale := spinemodel.NumberType(10), spinemodel.ScaleType(3)
-		rig.feed(rig.pv, spinemodel.FunctionTypeDeviceConfigurationKeyValueListData,
+		feed(rig.pv, spinemodel.FunctionTypeDeviceConfigurationKeyValueListData,
 			&spinemodel.DeviceConfigurationKeyValueListDataType{DeviceConfigurationKeyValueData: []spinemodel.DeviceConfigurationKeyValueDataType{{
 				KeyId: &key, Value: &spinemodel.DeviceConfigurationKeyValueValueType{ScaledNumber: &spinemodel.ScaledNumberType{Number: &number, Scale: &scale}},
 			}}}, classifier)
+		return input, functions
 	}
 	return rig
 }
@@ -89,9 +112,16 @@ func newVisualizationRig(t *testing.T, name, ski string, batteryScenarios, pvSce
 func TestRemoteUseCasesVisualization(t *testing.T) {
 	const battery, pv = "BatterySystem/visualizationOfAggregatedBatteryData", "PVSystem/visualizationOfAggregatedPhotovoltaicData"
 
+	caseID := os.Getenv("MANIFEST_CASE")
+	useCase := map[string]string{
+		"vabd": string(spinemodel.UseCaseNameTypeVisualizationOfAggregatedBatteryData),
+		"vapd": string(spinemodel.UseCaseNameTypeVisualizationOfAggregatedPhotovoltaicData),
+	}[caseID]
+	witness := &evseCCWitness{raw: map[string]any{}, state: map[string]any{}}
+
 	t.Run("serves every battery and photovoltaic scenario", func(t *testing.T) {
 		rig := newVisualizationRig(t, "v1", strings.Repeat("e", 40), scenarioRange(4), scenarioRange(3))
-		rig.fill(spinemodel.CmdClassifierTypeReply)
+		input, functions := rig.fill(spinemodel.CmdClassifierTypeReply)
 		entities := rig.entities()
 		if len(entities) != 2 || entities[battery].Actor != "BatterySystem" || entities[pv].Actor != "PVSystem" ||
 			len(entities[battery].Scenarios) != 4 || len(entities[pv].Scenarios) != 3 {
@@ -108,13 +138,17 @@ func TestRemoteUseCasesVisualization(t *testing.T) {
 			{battery, 3, "energyDischarged", 7300, "Wh"}, {battery, 4, "stateOfCharge", 64, "%"},
 			{pv, 1, "nominalPeakPower", 10000, "W"}, {pv, 2, "power", 4200, "W"}, {pv, 3, "yieldTotal", 91000000, "Wh"},
 		}
+		if useCase != "" {
+			state := manifestUseCaseState(rig.snapshot(), useCase)
+			state["functions"] = functions
+			witness.raw["live"], witness.state["live"] = input, state
+		}
 		for _, expected := range wants {
 			observation, ok := observationNamed(entities[expected.entity], expected.scenario, expected.name, "")
 			if !ok {
 				t.Errorf("%s scenario %d %s missing", expected.entity, expected.scenario, expected.name)
 				continue
 			}
-			caseID := os.Getenv("MANIFEST_CASE")
 			if (caseID == "vabd" && expected.entity == battery) || (caseID == "vapd" && expected.entity == pv) {
 				prefix := fmt.Sprintf("live.s%d.%s", expected.scenario, expected.name)
 				t.Logf("MANIFEST_FIELD field=%s.kind expected=number observed=%s", prefix, observation.Kind)
@@ -141,7 +175,7 @@ func TestRemoteUseCasesVisualization(t *testing.T) {
 
 	t.Run("an absent or unannounced value is absent never zero", func(t *testing.T) {
 		rig := newVisualizationRig(t, "v2", strings.Repeat("f", 40), []spinemodel.UseCaseScenarioSupportType{1, 4}, scenarioRange(3))
-		rig.fill(spinemodel.CmdClassifierTypeNotify)
+		input, _ := rig.fill(spinemodel.CmdClassifierTypeNotify)
 		entities := rig.entities()
 		for _, missing := range []struct {
 			scenario uint
@@ -154,7 +188,8 @@ func TestRemoteUseCasesVisualization(t *testing.T) {
 		if got, ok := observationNamed(entities[battery], 4, "stateOfCharge", ""); !ok || got.Source != RemoteMonitoringSourceNotify {
 			t.Errorf("announced battery state of charge = %+v, %v", got, ok)
 		}
-		if os.Getenv("MANIFEST_CASE") == "vabd" {
+		if caseID == "vabd" {
+			witness.raw["unannounced"], witness.state["unannounced"] = input, manifestUseCaseState(rig.snapshot(), useCase)
 			_, charged := observationNamed(entities[battery], 2, "energyCharged", "")
 			_, discharged := observationNamed(entities[battery], 3, "energyDischarged", "")
 			soc, _ := observationNamed(entities[battery], 4, "stateOfCharge", "")
@@ -168,6 +203,8 @@ func TestRemoteUseCasesVisualization(t *testing.T) {
 			t.Fatalf("PV without data = %+v, want its scenarios and no observations", got)
 		}
 		if os.Getenv("MANIFEST_CASE") == "vapd" {
+			witness.raw["absent"] = map[string]any{"configuration": []any{}, "measurements": []any{}}
+			witness.state["absent"] = manifestUseCaseState(bare.snapshot(), useCase)
 			got := bare.entities()[pv]
 			t.Logf("MANIFEST_FIELD field=absent.observation_count expected=0 observed=%d", len(got.Observations))
 			t.Logf("MANIFEST_FIELD field=absent.scenario_count expected=3 observed=%d", len(got.Scenarios))
@@ -197,7 +234,7 @@ func TestRemoteUseCasesVisualization(t *testing.T) {
 
 	t.Run("key varies entity use case scenario and remote", func(t *testing.T) {
 		rig := newVisualizationRig(t, "v5", strings.Repeat("c", 40), []spinemodel.UseCaseScenarioSupportType{1}, []spinemodel.UseCaseScenarioSupportType{2})
-		rig.fill(spinemodel.CmdClassifierTypeReply)
+		input, _ := rig.fill(spinemodel.CmdClassifierTypeReply)
 		entities := rig.entities()
 		batteryPower, _ := observationNamed(entities[battery], 1, "power", "")
 		pvPower, _ := observationNamed(entities[pv], 2, "power", "")
@@ -208,6 +245,7 @@ func TestRemoteUseCasesVisualization(t *testing.T) {
 			t.Errorf("PV yield served though scenario 3 is not announced")
 		}
 		if os.Getenv("MANIFEST_CASE") == "vapd" {
+			witness.raw["unannounced_yield"], witness.state["unannounced_yield"] = input, manifestUseCaseState(rig.snapshot(), useCase)
 			_, present := observationNamed(entities[pv], 3, "yieldTotal", "")
 			t.Logf("MANIFEST_FIELD field=unannounced_yield.s2.power.value expected=4200 observed=%g", pvPower.Number)
 			t.Logf("MANIFEST_FIELD field=unannounced_yield.s3.yieldTotal.present expected=false observed=%t", present)
@@ -242,4 +280,16 @@ func TestRemoteUseCasesVisualization(t *testing.T) {
 			t.Fatalf("registered battery = %v, photovoltaic = %v, want both", batteryClient, photovoltaicClient)
 		}
 	})
+
+	if useCase != "" && !t.Failed() {
+		inboundTests := "^Test(AggregatePublication|QualifiedAggregateEnergyKeepsSignedNativeEvidence)$"
+		leafTest := "^TestAggregatePVYieldRequiresQualifiedConsumptionDirection$"
+		if caseID == "vabd" {
+			inboundTests = "^Test(AggregatePublication|AggregateUnavailableKeepsValue|AggregateRatioBounds|QualifiedAggregateEnergyKeepsSignedNativeEvidence)$"
+			leafTest = "^TestAggregateBatteryUsesSystemAndSignedCounters$"
+		}
+		collectMonitoringManifest(t, witness, "./driver/inbound", inboundTests)
+		collectMonitoringManifest(t, witness, "./driver/rows/inbound", leafTest)
+		logUseCaseManifest(t, caseID, "eebus.remote."+caseID, witness.raw, witness.state)
+	}
 }

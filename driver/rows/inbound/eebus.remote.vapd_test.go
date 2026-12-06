@@ -11,6 +11,11 @@ func TestAggregatePVYieldRequiresQualifiedConsumptionDirection(t *testing.T) {
 	in := numeric(useCase, 3, "yieldTotal", "Wh", "-2")
 	in.Direction = model.EnergyDirectionTypeConsume
 	expectQuantity(t, in, "resource.pv_system", "pv.energy.generated", "unit.joule", "72", 2)
+	in.Phase = model.ElectricalConnectionPhaseNameTypeA
+	if got := Project(in); len(got.Facts) != 0 || got.Native.Phase != in.Phase {
+		t.Fatalf("system yield with a phase = %+v", got)
+	}
+	in.Phase = ""
 	for _, direction := range []model.EnergyDirectionType{"", model.EnergyDirectionTypeProduce} {
 		in.Direction = direction
 		if got := Project(in); len(got.Facts) != 0 || got.Native.Number.Coefficient != "-2" {

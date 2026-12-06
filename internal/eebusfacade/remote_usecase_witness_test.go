@@ -727,11 +727,15 @@ func manifestMeasurement(t *testing.T, description spinemodel.MeasurementDescrip
 	if *row.MeasurementId != *description.MeasurementId {
 		t.Fatal("measurement and description IDs differ")
 	}
-	return map[string]any{
+	fields := map[string]any{
 		"commodity": description.CommodityType, "id": *row.MeasurementId,
 		"scope": *description.ScopeType, "type": *description.MeasurementType, "unit": *description.Unit,
-		"scaled_number": []any{*row.Value.Number, *row.Value.Scale},
+		"scaled_number": nil,
 	}
+	if row.Value != nil {
+		fields["scaled_number"] = manifestScale(*row.Value)
+	}
+	return fields
 }
 
 func manifestUseCaseState(remote RemoteMonitoringRemote, useCase string) map[string]any {
@@ -854,4 +858,51 @@ func collectChargerManifest(t *testing.T, vehicle *evseCCWitness) {
 		t.Fatal("TestChargerVehicle emitted no comparator input")
 	}
 	vehicle.raw[input.Scenario], vehicle.state[input.Scenario] = input.Raw, input.State
+}
+
+// collectMonitoringManifest joins observations from an existing test in another package.
+func collectMonitoringManifest(t *testing.T, witness *evseCCWitness, target, tests string) {
+	t.Helper()
+	cmd := exec.Command("go", "test", "-count=1", "-v", "-run", tests, target)
+	cmd.Dir = "../.."
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s: %v\n%s", target, err, output)
+	}
+	if strings.Contains(string(output), "no tests to run") {
+		t.Fatalf("%s matched no tests in %s", tests, target)
+	}
+	for _, line := range strings.Split(string(output), "\n") {
+		if _, field, ok := strings.Cut(line, "MANIFEST_FIELD "); ok {
+			t.Log("MANIFEST_FIELD " + field)
+		}
+		if _, payload, ok := strings.Cut(line, "MANIFEST_MONITORING_INPUT "); ok {
+			var input struct {
+				Scenario   string
+				Raw, State json.RawMessage
+			}
+			if err := json.Unmarshal([]byte(payload), &input); err != nil {
+				t.Fatal(err)
+			}
+			witness.raw[input.Scenario], witness.state[input.Scenario] = input.Raw, input.State
+		}
+	}
+}
+
+func manifestMeasurements(t *testing.T, descriptions []spinemodel.MeasurementDescriptionDataType, readings []spinemodel.MeasurementDataType) []map[string]any {
+	t.Helper()
+	out := make([]map[string]any, 0, len(descriptions))
+	for _, description := range descriptions {
+		for _, row := range readings {
+			if *description.MeasurementId == *row.MeasurementId {
+				out = append(out, manifestMeasurement(t, description, row))
+				break
+			}
+		}
+	}
+	return out
+}
+
+func manifestConfiguration(key spinemodel.DeviceConfigurationKeyValueDescriptionDataType, value spinemodel.DeviceConfigurationKeyValueDataType) map[string]any {
+	return map[string]any{"key_id": value.KeyId, "key_name": key.KeyName, "scaled_number": manifestScale(*value.Value.ScaledNumber)}
 }

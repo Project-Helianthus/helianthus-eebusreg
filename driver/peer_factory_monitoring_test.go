@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strconv"
@@ -22,17 +23,31 @@ func TestGridCurtailmentSourcePreservesNativeCarrierAndRank(t *testing.T) {
 	} {
 		source := eebusfacade.QualifiedConfigurationValue{
 			Device: "test-grid-device", Entity: []uint64{3}, Actor: "GridConnectionPoint", EntityType: test.entity,
-			Field: "powerLimitationFactor", Generation: 1, ObservedAt: time.Unix(1, 0), Unit: "%",
+			Field: "powerLimitationFactor", Generation: 1, ObservedAt: time.Unix(1, 0), Unit: "%", Coefficient: 35,
 		}
 		native := configurationRemote("fixture", 1, []eebusfacade.QualifiedConfigurationValue{source})
-		if len(native.Entities) != 1 || native.Entities[0].Type != test.entity || native.Entities[0].Readings[0].Rank != test.rank {
+		if len(native.Entities) != 1 || native.Entities[0].Type != test.entity || len(native.Entities[0].Readings) != 1 {
+			t.Fatalf("configuration carrier = %+v, want one reading on %s", native.Entities, test.entity)
+		}
+		entity := native.Entities[0]
+		reading := entity.Readings[0]
+		if reading.Rank != test.rank || reading.Text != "35e0" || reading.Unit != "%" {
 			t.Fatalf("configuration provenance = %+v, want %s and rank %q", native.Entities, test.entity, test.rank)
 		}
 		if os.Getenv("MANIFEST_CASE") == "mgcp" {
 			prefix := "carrier_" + strings.ToLower(test.entity)
-			entity := native.Entities[0]
+			data, err := json.Marshal(map[string]any{
+				"scenario": prefix,
+				"raw":      map[string]any{"field": source.Field, "generation": source.Generation, "unit": source.Unit},
+				"state":    map[string]any{"actor": source.Actor, "entity": source.Entity, "entity_type": source.EntityType},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Log("MANIFEST_MONITORING_INPUT " + string(data))
+
 			t.Logf("MANIFEST_FIELD field=%s.entity_type expected=%s observed=%s", prefix, test.entity, entity.Type)
-			t.Logf("MANIFEST_FIELD field=%s.rank expected=%s observed=%s", prefix, test.rank, entity.Readings[0].Rank)
+			t.Logf("MANIFEST_FIELD field=%s.rank expected=%s observed=%s", prefix, test.rank, reading.Rank)
 		}
 
 	}

@@ -56,6 +56,9 @@ func electricalEntityType(entity Entity) string {
 	if entity.Type == "CEM" && entity.Actor == "GridConnectionPoint" {
 		return "GridConnectionPointOfPremises"
 	}
+	if entity.Type == "Battery" && entity.Actor != "Battery" {
+		return "MonitoredUnit"
+	}
 	return entity.Type
 }
 

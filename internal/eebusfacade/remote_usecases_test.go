@@ -277,7 +277,8 @@ func feedUseCaseData(t *testing.T, rig *useCaseRig, classifier spinemodel.CmdCla
 	rig.publishDirect(t, rig.dataEvent(spinemodel.FunctionTypeDeviceConfigurationKeyValueDescriptionListData, keys, classifier))
 	rig.publishDirect(t, rig.dataEvent(spinemodel.FunctionTypeMeasurementListData, values, classifier))
 	rig.publishDirect(t, rig.dataEvent(spinemodel.FunctionTypeDeviceConfigurationKeyValueListData, factor, classifier))
-	if os.Getenv("MANIFEST_CASE") != "mpc" {
+	caseID := os.Getenv("MANIFEST_CASE")
+	if caseID != "mpc" && caseID != "mgcp" {
 		return nil
 	}
 	phaseByMeasurement := make(map[spinemodel.MeasurementIdType]spinemodel.ElectricalConnectionPhaseNameType)
@@ -288,7 +289,13 @@ func feedUseCaseData(t *testing.T, rig *useCaseRig, classifier spinemodel.CmdCla
 	for index, description := range descriptions.MeasurementDescriptionData {
 		switch *description.ScopeType {
 		case spinemodel.ScopeTypeTypeGridFeedIn, spinemodel.ScopeTypeTypeGridConsumption:
-			continue
+			if caseID == "mpc" {
+				continue
+			}
+		case spinemodel.ScopeTypeTypeACPower, spinemodel.ScopeTypeTypeACEnergyConsumed, spinemodel.ScopeTypeTypeACEnergyProduced:
+			if caseID == "mgcp" {
+				continue
+			}
 		}
 		row := values.MeasurementData[index]
 		measurement := manifestMeasurement(t, description, row)
@@ -297,7 +304,11 @@ func feedUseCaseData(t *testing.T, rig *useCaseRig, classifier spinemodel.CmdCla
 		}
 		measurements = append(measurements, measurement)
 	}
-	return map[string]any{"classifier": classifier, "measurements": measurements}
+	input := map[string]any{"classifier": classifier, "measurements": measurements}
+	if caseID == "mgcp" {
+		input["configuration"] = []any{manifestConfiguration(keys.DeviceConfigurationKeyValueDescriptionData[0], factor.DeviceConfigurationKeyValueData[0])}
+	}
+	return input
 }
 
 type useCaseKey struct {
@@ -403,6 +414,27 @@ func TestRemoteUseCasesServeEveryGridAndPowerScenario(t *testing.T) {
 		}
 	}
 	if os.Getenv("MANIFEST_CASE") == "mgcp" && !t.Failed() {
+		unannouncedInput, unannounced := checkUseCasesConsumeOnlyAnnouncedScenarios(t)
+		liveState := manifestUseCaseState(remote, grid)
+		liveState["functions"] = []spinemodel.FunctionType{
+			spinemodel.FunctionTypeMeasurementDescriptionListData,
+			spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData,
+			spinemodel.FunctionTypeDeviceConfigurationKeyValueDescriptionListData,
+			spinemodel.FunctionTypeMeasurementListData,
+			spinemodel.FunctionTypeDeviceConfigurationKeyValueListData,
+		}
+		witness := &evseCCWitness{
+			raw:   map[string]any{"live": input, "unannounced": unannouncedInput},
+			state: map[string]any{"live": liveState, "unannounced": manifestUseCaseState(unannounced, grid)},
+		}
+		checkGridAbsentValue(t, witness)
+		checkGridRetention(t, witness)
+		collectMonitoringManifest(t, witness, "./driver/inbound", "^TestGrid(Publication|RejectsSignedQuantities)$")
+		collectMonitoringManifest(t, witness, "./driver", "^TestGridCurtailmentSourcePreservesNativeCarrierAndRank$")
+		collectMonitoringManifest(t, witness, "./driver/rows/inbound", "^TestGridFeedInRetainsSignedEvidence$")
+		if !t.Failed() {
+			logUseCaseManifest(t, "mgcp", "eebus.remote.mgcp", witness.raw, witness.state)
+		}
 		for _, expected := range want {
 			if expected.key.useCase == grid {
 				for _, field := range manifestNumberFields(expected.key, expected.number, expected.unit, got[expected.key]) {
@@ -450,6 +482,11 @@ func checkUseCasesConsumeOnlyAnnouncedScenarios(t *testing.T) (map[string]any, R
 }
 
 func TestRemoteUseCasesAbsentValueIsAbsentNeverZero(t *testing.T) {
+	checkGridAbsentValue(t, nil)
+}
+
+func checkGridAbsentValue(t *testing.T, witness *evseCCWitness) {
+	t.Helper()
 	rig := newUseCaseRig(t, "c", strings.Repeat("c", 40), 3, announceBoth(scenarioRange(7), nil))
 	descriptions := &spinemodel.MeasurementDescriptionListDataType{MeasurementDescriptionData: []spinemodel.MeasurementDescriptionDataType{
 		useCaseDescription(1, spinemodel.MeasurementTypeTypePower, spinemodel.ScopeTypeTypeACPowerTotal, spinemodel.UnitOfMeasurementTypeW),
@@ -463,13 +500,19 @@ func TestRemoteUseCasesAbsentValueIsAbsentNeverZero(t *testing.T) {
 	}}
 	rig.publishDirect(t, rig.dataEvent(spinemodel.FunctionTypeMeasurementDescriptionListData, descriptions, spinemodel.CmdClassifierTypeReply))
 	rig.publishDirect(t, rig.dataEvent(spinemodel.FunctionTypeMeasurementListData, values, spinemodel.CmdClassifierTypeReply))
-	got := useCaseObservationsByKey(t, rig.snapshot())
+	remote := rig.snapshot()
+	got := useCaseObservationsByKey(t, remote)
 	grid := string(spinemodel.UseCaseNameTypeMonitoringOfGridConnectionPoint)
 	if len(got) != 1 {
 		t.Fatalf("observations = %+v, want only the real zero power value", got)
 	}
 	if observation, ok := got[useCaseKey{grid, 2, "power", ""}]; !ok || observation.Number != 0 {
 		t.Fatalf("power = %+v, want the value the remote sent", observation)
+	}
+	if witness != nil {
+		witness.raw["invalid"] = map[string]any{"classifier": spinemodel.CmdClassifierTypeReply,
+			"measurements": manifestMeasurements(t, descriptions.MeasurementDescriptionData, values.MeasurementData)}
+		witness.state["invalid"] = manifestUseCaseState(remote, grid)
 	}
 	if os.Getenv("MANIFEST_CASE") == "mgcp" {
 		t.Logf("MANIFEST_FIELD field=invalid.observation_count expected=1 observed=%d", len(got))
@@ -483,38 +526,53 @@ func TestRemoteUseCasesAbsentValueIsAbsentNeverZero(t *testing.T) {
 }
 
 func TestRemoteUseCasesStaleAfterDisconnectKeepsValueAndTime(t *testing.T) {
+	checkGridRetention(t, nil)
+}
+
+func checkGridRetention(t *testing.T, witness *evseCCWitness) {
+	t.Helper()
 	rig := newUseCaseRig(t, "d", strings.Repeat("d", 40), 3, announceBoth(scenarioRange(7), nil))
 	grid := string(spinemodel.UseCaseNameTypeMonitoringOfGridConnectionPoint)
 	descriptions := &spinemodel.MeasurementDescriptionListDataType{MeasurementDescriptionData: []spinemodel.MeasurementDescriptionDataType{
 		useCaseDescription(1, spinemodel.MeasurementTypeTypePower, spinemodel.ScopeTypeTypeACPowerTotal, spinemodel.UnitOfMeasurementTypeW),
 	}}
 	rig.publishDirect(t, rig.dataEvent(spinemodel.FunctionTypeMeasurementDescriptionListData, descriptions, spinemodel.CmdClassifierTypeReply))
+	var sequence []any
+	feedPower := func(value int64, classifier spinemodel.CmdClassifierType) {
+		row := useCaseValue(1, value, 0)
+		rig.publishDirect(t, rig.dataEvent(spinemodel.FunctionTypeMeasurementListData,
+			&spinemodel.MeasurementListDataType{MeasurementData: []spinemodel.MeasurementDataType{row}}, classifier))
+		if witness != nil {
+			sequence = append(sequence, []any{classifier, manifestMeasurement(t, descriptions.MeasurementDescriptionData[0], row)})
+		}
+	}
 	notifiedAt := rig.clock.Now()
-	rig.publishDirect(t, rig.dataEvent(spinemodel.FunctionTypeMeasurementListData,
-		&spinemodel.MeasurementListDataType{MeasurementData: []spinemodel.MeasurementDataType{useCaseValue(1, 1500, 0)}},
-		spinemodel.CmdClassifierTypeNotify))
+	feedPower(1500, spinemodel.CmdClassifierTypeNotify)
 	rig.clock.set(notifiedAt.Add(time.Minute))
 	repliedAt := rig.clock.Now()
 	key := spinemodel.DeviceConfigurationKeyIdType(3)
 	name := spinemodel.DeviceConfigurationKeyNameTypePvCurtailmentLimitFactor
+	description := spinemodel.DeviceConfigurationKeyValueDescriptionDataType{KeyId: &key, KeyName: &name}
+	reply := spinemodel.CmdClassifierTypeReply
 	rig.publishDirect(t, rig.dataEvent(spinemodel.FunctionTypeDeviceConfigurationKeyValueDescriptionListData,
-		&spinemodel.DeviceConfigurationKeyValueDescriptionListDataType{DeviceConfigurationKeyValueDescriptionData: []spinemodel.DeviceConfigurationKeyValueDescriptionDataType{{KeyId: &key, KeyName: &name}}},
-		spinemodel.CmdClassifierTypeReply))
+		&spinemodel.DeviceConfigurationKeyValueDescriptionListDataType{DeviceConfigurationKeyValueDescriptionData: []spinemodel.DeviceConfigurationKeyValueDescriptionDataType{description}}, reply))
 	number, scale := spinemodel.NumberType(60), spinemodel.ScaleType(0)
+	value := spinemodel.DeviceConfigurationKeyValueDataType{
+		KeyId: &key, Value: &spinemodel.DeviceConfigurationKeyValueValueType{ScaledNumber: &spinemodel.ScaledNumberType{Number: &number, Scale: &scale}},
+	}
 	rig.publishDirect(t, rig.dataEvent(spinemodel.FunctionTypeDeviceConfigurationKeyValueListData,
-		&spinemodel.DeviceConfigurationKeyValueListDataType{DeviceConfigurationKeyValueData: []spinemodel.DeviceConfigurationKeyValueDataType{{
-			KeyId: &key, Value: &spinemodel.DeviceConfigurationKeyValueValueType{ScaledNumber: &spinemodel.ScaledNumberType{Number: &number, Scale: &scale}},
-		}}}, spinemodel.CmdClassifierTypeReply))
+		&spinemodel.DeviceConfigurationKeyValueListDataType{DeviceConfigurationKeyValueData: []spinemodel.DeviceConfigurationKeyValueDataType{value}}, reply))
+	if witness != nil {
+		sequence = append(sequence, []any{reply, manifestConfiguration(description, value)})
+	}
 	rig.clock.set(repliedAt.Add(time.Hour))
 
-	before := useCaseObservationsByKey(t, rig.snapshot())
+	remote := rig.snapshot()
+	before := useCaseObservationsByKey(t, remote)
 	rig.sessions.set(1, false)
-	rig.publishDirect(t, rig.dataEvent(spinemodel.FunctionTypeMeasurementListData,
-		&spinemodel.MeasurementListDataType{MeasurementData: []spinemodel.MeasurementDataType{useCaseValue(1, 1800, 0)}},
-		spinemodel.CmdClassifierTypeReply))
-	rig.publishDirect(t, rig.dataEvent(spinemodel.FunctionTypeMeasurementListData,
-		&spinemodel.MeasurementListDataType{MeasurementData: []spinemodel.MeasurementDataType{useCaseValue(1, 1900, 0)}},
-		spinemodel.CmdClassifierTypeNotify))
+	sequence = append(sequence, "disconnect")
+	feedPower(1800, reply)
+	feedPower(1900, spinemodel.CmdClassifierTypeNotify)
 	after := useCaseObservationsByKey(t, rig.useCases.snapshot([]runtimeGraphObservation{rig.observation(false)}).Remotes[0])
 	for _, key := range []useCaseKey{{grid, 2, "power", ""}, {grid, 1, "powerLimitationFactor", ""}} {
 		current, retained := before[key], after[key]
@@ -535,14 +593,19 @@ func TestRemoteUseCasesStaleAfterDisconnectKeepsValueAndTime(t *testing.T) {
 	}
 
 	rig.sessions.set(2, true)
+	sequence = append(sequence, "reconnect")
 	reconnected := useCaseObservationsByKey(t, rig.snapshot())
 	if !reconnected[useCaseKey{grid, 2, "power", ""}].Stale {
 		t.Fatalf("a value from the previous connection must stay stale until the remote replies again")
 	}
 	rig.clock.set(repliedAt.Add(2 * time.Hour))
-	rig.publishDirect(t, rig.dataEvent(spinemodel.FunctionTypeMeasurementListData,
-		&spinemodel.MeasurementListDataType{MeasurementData: []spinemodel.MeasurementDataType{useCaseValue(1, 1600, 0)}},
-		spinemodel.CmdClassifierTypeReply))
+	feedPower(1600, reply)
+	if witness != nil {
+		witness.raw["retained"] = map[string]any{"sequence": sequence}
+		state := manifestUseCaseState(remote, grid)
+		state["reconnect_session_index"], _ = rig.sessions.get(rig.ski)
+		witness.state["retained"] = state
+	}
 	refreshed := useCaseObservationsByKey(t, rig.snapshot())
 	if power := refreshed[useCaseKey{grid, 2, "power", ""}]; power.Stale || power.Number != 1600 || power.Source != RemoteMonitoringSourceReply {
 		t.Fatalf("power after the new reply = %+v", power)

@@ -9,7 +9,8 @@ import (
 )
 
 func TestAggregatePublication(t *testing.T) {
-	result, session := publish(t, electricalScope("instance.aggregate"), aggregateRemote("50"))
+	remote := aggregateRemote("50")
+	result, session := publish(t, electricalScope("instance.aggregate"), remote)
 	assertNoAccuracy(t, result)
 	peak := requireFact(t, result, "resource.pv_system", "pv.nameplate.peak_power", "4000")
 	requireQuantity(t, peak, "4", 3, "unit.watt")
@@ -73,6 +74,8 @@ func TestAggregatePublication(t *testing.T) {
 	ratio := requireFact(t, other, "resource.storage_system", "storage.system.state_of_charge", "80")
 	requireQuantity(t, ratio, "8", -1, "unit.ratio")
 	if os.Getenv("MANIFEST_CASE") == "vabd" {
+		entity := remote.Entities[1]
+		logMonitoringInput(t, "normalized", remote, entity, monitoringReadings(entity, "stateOfCharge", "power", "energyCharged", "energyDischarged"), nil)
 		t.Logf("MANIFEST_FIELD field=normalized.storage.system.ac_power.subject expected=%s observed=%v", "resource.storage_system", battery.SubjectKind)
 		t.Logf("MANIFEST_FIELD field=normalized.storage.system.ac_power.coefficient expected=%s observed=%v", "-8", battery.Coefficient)
 		t.Logf("MANIFEST_FIELD field=normalized.storage.system.ac_power.exponent expected=%s observed=%v", "2", battery.Exponent)
@@ -94,6 +97,8 @@ func TestAggregatePublication(t *testing.T) {
 	}
 
 	if os.Getenv("MANIFEST_CASE") == "vapd" {
+		entity := remote.Entities[0]
+		logMonitoringInput(t, "normalized", remote, entity, monitoringReadings(entity, "nominalPeakPower", "power", "yieldTotal"), nil)
 		t.Logf("MANIFEST_FIELD field=normalized.pv.nameplate.peak_power.subject expected=%s observed=%v", "resource.pv_system", peak.SubjectKind)
 		t.Logf("MANIFEST_FIELD field=normalized.pv.nameplate.peak_power.coefficient expected=%s observed=%v", "4", peak.Coefficient)
 		t.Logf("MANIFEST_FIELD field=normalized.pv.nameplate.peak_power.exponent expected=%s observed=%v", "3", peak.Exponent)
@@ -120,7 +125,8 @@ func TestAggregateUnavailableKeepsValue(t *testing.T) {
 		t.Fatal(err)
 	}
 	session := newHost()
-	if _, err := publisher.Apply(context.Background(), session, []Remote{aggregateRemote("50")}); err != nil {
+	initial := aggregateRemote("50")
+	if _, err := publisher.Apply(context.Background(), session, []Remote{initial}); err != nil {
 		t.Fatal(err)
 	}
 	remote := aggregateRemote("50")
@@ -134,6 +140,8 @@ func TestAggregateUnavailableKeepsValue(t *testing.T) {
 		t.Fatalf("unavailable = %+v", fact)
 	}
 	if os.Getenv("MANIFEST_CASE") == "vabd" {
+		entity := initial.Entities[1]
+		logMonitoringInput(t, "unavailable_soc", initial, entity, monitoringReadings(entity, "stateOfCharge"), []bool{initial.Ready, remote.Ready})
 		t.Logf("MANIFEST_FIELD field=unavailable_soc.storage.system.state_of_charge.subject expected=%s observed=%v", "resource.storage_system", fact.SubjectKind)
 		t.Logf("MANIFEST_FIELD field=unavailable_soc.storage.system.state_of_charge.coefficient expected=%s observed=%v", "5", fact.Coefficient)
 		t.Logf("MANIFEST_FIELD field=unavailable_soc.storage.system.state_of_charge.exponent expected=%s observed=%v", "-1", fact.Exponent)
@@ -144,14 +152,17 @@ func TestAggregateUnavailableKeepsValue(t *testing.T) {
 }
 
 func TestAggregateRatioBounds(t *testing.T) {
-	result, _ := publish(t, electricalScope("instance.aggregate"), aggregateRemote("150"))
+	remote := aggregateRemote("150")
+	result, _ := publish(t, electricalScope("instance.aggregate"), remote)
 	denyFact(t, result, "storage.system.state_of_charge", "150")
 	if !gapSet(result)["device.plant:ratio_out_of_range:stateOfCharge"] {
 		t.Fatalf("gaps = %+v", result.Gaps)
 	}
 	if os.Getenv("MANIFEST_CASE") == "vabd" {
+		entity := remote.Entities[1]
+		logMonitoringInput(t, "invalid_soc", remote, entity, monitoringReadings(entity, "stateOfCharge"), nil)
 		t.Logf("MANIFEST_FIELD field=invalid_soc.storage.system.state_of_charge.present expected=%s observed=%v", "false", manifestHasFact(result, "storage.system.state_of_charge"))
-		t.Logf("MANIFEST_FIELD field=invalid_soc.gap.ratio_out_of_range:stateOfCharge expected=%s observed=%v", "true", gapSet(result)["device.plant:ratio_out_of_range:stateOfCharge"])
+		t.Logf("MANIFEST_FIELD field=invalid_soc.gap.ratio_out_of_range:stateOfCharge expected=%s observed=%v", "true", gapSet(result)[remote.Device+":ratio_out_of_range:stateOfCharge"])
 	}
 
 }

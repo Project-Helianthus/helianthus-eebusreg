@@ -1,0 +1,50 @@
+{
+  "rows": {
+    "phase-obligation": {
+      "signature": {
+        "family": "spine",
+        "inverse": "same-keyed-disable same-instance",
+        "selector_fields": [
+          "driver_instance",
+          "remote_device",
+          "entity",
+          "feature_type",
+          "function",
+          "description_key",
+          "phase"
+        ]
+      }
+    },
+    "cevc-time-series": {
+      "signature": {
+        "family": "spine",
+        "inverse": "same-series-slot-list",
+        "selector_fields": [
+          "driver_instance",
+          "remote_device",
+          "entity",
+          "feature_type",
+          "function",
+          "description_key",
+          "series",
+          "slot"
+        ]
+      }
+    },
+    "cevc-tariff": {
+      "signature": {
+        "family": "spine",
+        "inverse": "same-tariff",
+        "selector_fields": [
+          "driver_instance",
+          "remote_device",
+          "entity",
+          "feature_type",
+          "function",
+          "description_key",
+          "tariff"
+        ]
+      }
+    }
+  }
+}

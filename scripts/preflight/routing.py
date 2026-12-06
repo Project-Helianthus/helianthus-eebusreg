@@ -85,11 +85,24 @@ def destination_sealed(manifest, repository_names):
     donor = (manifest.get("donor") or {}).get("repository")
     sealed = set()
     for entry in manifest.get("paths") or []:
-        if entry.get("repository") == donor:
-            continue
         if entry.get("repository") not in repository_names:
             continue
-        sealed.update(entry.get("paths") or [])
+        paths = entry.get("paths") or []
+        if entry.get("repository") == donor:
+            # The manifest checker seals both sides in one list for this repository.
+            destinations = manifest.get("destinations")
+            if not isinstance(destinations, list):
+                continue
+            recorded = {
+                item["path"]
+                for item in destinations
+                if isinstance(item, dict)
+                and item.get("repository") == donor
+                and isinstance(item.get("path"), str)
+            }
+            sealed.update(recorded.intersection(paths))
+        else:
+            sealed.update(paths)
     return sealed
 
 
@@ -97,8 +110,8 @@ def select_manifest(loaded, changed_paths, repository_names=THIS_REPOSITORY):
     """Return (path, manifest), ('ambiguous', matches), or (None, None).
 
     Coverage is the changed paths contained by one recorded row's sealed
-    destination paths. Donor paths are not destination coverage. An equal
-    tie is not treated as no match.
+    destination paths. A shared donor and destination list requires an explicit
+    destination record for each covered path. Equal best matches are ambiguous.
     """
     changed = [path for path in changed_paths if path]
     if not changed:

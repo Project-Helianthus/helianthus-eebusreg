@@ -3,9 +3,12 @@ package eebusruntime_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/netip"
 	"reflect"
 	"slices"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -74,6 +77,27 @@ func TestBatteryMonitoringRetainsSOCWhenInverterReparents(t *testing.T) {
 
 const familyPhaseTimeout = 30 * time.Second
 
+func TestFamilySecondHostReadinessRequiresPublication(t *testing.T) {
+	firstResume := make(chan struct{})
+	close(firstResume)
+	ctx, cancel := context.WithTimeout(context.Background(), familyPhaseTimeout)
+	defer cancel()
+	if err := waitFamilyOutputReady(ctx, firstResume, func(string) bool { return true }); err != nil {
+		t.Fatalf("complete publication: %v", err)
+	}
+	for _, entity := range familyEntities {
+		t.Run(entity.resource, func(t *testing.T) {
+			err := waitFamilyOutputReady(ctx, firstResume, func(resource string) bool {
+				return resource != entity.resource
+			})
+			want := fmt.Sprintf("initial family output is missing entity %q", entity.resource)
+			if err == nil || err.Error() != want {
+				t.Fatalf("readiness with one unpublished entity: got %v, want %q", err, want)
+			}
+		})
+	}
+}
+
 func TestFamilySecondHost(t *testing.T) {
 	var before map[string]familyPlacement
 	var beforeWire map[string][][]uint
@@ -84,7 +108,8 @@ func TestFamilySecondHost(t *testing.T) {
 		t.Run(lifecycle, func(t *testing.T) {
 			startupCtx, cancelStartup := context.WithTimeout(context.Background(), familyPhaseTimeout)
 			defer cancelStartup()
-			factory, startup, owners := startSecondHostFamilies(t, startupCtx, stateRoot, true)
+			clock := eebusruntime.NewFamilyRoomClock()
+			factory, startup, owners := startSecondHostFamiliesWithClock(t, startupCtx, stateRoot, true, clock)
 			cancelStartup()
 			peer := familyPeer(t, factory)
 			wire := peer.discover(t)
@@ -101,12 +126,19 @@ func TestFamilySecondHost(t *testing.T) {
 			t.Run("committed_cut", func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), familyPhaseTimeout)
 				defer cancel()
-				assertFamilyCut(t, ctx, startup.session)
+				assertFamilyCut(t, ctx, startup.session, clock.Now())
 			})
 			var rooms map[string]familyRoomReadback
 			t.Run("room_settings", func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), familyPhaseTimeout)
 				defer cancel()
+				defer func() {
+					keyed := offlinepeer.FamilyKeyedRoomWrites(startup.session)
+					t.Logf("room settings: %d scoped keyed writes, %d owner dispatches", len(keyed), len(owners.PeerDispatches("rooms")))
+					for _, write := range keyed {
+						t.Log(write)
+					}
+				}()
 				rooms = assertFamilyRoomSettings(t, ctx, peer, current, owners, startup.session, true)
 			})
 			t.Run("heat_pump", func(t *testing.T) {
@@ -148,12 +180,13 @@ func TestFamilySecondHost(t *testing.T) {
 	}
 }
 
-func assertFamilyCut(t *testing.T, ctx context.Context, session semdriver.Session) {
+func assertFamilyCut(t *testing.T, ctx context.Context, session semdriver.Session, observedAt time.Time) {
 	t.Helper()
 	cut, err := session.SemanticInput().Capture(ctx, semdriver.Filter{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	logFamilyRoomObservationAges(t, cut, observedAt)
 	for _, field := range []semreg.DefinitionID{
 		"pv.ac.frequency", "pv.temperature.inverter", "pv.string.power", "pv.string.current", "pv.string.voltage", "storage.state.soc",
 		"infrastructure.ac.frequency", "infrastructure.energy.import", "evse.vehicle.state_of_charge",
@@ -187,6 +220,34 @@ func assertFamilyCut(t *testing.T, ctx context.Context, session semdriver.Sessio
 			})
 		}) {
 			t.Errorf("ordinary Session cut missing qualified %s %s → %s", edge.definition, edge.from, edge.to)
+		}
+	}
+}
+
+func logFamilyRoomObservationAges(t *testing.T, cut semdriver.SemanticCut, observedAt time.Time) {
+	t.Helper()
+	for _, route := range cut.SettingRoutes {
+		if route.Operation.ID != "thermal.room.operation_set_heating_setpoint" {
+			continue
+		}
+		for _, snapshot := range cut.Snapshots {
+			for _, fact := range snapshot.Facts {
+				if !reflect.DeepEqual(fact.Key, route.For.Key) {
+					continue
+				}
+				for _, candidate := range fact.Candidates {
+					if candidate.BindingID == nil || *candidate.BindingID != route.Route.BindingID {
+						continue
+					}
+					receipt, err := strconv.ParseInt(string(candidate.Times.ReceivedAt.UnixNanoseconds), 10, 64)
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Logf("keyed room %s binding %s candidate %s age at admission clock %s, freshness limit %sns",
+						route.For.Subject.ID, *candidate.BindingID, candidate.CandidateID,
+						observedAt.Sub(time.Unix(0, receipt)), candidate.FreshnessPolicy.FreshForNS)
+				}
+			}
 		}
 	}
 }
@@ -242,14 +303,29 @@ func startSecondHostFamilies(t *testing.T, ctx context.Context, stateRoot string
 	configure ...func(*eebusruntime.SecondHostPowerOwnerFactory),
 ) (*secondHostPeerFactory, secondHostPeerStartup, *eebusruntime.SecondHostPowerOwnerFactory) {
 	t.Helper()
+	return startSecondHostFamiliesWithClock(t, ctx, stateRoot, withScalar, nil, configure...)
+}
+
+func startSecondHostFamiliesWithClock(t *testing.T, ctx context.Context, stateRoot string, withScalar bool,
+	clock *eebusruntime.FamilyRoomClock, configure ...func(*eebusruntime.SecondHostPowerOwnerFactory),
+) (*secondHostPeerFactory, secondHostPeerStartup, *eebusruntime.SecondHostPowerOwnerFactory) {
+	t.Helper()
+	begin := time.Now()
+	var phaseMu sync.Mutex
+	phases := make(map[string]time.Duration)
+	mark := func(phase string) {
+		phaseMu.Lock()
+		defer phaseMu.Unlock()
+		phases[phase] = time.Since(begin).Round(time.Millisecond)
+	}
 	factory := newSecondHostPeerFactory(t)
 	owners := eebusruntime.NewSecondHostFamilyOwners(t, withScalar)
 	for _, configureOwner := range configure {
 		configureOwner(owners)
 	}
-	ready := make(chan struct{})
-	settled := make(chan struct{})
-	factory.wrapSession = offlinepeer.CaptureFamilySession(ready, settled)
+	ownersReady := make(chan struct{})
+	firstResume := make(chan struct{})
+	factory.wrapSession = offlinepeer.CaptureFamilySession(ownersReady, firstResume, mark)
 	raw, err := json.Marshal(eebusruntime.Config{
 		Enabled: true, StateRoot: stateRoot, Interface: "offline-peer",
 		ListenAddress: netip.MustParseAddrPort("192.0.2.10:4814"), PairingPolicy: eebusruntime.PairingPolicyClosed,
@@ -261,9 +337,13 @@ func startSecondHostFamilies(t *testing.T, ctx context.Context, stateRoot string
 	for _, owner := range []semdriver.InstanceKey{"storage-interface", "ac-storage-interface", "rooms", "heat-pump", "evse"} {
 		instances = append(instances, host.InstanceConfig{Kind: owners.Kind(), Instance: owner, Enabled: true})
 	}
-	site, err := host.Open(ctx, host.Config{
+	hostConfig := host.Config{
 		InstallationKey: "offline-family-fixture", BridgeID: "bridge.family", StateDir: t.TempDir(), Instances: instances,
-	}, factory, owners)
+	}
+	if clock != nil {
+		hostConfig.Clock = clock
+	}
+	site, err := host.Open(ctx, hostConfig, factory, owners)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,15 +365,61 @@ func startSecondHostFamilies(t *testing.T, ctx context.Context, stateRoot string
 		if err := site.WaitInitial(ctx); err != nil {
 			t.Fatal(err)
 		}
-		close(ready)
-		select {
-		case <-settled:
-		case <-ctx.Done():
-			t.Fatal("output did not settle the initial cut", ctx.Err())
+		if clock != nil {
+			clock.Hold()
+		}
+		mark("owners ready")
+		close(ownersReady)
+		if err := waitFamilyOutputReady(ctx, firstResume, startup.binding.EntityPresent); err != nil {
+			phaseMu.Lock()
+			t.Logf("family startup elapsed markers: %v", phases)
+			phaseMu.Unlock()
+			if ctx.Err() != nil {
+				logFamilyOutputAtTimeout(t, startup.binding)
+			}
+			t.Fatal(err)
 		}
 		return factory, startup, owners
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 		return nil, secondHostPeerStartup{}, nil
+	}
+}
+
+func waitFamilyOutputReady(ctx context.Context, firstResume <-chan struct{}, entityPresent func(string) bool) error {
+	select {
+	case <-firstResume:
+	case <-ctx.Done():
+		return fmt.Errorf("output did not settle the initial cut: %w", ctx.Err())
+	}
+	for _, entity := range familyEntities {
+		if !entityPresent(entity.resource) {
+			return fmt.Errorf("initial family output is missing entity %q", entity.resource)
+		}
+	}
+	return nil
+}
+
+func logFamilyOutputAtTimeout(t *testing.T, binding *eebusruntime.OutputBinding) {
+	t.Helper()
+	published := make(chan int, 1)
+	go func() {
+		count := 0
+		for _, entity := range familyEntities {
+			if binding.EntityPresent(entity.resource) {
+				count++
+			}
+		}
+		published <- count
+	}()
+	// A stuck output may hold the binding lock. Limit the wait for diagnostics
+	// independently of the already-expired startup deadline.
+	timer := time.NewTimer(250 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case count := <-published:
+		t.Logf("family output after timeout: %d/%d expected entities present", count, len(familyEntities))
+	case <-timer.C:
+		t.Log("family output after timeout: binding state read timed out")
 	}
 }
