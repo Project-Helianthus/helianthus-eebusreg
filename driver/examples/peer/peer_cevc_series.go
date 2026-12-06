@@ -239,9 +239,6 @@ func (s *CEVCTimeSeries) Write(sel CEVCTimeSeriesSelector, period model.TimePeri
 }
 
 // Inverse removes every slot of the selected series and leaves every other series.
-// The filter names the series id and the timeSeriesSlot element. A filter that also
-// names timeSeriesSlotId is not sent: on the pinned receiver that selector removes
-// the whole series, sibling slot included.
 func (s *CEVCTimeSeries) Inverse(sel CEVCTimeSeriesSelector) (CEVCTimeSeriesReceipt, error) {
 	return s.engine.Inverse(sel)
 }
