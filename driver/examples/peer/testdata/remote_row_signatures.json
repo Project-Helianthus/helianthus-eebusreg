@@ -45,6 +45,107 @@
           "tariff"
         ]
       }
+    },
+    "mgcp": {
+      "signature": {
+        "family": "spine",
+        "inverse": "none",
+        "selector_fields": [
+          "entity",
+          "actor",
+          "use_case"
+        ]
+      }
+    },
+    "mpc": {
+      "signature": {
+        "family": "spine",
+        "inverse": "none",
+        "selector_fields": [
+          "entity",
+          "actor",
+          "use_case"
+        ]
+      }
+    },
+    "evsecc": {
+      "signature": {
+        "family": "spine",
+        "inverse": "none",
+        "selector_fields": [
+          "entity",
+          "actor",
+          "use_case"
+        ]
+      }
+    },
+    "evcc": {
+      "signature": {
+        "family": "spine",
+        "inverse": "none",
+        "selector_fields": [
+          "entity",
+          "actor",
+          "use_case"
+        ]
+      }
+    },
+    "evcem": {
+      "signature": {
+        "family": "spine",
+        "inverse": "none",
+        "selector_fields": [
+          "entity",
+          "actor",
+          "use_case"
+        ]
+      }
+    },
+    "evsoc": {
+      "signature": {
+        "family": "spine",
+        "inverse": "none",
+        "selector_fields": [
+          "entity",
+          "actor",
+          "use_case"
+        ]
+      }
+    },
+    "vabd": {
+      "signature": {
+        "family": "spine",
+        "inverse": "none",
+        "selector_fields": [
+          "entity",
+          "actor",
+          "use_case"
+        ]
+      }
+    },
+    "vapd": {
+      "signature": {
+        "family": "spine",
+        "inverse": "none",
+        "selector_fields": [
+          "entity",
+          "actor",
+          "use_case"
+        ]
+      }
+    },
+    "mob-021": {
+      "signature": {
+        "family": "spine",
+        "inverse": "none",
+        "selector_fields": [
+          "actor",
+          "feature_type",
+          "description_read",
+          "constraints_read",
+          "measurement_read"
+        ]
+      }
     }
   }
 }
