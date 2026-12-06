@@ -285,7 +285,7 @@ func newOutputStopPeer(t *testing.T, ctx context.Context) (*eebusservicebridge.S
 	}
 	connection, response, err := dialer.DialContext(ctx, "wss://"+endpoint.String()+"/ship/", nil)
 	if response != nil && response.Body != nil {
-		defer response.Body.Close()
+		defer func() { checkOutputSubscription(t, response.Body.Close()) }()
 	}
 	checkOutputSubscription(t, err)
 	peer := &outputStopPeer{
