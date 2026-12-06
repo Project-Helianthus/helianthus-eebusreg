@@ -69,32 +69,28 @@ func TestMapEEBusRuntimeConfig_DisabledProductsAreInert(t *testing.T) {
 func TestMapEEBusRuntimeConfig_DisabledRejectsActiveInputBeforeResolver(t *testing.T) {
 	remoteSKI := strings.Repeat("a", 40)
 	tests := []struct {
-		name   string
-		mutate func(*peerBindConfig)
+		name string
+		cfg  peerBindConfig
 	}{
-		{name: "listen port", mutate: func(cfg *peerBindConfig) { cfg.ListenPort = 4712 }},
-		{name: "interface", mutate: func(cfg *peerBindConfig) { cfg.Interfaces = []string{"en0"} }},
-		{name: "subnet", mutate: func(cfg *peerBindConfig) { cfg.Subnets = []string{"192.0.2.0/24"} }},
-		{name: "state root", mutate: func(cfg *peerBindConfig) { cfg.StateRoot = testEEBusStateRoot }},
-		{name: "discovery", mutate: func(cfg *peerBindConfig) { cfg.DiscoveryEnabled = true }},
-		{name: "certificate path", mutate: func(cfg *peerBindConfig) { cfg.CertificatePath = "/tmp/cert.pem" }},
-		{name: "private key path", mutate: func(cfg *peerBindConfig) { cfg.PrivateKeyPath = "/tmp/key.pem" }},
-		{name: "trust store path", mutate: func(cfg *peerBindConfig) { cfg.TrustStorePath = "/tmp/trust.json" }},
-		{name: "remote allowlist", mutate: func(cfg *peerBindConfig) { cfg.RemoteSKIAllowlist = []string{remoteSKI} }},
-		{name: "non-closed pairing", mutate: func(cfg *peerBindConfig) {
-			cfg.PairingWindowMode = eebusruntime.PairingPolicy("open")
-		}},
+		{name: "listen port", cfg: peerBindConfig{ListenPort: 4712}},
+		{name: "interface", cfg: peerBindConfig{Interfaces: []string{"en0"}}},
+		{name: "subnet", cfg: peerBindConfig{Subnets: []string{"192.0.2.0/24"}}},
+		{name: "state root", cfg: peerBindConfig{StateRoot: testEEBusStateRoot}},
+		{name: "discovery", cfg: peerBindConfig{DiscoveryEnabled: true}},
+		{name: "certificate path", cfg: peerBindConfig{CertificatePath: "/tmp/cert.pem"}},
+		{name: "private key path", cfg: peerBindConfig{PrivateKeyPath: "/tmp/key.pem"}},
+		{name: "trust store path", cfg: peerBindConfig{TrustStorePath: "/tmp/trust.json"}},
+		{name: "remote allowlist", cfg: peerBindConfig{RemoteSKIAllowlist: []string{remoteSKI}}},
+		{name: "non-closed pairing", cfg: peerBindConfig{PairingWindowMode: eebusruntime.PairingPolicy("open")}},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			cfg := peerBindConfig{}
-			test.mutate(&cfg)
 			probe := &eebusResolverProbe{
 				addresses: []netip.Addr{netip.MustParseAddr("192.0.2.42")},
 			}
 
-			got, err := mapEEBusRuntimeConfig(cfg, eebusInterfaceAddressResolver(probe.resolve))
+			got, err := mapEEBusRuntimeConfig(test.cfg, eebusInterfaceAddressResolver(probe.resolve))
 			if err == nil {
 				t.Fatal("map disabled active config error = nil; want rejection")
 			}
