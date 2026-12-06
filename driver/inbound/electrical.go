@@ -4,7 +4,9 @@ import (
 	"strconv"
 	"strings"
 
+	rows "github.com/Project-Helianthus/helianthus-eebusreg/driver/rows/inbound"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	"github.com/Project-Helianthus/helianthus-spine-go/model"
 )
 
 // maxSlotBytes is the anchor slot limit. A longer slot is an incomplete node.
@@ -54,6 +56,9 @@ func electricalEntityType(entity Entity) string {
 	if entity.Type == "CEM" && entity.Actor == "GridConnectionPoint" {
 		return "GridConnectionPointOfPremises"
 	}
+	if entity.Type == "Battery" && entity.Actor != "Battery" {
+		return "MonitoredUnit"
+	}
 	return entity.Type
 }
 
@@ -71,6 +76,8 @@ func electricalKind(entityType string) (string, semreg.AnchorClass, bool) {
 		return "resource.vehicle", semreg.AnchorEquipment, true
 	case "PVSystem":
 		return "resource.pv_system", semreg.AnchorFunction, true
+	case "Battery":
+		return "resource.battery_pack", semreg.AnchorEquipment, true
 	case "BatterySystem":
 		return "resource.storage_system", semreg.AnchorFunction, true
 	default:
@@ -84,6 +91,12 @@ func (w *world) ingestElectrical(remote Remote) error {
 	updated := map[string]struct{}{}
 	opened := w.openSeenSessions(remote)
 	for _, entity := range remote.Entities {
+		if entity.Type == "Battery" && entity.Actor == "Battery" {
+			if err := w.ingestBatterySOC(remote, entity, updated); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := w.ingestElectricalEntity(remote, entity, updated); err != nil {
 			return err
 		}
@@ -93,6 +106,43 @@ func (w *world) ingestElectrical(remote Remote) error {
 	w.markElectricalIdentity(remote)
 	w.omitAbsent(remote.SKI, updated)
 	w.admitCommands(remote)
+	return nil
+}
+
+func (w *world) ingestBatterySOC(remote Remote, entity Entity, updated map[string]struct{}) error {
+	address := entityText(entity.Address)
+	node, ok := w.liveNode(entitySlot(remote.Device, address))
+	if !ok {
+		return nil
+	}
+	for _, reading := range entity.Readings {
+		if reading.Field != "stateOfCharge" || reading.Unit != "pct" || reading.Feature == "" ||
+			reading.Generation != remote.Generation || reading.ObservedUnix == 0 {
+			continue
+		}
+		generation, priority, ready, err := w.readyReading(remote, reading)
+		if err != nil {
+			return err
+		}
+		if !ready {
+			continue
+		}
+		number, err := scaleDecimal(reading.Text, 1, 1)
+		if err != nil {
+			continue
+		}
+		projected := rows.Project(rows.Observation{
+			UseCase: model.UseCaseNameTypeMonitoringOfBattery, Scenario: 2, Entity: model.EntityTypeTypeBattery,
+			Name: reading.Field, Unit: "%", Number: &number, Paired: true,
+		})
+		for _, fact := range projected.Facts {
+			if string(fact.Resource) != node.kind || !ratioAdmitted(fact.Value.Quantity.Number) {
+				continue
+			}
+			w.storeObservation(remote, reading, node, string(fact.Element), address, "", generation, priority,
+				observationValue{quantity: fact.Value.Quantity}, updated)
+		}
+	}
 	return nil
 }
 
@@ -367,6 +417,7 @@ func (w *world) identityChoice(device string) (placedNode, bool) {
 	rank := map[string]int{
 		"resource.charging_station": 1, "resource.grid_connection": 2, "resource.pv_system": 3,
 		"resource.storage_system": 4, "resource.inverter": 5, "resource.meter": 6, "resource.vehicle": 7,
+		"resource.battery_pack": 8,
 	}
 	var best placedNode
 	bestRank := 0
