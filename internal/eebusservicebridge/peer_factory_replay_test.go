@@ -3,6 +3,7 @@ package eebusservicebridge_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
@@ -10,8 +11,11 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
 	eebusdriver "github.com/Project-Helianthus/helianthus-eebusreg/driver"
@@ -20,6 +24,9 @@ import (
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/operation"
+	shiplog "github.com/Project-Helianthus/helianthus-ship-go/logging"
+	shipmodel "github.com/Project-Helianthus/helianthus-ship-go/model"
+	"github.com/Project-Helianthus/helianthus-ship-go/ship"
 	"github.com/Project-Helianthus/helianthus-spine-go/model"
 )
 
@@ -223,18 +230,288 @@ func (connection replayConnection) observePartialAndWithdrawal(t *testing.T, ctx
 func TestRegisteredPeerTwoHostReplay(t *testing.T) {
 	recorded := readTwoHostRecording(t)
 	network := replayNetworkForTest(t)
-	t.Run("values_limit_withdrawal_and_retention", func(t *testing.T) {
+	runReplayWithSHIPLog(t, "values_limit_withdrawal_and_retention", func(t *testing.T) {
 		testRegisteredReplayLifecycle(t, recorded, network)
 	})
-	t.Run("two_instances_and_revocation", func(t *testing.T) {
+	runReplayWithSHIPLog(t, "two_instances_and_revocation", func(t *testing.T) {
 		testRegisteredReplayIsolation(t, recorded, network)
 	})
-	t.Run("publish_only", func(t *testing.T) {
+	runReplayWithSHIPLog(t, "publish_only", func(t *testing.T) {
 		testRegisteredReplaySingleRole(t, recorded, network, true)
 	})
-	t.Run("consume_only", func(t *testing.T) {
+	runReplayWithSHIPLog(t, "consume_only", func(t *testing.T) {
 		testRegisteredReplaySingleRole(t, recorded, network, false)
 	})
+}
+
+// SHIP exposes a process-wide logger. These serial subtests install it before
+// starting either host and restore it after the hosts' cleanup callbacks.
+func runReplayWithSHIPLog(t *testing.T, name string, run func(*testing.T)) {
+	t.Helper()
+	t.Run(name, func(t *testing.T) {
+		previous := shiplog.Log()
+		trace := newReplaySHIPLog()
+		shiplog.SetLogging(trace)
+		t.Cleanup(func() {
+			shiplog.SetLogging(previous)
+			if t.Failed() {
+				trace.report(t)
+			}
+		})
+		defer trace.add("test", "replay body ended; fixture cleanup follows", replaySHIPEvent{kind: "cleanup"})
+		run(t)
+	})
+}
+
+type replaySHIPBuffer[T any] struct {
+	entries []T
+	next    int
+}
+
+func (buffer *replaySHIPBuffer[T]) add(entry T) {
+	if len(buffer.entries) < cap(buffer.entries) {
+		buffer.entries = append(buffer.entries, entry)
+		return
+	}
+	buffer.entries[buffer.next] = entry
+	buffer.next = (buffer.next + 1) % len(buffer.entries)
+}
+
+func (buffer *replaySHIPBuffer[T]) ordered() []T {
+	return slices.Concat(buffer.entries[buffer.next:], buffer.entries[:buffer.next])
+}
+
+type replaySHIPLine struct {
+	at             time.Time
+	level, message string
+}
+
+type replaySHIPEvent struct {
+	at                      time.Time
+	kind, remote, initiator string
+	phase                   shipmodel.ShipMessageExchangeState
+	reason                  string
+}
+
+type replaySHIPLog struct {
+	mu       sync.Mutex
+	raw      replaySHIPBuffer[replaySHIPLine]
+	events   replaySHIPBuffer[replaySHIPEvent]
+	peers    map[string]string // fixture peer SKI to name
+	partners map[string]string // registered host SKI to fixture peer SKI
+}
+
+func newReplaySHIPLog() *replaySHIPLog {
+	return &replaySHIPLog{
+		raw:      replaySHIPBuffer[replaySHIPLine]{entries: make([]replaySHIPLine, 0, 384)},
+		events:   replaySHIPBuffer[replaySHIPEvent]{entries: make([]replaySHIPEvent, 0, 256)},
+		peers:    make(map[string]string),
+		partners: make(map[string]string),
+	}
+}
+
+func (trace *replaySHIPLog) registerPeer(ski, name string) {
+	trace.mu.Lock()
+	defer trace.mu.Unlock()
+	trace.peers[ski] = name
+}
+
+func (trace *replaySHIPLog) observePeer(peer, remote string) {
+	trace.mu.Lock()
+	defer trace.mu.Unlock()
+	trace.partners[remote] = peer
+}
+
+func (trace *replaySHIPLog) peerDisconnected(peer, remote string) {
+	trace.observePeer(peer, remote)
+	trace.add("hub callback", "RemoteSKIDisconnected", replaySHIPEvent{
+		kind: "disconnect callback", remote: remote, reason: "RemoteSKIDisconnected supplies no initiator or reason",
+	})
+}
+
+func (trace *replaySHIPLog) add(level, message string, event replaySHIPEvent) {
+	trace.mu.Lock()
+	defer trace.mu.Unlock()
+	now := time.Now()
+	const maxLineBytes = 2048
+	if len(message) > maxLineBytes {
+		message = strings.Clone(message[:maxLineBytes]) + " [truncated]"
+	}
+	trace.raw.add(replaySHIPLine{at: now, level: level, message: strings.ReplaceAll(message, "\n", "\\n")})
+	if event.kind != "" {
+		event.at = now
+		trace.events.add(event)
+	}
+}
+
+func replaySHIPMessage(args []any) string { return strings.TrimSuffix(fmt.Sprintln(args...), "\n") }
+
+func (trace *replaySHIPLog) Trace(args ...any) {
+	trace.add("TRACE", replaySHIPMessage(args), replaySHIPTraceEvent(args))
+}
+
+func replaySHIPTraceEvent(args []any) replaySHIPEvent {
+	if len(args) != 3 {
+		return replaySHIPEvent{}
+	}
+	first, _ := args[0].(string)
+	second, _ := args[1].(string)
+	if phase, ok := args[2].(shipmodel.ShipMessageExchangeState); ok && second == "SHIP state changed to:" {
+		return replaySHIPEvent{kind: "phase", remote: first, phase: phase}
+	}
+	if first != "Send:" && first != "Recv:" {
+		return replaySHIPEvent{}
+	}
+	payload, _ := args[2].(string)
+	if !strings.HasPrefix(payload, `{"connectionClose":`) {
+		return replaySHIPEvent{}
+	}
+	var closeMessage shipmodel.ConnectionClose
+	if json.Unmarshal(ship.JsonFromEEBUSJson([]byte(payload)), &closeMessage) != nil ||
+		closeMessage.ConnectionClose.Phase != shipmodel.ConnectionClosePhaseTypeAnnounce {
+		return replaySHIPEvent{}
+	}
+	reason := "SHIP close announcement"
+	if closeMessage.ConnectionClose.Reason != nil {
+		reason += ": " + string(*closeMessage.ConnectionClose.Reason)
+	}
+	initiator := "local"
+	if first == "Recv:" {
+		initiator = "remote"
+	}
+	return replaySHIPEvent{kind: "close", remote: second, initiator: initiator, reason: reason}
+}
+
+func (trace *replaySHIPLog) Debug(args ...any) {
+	message := replaySHIPMessage(args)
+	trace.add("DEBUG", message, replaySHIPDebugEvent(args, message))
+}
+
+func replaySHIPDebugEvent(args []any, message string) replaySHIPEvent {
+	switch message {
+	case "initiating protected SHIP connection":
+		return replaySHIPEvent{kind: "attempt started", reason: message}
+	case "closing existing double connection":
+		return replaySHIPEvent{kind: "duplicate connection closed", reason: message}
+	}
+	if len(args) < 3 {
+		return replaySHIPEvent{}
+	}
+	first, _ := args[0].(string)
+	second, _ := args[1].(string)
+	switch first {
+	case "trying to connect to":
+		return replaySHIPEvent{kind: "attempt started", remote: second, reason: message}
+	case "connection to":
+		return replaySHIPEvent{kind: "attempt failed", remote: second, reason: message}
+	}
+	switch strings.TrimSpace(second) {
+	case "SHIP handshake error:":
+		return replaySHIPEvent{kind: "close", remote: first, initiator: "local", reason: fmt.Sprint(args[2])}
+	case "websocket read error:", "error writing to websocket:", "error writing sensitive websocket control frame:":
+		initiator := "unknown"
+		if closeError, ok := args[2].(*websocket.CloseError); ok && closeError.Code != websocket.CloseAbnormalClosure {
+			initiator = "remote"
+		}
+		return replaySHIPEvent{kind: "close", remote: first, initiator: initiator, reason: second + fmt.Sprint(args[2])}
+	default:
+		return replaySHIPEvent{}
+	}
+}
+
+func (trace *replaySHIPLog) Debugf(format string, args ...any) {
+	message := fmt.Sprintf(format, args...)
+	event := replaySHIPEvent{reason: message}
+	switch format {
+	case "delaying connection to %s by %s to minimize double connection probability":
+		event.kind = "attempt postponed"
+	case "initiating connection to %s at %s:%s%s":
+		event.kind = "attempt started"
+	case "connection to %s failed: %s":
+		event.kind = "attempt failed"
+	case "closing %s double connection, as the existing connection will be used":
+		event.kind = "duplicate connection closed"
+	}
+	if strings.HasPrefix(event.kind, "attempt ") && len(args) > 0 {
+		event.remote, _ = args[0].(string)
+	}
+	trace.add("DEBUG", message, event)
+}
+
+func (trace *replaySHIPLog) Tracef(format string, args ...any) {
+	trace.add("TRACE", fmt.Sprintf(format, args...), replaySHIPEvent{})
+}
+
+func (trace *replaySHIPLog) Info(args ...any) {
+	trace.add("INFO", replaySHIPMessage(args), replaySHIPEvent{})
+}
+
+func (trace *replaySHIPLog) Infof(format string, args ...any) {
+	trace.add("INFO", fmt.Sprintf(format, args...), replaySHIPEvent{})
+}
+
+func (trace *replaySHIPLog) Error(args ...any) {
+	trace.add("ERROR", replaySHIPMessage(args), replaySHIPEvent{})
+}
+
+func (trace *replaySHIPLog) Errorf(format string, args ...any) {
+	trace.add("ERROR", fmt.Sprintf(format, args...), replaySHIPEvent{})
+}
+
+func TestReplaySHIPLogKeepsNewestLinesAndRestoresLogger(t *testing.T) {
+	previous := shiplog.Log()
+	runReplayWithSHIPLog(t, "capture", func(t *testing.T) {
+		trace := shiplog.Log().(*replaySHIPLog)
+		shiplog.Log().Info("discard this line")
+		for range cap(trace.raw.entries) - 2 {
+			shiplog.Log().Trace("traffic")
+		}
+		shiplog.Log().Infof("penultimate %d", 1)
+		shiplog.Log().Error("newest", 2)
+		lines, _ := trace.snapshot()
+		if len(lines) != cap(trace.raw.entries) || lines[0].message != "traffic" ||
+			lines[len(lines)-2].message != "penultimate 1" || lines[len(lines)-1].message != "newest 2" {
+			t.Fatal("SHIP log did not retain the newest lines in order")
+		}
+	})
+	if shiplog.Log() != previous {
+		t.Fatal("SHIP logger was not restored")
+	}
+}
+
+func TestReplaySHIPLogReportsCloseAndSubsequentAttempts(t *testing.T) {
+	const peerSKI = "fixture-peer"
+	const hostSKI = "fixture-host"
+	trace := newReplaySHIPLog()
+	trace.registerPeer(peerSKI, "peer")
+	trace.Trace(peerSKI, "SHIP state changed to:", shipmodel.SmeHelloStateReadyListen)
+	trace.Trace(hostSKI, "SHIP state changed to:", shipmodel.SmeStateComplete)
+	trace.Trace(peerSKI, "SHIP state changed to:", shipmodel.SmeStateError)
+	trace.Debug(peerSKI, "SHIP handshake error:", "handshake timeout")
+	trace.Debug(hostSKI, "websocket read error: ", &websocket.CloseError{Code: 4001, Text: "handshake timeout"})
+	trace.peerDisconnected(peerSKI, hostSKI)
+	trace.Debugf("delaying connection to %s by %s to minimize double connection probability", peerSKI, time.Second)
+	trace.Debug("trying to connect to", peerSKI, "at", "fixture-address")
+	trace.Debug("connection to", peerSKI, "failed: ", "dial refused")
+	trace.Trace(peerSKI, "SHIP state changed to:", shipmodel.CmiStateClientWait)
+	trace.Debug(peerSKI, "websocket read error: ", &websocket.CloseError{Code: websocket.CloseAbnormalClosure, Text: "unexpected EOF"})
+
+	_, events := trace.snapshot()
+	got := strings.Join(events, "\n")
+	for _, want := range []string{
+		"close local=registered-for-peer remote_ski=fixture-peer initiator=registered-for-peer phase=HELLO(8)",
+		"close local=peer remote_ski=fixture-host initiator=registered-for-peer phase=COMPLETE(38)",
+		"handshake timeout",
+		"attempt postponed local=registered-for-peer remote_ski=fixture-peer elapsed_since_close=",
+		"attempt started local=registered-for-peer remote_ski=fixture-peer elapsed_since_close=",
+		"attempt failed local=registered-for-peer remote_ski=fixture-peer elapsed_since_close=",
+		"dial refused",
+		"close local=registered-for-peer remote_ski=fixture-peer initiator=unknown phase=CMI(2)",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in SHIP events:\n%s", want, got)
+		}
+	}
 }
 
 func testRegisteredReplayLifecycle(t *testing.T, recorded twoHostRecording, network replayNetwork) {

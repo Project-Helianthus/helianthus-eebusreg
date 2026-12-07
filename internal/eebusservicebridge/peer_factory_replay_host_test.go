@@ -20,6 +20,7 @@ import (
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
+	shipmodel "github.com/Project-Helianthus/helianthus-ship-go/model"
 )
 
 func openReplayHost(t *testing.T, ctx context.Context, factory *replayOwnerFactory, instances ...host.InstanceConfig) *host.Site {
@@ -108,11 +109,11 @@ func pairReplay(t *testing.T, ctx context.Context, site *host.Site, instance sem
 	ref := life.Ref{Driver: eebusdriver.Kind, Instance: instance}
 	var status replayPairingStatus
 	var selectAnswers []replaySelectAnswer
-	var connectedAt time.Time
+	var connectAnsweredAt time.Time
 	defer func() {
 		if t.Failed() {
-			if connectedAt.IsZero() {
-				logReplaySelectAnswers(t, selectAnswers, connectedAt)
+			if connectAnsweredAt.IsZero() {
+				logReplaySelectAnswers(t, selectAnswers, connectAnsweredAt)
 			}
 			logReplayPairingStatus(t, site, ref, nil)
 			logReplayPairingFailure(t, ctx, site, instance, peer, factory)
@@ -169,12 +170,12 @@ func pairReplay(t *testing.T, ctx context.Context, site *host.Site, instance sem
 			t.Logf("connect answer=%q select retry=%d", answer, connectRepeats)
 			return false
 		}
-		connectedAt = time.Now()
+		connectAnsweredAt = time.Now()
 		return true
 	})
 	status = replayPairingStatus{}
 	logReplayPairingStatus(t, site, ref, &status)
-	logReplaySelectAnswers(t, selectAnswers, connectedAt)
+	logReplaySelectAnswers(t, selectAnswers, connectAnsweredAt)
 	connection := nextReplayConnection(t, ctx, peer)
 	if connection.ski < peer.ski {
 		t.Log("SHIP identity order: registered host sorts before peer")
@@ -185,7 +186,7 @@ func pairReplay(t *testing.T, ctx context.Context, site *host.Site, instance sem
 	waitReplay(t, ctx, "operator confirmation of the SHIP candidate", func() bool {
 		answer := replayPairingAnswer(replayPairingCall(ctx, site, instance, "confirm", identity))
 		if _, seen := confirmAnswers[answer]; !seen {
-			t.Logf("confirm answer=%q elapsed_since_connect=%s", answer, time.Since(connectedAt))
+			t.Logf("confirm answer=%q elapsed_since_connect=%s", answer, time.Since(connectAnsweredAt))
 			confirmAnswers[answer] = struct{}{}
 		}
 		logReplayPairingStatus(t, site, ref, &status)
@@ -265,19 +266,120 @@ func TestReplayConnectStale(t *testing.T) {
 	}
 }
 
+func (trace *replaySHIPLog) endpoints(remote string) (local, far, pair string) {
+	if peer := trace.peers[remote]; peer != "" {
+		return "registered-for-" + peer, peer, remote
+	}
+	if ski := trace.partners[remote]; ski != "" {
+		peer := trace.peers[ski]
+		return peer, "registered-for-" + peer, ski
+	}
+	return "unknown", "unknown", remote
+}
+
+func (trace *replaySHIPLog) snapshot() ([]replaySHIPLine, []string) {
+	trace.mu.Lock()
+	defer trace.mu.Unlock()
+	phases := make(map[string]string)
+	closes := make(map[string]time.Time)
+	var latestClose time.Time
+	var lines []string
+	for _, event := range trace.events.ordered() {
+		local, remote, pair := trace.endpoints(event.remote)
+		detail := fmt.Sprintf("local=%s remote_ski=%s", local, event.remote)
+		switch event.kind {
+		case "phase":
+			if event.phase != shipmodel.SmeStateError {
+				phases[event.remote] = replaySHIPPhase(event.phase)
+			}
+			detail += " phase=" + replaySHIPPhase(event.phase)
+		case "close", "disconnect callback":
+			closes[pair], latestClose = event.at, event.at
+			initiator := "unknown"
+			switch event.initiator {
+			case "local":
+				initiator = local
+			case "remote":
+				initiator = remote
+			}
+			phase := phases[event.remote]
+			if phase == "" {
+				phase = "unknown"
+			}
+			detail += fmt.Sprintf(" initiator=%s phase=%s", initiator, phase)
+		case "cleanup":
+			detail = "replay body ended; fixture cleanup follows"
+		case "attempt started", "attempt postponed", "attempt failed":
+			if closedAt := closes[pair]; !closedAt.IsZero() {
+				detail += fmt.Sprintf(" elapsed_since_close=%s", event.at.Sub(closedAt))
+			} else if event.remote == "" && !latestClose.IsZero() {
+				detail += fmt.Sprintf(" elapsed_since_any_close=%s", event.at.Sub(latestClose))
+			}
+		default:
+			detail = "local=unknown remote_ski=unknown"
+		}
+		lines = append(lines, fmt.Sprintf("%s %s %s %s", event.at.UTC().Format(time.RFC3339Nano), event.kind, detail, event.reason))
+	}
+	return trace.raw.ordered(), lines
+}
+
+func replaySHIPPhase(state shipmodel.ShipMessageExchangeState) string {
+	var phase string
+	switch {
+	case state <= shipmodel.CmiStateServerEvaluate:
+		phase = "CMI"
+	case state <= shipmodel.SmeHelloStateRejected:
+		phase = "HELLO"
+	case state <= shipmodel.SmeProtHStateServerOk:
+		phase = "PROTOCOL"
+	case state <= shipmodel.SmePinStateAskOk:
+		phase = "PIN"
+	default:
+		phase = "ACCESS"
+		switch state {
+		case shipmodel.SmeStateApproved:
+			phase = "APPROVED"
+		case shipmodel.SmeStateComplete:
+			phase = "COMPLETE"
+		case shipmodel.SmeStateError:
+			phase = "ERROR"
+		}
+	}
+	return fmt.Sprintf("%s(%d)", phase, state)
+}
+
+func (trace *replaySHIPLog) report(t *testing.T) {
+	t.Helper()
+	raw, events := trace.snapshot()
+	t.Log("SHIP library log from both hosts (bounded, oldest first; SKIs on SHIP messages identify the remote):")
+	for _, line := range raw {
+		t.Logf("%s %s %s", line.at.UTC().Format(time.RFC3339Nano), line.level, line.message)
+	}
+	t.Log("SHIP phase, close and hub attempt observations (bounded, oldest first):")
+	for _, event := range events {
+		t.Log(event)
+	}
+	t.Log("The SHIP log can omit close initiators, connection identifiers and hub decisions that return without logging. No attempt line means no attempt was reported.")
+}
+
 type replaySelectAnswer struct {
 	answer string
 	at     time.Time
 }
 
-func logReplaySelectAnswers(t *testing.T, answers []replaySelectAnswer, connectedAt time.Time) {
+func logReplaySelectAnswers(t *testing.T, answers []replaySelectAnswer, connectAnsweredAt time.Time) {
 	t.Helper()
+	t.Log("elapsed_since_connect is the answer timestamp minus the successful admin connect answer timestamp; negative means the answer came first. It does not measure SHIP connection establishment.")
 	for _, answer := range answers {
-		if connectedAt.IsZero() {
-			t.Logf("select answer=%q connect did not succeed", answer.answer)
+		at := answer.at.UTC().Format(time.RFC3339Nano)
+		if connectAnsweredAt.IsZero() {
+			t.Logf("select answer=%q returned_at=%s connect did not succeed", answer.answer, at)
 		} else {
-			t.Logf("select answer=%q elapsed_since_connect=%s", answer.answer, answer.at.Sub(connectedAt))
+			t.Logf("select answer=%q returned_at=%s elapsed_since_connect=%s", answer.answer, at, answer.at.Sub(connectAnsweredAt))
 		}
+	}
+	if !connectAnsweredAt.IsZero() {
+		t.Logf("admin connect answer=%q returned_at=%s", "ok", connectAnsweredAt.UTC().Format(time.RFC3339Nano))
 	}
 }
 
