@@ -394,10 +394,8 @@ func (n *OutputNode) approveInverterConfiguration(address string, entity spineap
 	if production != nil && production.entity == entity {
 		production.failsafeMu.Lock()
 		defer production.failsafeMu.Unlock()
-		if production.configured.Load() {
-			production.writeMu.Lock()
-			defer production.writeMu.Unlock()
-		}
+		production.writeMu.Lock()
+		defer production.writeMu.Unlock()
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -408,7 +406,10 @@ func (n *OutputNode) approveInverterConfiguration(address string, entity spineap
 	}
 	key := outputUseCaseKey{actor: spinemodel.UseCaseActorTypeControllableSystem, name: spinemodel.UseCaseNameTypeLimitationOfPowerProduction}
 	if _, active := n.useCases[address][key]; active && production != nil && production.entity == entity {
-		production.approveConfigurationLocked(msg, batteryApproved)
+		if !batteryApproved {
+			setpoint = nil
+		}
+		production.approveConfigurationLocked(msg, setpoint)
 		return
 	}
 	if batteryApproved {
@@ -477,16 +478,15 @@ func (record *powerLimitRecord) onLimitWrite(msg *spineapi.Message) {
 func (record *powerLimitRecord) onConfigurationWrite(msg *spineapi.Message) {
 	record.failsafeMu.Lock()
 	defer record.failsafeMu.Unlock()
-	if record.configured.Load() {
-		record.writeMu.Lock()
-		defer record.writeMu.Unlock()
-	}
+	record.writeMu.Lock()
+	defer record.writeMu.Unlock()
 	record.node.mu.Lock()
 	defer record.node.mu.Unlock()
-	record.approveConfigurationLocked(msg, false)
+	record.approveConfigurationLocked(msg, nil)
 }
-func (record *powerLimitRecord) approveConfigurationLocked(msg *spineapi.Message, batteryApproved bool) {
+func (record *powerLimitRecord) approveConfigurationLocked(msg *spineapi.Message, batterySetpoint spineapi.FeatureLocalInterface) {
 	const featureType = spinemodel.FeatureTypeTypeDeviceConfiguration
+	batteryApproved := batterySetpoint != nil
 	if !writeApprovalOpen(record.entity, featureType, msg) {
 		return
 	}
@@ -503,7 +503,23 @@ func (record *powerLimitRecord) approveConfigurationLocked(msg *spineapi.Message
 		return
 	}
 	if record.configured.Load() {
-		record.voteFeature(featureType, msg, record.approveConfiguredFailsafe(msg, parsed))
+		feature := record.entity.FeatureOfTypeAndRole(featureType, spinemodel.RoleTypeServer)
+		approved := record.approveConfiguredFailsafeLocked(msg, parsed)
+		if !record.boundLocked() || record.entity.FeatureOfTypeAndRole(featureType, spinemodel.RoleTypeServer) != feature ||
+			(batteryApproved && record.entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeSetpoint, spinemodel.RoleTypeServer) != batterySetpoint) {
+			feature.ApproveOrDenyWrite(msg, spinemodel.ErrorType{ErrorNumber: spinemodel.ErrorNumberTypeCommandRejected})
+			return
+		}
+		if !writeApprovalOpen(record.entity, featureType, msg) {
+			return
+		}
+		if approved {
+			current, valid := record.configurationNotes(msg)
+			approved = valid && slices.Equal(parsed, current) &&
+				(len(parsed) == 0 || time.Now().Before(msg.WriteApprovalDeadline)) &&
+				(record.kind != PowerLimitKindProduction || batteryApproved || record.productionConfigurationOnly(msg))
+		}
+		record.voteFeature(featureType, msg, approved)
 		return
 	}
 	prior := record.configurationNoted.Swap(true)
@@ -526,7 +542,7 @@ func (record *powerLimitRecord) approveConfigurationLocked(msg *spineapi.Message
 	}
 }
 
-func (record *powerLimitRecord) approveConfiguredFailsafe(msg *spineapi.Message, notes []powerLimitNote) bool {
+func (record *powerLimitRecord) approveConfiguredFailsafeLocked(msg *spineapi.Message, notes []powerLimitNote) bool {
 	if len(notes) == 0 {
 		return true
 	}
@@ -551,8 +567,10 @@ func (record *powerLimitRecord) approveConfiguredFailsafe(msg *spineapi.Message,
 	if !time.Now().Before(event.WriteApprovalDeadline) {
 		return false
 	}
+	record.node.mu.Unlock()
+	defer record.node.mu.Lock()
 	answer := handler(event)
-	return answer.Answered && answer.Approve && time.Now().Before(event.WriteApprovalDeadline)
+	return answer.Answered && answer.Approve
 }
 
 // Compare the effective list so partial selectors and complete replacements

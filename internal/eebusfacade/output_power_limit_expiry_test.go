@@ -1,6 +1,7 @@
 package eebusfacade
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -235,7 +236,7 @@ func TestOutputPowerLimitConfiguredFailsafeExpiresDuringStorage(t *testing.T) {
 		},
 	}
 	for _, tt := range tests {
-		t.Run(string(tt.signal), func(t *testing.T) {
+		if !t.Run(string(tt.signal), func(t *testing.T) {
 			h, _ := newPowerLimitHarness(t, "EVSE", PowerLimitKindConsumption)
 			at := time.Now()
 			directory := t.TempDir()
@@ -261,12 +262,17 @@ func TestOutputPowerLimitConfiguredFailsafeExpiresDuringStorage(t *testing.T) {
 				decision, err := tt.write(owner, at, event, approvalOpen)
 				answer := PowerLimitAnswer{Answered: true, Approve: err == nil && decision.Reply == operations.ReplyACK}
 				finished <- answer
-				return answer
+				// Exercise a late positive vote independently of the owner's storage decision.
+				return PowerLimitAnswer{Answered: true, Approve: true}
 			}
 			const kind = PowerLimitKindConsumption
 			if err := h.node.ServeConfiguredPowerLimit("a", kind, handler, PowerLimitConfiguration{Watts: float64(previous.Watts), Duration: previous.Duration}); err != nil {
 				t.Fatal(err)
 			}
+			state := powerLimitState(h.node)
+			state.mu.Lock()
+			record := state.records["a"]
+			state.mu.Unlock()
 			feature := h.entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeDeviceConfiguration, spinemodel.RoleTypeServer)
 			feature.SetWriteApprovalTimeout(500 * time.Millisecond)
 			path := filepath.Join(directory, "power-limit-configuration")
@@ -282,11 +288,17 @@ func TestOutputPowerLimitConfiguredFailsafeExpiresDuringStorage(t *testing.T) {
 				t.Fatal(err)
 			}
 			powerName := powerLimitFailsafeName(kind)
+			deadline := time.Now().Add(5 * time.Second)
+			if testDeadline, ok := t.Deadline(); ok && testDeadline.Before(deadline) {
+				deadline = testDeadline
+			}
+			bound := time.NewTimer(time.Until(deadline))
+			defer bound.Stop()
 			tt.send(t, h, powerName)
 			var event PowerLimitEvent
 			select {
 			case event = <-entered:
-			case <-time.After(time.Second):
+			case <-bound.C:
 				t.Fatal("configured handler did not run")
 			}
 			if event.Signal != tt.signal || event.WriteApprovalDeadline.IsZero() {
@@ -299,9 +311,6 @@ func TestOutputPowerLimitConfiguredFailsafeExpiresDuringStorage(t *testing.T) {
 					t.Errorf("close storage FIFO: %v", err)
 				}
 			}()
-			if err := os.Rename(prior, path); err != nil {
-				t.Fatal(err)
-			}
 			assertPowerLimitResult(t, h.sink, h.counter, spinemodel.ErrorNumberTypeGeneralError)
 			if _, err := writer.Write(payload); err != nil {
 				t.Fatal(err)
@@ -312,8 +321,45 @@ func TestOutputPowerLimitConfiguredFailsafeExpiresDuringStorage(t *testing.T) {
 			var answer PowerLimitAnswer
 			select {
 			case answer = <-finished:
-			case <-time.After(time.Second):
+			case <-bound.C:
 				t.Fatal("owner did not finish the configuration write")
+			}
+			voted := make(chan struct{})
+			go func() {
+				record.failsafeMu.Lock()
+				record.failsafeMu.Unlock()
+				close(voted)
+			}()
+			select {
+			case <-voted:
+			case <-bound.C:
+				t.Fatal("facade did not finish the configuration approval")
+			}
+			h.sink.mu.Lock()
+			messages := slices.Clone(h.sink.messages)
+			h.sink.mu.Unlock()
+			results := 0
+			for _, payload := range messages {
+				var datagram spinemodel.Datagram
+				if err := json.Unmarshal(payload, &datagram); err != nil {
+					t.Fatal(err)
+				}
+				ref := datagram.Datagram.Header.MsgCounterReference
+				if ref != nil && *ref == h.counter {
+					for _, cmd := range datagram.Datagram.Payload.Cmd {
+						if cmd.ResultData != nil {
+							results++
+						}
+					}
+				}
+			}
+			if results != 1 {
+				t.Fatalf("expired approval received %d results, want 1", results)
+			}
+			// The owner replaces the FIFO when it publishes the candidate.
+			// Keep the FIFO linked until its reader has finished on all platforms.
+			if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+				t.Fatalf("configuration publication did not replace the storage FIFO: %v, %v", info, err)
 			}
 			reopened, err := operations.Open(directory, resource, operations.UseCaseConsumption, source, at)
 			if err != nil {
@@ -329,7 +375,9 @@ func TestOutputPowerLimitConfiguredFailsafeExpiresDuringStorage(t *testing.T) {
 			if watts, duration := powerLimitStoredNumber(t, h.entity, powerName), powerLimitStoredDuration(t, h.entity, durationName); watts != float64(previous.Watts) || duration != previous.Duration {
 				t.Fatalf("native failsafe changed to %g W, %v", watts, duration)
 			}
-		})
+		}) {
+			return
+		}
 	}
 }
 
