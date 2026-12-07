@@ -1,0 +1,1 @@
+Publish eeBUS served functions only when their data changes, suppressing duplicate subscriber notifications on unrelated registry commits.

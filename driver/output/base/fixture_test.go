@@ -14,6 +14,7 @@ import (
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
+	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 )
 
 const (
@@ -58,6 +59,12 @@ func (runtime *feedRuntime) FeaturesDataGet(context.Context, eebusraw.ReadAuthor
 
 func openFeedNode(t *testing.T, port int, token string) *eebusfacade.OutputNode {
 	t.Helper()
+	node, _ := openFeedNodeAndDevice(t, port, token)
+	return node
+}
+
+func openFeedNodeAndDevice(t *testing.T, port int, token string) (*eebusfacade.OutputNode, spineapi.DeviceLocalInterface) {
+	t.Helper()
 	service, err := eebusfacade.NewPreparedOutputService(eebusfacade.RuntimeConfig{
 		Interface:     "fixture-interface",
 		ListenPort:    port,
@@ -73,7 +80,7 @@ func openFeedNode(t *testing.T, port int, token string) *eebusfacade.OutputNode 
 	if err != nil {
 		t.Fatal(err)
 	}
-	return node
+	return node, service.LocalDevice()
 }
 
 func newFeedBinding(t *testing.T, directory string, node *eebusfacade.OutputNode) *eebusruntime.OutputBinding {

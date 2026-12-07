@@ -123,6 +123,7 @@ func publishMeasurements(entity spineapi.EntityLocalInterface, facts []fact) ([]
 	if values == nil {
 		values = &model.MeasurementListDataType{}
 	}
+	values.MeasurementData = slices.Clone(values.MeasurementData)
 	for index, row := range measurements {
 		fact, present := selected(facts, row.element)
 		if !present {
@@ -231,11 +232,28 @@ func scaledNumber(value semreg.Value, unit string, wireUnit model.UnitOfMeasurem
 	return nil
 }
 
-func writeData(feature spineapi.FeatureLocalInterface, function model.FunctionType, data any, filter *model.FilterType) error {
+func writeData[T any](feature spineapi.FeatureLocalInterface, function model.FunctionType, data *T, filter *model.FilterType) error {
+	current, _ := spine.LocalFeatureDataCopyOfType[*T](feature, function)
+	if filter == nil && reflect.DeepEqual(current, data) {
+		return nil
+	}
+	if filter != nil && equalPartialData(function, current, data, filter, nil) {
+		return nil
+	}
 	if err := feature.UpdateData(function, data, filter, nil); err != nil {
 		return fmt.Errorf("%s: %s", function, err.String())
 	}
 	return nil
+}
+
+func equalPartialData[T any](function model.FunctionType, current, data *T, partial, deleted *model.FilterType) bool {
+	if current == nil {
+		return false
+	}
+	candidate := spine.NewFunctionData[T](function)
+	_, _ = candidate.UpdateData(false, true, current, nil, nil)
+	_, err := candidate.UpdateData(false, true, data, partial, deleted)
+	return err == nil && reflect.DeepEqual(current, candidate.DataCopy())
 }
 
 func ptr[T any](value T) *T { return &value }

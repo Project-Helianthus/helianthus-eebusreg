@@ -175,6 +175,9 @@ func publishUseCases(node *eebusfacade.OutputNode, address string, ready map[sce
 		}
 		readyToAnnounce := mandatoryReady && (!useCase.atLeastOne || len(available) != 0)
 		if readyToAnnounce {
+			if prior, exists := node.UseCaseScenarios(address, model.UseCaseActorTypeEV, useCase.name); exists && slices.Equal(prior, available) {
+				continue
+			}
 			if _, err := node.RegisterUseCase(address, eebusfacade.OutputUseCase{
 				Actor: model.UseCaseActorTypeEV, Name: useCase.name, Version: useCase.version,
 				SubRevision: useCase.revision, Available: true, Scenarios: available,
@@ -230,8 +233,27 @@ func serverFeature(entity spineapi.EntityLocalInterface, kind model.FeatureTypeT
 }
 
 func writeData(feature spineapi.FeatureLocalInterface, function model.FunctionType, data any) error {
+	if reflect.DeepEqual(feature.DataCopy(function), data) {
+		return nil
+	}
 	if err := feature.UpdateData(function, data, nil, nil); err != nil {
 		return fmt.Errorf("%s: %s", function, err.String())
+	}
+	return nil
+}
+
+func writePartial[T any](feature spineapi.FeatureLocalInterface, function model.FunctionType, data *T) error {
+	filter := model.NewFilterTypePartial()
+	if current := localData[*T](feature, function); current != nil {
+		candidate := spine.NewFunctionData[T](function)
+		_, _ = candidate.UpdateData(false, true, current, nil, nil)
+		_, err := candidate.UpdateData(false, true, data, filter, nil)
+		if err == nil && reflect.DeepEqual(current, candidate.DataCopy()) {
+			return nil
+		}
+	}
+	if err := feature.UpdateData(function, data, filter, nil); err != nil {
+		return errors.New(err.String())
 	}
 	return nil
 }

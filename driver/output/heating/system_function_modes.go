@@ -201,6 +201,7 @@ func retainReadOnlySystemFunctionModes(feature spineapi.FeatureLocalInterface) e
 	if !ok || current == nil {
 		return nil
 	}
+	current.HvacSystemFunctionData = slices.Clone(current.HvacSystemFunctionData)
 	changed := false
 	for i := range current.HvacSystemFunctionData {
 		row := &current.HvacSystemFunctionData[i]

@@ -1,7 +1,6 @@
 package ev
 
 import (
-	"errors"
 	"slices"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
@@ -20,6 +19,7 @@ func publishMeasurements(entity spineapi.EntityLocalInterface, selected map[fact
 	if values == nil {
 		values = &model.MeasurementListDataType{}
 	}
+	values.MeasurementData = slices.Clone(values.MeasurementData)
 	descriptions := &model.MeasurementDescriptionListDataType{}
 	parameters := &model.ElectricalConnectionParameterDescriptionListDataType{}
 	changed := false
@@ -70,8 +70,8 @@ func publishMeasurements(entity spineapi.EntityLocalInterface, selected map[fact
 		feature = serverFeature(entity, model.FeatureTypeTypeMeasurement,
 			model.FunctionTypeMeasurementDescriptionListData, model.FunctionTypeMeasurementListData, model.FunctionTypeMeasurementConstraintsListData)
 		if len(descriptions.MeasurementDescriptionData) != 0 {
-			if err := feature.UpdateData(model.FunctionTypeMeasurementDescriptionListData, descriptions, model.NewFilterTypePartial(), nil); err != nil {
-				return losses, errors.New(err.String())
+			if err := writePartial(feature, model.FunctionTypeMeasurementDescriptionListData, descriptions); err != nil {
+				return losses, err
 			}
 		}
 	}
@@ -171,8 +171,8 @@ func publishConnection(entity spineapi.EntityLocalInterface, parameters *model.E
 	}
 	// Withdrawal can remove these parameters while EVSOC retains the measurements.
 	if len(parameters.ElectricalConnectionParameterDescriptionData) != 0 && (newParameters || previous == nil && phases != nil) {
-		if err := electrical.UpdateData(model.FunctionTypeElectricalConnectionParameterDescriptionListData, parameters, model.NewFilterTypePartial(), nil); err != nil {
-			return nil, errors.New(err.String())
+		if err := writePartial(electrical, model.FunctionTypeElectricalConnectionParameterDescriptionListData, parameters); err != nil {
+			return nil, err
 		}
 	}
 	return phases, nil

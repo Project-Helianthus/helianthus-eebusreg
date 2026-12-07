@@ -131,10 +131,40 @@ func TestRoomModeWithdrawalRetainsObservationAndReplacementFeature(t *testing.T)
 	}
 	apply(heating)
 	original := readFeature()
+	previous := original.DataCopy(function).(*model.HvacSystemFunctionListDataType).HvacSystemFunctionData
+	if len(previous) != 1 || previous[0].IsOperationModeIdChangeable == nil || !*previous[0].IsOperationModeIdChangeable {
+		t.Fatalf("initial room mode was not writable: %+v", previous)
+	}
+	peer := featurePeer(t, node, "c", model.FeatureTypeTypeHvac)
+	manager := original.Device().SubscriptionManager()
+	if err := manager.AddSubscription(peer.device, model.SubscriptionManagementRequestCallType{
+		ClientAddress: peer.client.Address(), ServerAddress: original.Address(), ServerFeatureType: ptr(original.Type()),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { manager.RemoveSubscriptionsForDevice(peer.device) })
+
 	apply("")
 	retained := original.DataCopy(function).(*model.HvacSystemFunctionListDataType).HvacSystemFunctionData
 	if len(retained) != 1 || *retained[0].CurrentOperationModeId != 3 || *retained[0].IsOperationModeIdChangeable {
 		t.Fatalf("withdrawn mode was not retained read-only: %+v", retained)
+	}
+	if len(peer.notifications) != 1 || peer.notifications[0].HvacSystemFunctionListData == nil {
+		t.Fatalf("want one HVAC system function notification after withdrawal, got %v", peer.notifications)
+	}
+	notified := peer.notifications[0].HvacSystemFunctionListData.HvacSystemFunctionData
+	if len(notified) != 1 || notified[0].SystemFunctionId == nil || *notified[0].SystemFunctionId != 1 ||
+		notified[0].CurrentOperationModeId == nil || *notified[0].CurrentOperationModeId != 3 ||
+		notified[0].IsOperationModeIdChangeable == nil || *notified[0].IsOperationModeIdChangeable {
+		t.Fatalf("notification did not retain the observed mode as read-only: %+v", notified)
+	}
+	if previous[0].IsOperationModeIdChangeable == nil || !*previous[0].IsOperationModeIdChangeable {
+		t.Fatal("withdrawal modified the prior HVAC row slice")
+	}
+	peer.notifications = nil
+	apply("")
+	if len(peer.notifications) != 0 {
+		t.Fatalf("repeated withdrawal sent notifications: %v", peer.notifications)
 	}
 
 	apply(heating)

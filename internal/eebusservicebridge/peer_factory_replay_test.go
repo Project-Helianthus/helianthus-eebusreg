@@ -259,7 +259,14 @@ func testRegisteredReplayLifecycle(t *testing.T, recorded twoHostRecording, netw
 	connection.subscription(t, ctx, feature, false)
 	connection.requireSubscriptionList(t, ctx, feature, 1)
 	firstSetting := <-firstOwner.ready
+	other := seedReplayOtherInverter(t, ctx, <-firstOwner.shadow)
+	otherFeature := replayOtherMeasurement(t, ctx, connection, feature)
+	connection.requireRead(t, ctx, otherFeature, 61)
 	connection.requireUpdate(t, ctx, firstSetting, feature, recorded.Expected.UpdatedHz, "2", true)
+	updateReplayOtherFrequency(t, ctx, other)
+	connection.requireRead(t, ctx, otherFeature, 62)
+	connection.requireNotifications(t, ctx, feature, recorded.Expected.UpdatedHz, true)
+	requireReplayOnlyMeasurementValue(t, connection, feature)
 	peer.hub.DisconnectSKI(connection.ski, "synthetic temporary disconnect")
 	stale, _ := captureReplaySource(t, ctx, first, recorded, asset, "", semreg.FreshnessStale)
 	requireSameReplayIdentity(t, identity, stale)
@@ -294,6 +301,125 @@ func testRegisteredReplayLifecycle(t *testing.T, recorded twoHostRecording, netw
 	setting := <-thirdOwner.ready
 	released.requireUpdate(t, ctx, setting, current, recorded.Expected.ReleasedHz, "2", false)
 	released.observePartialAndWithdrawal(t, ctx, third, setting, <-thirdOwner.shadow, current, recorded.Expected.OutputHz)
+}
+
+const replayOtherBinding semreg.NativeBindingID = "binding:replay:other-inverter"
+
+func replayOtherFrequency(owner *replayOwner, hz int64, revision string) semreg.FactCandidate {
+	fact := owner.fact(replayFrequency, hz, "1")
+	binding := replayOtherBinding
+	fact.BindingID, fact.Origin.BindingID = &binding, &binding
+	fact.CandidateID += semreg.CandidateID(".other." + revision)
+	return fact
+}
+
+func seedReplayOtherInverter(t *testing.T, ctx context.Context, owner *replayOwner) *replayOwner {
+	t.Helper()
+	other := &replayOwner{session: owner.session, resource: "resource:replay:other-inverter"}
+	evidence := replayEvidence("other inverter")
+	requireReplay(t, owner.commit(ctx, semreg.PublicationBatch{
+		ObservedAt:      owner.point(),
+		ResourceUpserts: []semreg.Resource{other.resourceRecord(semreg.ResourceCurrent, "1")},
+		BindingUpserts: []semreg.NativeBinding{{
+			BindingID: replayOtherBinding, NativeResource: evidence, State: semreg.BindingCurrent, Revision: "1",
+		}},
+		IdentityLinkUpserts: []semreg.IdentityLink{{
+			BindingID: replayOtherBinding, Resource: &other.resource, State: semreg.LinkQualified,
+			Basis: []semreg.EvidenceRef{evidence}, Revision: "1",
+		}},
+		FactUpserts: []semreg.FactCandidate{replayOtherFrequency(other, 61, "1")},
+	}, nil))
+	return other
+}
+
+func replayOtherMeasurement(t *testing.T, ctx context.Context, connection replayConnection, target *model.FeatureAddressType) *model.FeatureAddressType {
+	t.Helper()
+	var feature *model.FeatureAddressType
+	waitReplay(t, ctx, "second inverter measurement feature", func() bool {
+		discovery := connection.discovery(t, ctx)
+		for _, entry := range discovery.FeatureInformation {
+			if entry.Description == nil || entry.Description.FeatureAddress == nil {
+				continue
+			}
+			address := entry.Description.FeatureAddress
+			if slices.Equal(address.Entity, target.Entity) || len(address.Entity) == 0 ||
+				entry.Description.FeatureType == nil || *entry.Description.FeatureType != model.FeatureTypeTypeMeasurement ||
+				entry.Description.Role == nil || *entry.Description.Role != model.RoleTypeServer {
+				continue
+			}
+			feature = address
+			return true
+		}
+		return false
+	})
+	return feature
+}
+
+func updateReplayOtherFrequency(t *testing.T, ctx context.Context, other *replayOwner) {
+	t.Helper()
+	requireReplay(t, other.commit(ctx, semreg.PublicationBatch{
+		ObservedAt:      other.point(),
+		FactUpserts:     []semreg.FactCandidate{replayOtherFrequency(other, 62, "2")},
+		FactWithdrawals: []semreg.CandidateID{replayOtherFrequency(other, 61, "1").CandidateID},
+	}, nil))
+}
+
+func TestReplayOtherAssetFrequencyCommitsIndependently(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	factory := newReplayOwner(49)
+	site := openReplayHost(t, ctx, factory)
+	owner := <-factory.ready
+	other := seedReplayOtherInverter(t, ctx, <-factory.shadow)
+	requireReplay(t, owner.update(ctx, 51, "2"))
+	updateReplayOtherFrequency(t, ctx, other)
+
+	cut := captureReplayCut(t, ctx, site)
+	type observation struct {
+		asset  semreg.AssetID
+		number semreg.Decimal
+	}
+	frequencies := map[semreg.ResourceID]observation{}
+	for _, snapshot := range cut.Snapshots {
+		for _, envelope := range snapshot.Facts {
+			if envelope.Key.FactID != replayFrequency || len(envelope.Candidates) != 1 || len(envelope.Key.Dimensions) != 1 {
+				continue
+			}
+			value := envelope.Candidates[0].Value
+			resource := envelope.Key.Dimensions[0].Value.Text
+			if value != nil && value.Quantity != nil && resource != nil {
+				frequencies[semreg.ResourceID(*resource)] = observation{snapshot.AssetID, value.Quantity.Number}
+			}
+		}
+	}
+	first, second := frequencies[owner.resource], frequencies[other.resource]
+	if len(frequencies) != 2 || first.asset == "" || second.asset == "" || first.asset == second.asset ||
+		first.number != (semreg.Decimal{Coefficient: "51"}) || second.number != (semreg.Decimal{Coefficient: "62"}) {
+		t.Fatalf("frequency commit crossed asset boundaries: %+v", frequencies)
+	}
+}
+
+func requireReplayOnlyMeasurementValue(t *testing.T, connection replayConnection, target *model.FeatureAddressType) {
+	t.Helper()
+	connection.journal.mu.Lock()
+	defer connection.journal.mu.Unlock()
+	var functions []model.FunctionType
+	client := connection.peer.measure.Address()
+	for _, frame := range connection.journal.notices {
+		header := frame.Header
+		if header.AddressSource == nil || header.AddressSource.String() != target.String() ||
+			header.AddressDestination == nil || header.AddressDestination.String() != client.String() {
+			continue
+		}
+		for _, command := range frame.Payload.Cmd {
+			if command.Function != nil {
+				functions = append(functions, *command.Function)
+			}
+		}
+	}
+	if !slices.Equal(functions, []model.FunctionType{model.FunctionTypeMeasurementListData}) {
+		t.Fatalf("observed %v on the first inverter measurement feature, want one value notification", functions)
+	}
 }
 
 func requireSameReplayIdentity(t *testing.T, before, after replayIdentity) {

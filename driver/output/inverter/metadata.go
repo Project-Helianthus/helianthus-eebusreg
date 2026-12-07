@@ -2,6 +2,7 @@ package inverter
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
@@ -41,6 +42,10 @@ func publishMetadata(node *eebusfacade.OutputNode, address string, entity spinea
 	}
 	if state.OperatingState == nil {
 		*losses = append(*losses, "pv.status.operating")
+	}
+	current, _ := spine.LocalFeatureDataCopyOfType[*model.DeviceDiagnosisStateDataType](diagnosis, model.FunctionTypeDeviceDiagnosisStateData)
+	if reflect.DeepEqual(current, &state) {
+		return nil
 	}
 	return node.SetDeviceDiagnosisState(address, &state)
 }
@@ -143,13 +148,31 @@ func publishConfiguration(node *eebusfacade.OutputNode, address string, entity s
 		default:
 			*losses = append(*losses, row.element)
 		}
-		if err := node.UpdateConfigurationValue(address, id, data, &model.DeviceConfigurationKeyValueDataElementsType{
-			Value: &model.DeviceConfigurationKeyValueValueElementsType{String: &model.ElementTagType{}},
-		}); err != nil {
+		if err := updateConfigurationValue(node, address, feature, id, data); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func updateConfigurationValue(node *eebusfacade.OutputNode, address string, feature spineapi.FeatureLocalInterface, id model.DeviceConfigurationKeyIdType, data model.DeviceConfigurationKeyValueDataType) error {
+	const function = model.FunctionTypeDeviceConfigurationKeyValueListData
+	clear := &model.DeviceConfigurationKeyValueDataElementsType{
+		Value: &model.DeviceConfigurationKeyValueValueElementsType{String: &model.ElementTagType{}},
+	}
+	data.KeyId = &id
+	list := &model.DeviceConfigurationKeyValueListDataType{
+		DeviceConfigurationKeyValueData: []model.DeviceConfigurationKeyValueDataType{data},
+	}
+	deleted := &model.FilterType{
+		DeviceConfigurationKeyValueListDataSelectors: &model.DeviceConfigurationKeyValueListDataSelectorsType{KeyId: &id},
+		DeviceConfigurationKeyValueDataElements:      clear,
+	}
+	current, _ := spine.LocalFeatureDataCopyOfType[*model.DeviceConfigurationKeyValueListDataType](feature, function)
+	if equalPartialData(function, current, list, model.NewFilterTypePartial(), deleted) {
+		return nil
+	}
+	return node.UpdateConfigurationValue(address, id, data, clear)
 }
 
 func configurationID(descriptions *model.DeviceConfigurationKeyValueDescriptionListDataType, name model.DeviceConfigurationKeyNameType) (model.DeviceConfigurationKeyIdType, bool) {
@@ -170,6 +193,7 @@ func publishNominals(entity spineapi.EntityLocalInterface, facts []fact, losses 
 	if list == nil {
 		list = &model.ElectricalConnectionCharacteristicListDataType{}
 	}
+	list.ElectricalConnectionCharacteristicData = slices.Clone(list.ElectricalConnectionCharacteristicData)
 	changed := false
 	for _, row := range nominals {
 		fact, present := selected(facts, row.element, "")
@@ -241,6 +265,7 @@ func publishDetailedStates(entity spineapi.EntityLocalInterface, facts []fact, l
 	if list == nil {
 		list = &model.StateInformationListDataType{}
 	}
+	list.StateInformationData = slices.Clone(list.StateInformationData)
 	offset := 0
 	for _, group := range inverterStates {
 		fact, present := selected(facts, group.element, "")

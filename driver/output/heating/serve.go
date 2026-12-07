@@ -191,10 +191,17 @@ func serverFeature(entity spineapi.EntityLocalInterface, kind model.FeatureTypeT
 }
 
 func writeData(feature spineapi.FeatureLocalInterface, function model.FunctionType, data any) error {
+	if equalData(feature, function, data) {
+		return nil
+	}
 	if err := feature.UpdateData(function, data, nil, nil); err != nil {
 		return fmt.Errorf("%s: %s", function, err.String())
 	}
 	return nil
+}
+
+func equalData(feature spineapi.FeatureLocalInterface, function model.FunctionType, data any) bool {
+	return reflect.DeepEqual(feature.DataCopy(function), data)
 }
 
 const temperatureMeasurementID model.MeasurementIdType = 1
@@ -233,7 +240,9 @@ func publishMeasurement(entity spineapi.EntityLocalInterface, row measurementRow
 	}
 	list := &model.MeasurementListDataType{MeasurementData: []model.MeasurementDataType{data}}
 	if data.Value == nil {
-		feature.SetData(model.FunctionTypeMeasurementListData, list)
+		if !equalData(feature, model.FunctionTypeMeasurementListData, list) {
+			feature.SetData(model.FunctionTypeMeasurementListData, list)
+		}
 		return false, nil
 	}
 	return true, writeData(feature, model.FunctionTypeMeasurementListData, list)
