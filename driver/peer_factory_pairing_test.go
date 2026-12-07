@@ -248,7 +248,7 @@ func (session *pairingSession) Begin(context.Context) (semdriver.PublicationTran
 	if session.beginErr != nil {
 		return nil, session.beginErr
 	}
-	return session, nil
+	return &pairingTransaction{PublicationTransaction: session, session: session}, nil
 }
 func (session *pairingSession) OperatorLinks([]semreg.NativeBinding) []semreg.IdentityLink {
 	return nil

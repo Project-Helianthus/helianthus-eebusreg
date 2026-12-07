@@ -100,7 +100,14 @@ func (instance *peerInstance) onSource(notice eebusfacade.RemoteSourceNotice) {
 		if priority == 0 {
 			priority = producerPriority
 		}
-		_ = instance.recordPairedValue(notice.SKI, semdriver.Element{}, priority, notice.Generation, notice.Value, notice.ObservedAt, notice.Path)
+		ski := normalizeSKI(notice.SKI)
+		path := notice.Path
+		if path == "" {
+			path = instance.defaultPath(ski, notice.Generation)
+		}
+		if err := instance.recordPairedValue(ski, semdriver.Element{}, priority, notice.Generation, notice.Value, notice.ObservedAt, path); err != nil {
+			logPairedValueError(ski, path, err)
+		}
 	case eebusfacade.RemoteSourceGenerationStopped:
 		instance.stopGeneration(notice.SKI, notice.Generation)
 	}
@@ -411,7 +418,11 @@ func (instance *peerInstance) recordRead(data eebusraw.FeatureDataGetDataV1) {
 		if at.IsZero() {
 			at = result.ReceivedAt
 		}
-		_ = instance.recordPairedValue(result.Target.RemoteSKI, semdriver.Element{}, producerPriority, result.Runtime.ConnectionGeneration, string(encoded), at, "")
+		ski := normalizeSKI(result.Target.RemoteSKI)
+		path := instance.defaultPath(ski, result.Runtime.ConnectionGeneration)
+		if err := instance.recordPairedValue(ski, semdriver.Element{}, producerPriority, result.Runtime.ConnectionGeneration, string(encoded), at, path); err != nil {
+			logPairedValueError(ski, path, err)
+		}
 	}
 }
 
@@ -697,11 +708,13 @@ func (instance *peerInstance) publishReady(ctx context.Context) error {
 		pending = append(pending, *record)
 	}
 	instance.pairing.mu.Unlock()
-	for _, record := range pending {
+	for index, record := range pending {
 		if err := instance.declareSource(ctx, record); err != nil {
 			instance.pairing.mu.Lock()
-			if current := instance.pairing.byPath(record.path); current != nil {
-				current.declared = false
+			for _, uncommitted := range pending[index:] {
+				if current := instance.pairing.byPath(uncommitted.path); current != nil {
+					current.declared = false
+				}
 			}
 			instance.pairing.mu.Unlock()
 			return &pairingSourceDeclarationError{cause: err}
@@ -721,6 +734,15 @@ func (instance *peerInstance) declareSource(ctx context.Context, record pairingS
 	if err != nil {
 		return err
 	}
+	batch, err := preparePairingPublication(session)
+	if err != nil {
+		_ = transaction.Abort(context.WithoutCancel(ctx))
+		return err
+	}
+	if err := transaction.Stage(batch); err != nil {
+		_ = transaction.Abort(context.WithoutCancel(ctx))
+		return err
+	}
 	source := semdriver.Source{
 		For:      record.element,
 		Producer: instance.producer(record.ski),
@@ -728,10 +750,14 @@ func (instance *peerInstance) declareSource(ctx context.Context, record pairingS
 		Priority: record.priority,
 	}
 	if err := transaction.DeclareSource(source); err != nil {
-		_ = transaction.Abort(ctx)
+		_ = transaction.Abort(context.WithoutCancel(ctx))
 		return err
 	}
-	return transaction.Commit(ctx)
+	if err := transaction.Commit(ctx); err != nil {
+		_ = transaction.Abort(context.WithoutCancel(ctx))
+		return err
+	}
+	return nil
 }
 
 func (instance *peerInstance) remoteRows() ([]pairingRemote, error) {

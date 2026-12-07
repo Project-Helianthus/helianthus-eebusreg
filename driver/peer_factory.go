@@ -7,7 +7,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -320,6 +322,43 @@ func (instance *peerInstance) Stop(context.Context) semdriver.CloseReport {
 	}
 	err := runtime.Shutdown()
 	return semdriver.CloseReport{Confirmed: err == nil, Err: err}
+}
+
+func logPairedValueError(ski, path string, err error) {
+	reason := fmt.Sprintf("%T", err)
+	var registryError *semreg.Error
+	if errors.As(err, &registryError) {
+		reason = string(registryError.ID)
+	}
+	slog.Error("eeBUS paired value recording failed", "remote", ski, "path", path, "error", reason)
+}
+
+type pairingPublicationEvidence struct {
+	Text string `json:"text"`
+	Unit string `json:"unit"`
+}
+
+func (pairingPublicationEvidence) Validate() error { return nil }
+
+func preparePairingPublication(session semdriver.Session) (semreg.PublicationBatch, error) {
+	digest, err := semreg.DigestRecord(pairingPublicationEvidence{Text: "eebus-inbound", Unit: "protocol.eebus"})
+	if err != nil {
+		return semreg.PublicationBatch{}, err
+	}
+	descriptor := semreg.SourceDescriptor{
+		ProtocolID: "protocol.eebus", ProfileID: "profile.eebus-inbound", ProfileVersion: "1",
+		RegistryEvidence: semreg.EvidenceRef{
+			Owner: "eebus.inbound", Kind: "native.observation", Contract: "eebus.inbound/v1",
+			Digest: digest, Access: semreg.EvidenceAccessPublic, Redaction: semreg.RedactionNone,
+		},
+		StartedAt: semreg.TimePoint{UnixNanoseconds: "0", ClockID: "clock.utc", UncertaintyNS: "0"},
+		State:     semreg.SourceCurrent, Revision: "1",
+	}
+	return session.Prepare(func(batch *semreg.PublicationBatch) {
+		descriptor.SourceID = batch.SourceID
+		descriptor.SourceEpochID = batch.SourceEpochID
+		batch.SourceUpserts = []semreg.SourceDescriptor{descriptor}
+	})
 }
 
 func inboundFamily() catalog.Family {
