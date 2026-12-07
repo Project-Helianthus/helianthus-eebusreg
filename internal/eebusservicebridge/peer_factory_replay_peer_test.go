@@ -18,6 +18,7 @@ import (
 	shipapi "github.com/Project-Helianthus/helianthus-ship-go/api"
 	shipcert "github.com/Project-Helianthus/helianthus-ship-go/cert"
 	"github.com/Project-Helianthus/helianthus-ship-go/hub"
+	shiplog "github.com/Project-Helianthus/helianthus-ship-go/logging"
 	"github.com/Project-Helianthus/helianthus-ship-go/mdns"
 	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	"github.com/Project-Helianthus/helianthus-spine-go/model"
@@ -32,6 +33,7 @@ type replayPeer struct {
 	subs            *session.Instance
 	hub             *hub.Hub
 	ski             string
+	shipLog         *replaySHIPLog
 	connections     chan replayConnection
 	mu              sync.Mutex
 	active          map[string]chan struct{}
@@ -197,10 +199,16 @@ func (peer *replayPeer) SetupRemoteDevice(ski string, writer shipapi.ShipConnect
 }
 
 func (peer *replayPeer) RemoteSKIConnected(ski string) {
+	if peer.shipLog != nil {
+		peer.shipLog.observePeer(peer.ski, ski)
+	}
 	peer.subs.RemoteSKIConnected(nil, ski)
 }
 
 func (peer *replayPeer) RemoteSKIDisconnected(ski string) {
+	if peer.shipLog != nil {
+		peer.shipLog.peerDisconnected(peer.ski, ski)
+	}
 	peer.mu.Lock()
 	done := peer.active[ski]
 	delete(peer.active, ski)
@@ -229,6 +237,10 @@ func startReplayPeer(t *testing.T, recorded twoHostRecording, network replayNetw
 	local := spine.NewDeviceLocal("", "", "", name, "d:_n:"+name,
 		model.DeviceTypeTypeEnergyManagementSystem, model.NetworkManagementFeatureSetTypeSmart)
 	peer := &replayPeer{local: local, ski: ski, connections: make(chan replayConnection, 4)}
+	if trace, ok := shiplog.Log().(*replaySHIPLog); ok {
+		peer.shipLog = trace
+		trace.registerPeer(ski, name)
+	}
 	if publishes {
 		grid := spine.NewEntityLocal(local, model.EntityTypeTypeGridConnectionPointOfPremises, []model.AddressEntityType{3}, 0)
 		peer.server = grid.GetOrAddFeature(model.FeatureTypeTypeDeviceConfiguration, model.RoleTypeServer)

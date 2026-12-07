@@ -1,0 +1,1 @@
+Run the registered two-host replay under the Linux race detector and reopen an expired pairing window while awaiting discovery. Log the first eeBUS runtime worker failure by cause.

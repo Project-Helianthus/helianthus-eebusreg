@@ -426,10 +426,10 @@ func (runtime *runtimeImplementation) runBackend(ctx context.Context, backend ru
 	switch {
 	case runErr == nil:
 		if !runtime.shutdown && ctx.Err() == nil && runtime.workerErr == nil {
-			runtime.retainWorkerErrorLocked(errors.New("runtime backend Run stopped unexpectedly"))
+			runtime.retainWorkerErrorLocked(runtimeWorkerFailure{err: errors.New("runtime backend Run stopped unexpectedly"), cause: workerRunEnded})
 		}
 	case ctx.Err() == nil || !errors.Is(runErr, ctx.Err()):
-		runtime.retainWorkerErrorLocked(fmt.Errorf("runtime backend Run: %w", runErr))
+		runtime.retainWorkerErrorLocked(runtimeBackendFailure(fmt.Errorf("runtime backend Run: %w", runErr)))
 	}
 	runtime.mu.Unlock()
 	close(done)
@@ -443,7 +443,7 @@ func (runtime *runtimeImplementation) publishSnapshot(source SnapshotV1) {
 			runtime.mu.Unlock()
 			return
 		}
-		runtime.retainWorkerErrorLocked(fmt.Errorf("publish runtime snapshot: %w", err))
+		runtime.retainWorkerErrorLocked(runtimeSnapshotFailure(fmt.Errorf("publish runtime snapshot: %w", err), snapshotValidationIdentifier(err)))
 		cancel := runtime.cancel
 		runtime.mu.Unlock()
 		if cancel != nil {
@@ -463,6 +463,9 @@ func (runtime *runtimeImplementation) publishSnapshot(source SnapshotV1) {
 func (runtime *runtimeImplementation) retainWorkerErrorLocked(err error) {
 	if err == nil {
 		return
+	}
+	if runtime.workerErr == nil {
+		logRuntimeWorkerStop("v1", err)
 	}
 	runtime.workerErr = errors.Join(runtime.workerErr, err)
 	runtime.started = false
@@ -520,7 +523,7 @@ func (backend *facadeRuntimeBackend) Run(ctx context.Context, publish func(Snaps
 		if err := json.Unmarshal(payload, &snapshot); err != nil {
 			parseMu.Lock()
 			if parseErr == nil {
-				parseErr = fmt.Errorf("decode internal runtime snapshot: %w", err)
+				parseErr = runtimeSnapshotFailure(fmt.Errorf("decode internal runtime snapshot: %w", err), "snapshot_json_decode")
 				cancel()
 			}
 			parseMu.Unlock()

@@ -20,6 +20,7 @@ import (
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
+	shipmodel "github.com/Project-Helianthus/helianthus-ship-go/model"
 )
 
 func openReplayHost(t *testing.T, ctx context.Context, factory *replayOwnerFactory, instances ...host.InstanceConfig) *host.Site {
@@ -108,18 +109,37 @@ func pairReplay(t *testing.T, ctx context.Context, site *host.Site, instance sem
 	ref := life.Ref{Driver: eebusdriver.Kind, Instance: instance}
 	var status replayPairingStatus
 	var selectAnswers []replaySelectAnswer
-	var connectedAt time.Time
+	var connectAnsweredAt time.Time
 	defer func() {
 		if t.Failed() {
-			if connectedAt.IsZero() {
-				logReplaySelectAnswers(t, selectAnswers, connectedAt)
+			if connectAnsweredAt.IsZero() {
+				logReplaySelectAnswers(t, selectAnswers, connectAnsweredAt)
 			}
 			logReplayPairingStatus(t, site, ref, nil)
 			logReplayPairingFailure(t, ctx, site, instance, peer, factory)
 		}
 	}()
-	if err := replayPairingCall(ctx, site, instance, "open_pairing_window", map[string]any{"duration_ns": int64(time.Minute)}); err != nil {
-		t.Fatalf("open pairing window: %s", replayPairingAnswer(err))
+	var windowOpenedAt time.Time
+	openWindow := func() {
+		windowOpenedAt = time.Now()
+		if err := replayPairingCall(ctx, site, instance, "open_pairing_window", map[string]any{"duration_ns": int64(time.Minute)}); err != nil {
+			t.Fatalf("open pairing window: %s", replayPairingAnswer(err))
+		}
+	}
+	openWindow()
+	reopenExpiredWindow := func(answer string, pending bool) bool {
+		if !pending && answer != "unknown_state" && answer != "pairing_closed" {
+			return false
+		}
+		if time.Since(windowOpenedAt) < time.Minute || ctx.Err() != nil {
+			return false
+		}
+		native, err := readReplayPairingStatus(ctx, site, instance)
+		if err != nil || native.Status != "PAIRING_CLOSED" {
+			return false
+		}
+		openWindow()
+		return true
 	}
 	identity := map[string]any{"ski": peer.ski}
 	connectRepeats := 0
@@ -131,26 +151,31 @@ func pairReplay(t *testing.T, ctx context.Context, site *host.Site, instance sem
 		}
 		logReplayPairingStatus(t, site, ref, &status)
 		if err != nil {
-			if !replaySelectPending(answer) {
+			pending := replaySelectPending(answer)
+			if !reopenExpiredWindow(answer, pending) && !pending {
 				t.Fatalf("select: %s", answer)
 			}
 			return false
 		}
 		if err := replayPairingCall(ctx, site, instance, "connect", identity); err != nil {
 			answer := replayPairingAnswer(err)
-			if !replayConnectStale(answer) {
+			pending := replayConnectStale(answer)
+			if reopenExpiredWindow(answer, pending) {
+				return false
+			}
+			if !pending {
 				t.Fatalf("connect: %s", answer)
 			}
 			connectRepeats++
 			t.Logf("connect answer=%q select retry=%d", answer, connectRepeats)
 			return false
 		}
-		connectedAt = time.Now()
+		connectAnsweredAt = time.Now()
 		return true
 	})
 	status = replayPairingStatus{}
 	logReplayPairingStatus(t, site, ref, &status)
-	logReplaySelectAnswers(t, selectAnswers, connectedAt)
+	logReplaySelectAnswers(t, selectAnswers, connectAnsweredAt)
 	connection := nextReplayConnection(t, ctx, peer)
 	if connection.ski < peer.ski {
 		t.Log("SHIP identity order: registered host sorts before peer")
@@ -161,7 +186,7 @@ func pairReplay(t *testing.T, ctx context.Context, site *host.Site, instance sem
 	waitReplay(t, ctx, "operator confirmation of the SHIP candidate", func() bool {
 		answer := replayPairingAnswer(replayPairingCall(ctx, site, instance, "confirm", identity))
 		if _, seen := confirmAnswers[answer]; !seen {
-			t.Logf("confirm answer=%q elapsed_since_connect=%s", answer, time.Since(connectedAt))
+			t.Logf("confirm answer=%q elapsed_since_connect=%s", answer, time.Since(connectAnsweredAt))
 			confirmAnswers[answer] = struct{}{}
 		}
 		logReplayPairingStatus(t, site, ref, &status)
@@ -241,19 +266,120 @@ func TestReplayConnectStale(t *testing.T) {
 	}
 }
 
+func (trace *replaySHIPLog) endpoints(remote string) (local, far, pair string) {
+	if peer := trace.peers[remote]; peer != "" {
+		return "registered-for-" + peer, peer, remote
+	}
+	if ski := trace.partners[remote]; ski != "" {
+		peer := trace.peers[ski]
+		return peer, "registered-for-" + peer, ski
+	}
+	return "unknown", "unknown", remote
+}
+
+func (trace *replaySHIPLog) snapshot() ([]replaySHIPLine, []string) {
+	trace.mu.Lock()
+	defer trace.mu.Unlock()
+	phases := make(map[string]string)
+	closes := make(map[string]time.Time)
+	var latestClose time.Time
+	var lines []string
+	for _, event := range trace.events.ordered() {
+		local, remote, pair := trace.endpoints(event.remote)
+		detail := fmt.Sprintf("local=%s remote_ski=%s", local, event.remote)
+		switch event.kind {
+		case "phase":
+			if event.phase != shipmodel.SmeStateError {
+				phases[event.remote] = replaySHIPPhase(event.phase)
+			}
+			detail += " phase=" + replaySHIPPhase(event.phase)
+		case "close", "disconnect callback":
+			closes[pair], latestClose = event.at, event.at
+			initiator := "unknown"
+			switch event.initiator {
+			case "local":
+				initiator = local
+			case "remote":
+				initiator = remote
+			}
+			phase := phases[event.remote]
+			if phase == "" {
+				phase = "unknown"
+			}
+			detail += fmt.Sprintf(" initiator=%s phase=%s", initiator, phase)
+		case "cleanup":
+			detail = "replay body ended; fixture cleanup follows"
+		case "attempt started", "attempt postponed", "attempt failed":
+			if closedAt := closes[pair]; !closedAt.IsZero() {
+				detail += fmt.Sprintf(" elapsed_since_close=%s", event.at.Sub(closedAt))
+			} else if event.remote == "" && !latestClose.IsZero() {
+				detail += fmt.Sprintf(" elapsed_since_any_close=%s", event.at.Sub(latestClose))
+			}
+		default:
+			detail = "local=unknown remote_ski=unknown"
+		}
+		lines = append(lines, fmt.Sprintf("%s %s %s %s", event.at.UTC().Format(time.RFC3339Nano), event.kind, detail, event.reason))
+	}
+	return trace.raw.ordered(), lines
+}
+
+func replaySHIPPhase(state shipmodel.ShipMessageExchangeState) string {
+	var phase string
+	switch {
+	case state <= shipmodel.CmiStateServerEvaluate:
+		phase = "CMI"
+	case state <= shipmodel.SmeHelloStateRejected:
+		phase = "HELLO"
+	case state <= shipmodel.SmeProtHStateServerOk:
+		phase = "PROTOCOL"
+	case state <= shipmodel.SmePinStateAskOk:
+		phase = "PIN"
+	default:
+		phase = "ACCESS"
+		switch state {
+		case shipmodel.SmeStateApproved:
+			phase = "APPROVED"
+		case shipmodel.SmeStateComplete:
+			phase = "COMPLETE"
+		case shipmodel.SmeStateError:
+			phase = "ERROR"
+		}
+	}
+	return fmt.Sprintf("%s(%d)", phase, state)
+}
+
+func (trace *replaySHIPLog) report(t *testing.T) {
+	t.Helper()
+	raw, events := trace.snapshot()
+	t.Log("SHIP library log from both hosts (bounded, oldest first; SKIs on SHIP messages identify the remote):")
+	for _, line := range raw {
+		t.Logf("%s %s %s", line.at.UTC().Format(time.RFC3339Nano), line.level, line.message)
+	}
+	t.Log("SHIP phase, close and hub attempt observations (bounded, oldest first):")
+	for _, event := range events {
+		t.Log(event)
+	}
+	t.Log("The SHIP log can omit close initiators, connection identifiers and hub decisions that return without logging. No attempt line means no attempt was reported.")
+}
+
 type replaySelectAnswer struct {
 	answer string
 	at     time.Time
 }
 
-func logReplaySelectAnswers(t *testing.T, answers []replaySelectAnswer, connectedAt time.Time) {
+func logReplaySelectAnswers(t *testing.T, answers []replaySelectAnswer, connectAnsweredAt time.Time) {
 	t.Helper()
+	t.Log("elapsed_since_connect is the answer timestamp minus the successful admin connect answer timestamp; negative means the answer came first. It does not measure SHIP connection establishment.")
 	for _, answer := range answers {
-		if connectedAt.IsZero() {
-			t.Logf("select answer=%q connect did not succeed", answer.answer)
+		at := answer.at.UTC().Format(time.RFC3339Nano)
+		if connectAnsweredAt.IsZero() {
+			t.Logf("select answer=%q returned_at=%s connect did not succeed", answer.answer, at)
 		} else {
-			t.Logf("select answer=%q elapsed_since_connect=%s", answer.answer, answer.at.Sub(connectedAt))
+			t.Logf("select answer=%q returned_at=%s elapsed_since_connect=%s", answer.answer, at, answer.at.Sub(connectAnsweredAt))
 		}
+	}
+	if !connectAnsweredAt.IsZero() {
+		t.Logf("admin connect answer=%q returned_at=%s", "ok", connectAnsweredAt.UTC().Format(time.RFC3339Nano))
 	}
 }
 
@@ -328,18 +454,10 @@ func logReplayPairingFailure(t *testing.T, ctx context.Context, site *host.Site,
 		defer cancel()
 		ctx = diagnosticCtx
 	}
-	if body, err := readReplayNative(ctx, site, instance, "pairing_status"); err != nil {
+	if status, err := readReplayPairingStatus(ctx, site, instance); err != nil {
 		t.Logf("native pairing status unavailable: %s", replayPairingAnswer(err))
 	} else {
-		var status struct {
-			Status string `json:"status"`
-			Reason string `json:"reason"`
-		}
-		if err := json.Unmarshal(body, &status); err != nil {
-			t.Logf("native pairing status decoding failed: %s", replayPairingAnswer(err))
-		} else {
-			t.Logf("native pairing status=%q reason=%q", status.Status, status.Reason)
-		}
+		t.Logf("native pairing status=%q reason=%q", status.Status, status.Reason)
 	}
 	logReplayPairingRows[struct {
 		ShipState    string `json:"ship_state"`
@@ -351,6 +469,21 @@ func logReplayPairingFailure(t *testing.T, ctx context.Context, site *host.Site,
 		Declared      bool   `json:"declared"`
 		Authoritative bool   `json:"authoritative"`
 	}](t, ctx, site, instance, "sources")
+}
+
+type replayNativePairingStatus struct {
+	Status string `json:"status"`
+	Reason string `json:"reason"`
+}
+
+func readReplayPairingStatus(ctx context.Context, site *host.Site, instance semdriver.InstanceKey) (replayNativePairingStatus, error) {
+	var status replayNativePairingStatus
+	body, err := readReplayNative(ctx, site, instance, "pairing_status")
+	if err != nil {
+		return status, err
+	}
+	err = json.Unmarshal(body, &status)
+	return status, err
 }
 
 func logReplayPairingRows[T any](t *testing.T, ctx context.Context, site *host.Site, instance semdriver.InstanceKey, name string) {
@@ -554,14 +687,20 @@ func replayStop(t *testing.T, ctx context.Context, site *host.Site, instance hos
 
 func replayReconnect(t *testing.T, ctx context.Context, site *host.Site, instance semdriver.InstanceKey, previous replayConnection) replayConnection {
 	t.Helper()
-	connection := awaitReplayReconnect(t, ctx, site, instance, previous.peer)
+	peer := previous.peer
+	// The hub's reconnect schedule can delay a dial by up to 20 seconds.
+	connection := awaitReplayReconnect(t, ctx, peer, 21*time.Second, func() error {
+		return replayPairingCall(ctx, site, instance, "retry_trusted", map[string]any{"ski": peer.ski})
+	}, func() time.Time {
+		return readReplayBackoff(t, ctx, site, instance, peer.ski)
+	})
 	if connection.ski != previous.ski {
 		t.Fatal("reopened instance changed its SHIP identity")
 	}
 	return connection
 }
 
-func awaitReplayReconnect(t *testing.T, ctx context.Context, site *host.Site, instance semdriver.InstanceKey, peer *replayPeer) replayConnection {
+func awaitReplayReconnect(t *testing.T, ctx context.Context, peer *replayPeer, busyWait time.Duration, retryTrusted func() error, readBackoff func() time.Time) replayConnection {
 	t.Helper()
 	for {
 		select {
@@ -571,15 +710,17 @@ func awaitReplayReconnect(t *testing.T, ctx context.Context, site *host.Site, in
 			t.Fatalf("waiting for trusted peer rediscovery: %v", ctx.Err())
 		default:
 		}
-		err := replayPairingCall(ctx, site, instance, "retry_trusted", map[string]any{"ski": peer.ski})
-		switch replayPairingAnswer(err) {
+		answer := replayPairingAnswer(retryTrusted())
+		t.Logf("trusted retry: %s", answer)
+		switch answer {
 		case "ok":
 			return nextReplayConnection(t, ctx, peer)
 		case "candidate_busy":
-			t.Log("trusted retry: candidate_busy")
-			return nextReplayConnection(t, ctx, peer)
+			if connection, ready := waitReplayReconnect(t, ctx, peer, busyWait); ready {
+				return connection
+			}
 		case "backoff_active":
-			deadline := readReplayBackoff(t, ctx, site, instance, peer.ski)
+			deadline := readBackoff()
 			if connection, ready := waitReplayReconnect(t, ctx, peer, time.Until(deadline)); ready {
 				return connection
 			}
@@ -588,8 +729,36 @@ func awaitReplayReconnect(t *testing.T, ctx context.Context, site *host.Site, in
 				return connection
 			}
 		default:
-			t.Fatalf("trusted retry: %s", replayPairingAnswer(err))
+			t.Fatalf("trusted retry: %s", answer)
 		}
+	}
+}
+
+func TestReplayReconnectRetriesAfterCandidateBusy(t *testing.T) {
+	const busyWait = 10 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	peer := &replayPeer{connections: make(chan replayConnection, 1)}
+	want := replayConnection{ski: "fixture-peer", done: make(chan struct{})}
+	attempts := 0
+	var busyAt time.Time
+	connection := awaitReplayReconnect(t, ctx, peer, busyWait, func() error {
+		attempts++
+		if attempts == 1 {
+			busyAt = time.Now()
+			return errors.New("candidate_busy")
+		}
+		if elapsed := time.Since(busyAt); elapsed < busyWait {
+			t.Fatalf("retried after %s, before the %s wait expired", elapsed, busyWait)
+		}
+		peer.connections <- want
+		return nil
+	}, func() time.Time {
+		t.Fatal("retry unexpectedly read backoff")
+		return time.Time{}
+	})
+	if attempts != 2 || connection.ski != want.ski || connection.done != want.done {
+		t.Fatalf("retry attempts = %d, received connection for %q, want two attempts and the queued connection for %q", attempts, connection.ski, want.ski)
 	}
 }
 
