@@ -257,6 +257,7 @@ func testRegisteredReplayLifecycle(t *testing.T, recorded twoHostRecording, netw
 	connection.requireOwnerWrite(t, ctx, firstOwner, recorded)
 	inboundPair := connection.requireClientPair(t, ctx)
 	connection.subscription(t, ctx, feature, false)
+	connection.requireSubscriptionList(t, ctx, feature, 1)
 	firstSetting := <-firstOwner.ready
 	connection.requireUpdate(t, ctx, firstSetting, feature, recorded.Expected.UpdatedHz, "2", true)
 	peer.hub.DisconnectSKI(connection.ski, "synthetic temporary disconnect")
@@ -281,6 +282,7 @@ func testRegisteredReplayLifecycle(t *testing.T, recorded twoHostRecording, netw
 	}
 	reopened.requireUpdate(t, ctx, <-secondOwner.ready, after, recorded.Expected.UpdatedHz, "2", true)
 	reopened.subscription(t, ctx, after, true)
+	reopened.requireSubscriptionList(t, ctx, after, 0)
 	requireReplay(t, peer.subs.ReleaseServer(reopened.ski, inboundPair))
 	replayStop(t, ctx, second, instance)
 	reopened.waitClosed(t, ctx)

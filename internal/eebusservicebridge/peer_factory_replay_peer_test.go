@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -323,7 +324,17 @@ func (connection replayConnection) ask(t *testing.T, ctx context.Context, classi
 	if len(frame.Payload.Cmd) != 1 {
 		t.Fatalf("response to SPINE counter %d has %d commands", *counter, len(frame.Payload.Cmd))
 	}
-	return frame.Payload.Cmd[0]
+	response := frame.Payload.Cmd[0]
+	if command.NodeManagementSubscriptionData != nil || command.NodeManagementBindingData != nil {
+		classifier := frame.Header.CmdClassifier
+		if classifier == nil {
+			t.Fatalf("list read %d: response has no classifier", *counter)
+		}
+		if *classifier != model.CmdClassifierTypeReply || response.ResultData != nil {
+			t.Fatalf("list read %d: want reply data, got classifier %s and result %+v", *counter, *classifier, response.ResultData)
+		}
+	}
+	return response
 }
 
 func (connection replayConnection) discovery(t *testing.T, ctx context.Context) *model.NodeManagementDetailedDiscoveryDataType {
@@ -397,6 +408,45 @@ func (connection replayConnection) subscription(t *testing.T, ctx context.Contex
 	requireReplayACK(t, connection.ask(t, ctx, model.CmdClassifierTypeCall, connection.peer.local.NodeManagement().Address(), remote, command))
 }
 
+func (connection replayConnection) requireSubscriptionList(t *testing.T, ctx context.Context, target *model.FeatureAddressType, want int) {
+	t.Helper()
+	_, remote := connection.sender(t, ctx)
+	reply := connection.ask(t, ctx, model.CmdClassifierTypeRead, connection.peer.local.NodeManagement().Address(), remote,
+		model.CmdType{NodeManagementSubscriptionData: &model.NodeManagementSubscriptionDataType{}})
+	if reply.NodeManagementSubscriptionData == nil {
+		t.Fatal("subscription list reply has no subscription data")
+	}
+	client := connection.peer.measure.Address()
+	matches := 0
+	for _, entry := range reply.NodeManagementSubscriptionData.SubscriptionEntry {
+		if reflect.DeepEqual(entry.ClientAddress, client) && reflect.DeepEqual(entry.ServerAddress, target) {
+			matches++
+		}
+	}
+	if matches != want {
+		t.Fatalf("subscription list has %d entries for %s to %s, want %d", matches, client, target, want)
+	}
+}
+
+func (connection replayConnection) requireBindingList(t *testing.T, ctx context.Context, client, target *model.FeatureAddressType) {
+	t.Helper()
+	_, remote := connection.sender(t, ctx)
+	reply := connection.ask(t, ctx, model.CmdClassifierTypeRead, connection.peer.local.NodeManagement().Address(), remote,
+		model.CmdType{NodeManagementBindingData: &model.NodeManagementBindingDataType{}})
+	if reply.NodeManagementBindingData == nil {
+		t.Fatal("binding list reply has no binding data")
+	}
+	matches := 0
+	for _, entry := range reply.NodeManagementBindingData.BindingEntry {
+		if reflect.DeepEqual(entry.ClientAddress, client) && reflect.DeepEqual(entry.ServerAddress, target) {
+			matches++
+		}
+	}
+	if matches != 1 {
+		t.Fatalf("binding list has %d entries for %s to %s, want 1", matches, client, target)
+	}
+}
+
 func (connection replayConnection) requireOwnerWrite(t *testing.T, ctx context.Context, factory *replayOwnerFactory, recorded twoHostRecording) {
 	t.Helper()
 	target := connection.inverter(t, ctx, model.FeatureTypeTypeLoadControl)
@@ -404,6 +454,7 @@ func (connection replayConnection) requireOwnerWrite(t *testing.T, ctx context.C
 	_, remote := connection.sender(t, ctx)
 	bind := model.CmdType{NodeManagementBindingRequestCall: spine.NewNodeManagementBindingRequestCallType(source, target, model.FeatureTypeTypeLoadControl)}
 	requireReplayACK(t, connection.ask(t, ctx, model.CmdClassifierTypeCall, connection.peer.local.NodeManagement().Address(), remote, bind))
+	connection.requireBindingList(t, ctx, source, target)
 	read := connection.ask(t, ctx, model.CmdClassifierTypeRead, source, target,
 		model.CmdType{LoadControlLimitDescriptionListData: &model.LoadControlLimitDescriptionListDataType{}})
 	if read.LoadControlLimitDescriptionListData == nil || len(read.LoadControlLimitDescriptionListData.LoadControlLimitDescriptionData) != 1 {
