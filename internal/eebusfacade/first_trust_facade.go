@@ -269,6 +269,8 @@ func (facade *firstTrustFacade) outgoingAttemptTerminated(remote []byte, generat
 	facade.mu.Unlock()
 	facade.callbackMu.Unlock()
 
+	// Read eligibility before closing clears the coordinator selection.
+	reselect := facade.reselectAfterConnectionClosed(remote, generation)
 	if facade.coordinator != nil && facade.coordinator.connectionClosed(remote, generation) == "commit_in_progress" {
 		facade.callbackMu.Lock()
 		facade.mu.Lock()
@@ -294,14 +296,17 @@ func (facade *firstTrustFacade) outgoingAttemptTerminated(remote []byte, generat
 	}
 	connected := connection.connected
 	facade.mu.Unlock()
-	facade.cancelBySKI(normalized)
-	if connected {
-		facade.disconnectCancelledBySKI(normalized)
+	// Cancelling in SHIP would retire the reference needed for reselection.
+	if !reselect {
+		facade.cancelBySKI(normalized)
+		if connected {
+			facade.disconnectCancelledBySKI(normalized)
+		}
 	}
 
 	facade.mu.Lock()
 	connection = facade.connections[normalized]
-	if connection == effectConnection && connection.generation == generation && !connection.connected {
+	if connection == effectConnection && connection.generation == generation && (reselect || !connection.connected) {
 		delete(facade.connections, normalized)
 	}
 	facade.mu.Unlock()
@@ -358,7 +363,15 @@ func (facade *firstTrustFacade) RemoteSKIDisconnected(_ eebusapi.ServiceInterfac
 		}
 	}
 	if connection != nil && facade.coordinator != nil {
+		reselect := facade.reselectAfterConnectionClosed(remote, connection.generation)
 		facade.coordinator.connectionClosed(remote, connection.generation)
+		if reselect {
+			facade.mu.Lock()
+			if facade.connections[normalized] == connection {
+				delete(facade.connections, normalized)
+			}
+			facade.mu.Unlock()
+		}
 	}
 }
 
@@ -488,7 +501,9 @@ func (facade *firstTrustFacade) servicePairingDetailUpdateForGeneration(
 	case shipapi.ConnectionStateReceivedPairingRequest:
 		facade.handlePairingRequest(remote, normalized)
 	case shipapi.ConnectionStateError, shipapi.ConnectionStateRemoteDeniedTrust:
-		facade.handlePairingFailure(remote, normalized)
+		if !facade.awaitingSelectedAttemptRetirement(remote, normalized) {
+			facade.handlePairingFailure(remote, normalized)
+		}
 	case shipapi.ConnectionStateTrusted:
 		facade.handlePairingSuccess(remote, normalized, false)
 	case shipapi.ConnectionStateCompleted:
@@ -624,21 +639,6 @@ func (facade *firstTrustFacade) beginAttempt(remote []byte, normalized string) (
 	}
 	facade.mu.Unlock()
 	return connection, false
-}
-
-func (facade *firstTrustFacade) discardRetryGeneration(remote []byte, normalized string, generation uint64) {
-	facade.mu.Lock()
-	connection := facade.connections[normalized]
-	if connection == nil || connection.generation != generation {
-		facade.mu.Unlock()
-		return
-	}
-	connection.active, connection.cancelled, connection.blocked = false, true, true
-	facade.mu.Unlock()
-	if facade.coordinator != nil {
-		facade.coordinator.connectionClosed(remote, generation)
-	}
-	facade.rejectRetryGeneration(normalized, connection)
 }
 
 func (facade *firstTrustFacade) handlePairingFailure(remote []byte, normalized string) {

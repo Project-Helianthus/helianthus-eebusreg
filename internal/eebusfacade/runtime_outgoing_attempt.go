@@ -613,3 +613,34 @@ func runtimeOutgoingAttemptPairingDetail(state shipmodel.ShipState) *shipapi.Con
 	detail.SetPINHandshakeDetail(state.PIN)
 	return detail
 }
+
+func (facade *firstTrustFacade) discardRetryGeneration(remote []byte, normalized string, generation uint64) {
+	facade.mu.Lock()
+	connection := facade.connections[normalized]
+	if connection == nil || connection.generation != generation {
+		facade.mu.Unlock()
+		return
+	}
+	connection.active, connection.cancelled, connection.blocked = false, true, true
+	facade.mu.Unlock()
+	if facade.coordinator != nil {
+		facade.coordinator.connectionClosed(remote, generation)
+	}
+	facade.rejectRetryGeneration(normalized, connection)
+}
+
+func (facade *firstTrustFacade) awaitingSelectedAttemptRetirement(remote []byte, normalized string) bool {
+	facade.mu.Lock()
+	connection := facade.connections[normalized]
+	var generation uint64
+	if connection != nil && connection.outgoingRetry {
+		generation = connection.generation
+	}
+	facade.mu.Unlock()
+	return generation != 0 && facade.reselectAfterConnectionClosed(remote, generation)
+}
+
+func (facade *firstTrustFacade) reselectAfterConnectionClosed(remote []byte, generation uint64) bool {
+	coordinator, ok := facade.coordinator.(*firstTrustCoordinator)
+	return ok && coordinator.reselectAfterConnectionClosed(remote, generation)
+}

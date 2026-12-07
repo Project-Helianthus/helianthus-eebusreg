@@ -694,10 +694,49 @@ func replayReconnect(t *testing.T, ctx context.Context, site *host.Site, instanc
 	}, func() time.Time {
 		return readReplayBackoff(t, ctx, site, instance, peer.ski)
 	})
-	if connection.ski != previous.ski {
-		t.Fatal("reopened instance changed its SHIP identity")
+	return awaitReplayDiscoveredConnection(t, ctx, peer, connection, previous.ski)
+}
+
+func awaitReplayDiscoveredConnection(t *testing.T, ctx context.Context, peer *replayPeer, connection replayConnection, expectedSKI string) replayConnection {
+	t.Helper()
+	for {
+		if connection.ski != expectedSKI {
+			t.Fatal("reopened instance changed its SHIP identity")
+		}
+		var closed bool
+		waitReplay(t, ctx, "peer discovery or link closure", func() bool {
+			connection.host.mu.Lock()
+			ready := connection.host.address != ""
+			connection.host.mu.Unlock()
+			select {
+			case <-connection.done:
+				closed = true
+				return true
+			default:
+				return ready
+			}
+		})
+		if !closed {
+			return connection
+		}
+		connection = nextReplayConnection(t, ctx, peer)
 	}
-	return connection
+}
+
+func TestReplayReconnectFollowsLiveConnection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	peer := &replayPeer{connections: make(chan replayConnection, 1)}
+	first := replayConnection{ski: "fixture-host", host: &replayHostEndpoint{}, done: make(chan struct{})}
+	next := replayConnection{
+		ski: first.ski, host: &replayHostEndpoint{address: "d:_n:fixture-host"}, done: make(chan struct{}),
+	}
+	close(first.done)
+	peer.connections <- next
+
+	if got := awaitReplayDiscoveredConnection(t, ctx, peer, first, first.ski); got.done != next.done {
+		t.Fatal("reconnect did not return the live connection with a host address")
+	}
 }
 
 func awaitReplayReconnect(t *testing.T, ctx context.Context, peer *replayPeer, busyWait time.Duration, retryTrusted func() error, readBackoff func() time.Time) replayConnection {

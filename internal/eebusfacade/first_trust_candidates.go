@@ -65,17 +65,18 @@ type firstTrustCandidateSnapshotView struct {
 }
 
 type firstTrustCandidateSelection struct {
-	key          string
-	request      firstTrustRequest
-	candidateRef string
-	expectedSKI  string
-	remote       []byte
-	done         chan struct{}
-	completed    bool
-	cancelled    bool
-	cancelIssued bool
-	abortOutcome string
-	outcome      string
+	key           string
+	request       firstTrustRequest
+	candidateRef  string
+	expectedSKI   string
+	remote        []byte
+	done          chan struct{}
+	completed     bool
+	connectIssued bool
+	cancelled     bool
+	cancelIssued  bool
+	abortOutcome  string
+	outcome       string
 }
 
 func (coordinator *firstTrustCoordinator) configureCandidateSelection(queuer firstTrustCandidateQueuer) {
@@ -151,9 +152,9 @@ func (coordinator *firstTrustCoordinator) visiblePairingCandidatesUpdated(candid
 		}
 		if selection := coordinator.candidateSelection; selection != nil &&
 			selection.candidateRef == candidate.CandidateRef && selection.expectedSKI == candidate.SKI {
-			if selection.completed {
+			if selection.connectIssued || selection.completed && selection.outcome == "candidate_queued" {
 				entry.lifecycle = "consumed"
-			} else {
+			} else if !selection.completed {
 				entry.lifecycle = "reserved"
 			}
 		}
@@ -215,7 +216,10 @@ func (coordinator *firstTrustCoordinator) operatorAdminV1ObservationCurrent(cand
 	defer coordinator.mu.Unlock()
 	coordinator.expireLocked(coordinator.now())
 	if coordinator.phase != firstTrustOpenEmpty || coordinator.window == nil ||
-		coordinator.candidateSnapshotState != "valid" || coordinator.candidateSelection != nil {
+		coordinator.candidateSnapshotState != "valid" {
+		return false
+	}
+	if selection := coordinator.candidateSelection; selection != nil && !selection.replaceableBy(candidateRef, expectedSKI) {
 		return false
 	}
 	candidate, exists := coordinator.discoveredCandidates[candidateRef]
@@ -240,7 +244,8 @@ func (coordinator *firstTrustCoordinator) reserveOperatorAdminV1Selection(candid
 	if coordinator.phase != firstTrustOpenEmpty || coordinator.window == nil {
 		return nil, "pairing_closed"
 	}
-	if coordinator.candidateSelection != nil {
+	if selection := coordinator.candidateSelection; selection != nil &&
+		!selection.replaceableBy(candidateRef, expectedSKI) {
 		return nil, "candidate_busy"
 	}
 	if coordinator.candidateSnapshotState == "invalid" {
@@ -258,6 +263,17 @@ func (coordinator *firstTrustCoordinator) reserveOperatorAdminV1Selection(candid
 	}
 	if candidate.claimedSKI != expectedSKI || !constantTimeFingerprintMatch(candidate.claimedSKI, remote) {
 		return nil, "candidate_ski_mismatch"
+	}
+	if _, record, exists := coordinator.firstTrustQuarantineLocked(firstTrustRuntimeRetryScope(expectedSKI)); exists {
+		if !firstTrustQuarantineRecordValid(record, coordinator.backoffPolicy) {
+			return nil, "reconciliation_required"
+		}
+		if record.state == "ADMIN_HOLD" {
+			return nil, "admin_hold"
+		}
+		if !coordinator.firstTrustOutgoingAttemptRetryReadyLocked(record) {
+			return nil, "backoff_active"
+		}
 	}
 	selection := &firstTrustCandidateSelection{
 		request: firstTrustRequest{
@@ -297,11 +313,7 @@ func (coordinator *firstTrustCoordinator) finishOperatorAdminV1Selection(selecti
 	selection.outcome = outcome
 	selection.completed = true
 	if outcome == "candidate_selected" {
-		if candidate, exists := coordinator.discoveredCandidates[selection.candidateRef]; exists &&
-			candidate.claimedSKI == selection.expectedSKI {
-			candidate.lifecycle = "consumed"
-			coordinator.discoveredCandidates[selection.candidateRef] = candidate
-		}
+		coordinator.setSelectedCandidateLifecycleLocked(selection, "visible")
 	} else {
 		coordinator.cancelCandidateSelectionLocked(selection)
 		coordinator.invalidateCandidateSnapshotLocked("candidate_selection_failed")
@@ -329,6 +341,55 @@ func (coordinator *firstTrustCoordinator) operatorAdminV1SelectionCurrent(candid
 	}
 	return coordinator.phase == firstTrustOpenEmpty || coordinator.phase == firstTrustCandidatePending ||
 		coordinator.phase == firstTrustTransientTrusted || coordinator.phase == firstTrustCommitting
+}
+
+func (selection *firstTrustCandidateSelection) replaceableBy(candidateRef, expectedSKI string) bool {
+	return selection.completed && !selection.cancelled && !selection.connectIssued &&
+		selection.outcome == "candidate_selected" &&
+		selection.candidateRef == candidateRef && selection.expectedSKI == expectedSKI
+}
+
+func (coordinator *firstTrustCoordinator) markSelectedConnectIssued(candidateRef, expectedSKI string) *firstTrustCandidateSelection {
+	coordinator.mu.Lock()
+	defer coordinator.mu.Unlock()
+	coordinator.expireLocked(coordinator.now())
+	selection := coordinator.candidateSelection
+	if selection == nil || !selection.replaceableBy(candidateRef, expectedSKI) || coordinator.window == nil {
+		return nil
+	}
+	selection.connectIssued = true
+	coordinator.setSelectedCandidateLifecycleLocked(selection, "consumed")
+	return selection
+}
+
+func (coordinator *firstTrustCoordinator) reofferCandidateAfterConnectRefusal(selection *firstTrustCandidateSelection) {
+	coordinator.mu.Lock()
+	defer coordinator.mu.Unlock()
+	if coordinator.candidateSelection == selection && coordinator.currentCandidate == nil {
+		coordinator.setSelectedCandidateLifecycleLocked(selection, "visible")
+		coordinator.candidateSelection = nil
+	}
+}
+
+func (coordinator *firstTrustCoordinator) setSelectedCandidateLifecycleLocked(selection *firstTrustCandidateSelection, lifecycle string) {
+	if candidate, exists := coordinator.discoveredCandidates[selection.candidateRef]; exists && candidate.claimedSKI == selection.expectedSKI {
+		candidate.lifecycle = lifecycle
+		coordinator.discoveredCandidates[selection.candidateRef] = candidate
+	}
+}
+
+func (coordinator *firstTrustCoordinator) reselectAfterConnectionClosed(remote []byte, connection uint64) bool {
+	coordinator.mu.Lock()
+	defer coordinator.mu.Unlock()
+	return coordinator.reselectAfterConnectionClosedLocked(remote, connection)
+}
+
+func (coordinator *firstTrustCoordinator) reselectAfterConnectionClosedLocked(remote []byte, connection uint64) bool {
+	candidate := coordinator.currentCandidate
+	selection := coordinator.candidateSelection
+	return selection != nil && selection.connectIssued && bytes.Equal(selection.remote, remote) &&
+		candidate != nil && candidate.connection == connection && bytes.Equal(candidate.remote, remote) &&
+		coordinator.phase == firstTrustCandidatePending && !candidate.transientAuthorized
 }
 
 func (coordinator *firstTrustCoordinator) selectCandidate(ctx context.Context, key, candidateRef, expectedSKI string) string {
@@ -553,6 +614,9 @@ func (coordinator *firstTrustCoordinator) finishCandidateSelectionLocked(outcome
 	if selection == nil {
 		return
 	}
+	if selection.outcome == "candidate_selected" && !selection.connectIssued && coordinator.currentCandidate == nil {
+		cancel = false
+	}
 	if cancel {
 		coordinator.cancelCandidateSelectionLocked(selection)
 	}
@@ -607,3 +671,15 @@ type pairingCandidateLegacyReader interface {
 }
 
 var _ pairingCandidateLegacyReader = (*firstTrustFacade)(nil)
+
+func validFirstTrustKey(value string) bool {
+	return len(value) > 0 && len(value) <= firstTrustMaximumKeyBytes
+}
+
+func (bridge *operatorAdminV1Bridge) pruneSelectionsLocked() {
+	for reference, binding := range bridge.selections {
+		if binding.consumed || !bridge.coordinator.operatorAdminV1SelectionCurrent(binding.candidateRef, binding.ski) {
+			delete(bridge.selections, reference)
+		}
+	}
+}

@@ -605,10 +605,14 @@ func (coordinator *firstTrustCoordinator) connectionClosed(remote []byte, connec
 	if coordinator.phase == firstTrustCommitting {
 		return "commit_in_progress"
 	}
+	reselect := coordinator.reselectAfterConnectionClosedLocked(remote, connection)
+	if reselect {
+		coordinator.setSelectedCandidateLifecycleLocked(coordinator.candidateSelection, "visible")
+	}
 	coordinator.revokeTransientTrustLocked(coordinator.currentCandidate)
 	coordinator.finishCandidateRequestsLocked("connection_closed", now)
 	coordinator.currentCandidate = nil
-	coordinator.finishCandidateSelectionLocked("connection_closed", true)
+	coordinator.finishCandidateSelectionLocked("connection_closed", !reselect)
 	if coordinator.window != nil && now.Before(coordinator.window.deadline) {
 		coordinator.phase = firstTrustOpenEmpty
 		coordinator.scheduleExpiryLocked(coordinator.window.deadline)
@@ -1567,10 +1571,6 @@ func constantTimeFingerprintMatch(value string, remote []byte) bool {
 		return false
 	}
 	return subtle.ConstantTimeCompare(decoded, remote) == 1
-}
-
-func validFirstTrustKey(value string) bool {
-	return len(value) > 0 && len(value) <= firstTrustMaximumKeyBytes
 }
 
 func firstTrustContext(ctx context.Context) context.Context {

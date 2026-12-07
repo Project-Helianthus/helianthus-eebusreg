@@ -831,6 +831,24 @@ func TestOperatorAdminV1BridgeConnectFailureReportsConsumedSelectionChange(t *te
 	if connectCalls != 1 {
 		t.Fatalf("failed consumed connect effects=%d, want at-most-once 1", connectCalls)
 	}
+
+	service.connectErr = nil
+	snapshot, failure = bridge.snapshotOperatorAdminV1(context.Background())
+	requireOperatorAdminV1BridgeSuccess(t, failure)
+	if len(snapshot.discovered) != 1 {
+		t.Fatalf("refused connect left %d discovered peers, want 1", len(snapshot.discovered))
+	}
+	var token [32]byte
+	token[0] = 81
+	service.reservation = shipapi.NewPairingCandidateReservation(token)
+	replacement, _, failure := bridge.selectOperatorAdminV1(context.Background(), snapshot.discovered[0].reference, operatorAdminV1BridgeTestSKI)
+	requireOperatorAdminV1BridgeSuccess(t, failure)
+	_, failure = bridge.connectOperatorAdminV1(context.Background(), replacement)
+	requireOperatorAdminV1BridgeSuccess(t, failure)
+	selectCalls, connectCalls, _, _, _, reservation := service.snapshot()
+	if selectCalls != 2 || connectCalls != 2 || !reservation.Matches(service.reservation) {
+		t.Fatalf("service calls = %d/%d, used replacement = %t", selectCalls, connectCalls, reservation.Matches(service.reservation))
+	}
 }
 
 func TestOperatorAdminV1BridgeRetryUsesOnlyIdentityAndUntrustResolvesCurrentBindings(t *testing.T) {
