@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"log/slog"
 	"reflect"
 	"sort"
 	"strconv"
@@ -552,6 +553,11 @@ func (bridge *operatorAdminV1Bridge) selectOperatorAdminV1(
 	if outcome != "" {
 		return "", operatorAdminV1BridgeTransition{}, mapOperatorAdminV1CoordinatorOutcome(outcome)
 	}
+	for reference, previous := range bridge.selections {
+		if previous.candidateRef == binding.candidateRef && previous.ski == expectedSKI {
+			delete(bridge.selections, reference)
+		}
+	}
 	reservation, err := callOperatorAdminV1Select(bridge.service, binding.candidateRef, expectedSKI)
 	if err != nil {
 		bridge.coordinator.finishOperatorAdminV1Selection(selectionState, false)
@@ -587,8 +593,14 @@ func (bridge *operatorAdminV1Bridge) connectOperatorAdminV1(ctx context.Context,
 	if failure != "" {
 		return operatorAdminV1BridgeTransition{}, failure
 	}
+	selection := bridge.coordinator.issueOperatorAdminV1Connect(binding.candidateRef, binding.ski)
 	delete(bridge.selections, reference)
+	if selection == nil {
+		actionFacade.clearOperatorAdminV1ActiveAction(actionID)
+		return operatorAdminV1BridgeTransition{}, "observation_stale"
+	}
 	if err := callOperatorAdminV1Connect(bridge.service, binding.reservation); err != nil {
+		bridge.coordinator.releaseRefusedOperatorAdminV1Connect(selection)
 		actionFacade.clearOperatorAdminV1ActiveAction(actionID)
 		return operatorAdminV1BridgeTransition{changed: true}, mapOperatorAdminV1ConnectError(err)
 	}
@@ -610,8 +622,14 @@ func (bridge *operatorAdminV1Bridge) connectOperatorAdminV1WithPIN(ctx context.C
 	if failure != "" {
 		return operatorAdminV1BridgeTransition{}, failure
 	}
+	selection := bridge.coordinator.issueOperatorAdminV1Connect(binding.candidateRef, binding.ski)
 	delete(bridge.selections, reference)
+	if selection == nil {
+		actionFacade.clearOperatorAdminV1ActiveAction(actionID)
+		return operatorAdminV1BridgeTransition{}, "observation_stale"
+	}
 	if err := callOperatorAdminV1ConnectWithPIN(bridge.service, binding.reservation, provider); err != nil {
+		bridge.coordinator.releaseRefusedOperatorAdminV1Connect(selection)
 		actionFacade.clearOperatorAdminV1ActiveAction(actionID)
 		return operatorAdminV1BridgeTransition{changed: true}, mapOperatorAdminV1ConnectError(err)
 	}
@@ -1413,7 +1431,11 @@ func mapOperatorAdminV1RetryError(err error) string {
 		return "discovery_unavailable"
 	case errors.Is(err, shipapi.ErrTrustedRemoteRetryNotTrusted):
 		return "trust_denied"
-	case errors.Is(err, shipapi.ErrTrustedRemoteRetryConnected), errors.Is(err, shipapi.ErrTrustedRemoteRetryBusy):
+	case errors.Is(err, shipapi.ErrTrustedRemoteRetryConnected):
+		slog.Debug("eeBUS trusted retry refused", "condition", "already_connected")
+		return "candidate_busy"
+	case errors.Is(err, shipapi.ErrTrustedRemoteRetryBusy):
+		slog.Debug("eeBUS trusted retry refused", "condition", "transport_busy")
 		return "candidate_busy"
 	case errors.Is(err, shipapi.ErrTrustedRemoteObservationStale):
 		return "observation_stale"

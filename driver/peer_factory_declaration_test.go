@@ -84,6 +84,40 @@ func TestPairingDeclaresSourceInManagedSession(t *testing.T) {
 	}
 }
 
+func TestPairingValueNoticeDeclaresAfterStartContextEnds(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const key = "heating.east"
+	created, err := New(key, eebusruntime.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	instance := created.(*peerInstance)
+	ski := strings.Repeat("a", 40)
+	runtime := &pairingRuntime{
+		snapshot: remoteSnapshot(ski, eebusruntime.ObservedSessionStateV1Connecting, eebusraw.PairingStateUnpaired, false),
+	}
+	instance.runtime = runtime
+	session := &declarationSession{Session: hostsession.Open(t, Kind, key, NewFactory().Descriptor())}
+	if err := instance.Start(ctx, session); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	t.Cleanup(func() { instance.Stop(context.Background()) })
+
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelError})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	runtime.snapshot = remoteSnapshot(ski, eebusruntime.ObservedSessionStateV1Connected, eebusraw.PairingStatePaired, true)
+	runtime.sourceNotice(eebusfacade.RemoteSourceNotice{
+		Kind: eebusfacade.RemoteSourceValue, SKI: ski, Generation: 1, Value: "48.5",
+	})
+	if len(session.committed) != 1 || session.committed[0].PathKey != key+"/"+ski+"/1" || logs.Len() != 0 {
+		t.Fatalf("value notice committed %v and logged %s", session.committed, logs.String())
+	}
+}
+
 func TestManagedPairingAndMonitoringSerializeTransactions(t *testing.T) {
 	ctx := context.Background()
 	instance, session, _ := newManagedPeerWithRetainedValue(t)

@@ -9,7 +9,7 @@ import (
 	"golang.org/x/mod/modfile"
 )
 
-const issue101SHIPRelease = "v0.6.1-helianthus.19.0.20261207141802-092cda19bf30"
+const issue101SHIPRelease = "v0.6.1-helianthus.19.0.20261207170400-182d1b2644c1"
 
 func TestIssue101PinsReleasedReconnectCollisionSHIP(t *testing.T) {
 	// The exact module version is a reviewed supply-chain input; runtime tests

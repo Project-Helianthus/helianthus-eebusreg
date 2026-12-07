@@ -1,0 +1,1 @@
+After a first pairing attempt fails before trust, operators can select and connect to the still-announced partner again after the backoff. A partner remains discoverable while its selection is waiting for an explicit connect. A paired value notice declares its source as soon as it arrives, even after the startup context ends.

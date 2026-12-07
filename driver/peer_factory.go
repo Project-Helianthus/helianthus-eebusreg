@@ -159,7 +159,7 @@ func (instance *peerInstance) transportContext(ctx context.Context, monitoring *
 				slog.Error("eeBUS monitoring publication failed")
 			}
 		}
-		instance.onSource(ctx, notice)
+		instance.onSource(context.WithoutCancel(ctx), notice)
 	})
 }
 
