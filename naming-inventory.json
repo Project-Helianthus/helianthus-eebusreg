@@ -211,6 +211,7 @@
     "internal/eebusmutation/validation.go",
     "internal/eebusservicebridge/issue58_predial_gate_red_test.go",
     "internal/eebusservicebridge/peer_factory_replay_host_test.go",
+    "internal/eebusservicebridge/peer_factory_replay_network_test.go",
     "internal/eebusservicebridge/peer_factory_replay_owner_test.go",
     "internal/eebusservicebridge/peer_factory_replay_peer_test.go",
     "internal/eebusservicebridge/peer_factory_replay_test.go",

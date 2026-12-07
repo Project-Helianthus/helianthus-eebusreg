@@ -5,9 +5,6 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
-	"net"
-	"net/netip"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -25,19 +22,6 @@ import (
 	"github.com/Project-Helianthus/helianthus-spine-go/model"
 	"github.com/Project-Helianthus/helianthus-spine-go/spine"
 )
-
-func reserveReplayPort(t *testing.T) uint16 {
-	t.Helper()
-	reservation, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := uint16(reservation.Addr().(*net.TCPAddr).Port)
-	if err := reservation.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return port
-}
 
 type replayPeer struct {
 	local           *spine.DeviceLocal
@@ -233,7 +217,7 @@ func (*replayPeer) VisibleRemoteServicesUpdated([]shipapi.RemoteService)        
 func (*replayPeer) ServiceShipIDUpdate(string, string)                                {}
 func (*replayPeer) ServicePairingDetailUpdate(string, *shipapi.ConnectionStateDetail) {}
 
-func startReplayPeer(t *testing.T, recorded twoHostRecording, iface, name string, publishes, consumes bool) *replayPeer {
+func startReplayPeer(t *testing.T, recorded twoHostRecording, network replayNetwork, name string, publishes, consumes bool) *replayPeer {
 	t.Helper()
 	certificate, err := shipcert.CreateCertificate("", "Synthetic", "ZZ", name)
 	requireReplay(t, err)
@@ -278,30 +262,16 @@ func startReplayPeer(t *testing.T, recorded twoHostRecording, iface, name string
 	service := shipapi.NewServiceDetails(ski)
 	service.SetShipID(name)
 	service.SetDeviceType(string(model.DeviceTypeTypeEnergyManagementSystem))
-	port := reserveReplayPort(t)
-	discovery := mdns.NewMDNS(ski, "Synthetic", name, service.DeviceType(), name, name, int(port), []string{iface}, mdns.MdnsProviderSelectionGoZeroConfOnly)
+	port := reserveReplayPortOn(t, network.address)
+	discovery := mdns.NewMDNS(ski, "Synthetic", name, service.DeviceType(), name, name, int(port), []string{network.interfaceName}, mdns.MdnsProviderSelectionGoZeroConfOnly)
 	peer.hub, err = hub.NewHubWithListenerPolicy(peer, discovery, int(port), certificate, service,
-		shipapi.ListenerPolicy{ListenAddress: replayEndpoint(port), DiscoveryEnabled: true})
+		shipapi.ListenerPolicy{ListenAddress: replayEndpoint(network.address, port), DiscoveryEnabled: true})
 	requireReplay(t, err)
 	t.Cleanup(peer.hub.Shutdown)
 	peer.hub.SetAutoAccept(true)
 	requireReplay(t, peer.hub.SetPairingRegistration(true))
 	requireReplay(t, peer.hub.StartWithPolicy())
 	return peer
-}
-
-func replayEndpoint(port uint16) netip.AddrPort {
-	return netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), port)
-}
-
-func replayLoopback(t *testing.T) string {
-	t.Helper()
-	iface, err := net.InterfaceByName(map[string]string{"darwin": "lo0", "linux": "lo"}[runtime.GOOS])
-	requireReplay(t, err)
-	if iface.Flags&net.FlagLoopback == 0 {
-		t.Fatal("configured replay interface is not loopback")
-	}
-	return iface.Name
 }
 
 func (connection replayConnection) frame(ctx context.Context, match func(model.DatagramType) bool) (model.DatagramType, error) {

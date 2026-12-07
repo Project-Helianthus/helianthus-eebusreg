@@ -222,27 +222,27 @@ func (connection replayConnection) observePartialAndWithdrawal(t *testing.T, ctx
 
 func TestRegisteredPeerTwoHostReplay(t *testing.T) {
 	recorded := readTwoHostRecording(t)
-	iface := replayLoopback(t)
+	network := replayNetworkForTest(t)
 	t.Run("values_limit_withdrawal_and_retention", func(t *testing.T) {
-		testRegisteredReplayLifecycle(t, recorded, iface)
+		testRegisteredReplayLifecycle(t, recorded, network)
 	})
 	t.Run("two_instances_and_revocation", func(t *testing.T) {
-		testRegisteredReplayIsolation(t, recorded, iface)
+		testRegisteredReplayIsolation(t, recorded, network)
 	})
 	t.Run("publish_only", func(t *testing.T) {
-		testRegisteredReplaySingleRole(t, recorded, iface, true)
+		testRegisteredReplaySingleRole(t, recorded, network, true)
 	})
 	t.Run("consume_only", func(t *testing.T) {
-		testRegisteredReplaySingleRole(t, recorded, iface, false)
+		testRegisteredReplaySingleRole(t, recorded, network, false)
 	})
 }
 
-func testRegisteredReplayLifecycle(t *testing.T, recorded twoHostRecording, iface string) {
+func testRegisteredReplayLifecycle(t *testing.T, recorded twoHostRecording, network replayNetwork) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	peer := startReplayPeer(t, recorded, iface, "replay-duplex", true, true)
-	instance := replayInstance(t, filepath.Join(replayRoot(t), "node"), iface, "duplex", reserveReplayPort(t), peer)
+	peer := startReplayPeer(t, recorded, network, "replay-duplex", true, true)
+	instance := replayInstance(t, filepath.Join(replayRoot(t), "node"), network, "duplex", peer)
 
 	firstOwner := newReplayOwner(recorded.Expected.OutputHz)
 	first := openReplayHost(t, ctx, firstOwner, instance)
@@ -297,7 +297,7 @@ func requireSameReplayIdentity(t *testing.T, before, after replayIdentity) {
 	}
 }
 
-func testRegisteredReplaySingleRole(t *testing.T, recorded twoHostRecording, iface string, publishes bool) {
+func testRegisteredReplaySingleRole(t *testing.T, recorded twoHostRecording, network replayNetwork, publishes bool) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -306,8 +306,8 @@ func testRegisteredReplaySingleRole(t *testing.T, recorded twoHostRecording, ifa
 	if publishes {
 		name = "replay-publisher"
 	}
-	peer := startReplayPeer(t, recorded, iface, name, publishes, !publishes)
-	instance := replayInstance(t, filepath.Join(replayRoot(t), "node"), iface, name, reserveReplayPort(t), peer)
+	peer := startReplayPeer(t, recorded, network, name, publishes, !publishes)
+	instance := replayInstance(t, filepath.Join(replayRoot(t), "node"), network, name, peer)
 	site := openReplayHost(t, ctx, factory, instance)
 	connection := pairReplay(t, ctx, site, instance.Instance, peer, factory)
 	if publishes {
@@ -319,15 +319,15 @@ func testRegisteredReplaySingleRole(t *testing.T, recorded twoHostRecording, ifa
 	connection.requireRead(t, ctx, feature, recorded.Expected.OutputHz)
 }
 
-func testRegisteredReplayIsolation(t *testing.T, recorded twoHostRecording, iface string) {
+func testRegisteredReplayIsolation(t *testing.T, recorded twoHostRecording, network replayNetwork) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	root := replayRoot(t)
-	east := startReplayPeer(t, recorded, iface, "replay-east", true, true)
-	west := startReplayPeer(t, recorded, iface, "replay-west", true, true)
-	eastConfig := replayInstance(t, filepath.Join(root, "east"), iface, "east", reserveReplayPort(t), east)
-	westConfig := replayInstance(t, filepath.Join(root, "west"), iface, "west", reserveReplayPort(t), west)
+	east := startReplayPeer(t, recorded, network, "replay-east", true, true)
+	west := startReplayPeer(t, recorded, network, "replay-west", true, true)
+	eastConfig := replayInstance(t, filepath.Join(root, "east"), network, "east", east)
+	westConfig := replayInstance(t, filepath.Join(root, "west"), network, "west", west)
 	firstOwner := newReplayOwner(recorded.Expected.OutputHz)
 	first := openReplayHost(t, ctx, firstOwner, eastConfig, westConfig)
 	eastConnection := pairReplay(t, ctx, first, eastConfig.Instance, east, firstOwner)

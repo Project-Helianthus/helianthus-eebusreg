@@ -54,10 +54,11 @@ func openReplayHost(t *testing.T, ctx context.Context, factory *replayOwnerFacto
 	return site
 }
 
-func replayInstance(t *testing.T, root, iface, name string, port uint16, peer *replayPeer) host.InstanceConfig {
+func replayInstance(t *testing.T, root string, network replayNetwork, name string, peer *replayPeer) host.InstanceConfig {
 	t.Helper()
+	port := reserveReplayPortOn(t, network.address)
 	options, err := json.Marshal(eebusruntime.Config{
-		Enabled: true, StateRoot: root, Interface: iface, ListenAddress: replayEndpoint(port),
+		Enabled: true, StateRoot: root, Interface: network.interfaceName, ListenAddress: replayEndpoint(network.address, port),
 		DiscoveryEnabled: true, PairingPolicy: eebusruntime.PairingPolicyClosed,
 		Remotes: []eebusruntime.Remote{{SKI: peer.ski}},
 	})
@@ -121,7 +122,7 @@ func pairReplay(t *testing.T, ctx context.Context, site *host.Site, instance sem
 		t.Fatalf("open pairing window: %s", replayPairingAnswer(err))
 	}
 	identity := map[string]any{"ski": peer.ski}
-	waitReplay(t, ctx, "loopback SHIP candidate", func() bool {
+	waitReplay(t, ctx, "discovered SHIP candidate", func() bool {
 		err := replayPairingCall(ctx, site, instance, "select", identity)
 		answer := replayPairingAnswer(err)
 		if !slices.ContainsFunc(selectAnswers, func(previous replaySelectAnswer) bool { return previous.answer == answer }) {
