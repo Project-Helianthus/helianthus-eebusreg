@@ -450,7 +450,8 @@ func (record *powerLimitRecord) onLimitWrite(msg *spineapi.Message) {
 		return
 	}
 
-	limit, err := limitFromItem(item)
+	writtenPeriod := writtenPowerLimitPeriod(msg, *item.LimitId)
+	limit, err := limitFromItem(item, item.TimePeriod == writtenPeriod)
 	if limit.active && (err != nil || item.Value == nil || item.Value.Number == nil ||
 		(record.kind == PowerLimitKindConsumption && limit.watts < 0)) {
 		record.voteFeature(spinemodel.FeatureTypeTypeLoadControl, msg, false)
@@ -463,7 +464,7 @@ func (record *powerLimitRecord) onLimitWrite(msg *spineapi.Message) {
 		Address: record.address, Kind: record.kind, Signal: PowerLimitSignalLimit,
 		Active: limit.active, Watts: limit.watts, Duration: limit.duration,
 		ActivePresent: item.IsLimitActive != nil, WattValue: item.Value,
-		WrittenPeriod:         writtenPowerLimitPeriod(msg, *item.LimitId),
+		WrittenPeriod:         writtenPeriod,
 		WriteApprovalDeadline: msg.WriteApprovalDeadline,
 	})
 
@@ -648,7 +649,7 @@ func (record *powerLimitRecord) limitID() (spinemodel.LoadControlLimitIdType, bo
 	}
 	return *descriptions[0].LimitId, true
 }
-func limitFromItem(item spinemodel.LoadControlLimitDataType) (powerLimitValue, error) {
+func limitFromItem(item spinemodel.LoadControlLimitDataType, periodWritten bool) (powerLimitValue, error) {
 	limit := powerLimitValue{}
 	if item.IsLimitActive != nil {
 		limit.active = *item.IsLimitActive
@@ -657,6 +658,13 @@ func limitFromItem(item spinemodel.LoadControlLimitDataType) (powerLimitValue, e
 		limit.watts = item.Value.GetValue()
 	}
 	if item.TimePeriod != nil {
+		if duration, decodedAt, ok := item.TimePeriod.WrittenRelativeEnd(); ok {
+			if !periodWritten {
+				duration = time.Until(decodedAt.Add(duration))
+			}
+			limit.duration = duration
+			return limit, nil
+		}
 		duration, err := item.TimePeriod.GetDuration()
 		limit.duration = duration
 		return limit, err

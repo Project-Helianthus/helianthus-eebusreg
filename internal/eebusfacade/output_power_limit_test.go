@@ -974,3 +974,55 @@ func powerLimitStoredKey(t *testing.T, entity spineapi.EntityLocalInterface, nam
 	}
 	return *data
 }
+
+func TestOutputPowerLimitForwardsDecodedWrittenPeriod(t *testing.T) {
+	for wire, want := range map[string]time.Duration{"PT27S": 27 * time.Second, "PT0S": 0} {
+		t.Run(wire, func(t *testing.T) {
+			harness, recorder := newPowerLimitHarness(t, "EVSE", PowerLimitKindConsumption)
+			var period spinemodel.TimePeriodType
+			if err := json.Unmarshal([]byte(`{"endTime":"`+wire+`"}`), &period); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(1100 * time.Millisecond)
+			harness.writeSelected(t, spinemodel.LoadControlLimitDataType{
+				IsLimitActive: spineutil.Ptr(true), Value: spinemodel.NewScaledNumberType(1800), TimePeriod: &period,
+			})
+			event := waitPowerLimitEvent(t, recorder, 1)
+			if event.Duration != want {
+				t.Fatalf("owner duration = %v, want %v", event.Duration, want)
+			}
+		})
+	}
+
+	harness, recorder := newPowerLimitHarness(t, "EVSE", PowerLimitKindConsumption)
+	var period spinemodel.TimePeriodType
+	if err := json.Unmarshal([]byte(`{"endTime":"PT27S"}`), &period); err != nil {
+		t.Fatal(err)
+	}
+	written, decodedAt, ok := period.WrittenRelativeEnd()
+	if !ok {
+		t.Fatal("decoded period has no written record")
+	}
+	deadline := decodedAt.Add(written)
+	beforeReply := harness.sink.count()
+	harness.writeSelected(t, spinemodel.LoadControlLimitDataType{
+		IsLimitActive: spineutil.Ptr(true), Value: spinemodel.NewScaledNumberType(1800), TimePeriod: &period,
+	})
+	waitPowerLimitReply(t, harness.sink, beforeReply)
+
+	time.Sleep(1100 * time.Millisecond)
+	legacy, err := period.GetDuration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	upper := time.Until(deadline)
+	harness.writeSelected(t, spinemodel.LoadControlLimitDataType{Value: spinemodel.NewScaledNumberType(1700)})
+	event := waitPowerLimitEvent(t, recorder, 2)
+	lower := time.Until(deadline)
+	if event.WrittenPeriod != nil || event.Duration < lower || event.Duration > upper {
+		t.Fatalf("omitted period = %v, duration = %v, want remaining time in [%v, %v]",
+			event.WrittenPeriod, event.Duration, lower, upper)
+	}
+	t.Logf("stored remaining time %v, legacy rounded read %v just before approval, difference %v",
+		event.Duration, legacy, event.Duration-legacy)
+}
