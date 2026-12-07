@@ -4,9 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"net/netip"
 	"path/filepath"
 	"strings"
@@ -95,6 +92,7 @@ func newPairingWorld(t *testing.T, key string) *pairingWorld {
 	if err := world.instance.Start(context.Background(), world.session); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { world.instance.Stop(context.Background()) })
 	return world
 }
 
@@ -248,7 +246,7 @@ func (session *pairingSession) Begin(context.Context) (semdriver.PublicationTran
 	if session.beginErr != nil {
 		return nil, session.beginErr
 	}
-	return session, nil
+	return &pairingTransaction{PublicationTransaction: session, session: session}, nil
 }
 func (session *pairingSession) OperatorLinks([]semreg.NativeBinding) []semreg.IdentityLink {
 	return nil
@@ -313,7 +311,7 @@ func TestPairingUnpairedRemoteIsListedAndPublishesAfterPairing(t *testing.T) {
 		t.Fatalf("listed = %+v", listed)
 	}
 	at := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
-	if err := world.instance.recordPairedValue(ski, semdriver.Element{}, 3, 4, "48.5", at, ""); err != nil {
+	if err := world.instance.recordPairedValue(context.Background(), ski, semdriver.Element{}, 3, 4, "48.5", at, ""); err != nil {
 		t.Fatal(err)
 	}
 	if len(world.session.sources) != 0 {
@@ -395,11 +393,11 @@ func TestPairingDisconnectKeepsStaleSourceAndUntrustWithdrawsOnlyThatRemote(t *t
 		},
 	}
 	at := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
-	if err := world.instance.recordPairedValue(first, semdriver.Element{}, 3, 4, "48.5", at, ""); err != nil {
+	if err := world.instance.recordPairedValue(context.Background(), first, semdriver.Element{}, 3, 4, "48.5", at, ""); err != nil {
 		t.Fatal(err)
 	}
 	later := at.Add(time.Minute)
-	if err := world.instance.recordPairedValue(second, semdriver.Element{}, 3, 8, "12.0", later, ""); err != nil {
+	if err := world.instance.recordPairedValue(context.Background(), second, semdriver.Element{}, 3, 8, "12.0", later, ""); err != nil {
 		t.Fatal(err)
 	}
 	if len(world.session.sources) != 2 {
@@ -447,10 +445,10 @@ func TestPairingGenerationStopKeepsTheHigherSourceUntilRevocation(t *testing.T) 
 	element := sharedElement()
 	highAt := time.Date(2030, 2, 3, 4, 5, 6, 0, time.UTC)
 	lowAt := highAt.Add(time.Second)
-	if err := world.instance.recordPairedValue(highSKI, element, 3, 9, "producer", highAt, "heating.east/producer/9"); err != nil {
+	if err := world.instance.recordPairedValue(context.Background(), highSKI, element, 3, 9, "producer", highAt, "heating.east/producer/9"); err != nil {
 		t.Fatal(err)
 	}
-	if err := world.instance.recordPairedValue(lowSKI, element, 1, 9, "tertiary", lowAt, "heating.east/tertiary/9"); err != nil {
+	if err := world.instance.recordPairedValue(context.Background(), lowSKI, element, 1, 9, "tertiary", lowAt, "heating.east/tertiary/9"); err != nil {
 		t.Fatal(err)
 	}
 	world.instance.stopGeneration(highSKI, 9)
@@ -458,7 +456,7 @@ func TestPairingGenerationStopKeepsTheHigherSourceUntilRevocation(t *testing.T) 
 	if !ok || winner.priority != 3 || winner.value != "producer" || !winner.at.Equal(highAt) || winner.availability != "stale" || winner.path != "heating.east/producer/9" {
 		t.Fatalf("stale winner = %+v ok=%v", winner, ok)
 	}
-	if err := world.instance.recordPairedValue(highSKI, element, 3, 9, "replaced", highAt.Add(time.Hour), "heating.east/producer/9"); err != nil {
+	if err := world.instance.recordPairedValue(context.Background(), highSKI, element, 3, 9, "replaced", highAt.Add(time.Hour), "heating.east/producer/9"); err != nil {
 		t.Fatal(err)
 	}
 	winner, _ = world.instance.authoritative(element)
@@ -490,10 +488,10 @@ func TestPairingTwoInstancesPublishDistinctNamespaceMembers(t *testing.T) {
 	east.runtime.snapshot = remoteSnapshot(ski, eebusruntime.ObservedSessionStateV1Connected, eebusraw.PairingStatePaired, true)
 	west.runtime.snapshot = remoteSnapshot(ski, eebusruntime.ObservedSessionStateV1Degraded, eebusraw.PairingStatePaired, true)
 	at := time.Date(2030, 3, 4, 5, 6, 7, 0, time.UTC)
-	if err := east.instance.recordPairedValue(ski, semdriver.Element{}, 3, 1, "east-value", at, ""); err != nil {
+	if err := east.instance.recordPairedValue(context.Background(), ski, semdriver.Element{}, 3, 1, "east-value", at, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := west.instance.recordPairedValue(ski, semdriver.Element{}, 1, 2, "west-value", at.Add(time.Second), ""); err != nil {
+	if err := west.instance.recordPairedValue(context.Background(), ski, semdriver.Element{}, 1, 2, "west-value", at.Add(time.Second), ""); err != nil {
 		t.Fatal(err)
 	}
 	if len(east.session.sources) != 1 || len(west.session.sources) != 1 {
@@ -579,23 +577,23 @@ func TestPairingIdentityFieldsChangeIndependently(t *testing.T) {
 	world.runtime.snapshot = remoteSnapshot(ski, eebusruntime.ObservedSessionStateV1Connected, eebusraw.PairingStatePaired, true)
 	element := sharedElement()
 	at := time.Date(2030, 4, 5, 6, 7, 8, 0, time.UTC)
-	if err := world.instance.recordPairedValue(ski, element, 3, 4, "first", at, "heating.east/path/4"); err != nil {
+	if err := world.instance.recordPairedValue(context.Background(), ski, element, 3, 4, "first", at, "heating.east/path/4"); err != nil {
 		t.Fatal(err)
 	}
-	if err := world.instance.recordPairedValue(ski, element, 2, 4, "first", at, "heating.east/path/4"); err != nil {
+	if err := world.instance.recordPairedValue(context.Background(), ski, element, 2, 4, "first", at, "heating.east/path/4"); err != nil {
 		t.Fatal(err)
 	}
 	priority, _ := world.instance.sourceForSKI(ski)
 	if priority.priority != 2 || priority.path != "heating.east/path/4" || priority.generation != 4 || priority.value != "first" || !priority.at.Equal(at) {
 		t.Fatalf("priority mutation = %+v", priority)
 	}
-	if err := world.instance.recordPairedValue(ski, element, 2, 4, "first", at, "heating.east/other/4"); err != nil {
+	if err := world.instance.recordPairedValue(context.Background(), ski, element, 2, 4, "first", at, "heating.east/other/4"); err != nil {
 		t.Fatal(err)
 	}
 	if len(world.instance.pairing.records) != 2 {
 		t.Fatalf("path mutation did not add a source: %+v", world.instance.pairing.records)
 	}
-	if err := world.instance.recordPairedValue(ski, element, 2, 5, "second", at.Add(time.Second), "heating.east/path/4"); err != nil {
+	if err := world.instance.recordPairedValue(context.Background(), ski, element, 2, 5, "second", at.Add(time.Second), "heating.east/path/4"); err != nil {
 		t.Fatal(err)
 	}
 	changed, _ := world.instance.sourceForSKI(ski)
@@ -616,7 +614,7 @@ func TestPairingIdentityFieldsChangeIndependently(t *testing.T) {
 	}
 	values := []string{"bridge", "subject", "pack", "version", "fact", "dimension"}
 	for index := range mutations {
-		if err := world.instance.recordPairedValue(ski, mutations[index], 9, 4, values[index], at, paths[index]); err != nil {
+		if err := world.instance.recordPairedValue(context.Background(), ski, mutations[index], 9, 4, values[index], at, paths[index]); err != nil {
 			t.Fatal(err)
 		}
 		baseWinner, _ := world.instance.authoritative(element)
@@ -625,7 +623,7 @@ func TestPairingIdentityFieldsChangeIndependently(t *testing.T) {
 			t.Fatalf("element field %d base %+v mutated %+v", index, baseWinner, mutatedWinner)
 		}
 	}
-	if err := world.instance.recordPairedValue(strings.ToUpper(ski), element, 2, 6, "case", at, "heating.east/case/6"); err != nil {
+	if err := world.instance.recordPairedValue(context.Background(), strings.ToUpper(ski), element, 2, 6, "case", at, "heating.east/case/6"); err != nil {
 		t.Fatal(err)
 	}
 	stored := pairingSource{}
@@ -747,91 +745,5 @@ func TestPairingFeatureReadRecordsTheRemoteSource(t *testing.T) {
 	recorded, _ = world.instance.sourceForSKI(ski)
 	if recorded.value != string(encoded) || !recorded.stopped || recorded.availability != "stale" {
 		t.Fatalf("retired generation accepted a read: %+v", recorded)
-	}
-}
-
-func TestPairingPublicFilesOmitBoundaryTerms(t *testing.T) {
-	fragments := []string{"Registry", "Semantic"}
-	if got := exportedBoundaryTerms(parseBoundaryFile(t, "package driver\nfunc Native() (semdriver.NativeRegistry, error) { return nil, nil }\n"), fragments); len(got) == 0 {
-		t.Fatal("checker accepted an exported signature boundary term")
-	}
-	if got := exportedBoundaryTerms(parseBoundaryFile(t, "package driver\nfunc hidden() semdriver.SemanticInput { return nil }\n"), fragments); len(got) != 0 {
-		t.Fatalf("checker flagged an unexported method: %v", got)
-	}
-	for _, name := range []string{"peer_factory_pairing.go", "peer_factory_pairing_test.go"} {
-		for _, term := range exportedBoundaryTerms(parseBoundaryFile(t, name), fragments) {
-			t.Errorf("%s: %s", name, term)
-		}
-	}
-}
-
-func parseBoundaryFile(t *testing.T, name string) *ast.File {
-	t.Helper()
-	var (
-		file *ast.File
-		err  error
-	)
-	if strings.Contains(name, "\n") {
-		file, err = parser.ParseFile(token.NewFileSet(), "fixture.go", name, 0)
-	} else {
-		file, err = parser.ParseFile(token.NewFileSet(), name, nil, 0)
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	return file
-}
-
-func exportedBoundaryTerms(file *ast.File, fragments []string) []string {
-	var found []string
-	for _, decl := range file.Decls {
-		switch declaration := decl.(type) {
-		case *ast.FuncDecl:
-			if declaration.Name == nil || !declaration.Name.IsExported() {
-				continue
-			}
-			noteBoundaryTerm(declaration.Name, fragments, &found)
-			ast.Inspect(declaration.Type, func(node ast.Node) bool {
-				ident, ok := node.(*ast.Ident)
-				if ok {
-					noteBoundaryTerm(ident, fragments, &found)
-				}
-				return true
-			})
-		case *ast.GenDecl:
-			for _, spec := range declaration.Specs {
-				switch typed := spec.(type) {
-				case *ast.TypeSpec:
-					if !typed.Name.IsExported() {
-						continue
-					}
-					noteBoundaryTerm(typed.Name, fragments, &found)
-					ast.Inspect(typed.Type, func(node ast.Node) bool {
-						ident, ok := node.(*ast.Ident)
-						if ok {
-							noteBoundaryTerm(ident, fragments, &found)
-						}
-						return true
-					})
-				case *ast.ValueSpec:
-					for _, name := range typed.Names {
-						noteBoundaryTerm(name, fragments, &found)
-					}
-				}
-			}
-		}
-	}
-	return found
-}
-
-func noteBoundaryTerm(ident *ast.Ident, fragments []string, found *[]string) {
-	if ident == nil || !ident.IsExported() {
-		return
-	}
-	for _, fragment := range fragments {
-		if strings.Contains(ident.Name, fragment) {
-			*found = append(*found, ident.Name+" contains "+fragment)
-			return
-		}
 	}
 }

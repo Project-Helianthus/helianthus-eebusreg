@@ -7,7 +7,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -147,6 +149,20 @@ type outputNodeHolder interface {
 	OutputNode() (*eebusfacade.OutputNode, error)
 }
 
+func (instance *peerInstance) transportContext(ctx context.Context, monitoring *peerMonitoring) context.Context {
+	ctx = eebusfacade.WithRemoteTransport(ctx, func(notice eebusfacade.RemoteTransportNotice) {
+		instance.onTransport(notice.Kind, notice.SKI)
+	})
+	return eebusfacade.WithRemoteSource(ctx, func(notice eebusfacade.RemoteSourceNotice) {
+		if instance.config.Enabled {
+			if err := monitoring.source(notice); err != nil {
+				slog.Error("eeBUS monitoring publication failed")
+			}
+		}
+		instance.onSource(ctx, notice)
+	})
+}
+
 func (instance *peerInstance) Start(ctx context.Context, session semdriver.Session) error {
 	instance.mu.Lock()
 	if instance.fenced {
@@ -159,7 +175,7 @@ func (instance *peerInstance) Start(ctx context.Context, session semdriver.Sessi
 	}
 	instance.mu.Unlock()
 	var monitoring *peerMonitoring
-	if session != nil && instance.config.Enabled {
+	if session != nil {
 		monitoring = new(peerMonitoring)
 	}
 	if err := instance.runtime.Start(instance.transportContext(ctx, monitoring)); err != nil {
@@ -185,15 +201,26 @@ func (instance *peerInstance) Start(ctx context.Context, session semdriver.Sessi
 	if session == nil {
 		return nil
 	}
-	if err := instance.registerPairingNamespace(ctx, session); err != nil {
+	if err := instance.registerPairingNamespace(session); err != nil {
 		return instance.abortStart(err)
 	}
-	if monitoring != nil {
+	if instance.config.Enabled {
 		if err := monitoring.start(session); err != nil {
 			return instance.abortStart(err)
 		}
 	}
-	return instance.startOutput()
+	if err := instance.startOutput(); err != nil {
+		return err
+	}
+	instance.pairing.mu.Lock()
+	hasRetainedValues := len(instance.pairing.records) > 0
+	instance.pairing.mu.Unlock()
+	if hasRetainedValues {
+		if err := instance.publishReady(ctx); err != nil {
+			slog.Warn("eeBUS paired source declaration failed")
+		}
+	}
+	return nil
 }
 
 func (instance *peerInstance) startOutput() error {
@@ -320,6 +347,94 @@ func (instance *peerInstance) Stop(context.Context) semdriver.CloseReport {
 	}
 	err := runtime.Shutdown()
 	return semdriver.CloseReport{Confirmed: err == nil, Err: err}
+}
+
+func logPairedValueError(ski, path string, err error) {
+	reason := fmt.Sprintf("%T", err)
+	var registryError *semreg.Error
+	if errors.As(err, &registryError) {
+		reason = string(registryError.ID)
+	}
+	slog.Error("eeBUS paired value recording failed", "remote", ski, "path", path, "error", reason)
+}
+
+type pairingPublicationEvidence struct {
+	Text string `json:"text"`
+	Unit string `json:"unit"`
+}
+
+func (pairingPublicationEvidence) Validate() error { return nil }
+
+func (instance *peerInstance) declareSource(ctx context.Context, record pairingSource) error {
+	instance.mu.Lock()
+	session, monitoring := instance.session, instance.monitoring
+	instance.mu.Unlock()
+	if session == nil {
+		return errors.New("publisher is unavailable")
+	}
+	publisher := session.Publisher()
+	if publisher == nil {
+		return errors.New("publisher is unavailable")
+	}
+	source := semdriver.Source{
+		For:      record.element,
+		Producer: instance.producer(record.ski),
+		PathKey:  record.path,
+		Priority: record.priority,
+	}
+	return monitoring.withPublication(func() error {
+		transaction, err := publisher.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		batch, err := preparePairingPublication(session)
+		if err != nil {
+			_ = transaction.Abort(context.WithoutCancel(ctx))
+			return err
+		}
+		if err := transaction.Stage(batch); err != nil {
+			_ = transaction.Abort(context.WithoutCancel(ctx))
+			return err
+		}
+		if err := transaction.DeclareSource(source); err != nil {
+			_ = transaction.Abort(context.WithoutCancel(ctx))
+			return err
+		}
+		if err := transaction.Commit(ctx); err != nil {
+			_ = transaction.Abort(context.WithoutCancel(ctx))
+			return err
+		}
+		return nil
+	})
+}
+
+func (monitoring *peerMonitoring) withPublication(publish func() error) error {
+	// Release instance.mu and instance.pairing.mu before taking the shared
+	// transaction mutex.
+	monitoring.mu.Lock()
+	defer monitoring.mu.Unlock()
+	return publish()
+}
+
+func preparePairingPublication(session semdriver.Session) (semreg.PublicationBatch, error) {
+	digest, err := semreg.DigestRecord(pairingPublicationEvidence{Text: "eebus-inbound", Unit: "protocol.eebus"})
+	if err != nil {
+		return semreg.PublicationBatch{}, err
+	}
+	descriptor := semreg.SourceDescriptor{
+		ProtocolID: "protocol.eebus", ProfileID: "profile.eebus-inbound", ProfileVersion: "1",
+		RegistryEvidence: semreg.EvidenceRef{
+			Owner: "eebus.inbound", Kind: "native.observation", Contract: "eebus.inbound/v1",
+			Digest: digest, Access: semreg.EvidenceAccessPublic, Redaction: semreg.RedactionNone,
+		},
+		StartedAt: semreg.TimePoint{UnixNanoseconds: "0", ClockID: "clock.utc", UncertaintyNS: "0"},
+		State:     semreg.SourceCurrent, Revision: "1",
+	}
+	return session.Prepare(func(batch *semreg.PublicationBatch) {
+		descriptor.SourceID = batch.SourceID
+		descriptor.SourceEpochID = batch.SourceEpochID
+		batch.SourceUpserts = []semreg.SourceDescriptor{descriptor}
+	})
 }
 
 func inboundFamily() catalog.Family {
