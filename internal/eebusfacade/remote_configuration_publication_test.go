@@ -141,10 +141,11 @@ func TestManagedChargingSelectedSlotInverse(t *testing.T) {
 	runManagedChargingCommands(t, true)
 }
 
+const chargingStepTimeout = 20 * time.Second
+
 func runManagedChargingCommands(t *testing.T, selectedInverse bool) {
 	t.Helper()
-	const sessionTimeout = 20 * time.Second
-	ctx, cancel := context.WithTimeout(context.Background(), sessionTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), chargingStepTimeout)
 	defer cancel()
 	var readback chargingSeriesReadback
 	clock := chargingSessionClock{time.Now()}
@@ -163,7 +164,7 @@ func runManagedChargingCommands(t *testing.T, selectedInverse bool) {
 	}
 	t.Cleanup(func() {
 		// Closing the host can withdraw its publications after the scenario ends.
-		closeCtx, cancelClose := context.WithTimeout(context.Background(), sessionTimeout)
+		closeCtx, cancelClose := context.WithTimeout(context.Background(), chargingStepTimeout)
 		defer cancelClose()
 		if err := site.Close(closeCtx); err != nil {
 			t.Errorf("close charging site: %v", err)
@@ -175,6 +176,7 @@ func runManagedChargingCommands(t *testing.T, selectedInverse bool) {
 	if err := site.WaitInitial(ctx); err != nil {
 		t.Fatal(err)
 	}
+	cancel()
 	quantity := func(id, coef, unit string, exp int32) semreg.TypedField {
 		return semreg.TypedField{ID: semreg.DefinitionID(id), Value: semreg.Value{Kind: semreg.ValueQuantity, Quantity: &semreg.Quantity{
 			Number: semreg.Decimal{Coefficient: coef, Exponent10: exp}, Unit: semreg.DefinitionID(unit),
@@ -183,6 +185,8 @@ func runManagedChargingCommands(t *testing.T, selectedInverse bool) {
 	var lastRequest semdriver.OperationRequest
 	invoke := func(op, selector string, args []semreg.TypedField, delivery operation.DeliveryState) []spinemodel.CmdType {
 		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), chargingStepTimeout)
+		defer cancel()
 		cut, err := site.Tree().SemanticInput(semdriver.Filter{}).Capture(ctx, semdriver.Filter{})
 		if err != nil {
 			t.Fatal(err)
@@ -211,9 +215,9 @@ func runManagedChargingCommands(t *testing.T, selectedInverse bool) {
 					if delivery == operation.DeliverySent {
 						wantWrites = 1
 					}
-					if err != nil || result.Delivery != delivery || len(writes) != wantWrites ||
+					if err != nil || ctx.Err() != nil || result.Delivery != delivery || len(writes) != wantWrites ||
 						(readback.discard && result.KernelOutcome == operation.OutcomeApplied) {
-						t.Fatalf("%s delivery = %+v, %v, native writes = %d", op, result, err, len(writes))
+						t.Fatalf("%s %s delivery = %+v, %v, want %s, native writes = %d, step context = %v", op, selector, result, err, delivery, len(writes), ctx.Err())
 					}
 					return writes
 				}
@@ -231,9 +235,9 @@ func runManagedChargingCommands(t *testing.T, selectedInverse bool) {
 		}
 		server := entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeTimeSeries, spinemodel.RoleTypeServer)
 		before := server.DataCopy(series).(*spinemodel.TimeSeriesListDataType)
-		configureSyntheticChargingConnector(t, ctx, site, instance.session, false)
+		configureSyntheticChargingConnector(t, site, instance.session, false)
 		invoke(operationID, "/1/2", remove, operation.DeliveryNotSent)
-		configureSyntheticChargingConnector(t, ctx, site, instance.session, true)
+		configureSyntheticChargingConnector(t, site, instance.session, true)
 		writes := invoke(operationID, "/1/2", remove, operation.DeliverySent)
 		checkManagedChargingInverse(t, instanceKey, lastRequest, before, writes, readback)
 		return
@@ -300,7 +304,7 @@ func runManagedChargingCommands(t *testing.T, selectedInverse bool) {
 		quantity("evse.coordination.key.series_slot", "3", "unit.one", 0),
 	}
 	invoke(withdraw, "/7/3", remove, operation.DeliveryNotSent)
-	configureSyntheticChargingConnector(t, ctx, site, instance.session, false)
+	configureSyntheticChargingConnector(t, site, instance.session, false)
 	remove[1] = quantity("evse.coordination.key.series", "8", "unit.one", 0)
 	invoke(withdraw, "/7/3", remove, operation.DeliveryNotSent)
 	remove[1] = quantity("evse.coordination.key.series", "7", "unit.one", 0)
@@ -459,8 +463,10 @@ func (chargingSessionClock) Sample() (uint64, error)                { return 1, 
 func (chargingSessionClock) Anchor(uint64) ([]byte, error)          { return []byte{1}, nil }
 func (chargingSessionClock) Elapsed([]byte, uint64) (uint64, error) { return 0, nil }
 
-func configureSyntheticChargingConnector(t *testing.T, ctx context.Context, site *host.Site, session semdriver.Session, separateVehicle bool) {
+func configureSyntheticChargingConnector(t *testing.T, site *host.Site, session semdriver.Session, separateVehicle bool) {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), chargingStepTimeout)
+	defer cancel()
 	cut, err := site.Tree().SemanticInput(semdriver.Filter{}).Capture(ctx, semdriver.Filter{})
 	if err != nil {
 		t.Fatal(err)
