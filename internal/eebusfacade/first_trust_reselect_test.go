@@ -13,6 +13,68 @@ import (
 	shipmodel "github.com/Project-Helianthus/helianthus-ship-go/model"
 )
 
+func TestFirstTrustReselectAfterQueuedReservationGoesStale(t *testing.T) {
+	ctx := context.Background()
+	fixture := newMSP04CFixture(t)
+	coordinator := fixture.newCoordinator()
+	if got := coordinator.reopen(ctx); got != "pairing_closed" {
+		t.Fatalf("reopen = %q", got)
+	}
+	service := &issue124OperatorRealPathService{}
+	facade, err := newFirstTrustFacade(service, coordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordinator.effects = facade
+	bridge := newOperatorAdminV1Bridge(coordinator, service, &msp04cOrdinalReader{next: 16500})
+	var selects, connects byte
+	service.selectHook = func(_, ski string) error {
+		selects++
+		var token [32]byte
+		token[0] = selects
+		service.reservation = shipapi.NewPairingCandidateReservation(token)
+		facade.ServicePairingDetailUpdate(ski, shipapi.NewConnectionStateDetail(shipapi.ConnectionStateQueued, nil))
+		return nil
+	}
+	service.connectHook = func(_ shipapi.PairingCandidateReservation) error {
+		connects++
+		if connects == 1 {
+			return shipapi.ErrPairingCandidateReservationStale
+		}
+		facade.ServicePairingDetailUpdate(issue56SKIA, shipapi.NewConnectionStateDetail(shipapi.ConnectionStateQueued, nil))
+		return nil
+	}
+	_, failure := bridge.openOperatorAdminV1(ctx, time.Minute)
+	requireOperatorAdminV1BridgeSuccess(t, failure)
+	facade.VisiblePairingCandidatesUpdated(nil, []shipapi.PairingCandidateRef{{CandidateRef: "announced-peer", SKI: issue56SKIA}})
+	selectPeer := func() (string, string) {
+		t.Helper()
+		snapshot, failure := bridge.snapshotOperatorAdminV1(ctx)
+		requireOperatorAdminV1BridgeSuccess(t, failure)
+		if len(snapshot.discovered) != 1 {
+			return "", "discovered peer absent"
+		}
+		row := snapshot.discovered[0]
+		reference, _, failure := bridge.selectOperatorAdminV1(ctx, row.reference, row.ski)
+		return reference, failure
+	}
+	first, failure := selectPeer()
+	requireOperatorAdminV1BridgeSuccess(t, failure)
+	selectedState := coordinator.state()
+	if _, failure := bridge.connectOperatorAdminV1(ctx, first); failure != "observation_stale" {
+		t.Fatalf("first connect = %q, want observation_stale", failure)
+	}
+	second, failure := selectPeer()
+	if selectedState != "OPEN_EMPTY" || failure != "" {
+		t.Fatalf("state after select = %q, reselect after refused connect = %q, want OPEN_EMPTY and success", selectedState, failure)
+	}
+	transition, failure := bridge.connectOperatorAdminV1(ctx, second)
+	requireOperatorAdminV1BridgeSuccess(t, failure)
+	if transition.outcome != "connection_started" || coordinator.state() != "CANDIDATE_PENDING" || selects != 2 || connects != 2 {
+		t.Fatalf("second connect = %q, state = %q, selects/connects = %d/%d", transition.outcome, coordinator.state(), selects, connects)
+	}
+}
+
 func TestFirstTrustReselectAfterHandshakeFailure(t *testing.T) {
 	ctx := context.Background()
 	fixture := newMSP04CFixture(t)
