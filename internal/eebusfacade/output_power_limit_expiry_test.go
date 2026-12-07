@@ -327,8 +327,8 @@ func TestOutputPowerLimitConfiguredFailsafeExpiresDuringStorage(t *testing.T) {
 			voted := make(chan struct{})
 			go func() {
 				record.failsafeMu.Lock()
-				record.failsafeMu.Unlock()
 				close(voted)
+				record.failsafeMu.Unlock()
 			}()
 			select {
 			case <-voted:
