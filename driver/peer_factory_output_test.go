@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -21,6 +22,39 @@ const (
 	outputNodeTokenA = "0123456789abcdef0123456789abcdef"
 	outputNodeTokenB = "fedcba9876543210fedcba9876543210"
 )
+
+func TestPeerFactoryStoresOutputAddressesBesideStateRoot(t *testing.T) {
+	for _, key := range []string{"output.east", "output.west"} {
+		t.Run(key, func(t *testing.T) {
+			world := startFactoryOutput(t, key, "test-interface", "192.0.2.10:4711", 4811, outputNodeTokenA, nil,
+				newOutputScript("cut-storage", "inv-storage"))
+			waitFactoryAddress(t, world.binding, "inv-storage")
+			stateRoot := world.instance.config.StateRoot
+			entries, err := os.ReadDir(stateRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 1 || entries[0].Name() != "generations" || !entries[0].IsDir() {
+				t.Fatalf("expected only the first-trust generations directory, got %v", entries)
+			}
+			directory := filepath.Join(filepath.Dir(stateRoot), ".state-"+key+"-output-addresses")
+			info, err := os.Stat(directory)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !info.IsDir() || info.Mode().Perm() != 0o700 {
+				t.Fatalf("output address directory mode = %v, want directory with mode 0700", info.Mode())
+			}
+			info, err = os.Stat(filepath.Join(directory, "entity-addresses"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !info.Mode().IsRegular() || info.Size() == 0 {
+				t.Fatal("output address file was not persisted")
+			}
+		})
+	}
+}
 
 // TestPeerFactoryStartsOutput starts output only through Instance.Start.
 // Stopping one instance leaves the other, and its inbound read, running.
@@ -98,7 +132,10 @@ type factoryOutput struct {
 
 func startFactoryOutput(t *testing.T, key, iface, address string, port int, token string, fallbacks []eebusruntime.OutputPowerLimitFallback, script *outputScript) factoryOutput {
 	t.Helper()
-	root := filepath.Join(t.TempDir(), "state")
+	root := filepath.Join(t.TempDir(), "state-"+key)
+	if err := os.MkdirAll(filepath.Join(root, "generations"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	created, err := New(semdriver.InstanceKey(key), runtimeConfig(root, iface, address, fallbacks))
 	if err != nil {
 		t.Fatal(err)

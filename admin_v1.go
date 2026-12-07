@@ -231,6 +231,9 @@ func (admin *operatorAdminV1Reducer) Confirm(ctx context.Context, request Confir
 	result, _, _, failure := admin.execute(
 		ctx, request.MutationPreconditionV1, binding, requestFailure,
 		func(now time.Time) (string, *AdminErrorV1) {
+			if admin.facts.status == "DISABLED" && admin.facts.degraded != "" {
+				return "", operatorAdminV1Error(admin.facts.degraded)
+			}
 			return admin.resolveHandleLocked(operatorAdminV1CandidateHandle, request.Candidate.token, now)
 		},
 		func(ctx context.Context, target string) (string, operatorAdminV1Transition, *AdminErrorV1) {
@@ -428,7 +431,7 @@ func (admin *operatorAdminV1Reducer) execute(
 	if admin.replaySequence == 0 {
 		admin.replaySequence++
 	}
-	replay := operatorAdminV1Replay{binding: binding, result: result, selection: selection, actionID: transition.actionID, sequence: admin.replaySequence}
+	replay := operatorAdminV1Replay{stateRevision: admin.revision, binding: binding, result: result, selection: selection, actionID: transition.actionID, sequence: admin.replaySequence}
 	if effectFailure != nil {
 		replay.failure = effectFailure.Code
 	}
@@ -564,7 +567,7 @@ func (admin *operatorAdminV1Reducer) reserveReplaySlotLocked() bool {
 	oldestKey := ""
 	oldestSequence := ^uint64(0)
 	for key, replay := range admin.replays {
-		if replay.failure != "" || replay.result.StateRevision == 0 || replay.result.StateRevision >= admin.revision ||
+		if replay.stateRevision == 0 || replay.stateRevision >= admin.revision ||
 			replay.sequence >= oldestSequence {
 			continue
 		}

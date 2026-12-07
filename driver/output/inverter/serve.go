@@ -150,6 +150,7 @@ func updateMeasurementValues(feature spineapi.FeatureLocalInterface, changes []m
 	if list == nil {
 		list = &model.MeasurementListDataType{}
 	}
+	list.MeasurementData = slices.Clone(list.MeasurementData)
 	for _, change := range changes {
 		index := slices.IndexFunc(list.MeasurementData, func(row model.MeasurementDataType) bool {
 			return row.MeasurementId != nil && *row.MeasurementId == *change.MeasurementId

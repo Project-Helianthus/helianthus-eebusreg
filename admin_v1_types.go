@@ -244,7 +244,7 @@ type ActiveActionV1 struct {
 
 // TrustedPartnerV1 is one trusted partner. SKI is 40 lowercase hexadecimal characters;
 // descriptive text is at most 256 bytes and may be empty. RetryState is empty, RETRY_READY,
-// BACKOFF_ACTIVE with a RetryDeadline not before the capture time, or ADMIN_HOLD; only
+// BACKOFF_ACTIVE with the fixed RetryDeadline of the active window, or ADMIN_HOLD; only
 // RETRY_READY may carry RetryAdmitted.
 type TrustedPartnerV1 struct {
 	Partner         PartnerHandleV1
@@ -476,12 +476,13 @@ type operatorAdminV1HandleRecord struct {
 }
 
 type operatorAdminV1Replay struct {
-	binding   [32]byte
-	result    AdminMutationResultV1
-	selection SelectionHandleV1
-	actionID  string
-	failure   AdminErrorCodeV1
-	sequence  uint64
+	stateRevision uint64
+	binding       [32]byte
+	result        AdminMutationResultV1
+	selection     SelectionHandleV1
+	actionID      string
+	failure       AdminErrorCodeV1
+	sequence      uint64
 }
 
 type operatorAdminV1Reducer struct {

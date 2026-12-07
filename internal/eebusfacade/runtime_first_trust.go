@@ -49,16 +49,17 @@ type runtimeFirstTrustResources struct {
 type runtimeServiceReader struct {
 	mu sync.RWMutex
 
-	observation *runtimeServiceHandler
-	firstTrust  *firstTrustFacade
-	handoff     firstTrustLivenessHandoff
+	observation      *runtimeServiceHandler
+	firstTrust       *firstTrustFacade
+	handoff          firstTrustLivenessHandoff
+	connectedRemotes map[string]struct{}
 }
 
 var _ eebusapi.ServiceReaderInterface = (*runtimeServiceReader)(nil)
 var _ pairingCandidateLegacyReader = (*runtimeServiceReader)(nil)
 
 func newRuntimeServiceReader(observation *runtimeServiceHandler) *runtimeServiceReader {
-	reader := &runtimeServiceReader{observation: observation}
+	reader := &runtimeServiceReader{observation: observation, connectedRemotes: make(map[string]struct{})}
 	if observation != nil {
 		observation.durablePairing = reader.publishDeferredSHIPConnection
 	}
@@ -99,6 +100,12 @@ func (reader *runtimeServiceReader) trustFacade() *firstTrustFacade {
 }
 
 func (reader *runtimeServiceReader) RemoteSKIConnected(service eebusapi.ServiceInterface, ski string) {
+	normalized := strings.ToLower(strings.TrimSpace(ski))
+	if validRuntimeSKI(normalized) {
+		reader.mu.Lock()
+		reader.connectedRemotes[normalized] = struct{}{}
+		reader.mu.Unlock()
+	}
 	deferred := reader.deferCandidateConnection(service, ski)
 	if facade := reader.trustFacade(); facade != nil {
 		facade.RemoteSKIConnected(service, ski)
@@ -109,6 +116,9 @@ func (reader *runtimeServiceReader) RemoteSKIConnected(service eebusapi.ServiceI
 }
 
 func (reader *runtimeServiceReader) RemoteSKIDisconnected(service eebusapi.ServiceInterface, ski string) {
+	reader.mu.Lock()
+	delete(reader.connectedRemotes, strings.ToLower(strings.TrimSpace(ski)))
+	reader.mu.Unlock()
 	reader.clearDeferredSHIPConnection(ski)
 	if reader.observation != nil {
 		reader.observation.RemoteSKIDisconnected(service, ski)
@@ -116,6 +126,13 @@ func (reader *runtimeServiceReader) RemoteSKIDisconnected(service eebusapi.Servi
 	if facade := reader.trustFacade(); facade != nil {
 		facade.RemoteSKIDisconnected(service, ski)
 	}
+}
+
+func (reader *runtimeServiceReader) hasConnectedRemote(ski string) bool {
+	reader.mu.RLock()
+	defer reader.mu.RUnlock()
+	_, connected := reader.connectedRemotes[ski]
+	return connected
 }
 
 func (reader *runtimeServiceReader) VisibleRemoteServicesUpdated(service eebusapi.ServiceInterface, remotes []shipapi.RemoteService) {

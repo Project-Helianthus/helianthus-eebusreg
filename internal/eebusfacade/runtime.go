@@ -379,6 +379,7 @@ func (acquisition *runtimeAcquisition) openService(serializer runtimeSnapshotSer
 	acquisition.service = service
 	acquisition.adoptOutput(service)
 	acquisition.outgoingAttemptBridge.bindLifecycle(service)
+	acquisition.outgoingAttemptBridge.bindConnectedRemote(reader.hasConnectedRemote)
 	return nil
 }
 

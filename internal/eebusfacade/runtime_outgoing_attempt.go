@@ -42,6 +42,7 @@ type firstTrustOutgoingAttemptBridge struct {
 	tlsLifecycle      firstTrustOutgoingAttemptTLSLifecycle
 	terminalLifecycle firstTrustOutgoingAttemptTerminalLifecycle
 	observer          firstTrustOutgoingAttemptObserver
+	connectedRemote   func(string) bool
 
 	attemptMu         sync.Mutex
 	pendingFailures   map[string]firstTrustPendingOutgoingFailure
@@ -103,6 +104,19 @@ func (bridge *firstTrustOutgoingAttemptBridge) bindTLSLifecycle(lifecycle firstT
 	bridge.tlsLifecycle = lifecycle
 	bridge.terminalLifecycle = terminal
 	bridge.mu.Unlock()
+}
+
+func (bridge *firstTrustOutgoingAttemptBridge) bindConnectedRemote(connected func(string) bool) {
+	bridge.mu.Lock()
+	bridge.connectedRemote = connected
+	bridge.mu.Unlock()
+}
+
+func (bridge *firstTrustOutgoingAttemptBridge) hasConnectedRemote(ski string) bool {
+	bridge.mu.RLock()
+	connected := bridge.connectedRemote
+	bridge.mu.RUnlock()
+	return connected != nil && connected(ski)
 }
 
 func (bridge *firstTrustOutgoingAttemptBridge) Prepare(request shipapi.OutgoingAttemptRequest) (shipapi.OutgoingAttemptHandle, error) {
@@ -222,6 +236,11 @@ func (bridge *firstTrustOutgoingAttemptBridge) OutgoingAttemptConnectionClosed(
 		return
 	}
 	if !complete && !bridge.attemptObservedHandshake(converted) {
+		if bridge.hasConnectedRemote(normalized) {
+			bridge.clearPendingFailure(normalized, converted)
+			bridge.coordinator.retireOutgoingAttemptLocked(context.Background(), converted, remote, false)
+			return
+		}
 		if !bridge.markPendingFailure(normalized, remote, converted) {
 			return
 		}

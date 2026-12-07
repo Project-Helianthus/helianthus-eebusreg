@@ -251,8 +251,9 @@ type firstTrustRecoveryOperation struct {
 }
 
 type firstTrustRetryArm struct {
-	deadline time.Duration
-	armedAt  time.Duration
+	deadline     time.Duration
+	armedAt      time.Duration
+	wallDeadline time.Time
 }
 
 func newFirstTrustCoordinatorWithRecovery(

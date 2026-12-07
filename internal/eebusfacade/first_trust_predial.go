@@ -15,6 +15,7 @@ import (
 const (
 	firstTrustAttemptReserved         = "ATTEMPT_RESERVED"
 	firstTrustAttemptLaunchAuthorized = "ATTEMPT_LAUNCH_AUTHORIZED"
+	maximumRetirementPublications     = 2
 )
 
 func (coordinator *firstTrustCoordinator) prepareOutgoingAttempt(
@@ -352,7 +353,7 @@ func (coordinator *firstTrustCoordinator) completeOutgoingAttemptLocked(
 	succeeded bool,
 ) string {
 	if succeeded {
-		return coordinator.completeSuccessfulOutgoingAttemptLocked(ctx, metadata, remote)
+		return coordinator.retireOutgoingAttemptLocked(ctx, metadata, remote, true)
 	}
 	coordinator.mu.Lock()
 	index := coordinator.firstTrustOutgoingAttemptMetadataLocked(metadata)
@@ -402,14 +403,13 @@ func (coordinator *firstTrustCoordinator) completeOutgoingAttemptLocked(
 	return result
 }
 
-func (coordinator *firstTrustCoordinator) completeSuccessfulOutgoingAttemptLocked(
+func (coordinator *firstTrustCoordinator) retireOutgoingAttemptLocked(
 	ctx context.Context,
 	metadata firstTrustOutgoingAttemptMetadata,
 	remote []byte,
+	handshakeComplete bool,
 ) string {
-	const maximumPublicationAttempts = 2
-
-	for publicationAttempt := 0; publicationAttempt < maximumPublicationAttempts; publicationAttempt++ {
+	for publicationAttempt := 0; publicationAttempt < maximumRetirementPublications; publicationAttempt++ {
 		coordinator.mu.Lock()
 		index := coordinator.firstTrustOutgoingAttemptMetadataLocked(metadata)
 		runtime, runtimeOK := coordinator.outgoingAttemptContexts[metadata.attemptID]
@@ -426,13 +426,17 @@ func (coordinator *firstTrustCoordinator) completeSuccessfulOutgoingAttemptLocke
 		publicationID, publicationOK := firstTrustReadOrdinal(coordinator.random)
 		if !publicationOK {
 			coordinator.mu.Unlock()
-			coordinator.failClosedSuccessfulOutgoingAttempt(metadata, remote)
+			coordinator.failClosedOutgoingAttemptRetirement(metadata, remote)
 			return "failure_state_failed_closed"
 		}
 		target := cloneFirstTrustControlRecord(coordinator.controlView.control)
 		target.controlEpoch++
 		target.attempts = append(target.attempts[:index], target.attempts[index+1:]...)
-		coordinator.firstTrustResetOutgoingAttemptRetryLocked(&target, record.scope)
+		operation := "attempt_abort"
+		if handshakeComplete {
+			operation = "attempt_complete_success"
+			coordinator.firstTrustResetOutgoingAttemptRetryLocked(&target, record.scope)
+		}
 		expectedEpoch := coordinator.controlView.control.controlEpoch
 		candidateRebind := coordinator.outgoingAttemptCandidateGenerationRebindLocked(
 			record.remoteSKI,
@@ -441,16 +445,12 @@ func (coordinator *firstTrustCoordinator) completeSuccessfulOutgoingAttemptLocke
 		)
 		coordinator.mu.Unlock()
 
-		_, outcome := coordinator.publishSelectedOutgoingAttemptControl(
-			ctx,
-			expectedEpoch,
-			target,
-			publicationID,
-			"attempt_complete_success",
-			candidateRebind,
-		)
+		_, outcome := coordinator.publishSelectedOutgoingAttemptControl(ctx, expectedEpoch, target, publicationID, operation, candidateRebind)
 		switch outcome {
 		case "durable":
+			if !handshakeComplete {
+				return coordinator.finishSupersededOutgoingAttempt(metadata)
+			}
 			if coordinator.markSuccessfulOutgoingAttempt(metadata, remote) {
 				return "attempt_succeeded"
 			}
@@ -458,12 +458,12 @@ func (coordinator *firstTrustCoordinator) completeSuccessfulOutgoingAttemptLocke
 		case "unchanged":
 			continue
 		default:
-			coordinator.failClosedSuccessfulOutgoingAttempt(metadata, remote)
+			coordinator.failClosedOutgoingAttemptRetirement(metadata, remote)
 			return "failure_state_failed_closed"
 		}
 	}
 
-	coordinator.failClosedSuccessfulOutgoingAttempt(metadata, remote)
+	coordinator.failClosedOutgoingAttemptRetirement(metadata, remote)
 	return "failure_state_failed_closed"
 }
 
@@ -493,7 +493,7 @@ func (coordinator *firstTrustCoordinator) markSuccessfulOutgoingAttempt(
 	return true
 }
 
-func (coordinator *firstTrustCoordinator) failClosedSuccessfulOutgoingAttempt(
+func (coordinator *firstTrustCoordinator) failClosedOutgoingAttemptRetirement(
 	metadata firstTrustOutgoingAttemptMetadata,
 	remote []byte,
 ) {
@@ -729,7 +729,7 @@ func (coordinator *firstTrustCoordinator) firstTrustOutgoingAttemptRetryReadyLoc
 		arm, armed := coordinator.retryArms[record.scope]
 		if !armed {
 			now := coordinator.monotonicNow()
-			arm = firstTrustRetryArm{armedAt: now, deadline: firstTrustSaturatingDurationAdd(now, record.remainingDelay)}
+			arm = newFirstTrustRetryArm(now, coordinator.now(), record.remainingDelay)
 			coordinator.retryArms[record.scope] = arm
 		}
 		return coordinator.monotonicNow() >= arm.deadline
@@ -815,7 +815,7 @@ func (coordinator *firstTrustCoordinator) updateOutgoingAttemptRetryArmLocked(sc
 		return
 	}
 	now := coordinator.monotonicNow()
-	coordinator.retryArms[scope] = firstTrustRetryArm{armedAt: now, deadline: firstTrustSaturatingDurationAdd(now, quarantine.remainingDelay)}
+	coordinator.retryArms[scope] = newFirstTrustRetryArm(now, coordinator.now(), quarantine.remainingDelay)
 }
 
 func (coordinator *firstTrustCoordinator) firstTrustOutgoingAttemptForScopeLocked(scope [32]byte) int {

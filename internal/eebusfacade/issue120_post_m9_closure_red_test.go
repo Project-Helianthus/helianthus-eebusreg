@@ -381,9 +381,7 @@ func TestIssue120AdminBridgeReportsConnectedIdleAndRetryFSMStates(t *testing.T) 
 					lastControlEpoch: coordinator.controlView.control.controlEpoch,
 				}}
 				if test.retryState == "BACKOFF_ACTIVE" {
-					coordinator.retryArms[scope] = firstTrustRetryArm{
-						armedAt: fixture.clock.MonotonicNow(), deadline: fixture.clock.MonotonicNow() + 3*time.Second,
-					}
+					coordinator.armFirstTrustRetryLocked(scope, remaining)
 				}
 				coordinator.retryInflight[scope] = test.retryInflight
 				coordinator.mu.Unlock()

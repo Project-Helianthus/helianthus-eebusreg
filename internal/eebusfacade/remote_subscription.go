@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Project-Helianthus/helianthus-eebus-go/session"
 	"github.com/Project-Helianthus/helianthus-eebusreg/eebusraw"
@@ -142,12 +143,13 @@ func (bridge *rawFeatureRuntimeBridge) attachRemoteSubscriptions(stateRoot strin
 // not do when the driver supplies the transport, so the tap hands that reply to the driver's PeerHeld.
 type remoteSubscriptionHeldTap struct {
 	spineapi.FeatureLocalInterface
-	bridge *rawFeatureRuntimeBridge
+	bridge   *rawFeatureRuntimeBridge
+	released atomic.Bool
 }
 
 func (tap *remoteSubscriptionHeldTap) HandleMessage(message *spineapi.Message) *spinemodel.ErrorType {
 	result := tap.FeatureLocalInterface.HandleMessage(message)
-	if message != nil && message.Cmd.NodeManagementSubscriptionData != nil &&
+	if !tap.released.Load() && message != nil && message.Cmd.NodeManagementSubscriptionData != nil &&
 		message.CmdClassifier == spinemodel.CmdClassifierTypeReply {
 		tap.bridge.noteRemoteHeld(message)
 	}
@@ -174,23 +176,13 @@ func (state *remoteSubscriptionState) installHeldTap(bridge *rawFeatureRuntimeBr
 	}
 }
 
-func (state *remoteSubscriptionState) removeHeldTap(local spineapi.DeviceLocalInterface) {
+func (state *remoteSubscriptionState) removeHeldTap(_ spineapi.DeviceLocalInterface) {
 	state.heldMu.Lock()
-	tap := state.heldTap
-	state.heldTap = nil
+	if tap := state.heldTap; tap != nil {
+		tap.released.Store(true)
+		state.heldTap = nil
+	}
 	state.heldMu.Unlock()
-	if tap == nil || isNilRawRuntimeValue(local) {
-		return
-	}
-	for _, entity := range local.Entities() {
-		features := entity.Features()
-		for i, feature := range features {
-			if wrapped, ok := feature.(*remoteSubscriptionHeldTap); ok && wrapped == tap {
-				features[i] = tap.FeatureLocalInterface
-				return
-			}
-		}
-	}
 }
 
 func (bridge *rawFeatureRuntimeBridge) noteRemoteHeld(message *spineapi.Message) {
