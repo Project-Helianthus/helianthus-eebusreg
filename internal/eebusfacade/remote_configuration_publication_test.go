@@ -143,7 +143,8 @@ func TestManagedChargingSelectedSlotInverse(t *testing.T) {
 
 func runManagedChargingCommands(t *testing.T, selectedInverse bool) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	const sessionTimeout = 20 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), sessionTimeout)
 	defer cancel()
 	var readback chargingSeriesReadback
 	clock := chargingSessionClock{time.Now()}
@@ -160,11 +161,14 @@ func runManagedChargingCommands(t *testing.T, selectedInverse bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		if err := site.Close(ctx); err != nil {
-			t.Error(err)
+	t.Cleanup(func() {
+		// Closing the host can withdraw its publications after the scenario ends.
+		closeCtx, cancelClose := context.WithTimeout(context.Background(), sessionTimeout)
+		defer cancelClose()
+		if err := site.Close(closeCtx); err != nil {
+			t.Errorf("close charging site: %v", err)
 		}
-	}()
+	})
 	if err := site.Start(ctx); err != nil {
 		t.Fatal(err)
 	}

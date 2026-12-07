@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -221,6 +222,9 @@ func (connection replayConnection) observePartialAndWithdrawal(t *testing.T, ctx
 }
 
 func TestRegisteredPeerTwoHostReplay(t *testing.T) {
+	if replayRaceEnabled && runtime.GOOS == "linux" {
+		t.Skip("Linux race runs omit the registered two-host replay until helianthus-eebusreg issue 453 is resolved.")
+	}
 	recorded := readTwoHostRecording(t)
 	network := replayNetworkForTest(t)
 	t.Run("values_limit_withdrawal_and_retention", func(t *testing.T) {

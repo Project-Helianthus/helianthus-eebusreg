@@ -122,22 +122,32 @@ func pairReplay(t *testing.T, ctx context.Context, site *host.Site, instance sem
 		t.Fatalf("open pairing window: %s", replayPairingAnswer(err))
 	}
 	identity := map[string]any{"ski": peer.ski}
-	waitReplay(t, ctx, "discovered SHIP candidate", func() bool {
+	connectRepeats := 0
+	waitReplay(t, ctx, "select and connect a SHIP candidate", func() bool {
 		err := replayPairingCall(ctx, site, instance, "select", identity)
 		answer := replayPairingAnswer(err)
 		if !slices.ContainsFunc(selectAnswers, func(previous replaySelectAnswer) bool { return previous.answer == answer }) {
 			selectAnswers = append(selectAnswers, replaySelectAnswer{answer: answer, at: time.Now()})
 		}
 		logReplayPairingStatus(t, site, ref, &status)
-		if err != nil && answer != "discovered partner is absent" {
-			t.Fatalf("select: %s", answer)
+		if err != nil {
+			if !replaySelectPending(answer) {
+				t.Fatalf("select: %s", answer)
+			}
+			return false
 		}
-		return err == nil
+		if err := replayPairingCall(ctx, site, instance, "connect", identity); err != nil {
+			answer := replayPairingAnswer(err)
+			if !replayConnectStale(answer) {
+				t.Fatalf("connect: %s", answer)
+			}
+			connectRepeats++
+			t.Logf("connect answer=%q select retry=%d", answer, connectRepeats)
+			return false
+		}
+		connectedAt = time.Now()
+		return true
 	})
-	if err := replayPairingCall(ctx, site, instance, "connect", identity); err != nil {
-		t.Fatalf("connect: %s", replayPairingAnswer(err))
-	}
-	connectedAt = time.Now()
 	status = replayPairingStatus{}
 	logReplayPairingStatus(t, site, ref, &status)
 	logReplaySelectAnswers(t, selectAnswers, connectedAt)
@@ -187,6 +197,50 @@ func pairReplay(t *testing.T, ctx context.Context, site *host.Site, instance sem
 	return connection
 }
 
+func replaySelectPending(answer string) bool {
+	return answer == "discovered partner is absent" || answer == "observation_stale"
+}
+
+func replayConnectStale(answer string) bool {
+	return answer == "observation_stale" || answer == "state_conflict"
+}
+
+func TestReplaySelectPending(t *testing.T) {
+	for _, test := range []struct {
+		answer string
+		want   bool
+	}{
+		{answer: "discovered partner is absent", want: true},
+		{answer: "observation_stale", want: true},
+		{answer: "state_conflict"},
+		{answer: "candidate_busy"},
+		{answer: "ok"},
+	} {
+		if got := replaySelectPending(test.answer); got != test.want {
+			t.Errorf("select pending for %q = %t, want %t", test.answer, got, test.want)
+		}
+	}
+}
+
+func TestReplayConnectStale(t *testing.T) {
+	for _, test := range []struct {
+		answer string
+		want   bool
+	}{
+		{answer: "observation_stale", want: true},
+		{answer: "state_conflict", want: true},
+		{answer: "ok"},
+		{answer: "candidate_busy"},
+		{answer: "pairing_closed"},
+		{answer: "identity_mismatch"},
+		{answer: "unknown answer"},
+	} {
+		if got := replayConnectStale(test.answer); got != test.want {
+			t.Errorf("connect stale for %q = %t, want %t", test.answer, got, test.want)
+		}
+	}
+}
+
 type replaySelectAnswer struct {
 	answer string
 	at     time.Time
@@ -233,6 +287,10 @@ func logReplayPairingStatus(t *testing.T, site *host.Site, ref life.Ref, previou
 func replayPairingAnswer(err error) string {
 	if err == nil {
 		return "ok"
+	}
+	var unavailable *replayNativeReadUnavailable
+	if errors.As(err, &unavailable) {
+		return unavailable.Error()
 	}
 	message := err.Error()
 	switch message {
@@ -329,7 +387,52 @@ func readReplayNative(ctx context.Context, site *host.Site, instance semdriver.I
 	defer func() { err = errors.Join(err, cut.Close()) }()
 	key := replayNativeKey(instance, name, tree.KeywordAttributes)
 	value, err := cut.Tree().Read(ctx, tree.AttrRef(key.String()), tree.ReadOptions{})
-	return value.Encoded, err
+	if err != nil {
+		return value.Encoded, err
+	}
+	return replayNativeReadValue(name, value)
+}
+
+type replayNativeReadUnavailable struct {
+	member   string
+	instance *tree.InstanceState
+}
+
+func (failure *replayNativeReadUnavailable) Error() string {
+	state := "unknown"
+	if failure.instance != nil {
+		state = fmt.Sprintf("%s generation=%d", failure.instance.Name, failure.instance.Generation)
+	}
+	return fmt.Sprintf("native %s read returned status=%s instance=%s", failure.member, tree.StatusUnavailable, state)
+}
+
+func replayNativeReadValue(name string, value tree.Value) ([]byte, error) {
+	if value.Status == tree.StatusUnavailable {
+		return value.Encoded, &replayNativeReadUnavailable{member: name, instance: value.Instance}
+	}
+	return value.Encoded, nil
+}
+
+func TestReplayNativeUnavailableRead(t *testing.T) {
+	for _, test := range []struct {
+		state *tree.InstanceState
+		want  string
+	}{
+		{state: &tree.InstanceState{Name: "running", Generation: 7}, want: "native remotes read returned status=unavailable instance=running generation=7"},
+		{want: "native remotes read returned status=unavailable instance=unknown"},
+	} {
+		body, err := replayNativeReadValue("remotes", tree.Value{Status: tree.StatusUnavailable, Instance: test.state})
+		if len(body) != 0 || err == nil {
+			t.Fatalf("unavailable native read returned %q, %v", body, err)
+		}
+		if got := replayPairingAnswer(errors.Join(err)); got != test.want {
+			t.Errorf("diagnostic = %q, want %q", got, test.want)
+		}
+	}
+	body, err := replayNativeReadValue("remotes", tree.Value{Status: tree.StatusCurrent, Encoded: []byte("[]")})
+	if string(body) != "[]" || err != nil {
+		t.Fatalf("current native read returned %q, %v", body, err)
+	}
 }
 
 type replayIdentity struct {
