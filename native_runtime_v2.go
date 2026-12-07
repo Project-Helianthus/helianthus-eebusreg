@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
@@ -268,10 +269,10 @@ func (runtime *nativeRuntimeV2Implementation) runBackend(ctx context.Context, ba
 	switch {
 	case runErr == nil:
 		if !runtime.shutdown && ctx.Err() == nil && runtime.workerErr == nil {
-			runtime.retainWorkerErrorLocked(errors.New("native runtime V2 backend Run stopped unexpectedly"))
+			runtime.retainWorkerErrorLocked(runtimeWorkerFailure{err: errors.New("native runtime V2 backend Run stopped unexpectedly"), cause: workerRunEnded})
 		}
 	case ctx.Err() == nil || !errors.Is(runErr, ctx.Err()):
-		runtime.retainWorkerErrorLocked(fmt.Errorf("native runtime V2 backend Run: %w", runErr))
+		runtime.retainWorkerErrorLocked(runtimeBackendFailure(fmt.Errorf("native runtime V2 backend Run: %w", runErr)))
 	}
 	runtime.mu.Unlock()
 	close(done)
@@ -285,7 +286,7 @@ func (runtime *nativeRuntimeV2Implementation) publishSnapshot(source NativeSnaps
 			runtime.mu.Unlock()
 			return
 		}
-		runtime.retainWorkerErrorLocked(fmt.Errorf("publish native runtime V2 snapshot: %w", err))
+		runtime.retainWorkerErrorLocked(runtimeSnapshotFailure(fmt.Errorf("publish native runtime V2 snapshot: %w", err), snapshotValidationIdentifier(err)))
 		cancel := runtime.cancel
 		runtime.mu.Unlock()
 		if cancel != nil {
@@ -314,8 +315,67 @@ func (runtime *nativeRuntimeV2Implementation) retainWorkerErrorLocked(err error)
 	if err == nil {
 		return
 	}
+	if runtime.workerErr == nil {
+		logRuntimeWorkerStop("v2", err)
+	}
 	runtime.workerErr = errors.Join(runtime.workerErr, err)
 	runtime.started = false
+}
+
+const (
+	workerRunError        = "backend_run_error"
+	workerRunEnded        = "backend_run_ended"
+	workerSnapshotRefused = "snapshot_refused"
+)
+
+type runtimeWorkerFailure struct {
+	err        error
+	cause      string
+	validation string
+}
+
+func (failure runtimeWorkerFailure) Error() string { return failure.err.Error() }
+func (failure runtimeWorkerFailure) Unwrap() error { return failure.err }
+
+func runtimeBackendFailure(err error) error {
+	var failure runtimeWorkerFailure
+	if errors.As(err, &failure) {
+		return err
+	}
+	return runtimeWorkerFailure{err: err, cause: workerRunError}
+}
+
+func runtimeSnapshotFailure(err error, identifier string) error {
+	return runtimeWorkerFailure{err: err, cause: workerSnapshotRefused, validation: identifier}
+}
+
+func logRuntimeWorkerStop(version string, err error) {
+	var failure runtimeWorkerFailure
+	if !errors.As(err, &failure) {
+		return
+	}
+	const message = "eeBUS runtime worker stopped"
+	if failure.validation == "" {
+		slog.Error(message, "runtime", version, "cause", failure.cause)
+		return
+	}
+	slog.Error(message, "runtime", version, "cause", failure.cause, "validation", failure.validation)
+}
+
+func snapshotValidationIdentifier(err error) string {
+	var marshalError *json.MarshalerError
+	var syntaxError *json.SyntaxError
+	var valueError *json.UnsupportedValueError
+	switch {
+	case errors.As(err, &marshalError):
+		return "snapshot_json_marshal"
+	case errors.As(err, &syntaxError):
+		return "snapshot_json_syntax"
+	case errors.As(err, &valueError):
+		return "snapshot_json_value"
+	default:
+		return err.Error()
+	}
 }
 
 func (runtime *nativeRuntimeV2Implementation) freezeTerminalSnapshotLocked() error {
@@ -358,7 +418,7 @@ func (backend *facadeNativeRuntimeV2Backend) Run(ctx context.Context, publish fu
 		if err := json.Unmarshal(payload, &snapshot); err != nil {
 			parseMu.Lock()
 			if parseErr == nil {
-				parseErr = fmt.Errorf("decode native runtime V2 snapshot: %w", err)
+				parseErr = runtimeSnapshotFailure(fmt.Errorf("decode native runtime V2 snapshot: %w", err), "snapshot_json_decode")
 				cancel()
 			}
 			parseMu.Unlock()
@@ -368,7 +428,7 @@ func (backend *facadeNativeRuntimeV2Backend) Run(ctx context.Context, publish fu
 		if err != nil {
 			parseMu.Lock()
 			if parseErr == nil {
-				parseErr = fmt.Errorf("validate native runtime V2 snapshot: %w", err)
+				parseErr = runtimeSnapshotFailure(fmt.Errorf("validate native runtime V2 snapshot: %w", err), snapshotValidationIdentifier(err))
 				cancel()
 			}
 			parseMu.Unlock()

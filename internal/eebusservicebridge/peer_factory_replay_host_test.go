@@ -118,8 +118,27 @@ func pairReplay(t *testing.T, ctx context.Context, site *host.Site, instance sem
 			logReplayPairingFailure(t, ctx, site, instance, peer, factory)
 		}
 	}()
-	if err := replayPairingCall(ctx, site, instance, "open_pairing_window", map[string]any{"duration_ns": int64(time.Minute)}); err != nil {
-		t.Fatalf("open pairing window: %s", replayPairingAnswer(err))
+	var windowOpenedAt time.Time
+	openWindow := func() {
+		windowOpenedAt = time.Now()
+		if err := replayPairingCall(ctx, site, instance, "open_pairing_window", map[string]any{"duration_ns": int64(time.Minute)}); err != nil {
+			t.Fatalf("open pairing window: %s", replayPairingAnswer(err))
+		}
+	}
+	openWindow()
+	reopenExpiredWindow := func(answer string, pending bool) bool {
+		if !pending && answer != "unknown_state" && answer != "pairing_closed" {
+			return false
+		}
+		if time.Since(windowOpenedAt) < time.Minute || ctx.Err() != nil {
+			return false
+		}
+		native, err := readReplayPairingStatus(ctx, site, instance)
+		if err != nil || native.Status != "PAIRING_CLOSED" {
+			return false
+		}
+		openWindow()
+		return true
 	}
 	identity := map[string]any{"ski": peer.ski}
 	connectRepeats := 0
@@ -131,14 +150,19 @@ func pairReplay(t *testing.T, ctx context.Context, site *host.Site, instance sem
 		}
 		logReplayPairingStatus(t, site, ref, &status)
 		if err != nil {
-			if !replaySelectPending(answer) {
+			pending := replaySelectPending(answer)
+			if !reopenExpiredWindow(answer, pending) && !pending {
 				t.Fatalf("select: %s", answer)
 			}
 			return false
 		}
 		if err := replayPairingCall(ctx, site, instance, "connect", identity); err != nil {
 			answer := replayPairingAnswer(err)
-			if !replayConnectStale(answer) {
+			pending := replayConnectStale(answer)
+			if reopenExpiredWindow(answer, pending) {
+				return false
+			}
+			if !pending {
 				t.Fatalf("connect: %s", answer)
 			}
 			connectRepeats++
@@ -328,18 +352,10 @@ func logReplayPairingFailure(t *testing.T, ctx context.Context, site *host.Site,
 		defer cancel()
 		ctx = diagnosticCtx
 	}
-	if body, err := readReplayNative(ctx, site, instance, "pairing_status"); err != nil {
+	if status, err := readReplayPairingStatus(ctx, site, instance); err != nil {
 		t.Logf("native pairing status unavailable: %s", replayPairingAnswer(err))
 	} else {
-		var status struct {
-			Status string `json:"status"`
-			Reason string `json:"reason"`
-		}
-		if err := json.Unmarshal(body, &status); err != nil {
-			t.Logf("native pairing status decoding failed: %s", replayPairingAnswer(err))
-		} else {
-			t.Logf("native pairing status=%q reason=%q", status.Status, status.Reason)
-		}
+		t.Logf("native pairing status=%q reason=%q", status.Status, status.Reason)
 	}
 	logReplayPairingRows[struct {
 		ShipState    string `json:"ship_state"`
@@ -351,6 +367,21 @@ func logReplayPairingFailure(t *testing.T, ctx context.Context, site *host.Site,
 		Declared      bool   `json:"declared"`
 		Authoritative bool   `json:"authoritative"`
 	}](t, ctx, site, instance, "sources")
+}
+
+type replayNativePairingStatus struct {
+	Status string `json:"status"`
+	Reason string `json:"reason"`
+}
+
+func readReplayPairingStatus(ctx context.Context, site *host.Site, instance semdriver.InstanceKey) (replayNativePairingStatus, error) {
+	var status replayNativePairingStatus
+	body, err := readReplayNative(ctx, site, instance, "pairing_status")
+	if err != nil {
+		return status, err
+	}
+	err = json.Unmarshal(body, &status)
+	return status, err
 }
 
 func logReplayPairingRows[T any](t *testing.T, ctx context.Context, site *host.Site, instance semdriver.InstanceKey, name string) {
