@@ -41,6 +41,7 @@ type pairingSource struct {
 	availability string
 	stopped      bool
 	declared     bool
+	declaring    bool
 }
 
 type pairingRemote struct {
@@ -78,7 +79,7 @@ type pairingCallResult struct {
 	Code          string `json:"code,omitempty"`
 }
 
-func (instance *peerInstance) onSource(notice eebusfacade.RemoteSourceNotice) {
+func (instance *peerInstance) onSource(ctx context.Context, notice eebusfacade.RemoteSourceNotice) {
 	switch notice.Kind {
 	case eebusfacade.RemoteSourceValue:
 		if notice.Generation == 0 || notice.Value == "" || notice.Value == "null" {
@@ -93,7 +94,7 @@ func (instance *peerInstance) onSource(notice eebusfacade.RemoteSourceNotice) {
 		if path == "" {
 			path = instance.defaultPath(ski, notice.Generation)
 		}
-		if err := instance.recordPairedValue(ski, semdriver.Element{}, priority, notice.Generation, notice.Value, notice.ObservedAt, path); err != nil {
+		if err := instance.recordPairedValue(ctx, ski, semdriver.Element{}, priority, notice.Generation, notice.Value, notice.ObservedAt, path); err != nil {
 			logPairedValueError(ski, path, err)
 		}
 	case eebusfacade.RemoteSourceGenerationStopped:
@@ -355,11 +356,9 @@ func (instance *peerInstance) untrustRemote(ctx context.Context, raw []byte) ([]
 		instance.mu.Lock()
 		monitoring := instance.monitoring
 		instance.mu.Unlock()
-		instance.submitPublication(func(ctx context.Context) {
-			if err := monitoring.revoke(ctx, normalizeSKI(args.SKI)); err != nil && ctx.Err() == nil {
-				slog.Error("eeBUS monitoring withdrawal failed")
-			}
-		})
+		if err := monitoring.revoke(ctx, normalizeSKI(args.SKI)); err != nil && ctx.Err() == nil {
+			slog.Error("eeBUS monitoring withdrawal failed")
+		}
 	}
 	return encodeAdminResult(result.StateRevision, string(result.Outcome), result.Replayed, "", failure)
 }
@@ -391,12 +390,12 @@ func (instance *peerInstance) featuresDataGet(ctx context.Context, raw []byte) (
 	if terminal != nil {
 		return encodeCode(string(terminal.Code))
 	}
-	instance.recordRead(data)
+	instance.recordRead(ctx, data)
 	body, err := json.Marshal(data)
 	return body, err
 }
 
-func (instance *peerInstance) recordRead(data eebusraw.FeatureDataGetDataV1) {
+func (instance *peerInstance) recordRead(ctx context.Context, data eebusraw.FeatureDataGetDataV1) {
 	for _, result := range data.Results {
 		if result.Runtime.ConnectionGeneration == 0 || strings.TrimSpace(result.Target.RemoteSKI) == "" {
 			continue
@@ -411,7 +410,7 @@ func (instance *peerInstance) recordRead(data eebusraw.FeatureDataGetDataV1) {
 		}
 		ski := normalizeSKI(result.Target.RemoteSKI)
 		path := instance.defaultPath(ski, result.Runtime.ConnectionGeneration)
-		if err := instance.recordPairedValue(ski, semdriver.Element{}, producerPriority, result.Runtime.ConnectionGeneration, string(encoded), at, path); err != nil {
+		if err := instance.recordPairedValue(ctx, ski, semdriver.Element{}, producerPriority, result.Runtime.ConnectionGeneration, string(encoded), at, path); err != nil {
 			logPairedValueError(ski, path, err)
 		}
 	}
@@ -436,12 +435,14 @@ func (instance *peerInstance) featuresDataSet(ctx context.Context, raw []byte) (
 	return body, err
 }
 
-func (instance *peerInstance) readRemotes(context.Context) ([]byte, error) {
+func (instance *peerInstance) readRemotes(ctx context.Context) ([]byte, error) {
 	rows, err := instance.remoteRows()
 	if err != nil {
 		return nil, err
 	}
-	instance.schedulePairingReady()
+	if err := instance.publishReady(ctx); err != nil {
+		slog.Warn("eeBUS paired source declaration failed")
+	}
 	if rows == nil {
 		rows = []pairingRemote{}
 	}
@@ -533,7 +534,7 @@ func (instance *peerInstance) ensureRemoteNode(ski string) error {
 	return nil
 }
 
-func (instance *peerInstance) recordPairedValue(ski string, element semdriver.Element, priority int32, generation uint64, value string, at time.Time, path string) error {
+func (instance *peerInstance) recordPairedValue(ctx context.Context, ski string, element semdriver.Element, priority int32, generation uint64, value string, at time.Time, path string) error {
 	ski = normalizeSKI(ski)
 	if ski == "" {
 		return errors.New("remote ski is empty")
@@ -568,24 +569,14 @@ func (instance *peerInstance) recordPairedValue(ski string, element semdriver.El
 			current.availability = "available"
 		}
 		instance.pairing.mu.Unlock()
-		instance.scheduleRecordedValue(ski, path)
-		return nil
+		return instance.publishReady(ctx)
 	}
 	instance.pairing.records = append(instance.pairing.records, pairingSource{
 		ski: ski, element: element, path: path, priority: priority, generation: generation,
 		value: value, at: at, availability: "available",
 	})
 	instance.pairing.mu.Unlock()
-	instance.scheduleRecordedValue(ski, path)
-	return nil
-}
-
-func (instance *peerInstance) scheduleRecordedValue(ski, path string) {
-	instance.submitPublication(func(ctx context.Context) {
-		if err := instance.publishReady(ctx); err != nil && ctx.Err() == nil {
-			logPairedValueError(ski, path, err)
-		}
-	})
+	return instance.publishReady(ctx)
 }
 
 func (instance *peerInstance) stopGeneration(ski string, generation uint64) {
@@ -694,6 +685,12 @@ func (instance *peerInstance) pairingRowsWithNodes() ([]pairingRemote, error) {
 }
 
 func (instance *peerInstance) publishReady(ctx context.Context) error {
+	instance.mu.Lock()
+	hasSession := instance.session != nil
+	instance.mu.Unlock()
+	if !hasSession {
+		return nil
+	}
 	rows, err := instance.pairingRowsWithNodes()
 	if err != nil {
 		return err
@@ -703,59 +700,26 @@ func (instance *peerInstance) publishReady(ctx context.Context) error {
 		paired[row.SKI] = row.PairingState == string(eebusraw.PairingStatePaired)
 	}
 	instance.pairing.mu.Lock()
-	pending := []pairingSource(nil)
-	for index := range instance.pairing.records {
+	count := len(instance.pairing.records)
+	instance.pairing.mu.Unlock()
+	for index := range count {
+		instance.pairing.mu.Lock()
 		record := instance.pairing.records[index]
-		if record.declared || record.availability == "withdrawn" || record.value == "" || !paired[record.ski] {
+		if record.declared || record.declaring || record.availability == "withdrawn" || record.value == "" || !paired[record.ski] {
+			instance.pairing.mu.Unlock()
 			continue
 		}
-		pending = append(pending, record)
-	}
-	instance.pairing.mu.Unlock()
-	for _, record := range pending {
-		if err := instance.declareSource(ctx, record); err != nil {
+		instance.pairing.records[index].declaring = true
+		instance.pairing.mu.Unlock()
+
+		err := instance.declareSource(ctx, record)
+		instance.pairing.mu.Lock()
+		instance.pairing.records[index].declaring = false
+		instance.pairing.records[index].declared = err == nil
+		instance.pairing.mu.Unlock()
+		if err != nil {
 			return &pairingSourceDeclarationError{cause: err}
 		}
-		instance.pairing.mu.Lock()
-		instance.pairing.byPath(record.path).declared = true
-		instance.pairing.mu.Unlock()
-	}
-	return nil
-}
-
-func (instance *peerInstance) declareSource(ctx context.Context, record pairingSource) error {
-	instance.mu.Lock()
-	session := instance.session
-	instance.mu.Unlock()
-	if session == nil || session.Publisher() == nil {
-		return errors.New("publisher is unavailable")
-	}
-	transaction, err := session.Publisher().Begin(ctx)
-	if err != nil {
-		return err
-	}
-	batch, err := preparePairingPublication(session)
-	if err != nil {
-		_ = transaction.Abort(context.WithoutCancel(ctx))
-		return err
-	}
-	if err := transaction.Stage(batch); err != nil {
-		_ = transaction.Abort(context.WithoutCancel(ctx))
-		return err
-	}
-	source := semdriver.Source{
-		For:      record.element,
-		Producer: instance.producer(record.ski),
-		PathKey:  record.path,
-		Priority: record.priority,
-	}
-	if err := transaction.DeclareSource(source); err != nil {
-		_ = transaction.Abort(context.WithoutCancel(ctx))
-		return err
-	}
-	if err := transaction.Commit(ctx); err != nil {
-		_ = transaction.Abort(context.WithoutCancel(ctx))
-		return err
 	}
 	return nil
 }

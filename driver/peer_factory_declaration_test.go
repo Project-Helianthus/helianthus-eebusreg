@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"log/slog"
 	"net/netip"
 	"strings"
@@ -36,10 +39,9 @@ func TestPairingDeclaresSourceInManagedSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { instance.Stop(ctx) })
-	if err := instance.recordPairedValue(ski, semdriver.Element{}, producerPriority, 1, "48.5", time.Time{}, ""); err != nil {
+	if err := instance.recordPairedValue(context.Background(), ski, semdriver.Element{}, producerPriority, 1, "48.5", time.Time{}, ""); err != nil {
 		t.Fatal(err)
 	}
-	drainPairingPublications(t, instance)
 	if len(session.committed) != 0 {
 		t.Fatal("unpaired source was declared")
 	}
@@ -82,98 +84,114 @@ func TestPairingDeclaresSourceInManagedSession(t *testing.T) {
 	}
 }
 
-func TestPairingSourcePublicationDoesNotBlockTransport(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	const key = "heating.east"
-	ski := strings.Repeat("a", 40)
-	created, err := New(key, eebusruntime.Config{
-		Enabled: true, StateRoot: t.TempDir(), Interface: "test-interface",
-		ListenAddress: netip.MustParseAddrPort("192.0.2.10:4711"), PairingPolicy: eebusruntime.PairingPolicyClosed,
-	})
-	if err != nil {
-		t.Fatal(err)
+func TestManagedPairingAndMonitoringSerializeTransactions(t *testing.T) {
+	ctx := context.Background()
+	instance, session, _ := newManagedPeerWithRetainedValue(t)
+	monitoringCommit, monitoringReturned := make(chan struct{}), make(chan struct{})
+	path := instance.defaultPath(strings.Repeat("a", 40), 1)
+	session.beforeCommit = func(sources []semdriver.Source) {
+		if len(sources) == 1 && sources[0].PathKey == path {
+			<-monitoringReturned
+			if instance.monitoring.mu.TryLock() {
+				instance.monitoring.mu.Unlock()
+				t.Error("paired declaration committed outside the monitoring transaction mutex")
+			}
+			return
+		}
+		close(monitoringCommit)
 	}
-	instance := created.(*peerInstance)
-	runtime := &pairingRuntime{
-		snapshot: remoteSnapshot(ski, eebusruntime.ObservedSessionStateV1Connected, eebusraw.PairingStatePaired, true),
+	declarationResult := make(chan error, 1)
+	go func() {
+		select {
+		case <-monitoringCommit:
+		case <-monitoringReturned:
+		}
+		declarationResult <- instance.publishReady(ctx)
+	}()
+	monitoringErr := instance.monitoring.source(monitoringConfiguration(35))
+	close(monitoringReturned)
+	if monitoringErr != nil {
+		t.Fatalf("monitoring publication: %v", monitoringErr)
 	}
-	instance.runtime = runtime
-	session := &declarationSession{Session: hostsession.Open(t, Kind, key, NewFactory().Descriptor())}
-	entered, release, monitored := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	path := instance.defaultPath(ski, 1)
+	if err := <-declarationResult; err != nil {
+		t.Fatalf("paired declaration: %v", err)
+	}
+	if record, ok := instance.sourceForSKI(strings.Repeat("a", 40)); !ok || !record.declared {
+		t.Fatalf("paired source record: %+v", record)
+	}
+	assertMonitoringCoefficient(t, ctx, session, "35")
+}
+
+func TestManagedMonitoringWaitsForDeclarationAndKeepsReadingOrder(t *testing.T) {
+	ctx := context.Background()
+	instance, session, runtime := newManagedPeerWithRetainedValue(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	path := instance.defaultPath(strings.Repeat("a", 40), 1)
 	session.beforeCommit = func(sources []semdriver.Source) {
 		if len(sources) == 1 && sources[0].PathKey == path {
 			close(entered)
 			<-release
 		}
 	}
-	session.afterCommit = func(sources []semdriver.Source) {
-		if len(sources) > 0 && sources[0].PathKey != path {
-			close(monitored)
-		}
+	declarationResult := make(chan error, 1)
+	go func() { declarationResult <- instance.publishReady(ctx) }()
+	select {
+	case <-entered:
+	case err := <-declarationResult:
+		t.Fatalf("paired declaration returned before commit: %v", err)
 	}
-	if err := instance.Start(ctx, session); err != nil {
+	if instance.monitoring.mu.TryLock() {
+		instance.monitoring.mu.Unlock()
+		t.Error("declaration did not hold the transaction mutex while committing")
+	}
+
+	started, returned := make(chan struct{}), make(chan struct{})
+	go func() {
+		close(started)
+		runtime.sourceNotice(monitoringConfiguration(35))
+		close(returned)
+	}()
+	<-started
+	select {
+	case <-returned:
+		t.Error("monitoring callback returned during the open declaration")
+	default:
+	}
+	close(release)
+	if err := <-declarationResult; err != nil {
+		t.Errorf("paired declaration: %v", err)
+	}
+	<-returned
+	assertMonitoringCoefficient(t, ctx, session, "35")
+	runtime.sourceNotice(monitoringConfiguration(45))
+	assertMonitoringCoefficient(t, ctx, session, "45")
+}
+
+func newManagedPeerWithRetainedValue(t *testing.T) (*peerInstance, *declarationSession, *pairingRuntime) {
+	t.Helper()
+	ski := strings.Repeat("a", 40)
+	runtime := &pairingRuntime{
+		snapshot: remoteSnapshot(ski, eebusruntime.ObservedSessionStateV1Connecting, eebusraw.PairingStateUnpaired, false),
+	}
+	instance, session := newManagedPairingPeer(t, runtime)
+	if err := instance.recordPairedValue(context.Background(), ski, semdriver.Element{}, producerPriority, 1, "48.5", time.Time{}, ""); err != nil {
 		t.Fatal(err)
 	}
-	released := false
-	defer func() {
-		if !released {
-			close(release)
-		}
-		instance.Stop(ctx)
-	}()
-	valueReturned := make(chan struct{})
-	go func() {
-		runtime.sourceNotice(eebusfacade.RemoteSourceNotice{
-			Kind: eebusfacade.RemoteSourceValue, SKI: ski, Generation: 1, Value: "48.5",
-		})
-		close(valueReturned)
-	}()
-	awaitPairingSignal(t, ctx, entered, "paired declaration did not reach commit")
-	awaitPairingSignal(t, ctx, valueReturned, "raw source callback waited for the registry commit")
-	if record, ok := instance.sourceForSKI(ski); !ok || record.declared || record.value != "48.5" {
-		t.Fatalf("source before commit: %+v", record)
-	}
-
-	type remotesResult struct {
-		body []byte
-		err  error
-	}
-	remotes := make(chan remotesResult, 1)
-	go func() {
-		body, err := instance.readRemotes(ctx)
-		remotes <- remotesResult{body: body, err: err}
-	}()
-	select {
-	case result := <-remotes:
-		var rows []pairingRemote
-		if result.err != nil || json.Unmarshal(result.body, &rows) != nil ||
-			len(rows) != 1 || rows[0] != (pairingRemote{SKI: ski, ShipState: "connected", PairingState: "paired"}) {
-			t.Fatalf("remotes during a pending commit: %s (%v)", result.body, result.err)
-		}
-	case <-ctx.Done():
-		t.Fatal("remotes read waited for the registry commit")
-	}
-
-	monitoringReturned := make(chan struct{})
-	notice := monitoringConfiguration(35)
-	go func() {
-		runtime.sourceNotice(notice)
-		close(monitoringReturned)
-	}()
-	awaitPairingSignal(t, ctx, monitoringReturned, "monitoring callback waited for the registry commit")
-	notice.Configuration[0].Coefficient = 25
-	close(release)
-	released = true
-	awaitPairingSignal(t, ctx, monitored, "qualified monitoring did not commit after the paired declaration")
-	if record, ok := instance.sourceForSKI(ski); !ok || !record.declared || record.value != "48.5" {
-		t.Fatalf("paired source record: %+v", record)
-	}
-	assertMonitoringCoefficient(t, ctx, session, "35")
+	runtime.snapshot = remoteSnapshot(ski, eebusruntime.ObservedSessionStateV1Connected, eebusraw.PairingStatePaired, true)
+	return instance, session, runtime
 }
 
 func TestManagedMonitoringCommitsDuringStartup(t *testing.T) {
+	ctx := context.Background()
+	runtime := &startupPairingRuntime{}
+	_, session := newManagedPairingPeer(t, runtime)
+	assertMonitoringCoefficient(t, ctx, session, "35")
+	runtime.sourceNotice(monitoringConfiguration(25))
+	assertMonitoringCoefficient(t, ctx, session, "25")
+}
+
+func newManagedPairingPeer(t *testing.T, runtime eebusruntime.Runtime) (*peerInstance, *declarationSession) {
+	t.Helper()
 	ctx := context.Background()
 	const key = "heating.east"
 	created, err := New(key, eebusruntime.Config{
@@ -184,17 +202,13 @@ func TestManagedMonitoringCommitsDuringStartup(t *testing.T) {
 		t.Fatal(err)
 	}
 	instance := created.(*peerInstance)
-	runtime := &startupPairingRuntime{}
 	instance.runtime = runtime
 	session := &declarationSession{Session: hostsession.Open(t, Kind, key, NewFactory().Descriptor())}
 	if err := instance.Start(ctx, session); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { instance.Stop(ctx) })
-	assertMonitoringCoefficient(t, ctx, session, "35")
-
-	runtime.sourceNotice(monitoringConfiguration(25))
-	assertMonitoringCoefficient(t, ctx, session, "25")
+	return instance, session
 }
 
 type startupPairingRuntime struct {
@@ -241,20 +255,10 @@ func assertMonitoringCoefficient(t *testing.T, ctx context.Context, session semd
 	t.Fatalf("managed curtailment factor is missing, want coefficient %s", want)
 }
 
-func awaitPairingSignal(t *testing.T, ctx context.Context, signal <-chan struct{}, failure string) {
-	t.Helper()
-	select {
-	case <-signal:
-	case <-ctx.Done():
-		t.Fatal(failure)
-	}
-}
-
 type declarationSession struct {
 	semdriver.Session
 	committed    []semdriver.Source
 	beforeCommit func([]semdriver.Source)
-	afterCommit  func([]semdriver.Source)
 }
 
 func (s *declarationSession) Publisher() semdriver.Publisher { return s }
@@ -293,9 +297,6 @@ func (t *declarationTransaction) Commit(ctx context.Context) error {
 		return err
 	}
 	t.session.committed = append(t.session.committed, t.sources...)
-	if t.session.afterCommit != nil {
-		t.session.afterCommit(t.sources)
-	}
 	return nil
 }
 
@@ -363,14 +364,13 @@ func TestPairingValueCallersLogFailureOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	world.instance.onSource(eebusfacade.RemoteSourceNotice{
+	world.instance.onSource(context.Background(), eebusfacade.RemoteSourceNotice{
 		Kind: eebusfacade.RemoteSourceValue, SKI: ski, Generation: 1, Value: "48.5", Path: "synthetic/notice",
 	})
-	world.instance.recordRead(eebusraw.FeatureDataGetDataV1{Results: []eebusraw.ReadObservationV1{{
+	world.instance.recordRead(context.Background(), eebusraw.FeatureDataGetDataV1{Results: []eebusraw.ReadObservationV1{{
 		Target:  eebusraw.FeatureTargetV1{RemoteSKI: ski},
 		Runtime: eebusraw.RuntimeBindingV1{ConnectionGeneration: 2}, Value: value,
 	}}})
-	world.drainPublications(t)
 
 	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
 	paths := []string{"synthetic/notice", "heating.east/" + ski + "/2"}
@@ -395,5 +395,91 @@ func TestPairingValueCallersLogFailureOnce(t *testing.T) {
 	}
 	if len(world.session.sources) != 2 {
 		t.Fatalf("retry committed %d sources, want both pending sources", len(world.session.sources))
+	}
+}
+
+func TestPairingPublicFilesOmitBoundaryTerms(t *testing.T) {
+	fragments := []string{"Registry", "Semantic"}
+	if got := exportedBoundaryTerms(parseBoundaryFile(t, "package driver\nfunc Native() (semdriver.NativeRegistry, error) { return nil, nil }\n"), fragments); len(got) == 0 {
+		t.Fatal("checker accepted an exported signature boundary term")
+	}
+	if got := exportedBoundaryTerms(parseBoundaryFile(t, "package driver\nfunc hidden() semdriver.SemanticInput { return nil }\n"), fragments); len(got) != 0 {
+		t.Fatalf("checker flagged an unexported method: %v", got)
+	}
+	for _, name := range []string{"peer_factory_pairing.go", "peer_factory_pairing_test.go", "peer_factory_declaration_test.go"} {
+		for _, term := range exportedBoundaryTerms(parseBoundaryFile(t, name), fragments) {
+			t.Errorf("%s: %s", name, term)
+		}
+	}
+}
+
+func parseBoundaryFile(t *testing.T, name string) *ast.File {
+	t.Helper()
+	var (
+		file *ast.File
+		err  error
+	)
+	if strings.Contains(name, "\n") {
+		file, err = parser.ParseFile(token.NewFileSet(), "fixture.go", name, 0)
+	} else {
+		file, err = parser.ParseFile(token.NewFileSet(), name, nil, 0)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return file
+}
+
+func exportedBoundaryTerms(file *ast.File, fragments []string) []string {
+	var found []string
+	for _, decl := range file.Decls {
+		switch declaration := decl.(type) {
+		case *ast.FuncDecl:
+			if declaration.Name == nil || !declaration.Name.IsExported() {
+				continue
+			}
+			noteBoundaryTerm(declaration.Name, fragments, &found)
+			ast.Inspect(declaration.Type, func(node ast.Node) bool {
+				ident, ok := node.(*ast.Ident)
+				if ok {
+					noteBoundaryTerm(ident, fragments, &found)
+				}
+				return true
+			})
+		case *ast.GenDecl:
+			for _, spec := range declaration.Specs {
+				switch typed := spec.(type) {
+				case *ast.TypeSpec:
+					if !typed.Name.IsExported() {
+						continue
+					}
+					noteBoundaryTerm(typed.Name, fragments, &found)
+					ast.Inspect(typed.Type, func(node ast.Node) bool {
+						ident, ok := node.(*ast.Ident)
+						if ok {
+							noteBoundaryTerm(ident, fragments, &found)
+						}
+						return true
+					})
+				case *ast.ValueSpec:
+					for _, name := range typed.Names {
+						noteBoundaryTerm(name, fragments, &found)
+					}
+				}
+			}
+		}
+	}
+	return found
+}
+
+func noteBoundaryTerm(ident *ast.Ident, fragments []string, found *[]string) {
+	if ident == nil || !ident.IsExported() {
+		return
+	}
+	for _, fragment := range fragments {
+		if strings.Contains(ident.Name, fragment) {
+			*found = append(*found, ident.Name+" contains "+fragment)
+			return
+		}
 	}
 }
