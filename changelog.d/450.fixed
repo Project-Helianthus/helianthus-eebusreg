@@ -1,1 +1,1 @@
-Commit paired remote source declarations in the registry and report paired value recording failures with the remote and path.
+Publish paired remote source declarations and monitoring updates from the same worker. Report paired value recording failures with the remote and path.

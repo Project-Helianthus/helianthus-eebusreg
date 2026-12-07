@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -38,6 +39,7 @@ func TestPairingDeclaresSourceInManagedSession(t *testing.T) {
 	if err := instance.recordPairedValue(ski, semdriver.Element{}, producerPriority, 1, "48.5", time.Time{}, ""); err != nil {
 		t.Fatal(err)
 	}
+	drainPairingPublications(t, instance)
 	if len(session.committed) != 0 {
 		t.Fatal("unpaired source was declared")
 	}
@@ -80,12 +82,186 @@ func TestPairingDeclaresSourceInManagedSession(t *testing.T) {
 	}
 }
 
+func TestPairingSourcePublicationDoesNotBlockTransport(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	const key = "heating.east"
+	ski := strings.Repeat("a", 40)
+	created, err := New(key, eebusruntime.Config{
+		Enabled: true, StateRoot: t.TempDir(), Interface: "test-interface",
+		ListenAddress: netip.MustParseAddrPort("192.0.2.10:4711"), PairingPolicy: eebusruntime.PairingPolicyClosed,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	instance := created.(*peerInstance)
+	runtime := &pairingRuntime{
+		snapshot: remoteSnapshot(ski, eebusruntime.ObservedSessionStateV1Connected, eebusraw.PairingStatePaired, true),
+	}
+	instance.runtime = runtime
+	session := &declarationSession{Session: hostsession.Open(t, Kind, key, NewFactory().Descriptor())}
+	entered, release, monitored := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	path := instance.defaultPath(ski, 1)
+	session.beforeCommit = func(sources []semdriver.Source) {
+		if len(sources) == 1 && sources[0].PathKey == path {
+			close(entered)
+			<-release
+		}
+	}
+	session.afterCommit = func(sources []semdriver.Source) {
+		if len(sources) > 0 && sources[0].PathKey != path {
+			close(monitored)
+		}
+	}
+	if err := instance.Start(ctx, session); err != nil {
+		t.Fatal(err)
+	}
+	released := false
+	defer func() {
+		if !released {
+			close(release)
+		}
+		instance.Stop(ctx)
+	}()
+	valueReturned := make(chan struct{})
+	go func() {
+		runtime.sourceNotice(eebusfacade.RemoteSourceNotice{
+			Kind: eebusfacade.RemoteSourceValue, SKI: ski, Generation: 1, Value: "48.5",
+		})
+		close(valueReturned)
+	}()
+	awaitPairingSignal(t, ctx, entered, "paired declaration did not reach commit")
+	awaitPairingSignal(t, ctx, valueReturned, "raw source callback waited for the registry commit")
+	if record, ok := instance.sourceForSKI(ski); !ok || record.declared || record.value != "48.5" {
+		t.Fatalf("source before commit: %+v", record)
+	}
+
+	type remotesResult struct {
+		body []byte
+		err  error
+	}
+	remotes := make(chan remotesResult, 1)
+	go func() {
+		body, err := instance.readRemotes(ctx)
+		remotes <- remotesResult{body: body, err: err}
+	}()
+	select {
+	case result := <-remotes:
+		var rows []pairingRemote
+		if result.err != nil || json.Unmarshal(result.body, &rows) != nil ||
+			len(rows) != 1 || rows[0] != (pairingRemote{SKI: ski, ShipState: "connected", PairingState: "paired"}) {
+			t.Fatalf("remotes during a pending commit: %s (%v)", result.body, result.err)
+		}
+	case <-ctx.Done():
+		t.Fatal("remotes read waited for the registry commit")
+	}
+
+	monitoringReturned := make(chan struct{})
+	notice := monitoringConfiguration(35)
+	go func() {
+		runtime.sourceNotice(notice)
+		close(monitoringReturned)
+	}()
+	awaitPairingSignal(t, ctx, monitoringReturned, "monitoring callback waited for the registry commit")
+	notice.Configuration[0].Coefficient = 25
+	close(release)
+	released = true
+	awaitPairingSignal(t, ctx, monitored, "qualified monitoring did not commit after the paired declaration")
+	if record, ok := instance.sourceForSKI(ski); !ok || !record.declared || record.value != "48.5" {
+		t.Fatalf("paired source record: %+v", record)
+	}
+	assertMonitoringCoefficient(t, ctx, session, "35")
+}
+
+func TestManagedMonitoringCommitsDuringStartup(t *testing.T) {
+	ctx := context.Background()
+	const key = "heating.east"
+	created, err := New(key, eebusruntime.Config{
+		Enabled: true, StateRoot: t.TempDir(), Interface: "test-interface",
+		ListenAddress: netip.MustParseAddrPort("192.0.2.10:4711"), PairingPolicy: eebusruntime.PairingPolicyClosed,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	instance := created.(*peerInstance)
+	runtime := &startupPairingRuntime{}
+	instance.runtime = runtime
+	session := &declarationSession{Session: hostsession.Open(t, Kind, key, NewFactory().Descriptor())}
+	if err := instance.Start(ctx, session); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { instance.Stop(ctx) })
+	assertMonitoringCoefficient(t, ctx, session, "35")
+
+	runtime.sourceNotice(monitoringConfiguration(25))
+	assertMonitoringCoefficient(t, ctx, session, "25")
+}
+
+type startupPairingRuntime struct {
+	pairingRuntime
+}
+
+func (runtime *startupPairingRuntime) Start(ctx context.Context) error {
+	if err := runtime.pairingRuntime.Start(ctx); err != nil {
+		return err
+	}
+	runtime.sourceNotice(monitoringConfiguration(35))
+	return nil
+}
+
+func monitoringConfiguration(coefficient int64) eebusfacade.RemoteSourceNotice {
+	return eebusfacade.RemoteSourceNotice{
+		Kind: eebusfacade.RemoteSourceQualifiedReadings, SKI: strings.Repeat("a", 40), Generation: 1,
+		Configuration: []eebusfacade.QualifiedConfigurationValue{{
+			Device: "test-grid-device", Entity: []uint64{3}, Actor: "GridConnectionPoint",
+			EntityType: "GridConnectionPointOfPremises", Field: "powerLimitationFactor",
+			Generation: 1, ObservedAt: time.Unix(coefficient, 0), Unit: "%", Coefficient: coefficient, Carrier: "reply",
+		}},
+	}
+}
+
+func assertMonitoringCoefficient(t *testing.T, ctx context.Context, session semdriver.Session, want string) {
+	t.Helper()
+	cut, err := session.SemanticInput().Capture(ctx, semdriver.Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, snapshot := range cut.Snapshots {
+		for _, fact := range snapshot.Facts {
+			if fact.Key.FactID != "infrastructure.limit.pv_curtailment_factor" {
+				continue
+			}
+			if len(fact.Candidates) != 1 || fact.Candidates[0].Value == nil ||
+				fact.Candidates[0].Value.Quantity == nil || fact.Candidates[0].Value.Quantity.Number.Coefficient != want {
+				t.Fatalf("managed curtailment factor: %+v, want coefficient %s", fact, want)
+			}
+			return
+		}
+	}
+	t.Fatalf("managed curtailment factor is missing, want coefficient %s", want)
+}
+
+func awaitPairingSignal(t *testing.T, ctx context.Context, signal <-chan struct{}, failure string) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-ctx.Done():
+		t.Fatal(failure)
+	}
+}
+
 type declarationSession struct {
 	semdriver.Session
-	committed []semdriver.Source
+	committed    []semdriver.Source
+	beforeCommit func([]semdriver.Source)
+	afterCommit  func([]semdriver.Source)
 }
 
 func (s *declarationSession) Publisher() semdriver.Publisher { return s }
+
+func (s *declarationSession) ResourceIdentity() semdriver.ResourceIdentity {
+	return s.Session.(semdriver.ResourceIdentitySession).ResourceIdentity()
+}
 
 func (s *declarationSession) Begin(ctx context.Context) (semdriver.PublicationTransaction, error) {
 	tx, err := s.Session.Publisher().Begin(ctx)
@@ -110,10 +286,16 @@ func (t *declarationTransaction) DeclareSource(source semdriver.Source) error {
 }
 
 func (t *declarationTransaction) Commit(ctx context.Context) error {
+	if t.session.beforeCommit != nil {
+		t.session.beforeCommit(t.sources)
+	}
 	if err := t.PublicationTransaction.Commit(ctx); err != nil {
 		return err
 	}
 	t.session.committed = append(t.session.committed, t.sources...)
+	if t.session.afterCommit != nil {
+		t.session.afterCommit(t.sources)
+	}
 	return nil
 }
 
@@ -188,6 +370,7 @@ func TestPairingValueCallersLogFailureOnce(t *testing.T) {
 		Target:  eebusraw.FeatureTargetV1{RemoteSKI: ski},
 		Runtime: eebusraw.RuntimeBindingV1{ConnectionGeneration: 2}, Value: value,
 	}}})
+	world.drainPublications(t)
 
 	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
 	paths := []string{"synthetic/notice", "heating.east/" + ski + "/2"}
