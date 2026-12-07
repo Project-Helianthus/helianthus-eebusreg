@@ -1573,10 +1573,6 @@ func constantTimeFingerprintMatch(value string, remote []byte) bool {
 	return subtle.ConstantTimeCompare(decoded, remote) == 1
 }
 
-func validFirstTrustKey(value string) bool {
-	return len(value) > 0 && len(value) <= firstTrustMaximumKeyBytes
-}
-
 func firstTrustContext(ctx context.Context) context.Context {
 	if ctx == nil {
 		return context.Background()

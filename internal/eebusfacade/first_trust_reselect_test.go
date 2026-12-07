@@ -1,8 +1,11 @@
 package eebusfacade
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"log/slog"
 	"testing"
 	"time"
 
@@ -145,5 +148,137 @@ func TestFirstTrustCompletedPairingStaysOutOfDiscovery(t *testing.T) {
 	requireOperatorAdminV1BridgeSuccess(t, failure)
 	if len(snapshot.discovered) != 0 {
 		t.Fatalf("completed partner reappeared in discovery: %v", snapshot.discovered)
+	}
+}
+
+func TestPairingReselectsUnconnectedPartner(t *testing.T) {
+	for _, reopen := range []bool{false, true} {
+		t.Run(map[bool]string{false: "discovery refresh", true: "window reopen"}[reopen], func(t *testing.T) {
+			ctx := context.Background()
+			fixture := newMSP04BFixture(t, "commit_durable")
+			coordinator := fixture.coordinator.(*firstTrustCoordinator)
+			service := newOperatorAdminV1BridgeServiceSpy()
+			bridge := newOperatorAdminV1Bridge(coordinator, service, &msp04cOrdinalReader{next: 17000})
+			attachOperatorAdminV1TestActionFacade(bridge)
+			_, failure := bridge.openOperatorAdminV1(ctx, time.Minute)
+			requireOperatorAdminV1BridgeSuccess(t, failure)
+			announced := []shipapi.PairingCandidateRef{
+				{CandidateRef: "target", SKI: operatorAdminV1BridgeTestSKI},
+				{CandidateRef: "other", SKI: issue56SKIB, Name: "Other"},
+			}
+			selectTarget := func() string {
+				t.Helper()
+				snapshot, failure := bridge.snapshotOperatorAdminV1(ctx)
+				requireOperatorAdminV1BridgeSuccess(t, failure)
+				for _, row := range snapshot.discovered {
+					if row.ski == operatorAdminV1BridgeTestSKI {
+						selection, _, failure := bridge.selectOperatorAdminV1(ctx, row.reference, row.ski)
+						requireOperatorAdminV1BridgeSuccess(t, failure)
+						return selection
+					}
+				}
+				t.Fatal("still-announced target missing from discovery")
+				return ""
+			}
+			coordinator.visiblePairingCandidatesUpdated(announced)
+			first := selectTarget()
+			firstReservation := service.reservation
+			if reopen {
+				_, failure := bridge.closeOperatorAdminV1(ctx)
+				requireOperatorAdminV1BridgeSuccess(t, failure)
+				_, failure = bridge.openOperatorAdminV1(ctx, time.Minute)
+				requireOperatorAdminV1BridgeSuccess(t, failure)
+			}
+			announced[1].Name = "Other updated"
+			coordinator.visiblePairingCandidatesUpdated(announced)
+			var token [32]byte
+			token[0] = 77
+			service.reservation = shipapi.NewPairingCandidateReservation(token)
+			second := selectTarget()
+			if first == second {
+				t.Fatal("replacement reused the first reference")
+			}
+			if _, failure := bridge.connectOperatorAdminV1(ctx, first); failure != "observation_stale" {
+				t.Fatalf("first selection = %q, want observation_stale", failure)
+			}
+			_, failure = bridge.connectOperatorAdminV1(ctx, second)
+			requireOperatorAdminV1BridgeSuccess(t, failure)
+			selects, connects, _, _, _, connected := service.snapshot()
+			if selects != 2 || connects != 1 || connected.Matches(firstReservation) || !connected.Matches(service.reservation) {
+				t.Fatalf("select/connect calls = %d/%d, used replacement = %t", selects, connects, connected.Matches(service.reservation))
+			}
+			snapshot, failure := bridge.snapshotOperatorAdminV1(ctx)
+			requireOperatorAdminV1BridgeSuccess(t, failure)
+			if len(snapshot.discovered) != 1 || snapshot.discovered[0].ski != issue56SKIB {
+				t.Fatalf("discovery after connect = %#v, want only the other peer", snapshot.discovered)
+			}
+		})
+	}
+}
+
+func TestPairingReselectRequiresExactIdentity(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		replacement shipapi.PairingCandidateRef
+	}{
+		{name: "candidate reference", replacement: shipapi.PairingCandidateRef{CandidateRef: "replacement", SKI: operatorAdminV1BridgeTestSKI}},
+		{name: "expected SKI", replacement: shipapi.PairingCandidateRef{CandidateRef: "original", SKI: issue56SKIB}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			fixture := newMSP04BFixture(t, "commit_durable")
+			coordinator := fixture.coordinator.(*firstTrustCoordinator)
+			service := newOperatorAdminV1BridgeServiceSpy()
+			bridge := newOperatorAdminV1Bridge(coordinator, service, &msp04cOrdinalReader{next: 18000})
+			_, failure := bridge.openOperatorAdminV1(ctx, time.Minute)
+			requireOperatorAdminV1BridgeSuccess(t, failure)
+			selectObservation := func(candidate shipapi.PairingCandidateRef) string {
+				t.Helper()
+				coordinator.visiblePairingCandidatesUpdated([]shipapi.PairingCandidateRef{candidate})
+				snapshot, failure := bridge.snapshotOperatorAdminV1(ctx)
+				requireOperatorAdminV1BridgeSuccess(t, failure)
+				if len(snapshot.discovered) != 1 {
+					t.Fatalf("discovered rows = %d, want 1", len(snapshot.discovered))
+				}
+				_, _, failure = bridge.selectOperatorAdminV1(ctx, snapshot.discovered[0].reference, candidate.SKI)
+				return failure
+			}
+			requireOperatorAdminV1BridgeSuccess(t, selectObservation(shipapi.PairingCandidateRef{CandidateRef: "original", SKI: operatorAdminV1BridgeTestSKI}))
+			if failure := selectObservation(test.replacement); failure != "observation_stale" {
+				t.Fatalf("select with changed %s = %q, want observation_stale", test.name, failure)
+			}
+			selects, connects, _, _, _, _ := service.snapshot()
+			if selects != 1 || connects != 0 {
+				t.Fatalf("service calls = %d/%d, want one select and zero connects", selects, connects)
+			}
+		})
+	}
+}
+
+func TestPairingLogsTrustedRetryBusyConditions(t *testing.T) {
+	for _, test := range []struct {
+		err       error
+		condition string
+	}{
+		{err: shipapi.ErrTrustedRemoteRetryConnected, condition: "already_connected"},
+		{err: shipapi.ErrTrustedRemoteRetryBusy, condition: "transport_busy"},
+	} {
+		t.Run(test.condition, func(t *testing.T) {
+			var logs bytes.Buffer
+			previous := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+			t.Cleanup(func() { slog.SetDefault(previous) })
+			if got := mapOperatorAdminV1RetryError(fmt.Errorf("synthetic private identity: %w", test.err)); got != "candidate_busy" {
+				t.Fatalf("busy category = %q", got)
+			}
+			var entry map[string]any
+			if err := json.Unmarshal(logs.Bytes(), &entry); err != nil {
+				t.Fatal(err)
+			}
+			if len(entry) != 4 || entry["level"] != "DEBUG" || entry["msg"] != "eeBUS trusted retry refused" ||
+				entry["condition"] != test.condition {
+				t.Fatalf("unexpected busy log: %v", entry)
+			}
+		})
 	}
 }

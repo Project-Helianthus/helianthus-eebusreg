@@ -349,7 +349,7 @@ func (selection *firstTrustCandidateSelection) replaceableBy(candidateRef, expec
 		selection.candidateRef == candidateRef && selection.expectedSKI == expectedSKI
 }
 
-func (coordinator *firstTrustCoordinator) issueOperatorAdminV1Connect(candidateRef, expectedSKI string) *firstTrustCandidateSelection {
+func (coordinator *firstTrustCoordinator) markSelectedConnectIssued(candidateRef, expectedSKI string) *firstTrustCandidateSelection {
 	coordinator.mu.Lock()
 	defer coordinator.mu.Unlock()
 	coordinator.expireLocked(coordinator.now())
@@ -362,7 +362,7 @@ func (coordinator *firstTrustCoordinator) issueOperatorAdminV1Connect(candidateR
 	return selection
 }
 
-func (coordinator *firstTrustCoordinator) releaseRefusedOperatorAdminV1Connect(selection *firstTrustCandidateSelection) {
+func (coordinator *firstTrustCoordinator) reofferCandidateAfterConnectRefusal(selection *firstTrustCandidateSelection) {
 	coordinator.mu.Lock()
 	defer coordinator.mu.Unlock()
 	if coordinator.candidateSelection == selection && coordinator.currentCandidate == nil {
@@ -671,3 +671,15 @@ type pairingCandidateLegacyReader interface {
 }
 
 var _ pairingCandidateLegacyReader = (*firstTrustFacade)(nil)
+
+func validFirstTrustKey(value string) bool {
+	return len(value) > 0 && len(value) <= firstTrustMaximumKeyBytes
+}
+
+func (bridge *operatorAdminV1Bridge) pruneSelectionsLocked() {
+	for reference, binding := range bridge.selections {
+		if binding.consumed || !bridge.coordinator.operatorAdminV1SelectionCurrent(binding.candidateRef, binding.ski) {
+			delete(bridge.selections, reference)
+		}
+	}
+}
