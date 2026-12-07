@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unsafe"
@@ -173,7 +174,6 @@ func newVehicleReaderAt(t *testing.T, service *eebusservicebridge.Service, name 
 		_, err := remote.HandleSpineMesssage(request)
 		return err
 	}
-	peer.results = make(chan error, 4)
 	peer.remote = remote
 	installVehicleSender(peer, remote, remote.Sender())
 	t.Cleanup(func() { device.RemoveRemoteDeviceConnection(name) })
@@ -602,15 +602,16 @@ func vehicleNodeManagement() vehicleWireAddress {
 }
 
 type vehicleReader struct {
-	name       string
-	receiver   interface{ HandleShipPayloadMessage([]byte) }
-	receive    func([]byte) error
-	counter    uint64
-	reply      []byte
-	err        error
-	waitResult bool
-	results    chan error
-	remote     any
+	name              string
+	receiver          interface{ HandleShipPayloadMessage([]byte) }
+	receive           func([]byte) error
+	counter           uint64
+	reply             []byte
+	err               error
+	resultMu          sync.Mutex
+	lastWaitedCounter uint64
+	results           map[uint64]chan error
+	remote            any
 }
 
 // vehicleSenderPort lets the read recorder forward the rest of the remote
@@ -640,21 +641,25 @@ func (s *vehicleReadSender[Header, Address, Command, Result, Classifier, Counter
 	return s.peer.err
 }
 
-func (s *vehicleReadSender[Header, Address, Command, Result, Classifier, Counter, Feature, Datagram]) ResultError(_ *Header, _ *Address, result *Result) error {
-	failure := fmt.Errorf("peer rejected: %+v", result)
-	if s.peer.waitResult {
-		s.peer.results <- failure
-	} else {
-		s.peer.err = failure
-	}
+func (s *vehicleReadSender[Header, Address, Command, Result, Classifier, Counter, Feature, Datagram]) ResultError(header *Header, _ *Address, result *Result) error {
+	s.recordResult(header, fmt.Errorf("peer rejected: %+v", result))
 	return nil
 }
 
-func (s *vehicleReadSender[Header, Address, Command, Result, Classifier, Counter, Feature, Datagram]) ResultSuccess(_ *Header, _ *Address) error {
-	if s.peer.waitResult {
-		s.peer.results <- nil
-	}
+func (s *vehicleReadSender[Header, Address, Command, Result, Classifier, Counter, Feature, Datagram]) ResultSuccess(header *Header, _ *Address) error {
+	s.recordResult(header, nil)
 	return nil
+}
+
+func (s *vehicleReadSender[Header, Address, Command, Result, Classifier, Counter, Feature, Datagram]) recordResult(header *Header, err error) {
+	if header == nil {
+		return
+	}
+	// The sender receives the request header. Inspect the counter without importing the stack at the runtime boundary.
+	counter := reflect.ValueOf(header).Elem().FieldByName("MsgCounter")
+	if !counter.IsNil() {
+		s.peer.deliverResult(counter.Elem().Uint(), err)
+	}
 }
 
 func installVehicleSender[Header, Address, Command, Result, Classifier, Counter, Feature, Datagram any](

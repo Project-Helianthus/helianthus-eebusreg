@@ -1,0 +1,1 @@
+Preserve written relative periods during approval of battery setpoints, heating consumption limits, and power limits. A power-limit write that inherits a stored period uses its remaining time.

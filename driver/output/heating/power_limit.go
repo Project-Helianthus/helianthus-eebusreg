@@ -112,7 +112,11 @@ func consumptionLimitArguments(event eebusfacade.PowerLimitEvent) []semreg.Typed
 			Quantity: &semreg.Quantity{Unit: "unit.watt", Number: watts}}},
 	}
 	if event.WrittenPeriod != nil {
-		duration, err := event.WrittenPeriod.GetDuration()
+		duration, _, written := event.WrittenPeriod.WrittenRelativeEnd()
+		var err error
+		if !written {
+			duration, err = event.WrittenPeriod.GetDuration()
+		}
 		if err != nil {
 			return nil
 		}

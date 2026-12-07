@@ -2,6 +2,7 @@ package heating
 
 import (
 	"context"
+	"encoding/json"
 	"reflect"
 	"slices"
 	"testing"
@@ -191,5 +192,36 @@ func TestHeatPumpLimitForwardsOnlyTheOriginalOpenDeadline(t *testing.T) {
 	event.WriteApprovalDeadline = original
 	if answer := handler(event); !answer.Answered || !answer.Approve || calls != 1 {
 		t.Fatalf("current deadline: %+v, calls %d", answer, calls)
+	}
+}
+
+func TestHeatPumpForwardsDecodedWrittenPeriod(t *testing.T) {
+	for wire, seconds := range map[string]string{"PT27S": "27", "PT0S": "0"} {
+		t.Run(wire, func(t *testing.T) {
+			var period model.TimePeriodType
+			if err := json.Unmarshal([]byte(`{"endTime":"`+wire+`"}`), &period); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(1100 * time.Millisecond)
+			want := heatPumpArgs(true, "2451", 0,
+				heatPumpQuantity("energy.limit.consumption_duration", seconds, 0, "unit.second"))
+			calls := 0
+			handler := heatPumpLimitHandler(route{
+				PeerLimitWrite: func(_ semreg.DefinitionRef, args []semreg.TypedField, _, _ string, _ time.Time) bool {
+					calls++
+					if !reflect.DeepEqual(args, want) {
+						t.Fatalf("owner arguments = %v, want duration %s s", args, seconds)
+					}
+					return true
+				},
+			})
+			answer := handler(eebusfacade.PowerLimitEvent{
+				Signal: eebusfacade.PowerLimitSignalLimit, ActivePresent: true, Active: true,
+				WattValue: scaled(2451, 0), WrittenPeriod: &period, WriteApprovalDeadline: time.Now().Add(time.Second),
+			})
+			if !answer.Approve || calls != 1 {
+				t.Fatalf("answer %+v, owner calls %d", answer, calls)
+			}
+		})
 	}
 }

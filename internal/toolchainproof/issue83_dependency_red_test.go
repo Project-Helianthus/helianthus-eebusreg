@@ -30,7 +30,7 @@ func TestIssue83DependencyClosurePinsExactExecutorRelease(t *testing.T) {
 	want := map[string]string{
 		"github.com/Project-Helianthus/helianthus-eebus-go": "v0.7.1-helianthus.21.0.20261203081530-53f7a0275cd4",
 		"github.com/Project-Helianthus/helianthus-ship-go":  "v0.6.1-helianthus.19.0.20261207141802-092cda19bf30",
-		"github.com/Project-Helianthus/helianthus-spine-go": "v0.7.1-helianthus.9.0.20261207015203-471876e1777d",
+		"github.com/Project-Helianthus/helianthus-spine-go": "v0.7.1-helianthus.9.0.20261207140335-0aa4fbdcfae2",
 	}
 	for path, version := range want {
 		if got[path] != version {

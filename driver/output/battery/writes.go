@@ -145,7 +145,11 @@ func setpointArguments(row controlRow, item model.SetpointDataType) []semreg.Typ
 	if item.TimePeriod.StartTime != nil || item.TimePeriod.EndTime == nil {
 		return nil
 	}
-	duration, err := item.TimePeriod.GetDuration()
+	duration, _, written := item.TimePeriod.WrittenRelativeEnd()
+	var err error
+	if !written {
+		duration, err = item.TimePeriod.GetDuration()
+	}
 	if err != nil || duration < 0 {
 		return nil
 	}

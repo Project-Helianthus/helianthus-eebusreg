@@ -329,11 +329,11 @@ func assertFamilyBatteryConfiguration(t *testing.T, peer *vehicleReader, client,
 
 func sendFamilySetting(t *testing.T, peer *vehicleReader, request []byte, wait time.Duration) error {
 	t.Helper()
-	peer.waitResult = true
-	defer func() { peer.waitResult = false }()
+	results, stop := peer.expectResult(peer.counter)
+	defer stop()
 	peer.receiver.HandleShipPayloadMessage(request)
 	select {
-	case err := <-peer.results:
+	case err := <-results:
 		return err
 	case <-time.After(wait):
 		t.Fatalf("addressed write produced no result within %s", wait)

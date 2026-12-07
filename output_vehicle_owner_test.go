@@ -69,10 +69,98 @@ func (p *vehicleReader) installVehicleClients(t *testing.T, entityType string, e
 func (p *vehicleReader) sendSetting(t *testing.T, source, dest vehicleWireAddress, classifier, function string, data any, accepted bool, filter ...json.RawMessage) {
 	t.Helper()
 	request := p.settingRequest(t, source, dest, classifier, function, data, filter...)
-	p.waitResult = true
-	defer func() { p.waitResult = false }()
+	results, stop := p.expectResult(p.counter)
+	defer stop()
 	p.receiver.HandleShipPayloadMessage(request)
-	p.checkSettingResult(t, classifier, function, accepted)
+	checkSettingResult(t, results, classifier, function, accepted)
+}
+
+func (p *vehicleReader) expectResult(counter uint64) (<-chan error, func()) {
+	result := make(chan error, 1)
+	p.resultMu.Lock()
+	if p.results == nil {
+		p.results = make(map[uint64]chan error)
+	}
+	p.results[counter] = result
+	p.lastWaitedCounter = max(p.lastWaitedCounter, counter)
+	p.resultMu.Unlock()
+	return result, func() {
+		p.resultMu.Lock()
+		delete(p.results, counter)
+		p.resultMu.Unlock()
+	}
+}
+
+func (p *vehicleReader) deliverResult(counter uint64, err error) {
+	p.resultMu.Lock()
+	defer p.resultMu.Unlock()
+	if result := p.results[counter]; result != nil {
+		result <- err
+		delete(p.results, counter)
+	} else if counter > p.lastWaitedCounter && err != nil {
+		// Direct reads and the read-only mode fixture inspect synchronous rejections.
+		p.err = err
+	}
+}
+
+func TestVehicleResultMatchesRequestCounter(t *testing.T) {
+	type header struct {
+		MsgCounter *uint64
+	}
+	type result struct {
+		Description string
+	}
+	peer := &vehicleReader{}
+	sender := &vehicleReadSender[header, struct{}, struct{}, result, struct{}, uint64, struct{}, struct{}]{peer: peer}
+	firstCounter, secondCounter, thirdCounter := uint64(41), uint64(42), uint64(43)
+	first := &header{MsgCounter: &firstCounter}
+	second := &header{MsgCounter: &secondCounter}
+	third := &header{MsgCounter: &thirdCounter}
+	retired, stop := peer.expectResult(firstCounter)
+	stop()
+	current, stop := peer.expectResult(secondCounter)
+	defer stop()
+	next, stop := peer.expectResult(thirdCounter)
+	defer stop()
+
+	rejection := result{Description: "synthetic refusal"}
+	_ = sender.ResultError(first, nil, &rejection)
+	_ = sender.ResultSuccess(first, nil)
+	if peer.err != nil {
+		t.Fatalf("late rejection reached the direct-call result: %v", peer.err)
+	}
+	for _, result := range []<-chan error{retired, current, next} {
+		select {
+		case err := <-result:
+			t.Fatalf("late result reached a waiter: %v", err)
+		default:
+		}
+	}
+
+	_ = sender.ResultError(second, nil, &rejection)
+	select {
+	case err := <-current:
+		if err == nil || !strings.Contains(err.Error(), rejection.Description) {
+			t.Fatalf("current result = %v, want %s", err, rejection.Description)
+		}
+	default:
+		t.Fatal("current result was lost")
+	}
+	_ = sender.ResultSuccess(second, nil)
+	_ = sender.ResultSuccess(third, nil)
+	select {
+	case err := <-current:
+		t.Fatalf("duplicate result reached the waiter: %v", err)
+	default:
+	}
+	select {
+	case err := <-next:
+		if err != nil {
+			t.Fatalf("successful request received %v", err)
+		}
+	default:
+		t.Fatal("successful result was lost")
+	}
 }
 
 func (p *vehicleReader) settingRequest(t *testing.T, source, dest vehicleWireAddress, classifier, function string, data any, filter ...json.RawMessage) []byte {
@@ -95,10 +183,10 @@ func (p *vehicleReader) settingRequest(t *testing.T, source, dest vehicleWireAdd
 	return request
 }
 
-func (p *vehicleReader) checkSettingResult(t *testing.T, classifier, function string, accepted bool) {
+func checkSettingResult(t *testing.T, results <-chan error, classifier, function string, accepted bool) {
 	t.Helper()
 	select {
-	case err := <-p.results:
+	case err := <-results:
 		if (err == nil) != accepted {
 			t.Fatalf("peer %s for %s accepted=%v, got %v", classifier, function, accepted, err)
 		}
@@ -255,14 +343,13 @@ func TestOutputVehicleOrdinarySessionOwners(t *testing.T) {
 		filter := json.RawMessage(`[{"cmdControl":{"delete":{}},"incentiveTableDataSelectors":{"tariff":{"tariffId":2,"tierId":3}}}]`)
 		request := peer.settingRequest(t, clients["IncentiveTable"], tariffServer, "write", function,
 			json.RawMessage(`{"incentiveTable":[]}`), filter)
-		peer.waitResult = true
+		results, stop := peer.expectResult(peer.counter)
+		defer stop()
 		err := peer.receive(request)
 		if err == nil {
-			defer func() { peer.waitResult = false }()
-			peer.checkSettingResult(t, "write", function, false)
+			checkSettingResult(t, results, "write", function, false)
 			t.Fatal("nested tariff selector reached command dispatch")
 		}
-		peer.waitResult = false
 		if !strings.Contains(err.Error(), "incentive table delete selector") {
 			t.Fatalf("nested tariff selector returned %v", err)
 		}
