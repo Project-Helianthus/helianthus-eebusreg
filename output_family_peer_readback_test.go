@@ -200,7 +200,7 @@ func TestFamilySecondHostBatteryAdmissionRefusals(t *testing.T) {
 			"keyId": id, "value": map[string]any{"scaledNumber": map[string]int{"number": 365, "scale": 0}},
 		}},
 	}, json.RawMessage(`[{"cmdControl":{"partial":{}}}]`))
-	if err := sendFamilySetting(t, peer, write); err == nil || !strings.Contains(err.Error(), "storage.operation.set_failsafe_pcc_power: capability instance") ||
+	if err := sendFamilySetting(t, peer, write, 2*time.Second); err == nil || !strings.Contains(err.Error(), "storage.operation.set_failsafe_pcc_power: capability instance") ||
 		len(scoped()) != before {
 		t.Fatalf("missing capability must refuse locally, got %v, scoped %v", err, scoped()[before:])
 	}
@@ -289,7 +289,7 @@ func assertFamilyBatteryConfiguration(t *testing.T, peer *vehicleReader, client,
 				request := peer.settingRequest(t, client, server, "write", "deviceConfigurationKeyValueListData", map[string]any{
 					"deviceConfigurationKeyValueData": []any{map[string]any{"keyId": id, "value": map[string]any{wireKey: value}}},
 				}, filter)
-				err = sendFamilySetting(t, peer, request)
+				err = sendFamilySetting(t, peer, request, 2*time.Second)
 				if (err == nil) != accepted {
 					t.Errorf("configuration %s accepted=%v, got %v", row.key, accepted, err)
 				}
@@ -327,7 +327,7 @@ func assertFamilyBatteryConfiguration(t *testing.T, peer *vehicleReader, client,
 	}
 }
 
-func sendFamilySetting(t *testing.T, peer *vehicleReader, request []byte) error {
+func sendFamilySetting(t *testing.T, peer *vehicleReader, request []byte, wait time.Duration) error {
 	t.Helper()
 	peer.waitResult = true
 	defer func() { peer.waitResult = false }()
@@ -335,8 +335,8 @@ func sendFamilySetting(t *testing.T, peer *vehicleReader, request []byte) error 
 	select {
 	case err := <-peer.results:
 		return err
-	case <-time.After(2 * time.Second):
-		t.Fatal("addressed write produced no result")
+	case <-time.After(wait):
+		t.Fatalf("addressed write produced no result within %s", wait)
 		return nil
 	}
 }
@@ -384,7 +384,12 @@ func assertFamilyBatteryDispatch(t *testing.T, cut semdriver.SemanticCut, call e
 		request.ExpectedSemanticRevision != snapshot.Revisions.Semantic || request.ExpectedCapabilityRevision != snapshot.Revisions.Capabilities ||
 		request.ExpectedCapabilityInstanceRevision != capability.Revision ||
 		request.Timeout <= 0 || call.Deadline.IsZero() || !reflect.DeepEqual(request.Arguments, args) {
-		t.Fatalf("unexpected request %+v, want arguments %+v and route %+v", request, args, route)
+		gotArgs, gotErr := json.Marshal(request.Arguments)
+		wantArgs, wantErr := json.Marshal(args)
+		if gotErr != nil || wantErr != nil {
+			t.Fatalf("unexpected request %+v for route %+v, argument encoding errors: got %v, want %v", request, route, gotErr, wantErr)
+		}
+		t.Fatalf("unexpected request %+v, arguments %s, want arguments %s and route %+v", request, gotArgs, wantArgs, route)
 	}
 	effect := call.Dispatch.ExpectedEffect
 	primary := slices.IndexFunc(args, func(arg semreg.TypedField) bool { return arg.ID == route.For.Key.FactID })
@@ -599,7 +604,8 @@ func assertFamilyRoomSettings(t *testing.T, ctx context.Context, peer *vehicleRe
 			request := peer.settingRequest(t, client, address, "write", "setpointListData", map[string]any{
 				"setpointData": []any{map[string]any{"setpointId": id, "value": map[string]int{"number": celsius, "scale": 0}}},
 			}, json.RawMessage(`[{"cmdControl":{"partial":{}}}]`))
-			return sendFamilySetting(t, peer, request)
+			// The native approval window can outlast the battery fixture's two-second wait.
+			return sendFamilySetting(t, peer, request, familyPhaseTimeout)
 		}
 		before := len(owners.PeerDispatches("rooms"))
 		invokes := len(scoped())
@@ -636,8 +642,9 @@ func assertFamilyRoomSettings(t *testing.T, ctx context.Context, peer *vehicleRe
 			}
 		}
 		before = len(calls)
+		invokes = len(scoped())
 		if reply := write(offlinepeer.SetpointID(room.keyedID), room.writeTemp); reply != nil {
-			t.Errorf("%s keyed write result %v", room.id, reply)
+			t.Errorf("%s keyed write result %v, scoped results %+v", room.id, reply, scoped()[invokes:])
 		} else if calls := owners.PeerDispatches("rooms"); len(calls) != before+1 {
 			t.Errorf("%s keyed owner calls = %d, want %d", room.id, len(calls), before+1)
 		} else {
