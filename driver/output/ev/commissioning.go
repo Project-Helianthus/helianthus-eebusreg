@@ -3,7 +3,6 @@
 package ev
 
 import (
-	"errors"
 	"slices"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
@@ -68,6 +67,7 @@ func publishConfiguration(entity spineapi.EntityLocalInterface, selected map[fac
 	if current == nil {
 		current = &model.DeviceConfigurationKeyValueListDataType{}
 	}
+	current.DeviceConfigurationKeyValueData = slices.Clone(current.DeviceConfigurationKeyValueData)
 	var losses []string
 	descriptions := &model.DeviceConfigurationKeyValueDescriptionListDataType{}
 	changed := false
@@ -105,8 +105,8 @@ func publishConfiguration(entity spineapi.EntityLocalInterface, selected map[fac
 	}
 	feature = serverFeature(entity, model.FeatureTypeTypeDeviceConfiguration, descriptionFunction, valueFunction)
 	if len(descriptions.DeviceConfigurationKeyValueDescriptionData) != 0 {
-		if err := feature.UpdateData(descriptionFunction, descriptions, model.NewFilterTypePartial(), nil); err != nil {
-			return losses, errors.New(err.String())
+		if err := writePartial(feature, descriptionFunction, descriptions); err != nil {
+			return losses, err
 		}
 	}
 	return losses, writeData(feature, valueFunction, current)

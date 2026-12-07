@@ -153,7 +153,9 @@ func (state *settings) publish(current map[string]fact, owner route) ([]string, 
 		{state.hvac, model.FunctionTypeHvacSystemFunctionListData, functions, clearMode},
 	} {
 		if update.full {
-			update.feature.SetData(update.function, update.data)
+			if !equalData(update.feature, update.function, update.data) {
+				update.feature.SetData(update.function, update.data)
+			}
 			continue
 		}
 		if err := writeData(update.feature, update.function, update.data); err != nil {

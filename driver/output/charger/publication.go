@@ -144,7 +144,7 @@ func replaceDeadMeasurementCache(node *eebusfacade.OutputNode, address string, e
 		if !descriptionListed(measurement, ids.measurement) {
 			return nil
 		}
-		if node.UpdateMeasurementValue(address, ids.measurement, row.measurementValue(ids.measurement), row.clearSource()) == nil {
+		if publishMeasurementValue(node, address, row, ids.measurement) == nil {
 			return nil
 		}
 		return retireMeasurementTable(node, address, entity)
@@ -451,7 +451,7 @@ func publishUnknownDiagnosis(node *eebusfacade.OutputNode, address string, resul
 	if _, known := commissioningState(result); known || !diagnosisNoted(node, address) {
 		return nil
 	}
-	return node.SetDeviceDiagnosisState(address, &spinemodel.DeviceDiagnosisStateDataType{})
+	return publishDiagnosisState(node, address, &spinemodel.DeviceDiagnosisStateDataType{})
 }
 
 func publishDiagnosis(node *eebusfacade.OutputNode, address string, result Result) error {
@@ -462,7 +462,7 @@ func publishDiagnosis(node *eebusfacade.OutputNode, address string, result Resul
 	if operating, ok := commissioningState(result); ok {
 		state.OperatingState = &operating
 	}
-	return node.SetDeviceDiagnosisState(address, state)
+	return publishDiagnosisState(node, address, state)
 }
 
 func registerChargerUseCase(node *eebusfacade.OutputNode, address string, support eebusfacade.OutputUseCase) error {
@@ -622,7 +622,7 @@ func writeRow(node *eebusfacade.OutputNode, address string, entity *publishedEnt
 	} else if err := restoreCachedMeasurement(node, address, row, ids); err != nil {
 		return err
 	}
-	return node.UpdateMeasurementValue(address, ids.measurement, row.measurementValue(ids.measurement), row.clearSource())
+	return publishMeasurementValue(node, address, row, ids.measurement)
 }
 
 // addChargerMeasurement stores a new description under an id that is still
@@ -644,7 +644,7 @@ func addChargerMeasurement(node *eebusfacade.OutputNode, address string, entity 
 	list := &spinemodel.MeasurementDescriptionListDataType{
 		MeasurementDescriptionData: []spinemodel.MeasurementDescriptionDataType{description},
 	}
-	if measurement.UpdateData(spinemodel.FunctionTypeMeasurementDescriptionListData, list, spinemodel.NewFilterTypePartial(), nil) != nil {
+	if writePartial(measurement, spinemodel.FunctionTypeMeasurementDescriptionListData, list) != nil {
 		return 0, errMeasurementRewrite
 	}
 	return identifier, nil
@@ -669,7 +669,7 @@ func addChargerParameter(node *eebusfacade.OutputNode, address string, entity *p
 	list := &spinemodel.ElectricalConnectionParameterDescriptionListDataType{
 		ElectricalConnectionParameterDescriptionData: []spinemodel.ElectricalConnectionParameterDescriptionDataType{parameter},
 	}
-	if electrical.UpdateData(spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData, list, spinemodel.NewFilterTypePartial(), nil) != nil {
+	if writePartial(electrical, spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData, list) != nil {
 		return 0, errMeasurementRewrite
 	}
 	return identifier, nil
@@ -753,7 +753,7 @@ func restoreCachedMeasurement(node *eebusfacade.OutputNode, address string, row 
 		list := &spinemodel.MeasurementDescriptionListDataType{
 			MeasurementDescriptionData: []spinemodel.MeasurementDescriptionDataType{description},
 		}
-		if measurement.UpdateData(spinemodel.FunctionTypeMeasurementDescriptionListData, list, spinemodel.NewFilterTypePartial(), nil) != nil {
+		if writePartial(measurement, spinemodel.FunctionTypeMeasurementDescriptionListData, list) != nil {
 			return errMeasurementRewrite
 		}
 	}
@@ -770,7 +770,7 @@ func restoreCachedMeasurement(node *eebusfacade.OutputNode, address string, row 
 	parameters := &spinemodel.ElectricalConnectionParameterDescriptionListDataType{
 		ElectricalConnectionParameterDescriptionData: []spinemodel.ElectricalConnectionParameterDescriptionDataType{parameter},
 	}
-	if electrical.UpdateData(spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData, parameters, spinemodel.NewFilterTypePartial(), nil) != nil {
+	if writePartial(electrical, spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData, parameters) != nil {
 		return errMeasurementRewrite
 	}
 	return nil
