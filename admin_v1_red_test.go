@@ -992,6 +992,7 @@ func TestAdminV1ReducerCompletedMutationsRollReplayCapacityWithoutReexecution(t 
 	requireAdminV1Success(t, failure)
 	revision := first.StateRevision
 	var liveRequest ClosePairingWindowRequestV1
+	var liveResult AdminMutationResultV1
 	for index := 0; index < 160; index++ {
 		request := ClosePairingWindowRequestV1{MutationPreconditionV1: MutationPreconditionV1{
 			IdempotencyKey:        fmt.Sprintf("completed-%03d", index),
@@ -1005,6 +1006,7 @@ func TestAdminV1ReducerCompletedMutationsRollReplayCapacityWithoutReexecution(t 
 		revision = result.StateRevision
 		if index == 140 {
 			liveRequest = request
+			liveResult = result
 		}
 	}
 	if backend.calls("close") != 160 {
@@ -1012,8 +1014,8 @@ func TestAdminV1ReducerCompletedMutationsRollReplayCapacityWithoutReexecution(t 
 	}
 	replayed, replayFailure := admin.ClosePairingWindow(context.Background(), liveRequest)
 	requireAdminV1Success(t, replayFailure)
-	if !replayed.Replayed || replayed.StateRevision != liveRequest.ExpectedStateRevision+1 || replayed.Outcome != "close_complete" {
-		t.Fatalf("live replay=%#v, want replayed close at revision %d", replayed, liveRequest.ExpectedStateRevision+1)
+	if !replayed.Replayed || replayed.StateRevision != liveResult.StateRevision || replayed.Outcome != liveResult.Outcome {
+		t.Fatalf("live replay=%#v, want logical terminal result %#v with Replayed=true", replayed, liveResult)
 	}
 	if backend.calls("close") != 160 {
 		t.Fatalf("live replay re-executed effect: calls=%d, want 160", backend.calls("close"))
@@ -1027,40 +1029,54 @@ func TestAdminV1ReducerCompletedMutationsRollReplayCapacityWithoutReexecution(t 
 		t.Fatalf("live replay conflict executed open effect %d times", backend.calls("open"))
 	}
 
-	facts := operatorAdminV1TestFacts()
-	failureBackend := newOperatorAdminV1TestBackend(facts)
-	failureBackend.setEffect("close", operatorAdminV1Transition{}, AdminErrorCodeV1BackoffActive, facts)
+	failureBackend := newOperatorAdminV1TestBackend(operatorAdminV1TestFacts())
+	failureBackend.setEffect("close", operatorAdminV1Transition{}, AdminErrorCodeV1UnknownState, operatorAdminV1TestFacts())
 	failureAdmin := newOperatorAdminV1Reducer(
 		clock.Now, newOperatorAdminV1TestEntropyFrom(20_000), newOperatorAdminV1TestLifecycle(true, true, false), failureBackend,
 	)
-	ctx := context.Background()
-	failureSnapshot, snapshotFailure := failureAdmin.Snapshot(ctx, AdminSnapshotRequestV1{View: AdminViewV1Trusted})
+	failureSnapshot, snapshotFailure := failureAdmin.Snapshot(context.Background(), AdminSnapshotRequestV1{View: AdminViewV1Trusted})
 	requireAdminV1Success(t, snapshotFailure)
-	request := ClosePairingWindowRequestV1{}
-	request.ExpectedStateRevision = failureSnapshot.StateRevision
+	var liveFailureRequest ClosePairingWindowRequestV1
 	for index := 0; index < operatorAdminV1MaximumReplayEntries; index++ {
-		request.IdempotencyKey = fmt.Sprintf("terminal-failure-%03d", index)
-		_, callFailure := failureAdmin.ClosePairingWindow(ctx, request)
-		requireAdminV1Code(t, callFailure, AdminErrorCodeV1BackoffActive)
+		request := ClosePairingWindowRequestV1{MutationPreconditionV1: MutationPreconditionV1{
+			IdempotencyKey: fmt.Sprintf("terminal-failure-%03d", index), ExpectedStateRevision: failureSnapshot.StateRevision,
+		}}
+		_, callFailure := failureAdmin.ClosePairingWindow(context.Background(), request)
+		requireAdminV1Code(t, callFailure, AdminErrorCodeV1UnknownState)
+		if index == 0 {
+			liveFailureRequest = request
+		}
 	}
-	request.IdempotencyKey = "terminal-failure-000"
-	_, replayedFailure := failureAdmin.ClosePairingWindow(ctx, request)
-	requireAdminV1Code(t, replayedFailure, AdminErrorCodeV1BackoffActive)
-	request.IdempotencyKey = "terminal-failure-overflow"
-	_, capacityFailure := failureAdmin.ClosePairingWindow(ctx, request)
+	if failureBackend.calls("close") != operatorAdminV1MaximumReplayEntries {
+		t.Fatalf("terminal failure effects=%d, want %d", failureBackend.calls("close"), operatorAdminV1MaximumReplayEntries)
+	}
+	_, capacityFailure := failureAdmin.ClosePairingWindow(context.Background(), ClosePairingWindowRequestV1{
+		MutationPreconditionV1: MutationPreconditionV1{
+			IdempotencyKey: "terminal-failure-overflow", ExpectedStateRevision: failureSnapshot.StateRevision,
+		},
+	})
 	requireAdminV1Code(t, capacityFailure, AdminErrorCodeV1AdminBoundaryUnavailable)
-	if calls := failureBackend.calls("close"); calls != operatorAdminV1MaximumReplayEntries {
-		t.Fatalf("replay or overflow executed an extra effect: calls=%d", calls)
+	if failureBackend.calls("close") != operatorAdminV1MaximumReplayEntries {
+		t.Fatalf("failure capacity overflow executed effect: calls=%d", failureBackend.calls("close"))
+	}
+	_, replayedFailure := failureAdmin.ClosePairingWindow(context.Background(), liveFailureRequest)
+	requireAdminV1Code(t, replayedFailure, AdminErrorCodeV1UnknownState)
+	if failureBackend.calls("close") != operatorAdminV1MaximumReplayEntries {
+		t.Fatalf("live terminal failure replay re-executed effect: calls=%d", failureBackend.calls("close"))
 	}
 
-	facts.status = "changed"
+	facts := operatorAdminV1TestFacts()
+	facts.windowDeadline = facts.windowDeadline.Add(time.Second)
 	failureBackend.setFacts(facts)
-	failureBackend.setEffect("close", operatorAdminV1Transition{}, AdminErrorCodeV1BackoffActive, facts)
-	changedSnapshot, snapshotFailure := failureAdmin.Snapshot(ctx, AdminSnapshotRequestV1{View: AdminViewV1Trusted})
+	failureBackend.setEffect("close", operatorAdminV1Transition{}, AdminErrorCodeV1UnknownState, facts)
+	changedSnapshot, snapshotFailure := failureAdmin.Snapshot(context.Background(), AdminSnapshotRequestV1{View: AdminViewV1Trusted})
 	requireAdminV1Success(t, snapshotFailure)
-	request.ExpectedStateRevision = changedSnapshot.StateRevision
-	_, rolledFailure := failureAdmin.ClosePairingWindow(ctx, request)
-	requireAdminV1Code(t, rolledFailure, AdminErrorCodeV1BackoffActive)
+	_, rolledFailure := failureAdmin.ClosePairingWindow(context.Background(), ClosePairingWindowRequestV1{
+		MutationPreconditionV1: MutationPreconditionV1{
+			IdempotencyKey: "terminal-failure-after-revision", ExpectedStateRevision: changedSnapshot.StateRevision,
+		},
+	})
+	requireAdminV1Code(t, rolledFailure, AdminErrorCodeV1UnknownState)
 	if calls := failureBackend.calls("close"); calls != operatorAdminV1MaximumReplayEntries+1 {
 		t.Fatalf("advanced revision did not make room for a new effect: calls=%d", calls)
 	}

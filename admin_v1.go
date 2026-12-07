@@ -231,9 +231,6 @@ func (admin *operatorAdminV1Reducer) Confirm(ctx context.Context, request Confir
 	result, _, _, failure := admin.execute(
 		ctx, request.MutationPreconditionV1, binding, requestFailure,
 		func(now time.Time) (string, *AdminErrorV1) {
-			if admin.facts.status == "DISABLED" && admin.facts.degraded != "" {
-				return "", operatorAdminV1Error(admin.facts.degraded)
-			}
 			return admin.resolveHandleLocked(operatorAdminV1CandidateHandle, request.Candidate.token, now)
 		},
 		func(ctx context.Context, target string) (string, operatorAdminV1Transition, *AdminErrorV1) {

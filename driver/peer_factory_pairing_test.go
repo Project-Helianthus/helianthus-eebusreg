@@ -40,7 +40,6 @@ type pairingRuntime struct {
 type pairingAdmin struct {
 	revision   uint64
 	status     string
-	degraded   eebusruntime.AdminErrorCodeV1
 	trusted    []eebusruntime.TrustedPartnerV1
 	discovered []eebusruntime.DiscoveredPartnerV1
 	candidates []eebusruntime.CandidateV1
@@ -160,7 +159,7 @@ func (runtime *pairingRuntime) FeaturesDataGet(context.Context, eebusraw.ReadAut
 }
 
 func (admin *pairingAdmin) Snapshot(_ context.Context, request eebusruntime.AdminSnapshotRequestV1) (eebusruntime.AdminSnapshotV1, *eebusruntime.AdminErrorV1) {
-	snapshot := eebusruntime.AdminSnapshotV1{StateRevision: admin.revision, Status: admin.status, DegradedCode: admin.degraded}
+	snapshot := eebusruntime.AdminSnapshotV1{StateRevision: admin.revision, Status: admin.status}
 	switch request.View {
 	case eebusruntime.AdminViewV1Trusted:
 		snapshot.Trusted = append([]eebusruntime.TrustedPartnerV1(nil), admin.trusted...)
@@ -282,7 +281,7 @@ func (session *pairingSession) reader(local string) semdriver.NativeReader {
 	return session.readers[local]
 }
 
-func TestPairingNativeStatusReportsDisabledConfirmation(t *testing.T) {
+func TestPairingNativeStatusReportsOpenEmptyBeforeCandidate(t *testing.T) {
 	world := newPairingWorld(t, "heating.east")
 	confirm := world.session.methods["confirm"]
 	input, err := json.Marshal(map[string]string{"ski": strings.Repeat("a", 40)})
@@ -296,16 +295,6 @@ func TestPairingNativeStatusReportsDisabledConfirmation(t *testing.T) {
 	}
 	if _, err := confirm(ctx, input); err == nil || err.Error() != "candidate is absent" {
 		t.Fatalf("pending confirm = %v, want candidate is absent", err)
-	}
-
-	world.admin.status = "DISABLED"
-	world.admin.degraded = eebusruntime.AdminErrorCodeV1PersistenceFailure
-	if status := world.read(t, "pairing_status"); string(status) != `{"status":"DISABLED","reason":"persistence_failure"}` {
-		t.Fatalf("disabled status = %s", status)
-	}
-	var failure *eebusruntime.AdminErrorV1
-	if _, err := confirm(ctx, input); !errors.As(err, &failure) || failure.Code != eebusruntime.AdminErrorCodeV1PersistenceFailure {
-		t.Fatalf("disabled confirm = %v, want persistence_failure", err)
 	}
 	if len(world.admin.calls) != 0 {
 		t.Fatalf("confirmation reached the backend: %v", world.admin.calls)

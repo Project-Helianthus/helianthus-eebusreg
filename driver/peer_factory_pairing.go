@@ -313,9 +313,6 @@ func (instance *peerInstance) answerCandidate(ctx context.Context, raw []byte, c
 	if err != nil {
 		return nil, err
 	}
-	if confirm && snapshot.Status == "DISABLED" && snapshot.DegradedCode != "" {
-		return nil, &eebusruntime.AdminErrorV1{Code: snapshot.DegradedCode}
-	}
 	candidate, ok := candidateHandle(snapshot, args.SKI)
 	if !ok {
 		return nil, errors.New("candidate is absent")

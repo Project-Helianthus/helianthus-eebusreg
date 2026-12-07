@@ -674,9 +674,6 @@ func (bridge *operatorAdminV1Bridge) confirmOperatorAdminV1(
 	if failure := bridge.available(ctx); failure != "" {
 		return operatorAdminV1BridgeTransition{}, failure
 	}
-	if failure := bridge.confirmationRecoveryFailure(); failure != "" {
-		return operatorAdminV1BridgeTransition{}, failure
-	}
 	binding, exists := bridge.candidates[reference]
 	if !exists {
 		return operatorAdminV1BridgeTransition{}, "candidate_expired"
@@ -815,9 +812,8 @@ func (bridge *operatorAdminV1Bridge) captureRawSnapshot() (operatorAdminV1Bridge
 	coordinator.expireLocked(now)
 	_, _, retryReadyRecovery := coordinator.retryReadyRecoveryAssociationLocked()
 	if (coordinator.phase == firstTrustDisabled && !retryReadyRecovery) || coordinator.reopening || coordinator.recoveryOperation != nil {
-		reason := pairingRecoveryReasonLocked(coordinator)
 		coordinator.mu.Unlock()
-		return bridge.disabledPairingSnapshot(now, reason)
+		return operatorAdminV1BridgeRawSnapshot{}, "admin_boundary_unavailable"
 	}
 	register := "unknown"
 	listener := "unknown"

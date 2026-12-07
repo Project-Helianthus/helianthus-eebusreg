@@ -170,8 +170,6 @@
     "internal/eebusfacade/runtime_outgoing_duplicate_test.go",
     "internal/eebusfacade/first_trust_reconnect.go",
     "internal/eebusfacade/first_trust_reconnect_test.go",
-    "internal/eebusfacade/pairing_recovery.go",
-    "internal/eebusfacade/pairing_recovery_test.go",
     "internal/eebusfacade/remote_subscription_tap_test.go",
     "internal/eebusfacade/runtime_outgoing_store_replay_test.go",
     "internal/eebusfacade/runtime_protected_identity_native.go",
