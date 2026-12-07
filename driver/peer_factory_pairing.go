@@ -185,7 +185,9 @@ func (instance *peerInstance) registerPairingMembers(native semdriver.NativeRegi
 			return err
 		}
 	}
-	return nil
+	return native.ReadMember(root, semdriver.MemberSpec{
+		Local: "pairing_status", Schema: "eebus.pairing", Mode: "read", Scope: "instance",
+	}, instance.readPairingStatus)
 }
 
 func (instance *peerInstance) registerPairingView(native semdriver.NativeRegistry, root semdriver.NodeRef) error {
@@ -434,7 +436,11 @@ func (instance *peerInstance) featuresDataSet(ctx context.Context, raw []byte) (
 
 func (instance *peerInstance) readRemotes(ctx context.Context) ([]byte, error) {
 	if err := instance.publishReady(ctx); err != nil {
-		return nil, err
+		var declaration *pairingSourceDeclarationError
+		if !errors.As(err, &declaration) {
+			return nil, err
+		}
+		slog.Warn("eeBUS paired source declaration failed during remotes read")
 	}
 	rows, err := instance.remoteRows()
 	if err != nil {
@@ -698,7 +704,7 @@ func (instance *peerInstance) publishReady(ctx context.Context) error {
 				current.declared = false
 			}
 			instance.pairing.mu.Unlock()
-			return err
+			return &pairingSourceDeclarationError{cause: err}
 		}
 	}
 	return nil

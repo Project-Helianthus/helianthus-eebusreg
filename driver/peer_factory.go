@@ -9,9 +9,11 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/base"
@@ -206,7 +208,7 @@ func (instance *peerInstance) startOutput() error {
 	}
 	session := instance.session
 	runtime := instance.runtime
-	root := instance.config.StateRoot
+	root := filepath.Clean(strings.TrimSpace(instance.config.StateRoot))
 	enabled := instance.config.Enabled
 	fallbacks := append([]eebusruntime.OutputPowerLimitFallback(nil), instance.config.OutputPowerLimitFallbacks...)
 	instance.mu.Unlock()
@@ -216,10 +218,11 @@ func (instance *peerInstance) startOutput() error {
 			return nil
 		}
 	}
-	if err := os.MkdirAll(root, 0o755); err != nil {
+	outputRoot := filepath.Join(filepath.Dir(root), "."+filepath.Base(root)+"-output-addresses")
+	if err := os.MkdirAll(outputRoot, 0o700); err != nil {
 		return instance.abortStart(err)
 	}
-	binding, err := eebusruntime.NewOutputBinding(runtime, root)
+	binding, err := eebusruntime.NewOutputBinding(runtime, outputRoot)
 	if err != nil {
 		return instance.abortStart(err)
 	}
@@ -403,6 +406,28 @@ var runtimeOptionKeys = map[string]struct{}{
 	"private_key_path":          {},
 	"trust_store_path":          {},
 	"remote_ski_allowlist":      {},
+}
+
+func (instance *peerInstance) readPairingStatus(ctx context.Context) ([]byte, error) {
+	snapshot, err := instance.adminSnapshot(ctx, eebusruntime.AdminViewV1Trusted)
+	if err != nil {
+		return nil, err
+	}
+	type backoff struct {
+		SKI      string    `json:"ski"`
+		Deadline time.Time `json:"deadline"`
+	}
+	status := struct {
+		Status   string                        `json:"status"`
+		Reason   eebusruntime.AdminErrorCodeV1 `json:"reason,omitempty"`
+		Backoffs []backoff                     `json:"backoffs,omitempty"`
+	}{Status: snapshot.Status, Reason: snapshot.DegradedCode}
+	for _, partner := range snapshot.Trusted {
+		if partner.RetryState == "BACKOFF_ACTIVE" {
+			status.Backoffs = append(status.Backoffs, backoff{SKI: partner.SKI, Deadline: partner.RetryDeadline})
+		}
+	}
+	return json.Marshal(status)
 }
 
 func pairingMemberKey(namespace semdriver.NamespaceID, instance semdriver.InstanceKey, node semdriver.NodeID, local string) semdriver.MemberKey {

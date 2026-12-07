@@ -1,0 +1,61 @@
+{
+  "ship_init": "AAA=",
+  "clock": "2026-01-01T00:00:00Z",
+  "inbound_description": {
+    "deviceConfigurationKeyValueDescriptionListData": {
+      "deviceConfigurationKeyValueDescriptionData": [
+        {
+          "keyId": 3,
+          "keyName": "pvCurtailmentLimitFactor",
+          "valueType": "scaledNumber",
+          "unit": "pct"
+        }
+      ]
+    }
+  },
+  "inbound_value": {
+    "deviceConfigurationKeyValueListData": {
+      "deviceConfigurationKeyValueData": [
+        {
+          "keyId": 3,
+          "value": {
+            "scaledNumber": {
+              "number": 6125,
+              "scale": -2
+            }
+          }
+        }
+      ]
+    }
+  },
+  "limit_write": {
+    "loadControlLimitListData": {
+      "loadControlLimitData": [
+        {
+          "isLimitChangeable": true,
+          "isLimitActive": true,
+          "timePeriod": {
+            "endTime": "PT12M"
+          },
+          "value": {
+            "number": -2400,
+            "scale": 0
+          }
+        }
+      ]
+    }
+  },
+  "expected": {
+    "argument": "pv.limit.active_power",
+    "inbound_coefficient": "6125",
+    "inbound_exponent": -4,
+    "inbound_fact": "infrastructure.limit.pv_curtailment_factor",
+    "inbound_unit": "unit.ratio",
+    "operation": "pv.operation.set_active_power_limit",
+    "output_hz": 49,
+    "owner_coefficient": "24",
+    "owner_exponent": 2,
+    "released_hz": 51,
+    "updated_hz": 50
+  }
+}

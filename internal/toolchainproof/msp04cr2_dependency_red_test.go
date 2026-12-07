@@ -29,8 +29,8 @@ func TestDependencyClosurePinsReviewedHelianthusModules(t *testing.T) {
 		pseudoVersion bool
 	}{
 		{path: "github.com/Project-Helianthus/helianthus-eebus-go", version: "v0.7.1-helianthus.21.0.20261203081530-53f7a0275cd4", pseudoVersion: true},
-		{path: "github.com/Project-Helianthus/helianthus-ship-go", version: "v0.6.1-helianthus.19"},
-		{path: "github.com/Project-Helianthus/helianthus-spine-go", version: "v0.7.1-helianthus.9.0.20261204143006-a0c7f5220a9c", pseudoVersion: true},
+		{path: "github.com/Project-Helianthus/helianthus-ship-go", version: "v0.6.1-helianthus.19.0.20261207013824-46e97770177b", pseudoVersion: true},
+		{path: "github.com/Project-Helianthus/helianthus-spine-go", version: "v0.7.1-helianthus.9.0.20261207015203-471876e1777d", pseudoVersion: true},
 	}
 	got := make(map[string]string, len(file.Require))
 	for _, required := range file.Require {

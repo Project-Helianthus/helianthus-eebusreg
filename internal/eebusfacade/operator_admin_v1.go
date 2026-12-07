@@ -114,21 +114,17 @@ type operatorAdminV1BridgeActiveAction struct {
 }
 
 type operatorAdminV1BridgeSnapshot struct {
-	capturedAt     time.Time
-	localSKI       string
-	localSHIPID    string
-	status         string
-	window         string
-	windowDeadline time.Time
-	register       string
-	listener       string
-	discovery      string
-	degraded       string
-	trusted        []operatorAdminV1BridgeFact
-	connected      []operatorAdminV1BridgeFact
-	discovered     []operatorAdminV1BridgeFact
-	candidates     []operatorAdminV1BridgeFact
-	activeAction   *operatorAdminV1BridgeActiveAction
+	capturedAt            time.Time
+	localSKI, localSHIPID string
+	status, window        string
+	windowDeadline        time.Time
+	register, listener    string
+	discovery, degraded   string
+	trusted               []operatorAdminV1BridgeFact
+	connected             []operatorAdminV1BridgeFact
+	discovered            []operatorAdminV1BridgeFact
+	candidates            []operatorAdminV1BridgeFact
+	activeAction          *operatorAdminV1BridgeActiveAction
 }
 
 type operatorAdminV1BridgeFact struct {
@@ -860,7 +856,7 @@ func (bridge *operatorAdminV1Bridge) captureRawSnapshot() (operatorAdminV1Bridge
 			return operatorAdminV1BridgeRawSnapshot{}, "unknown_state"
 		}
 		seenTrusted[ski] = struct{}{}
-		retryState, retryDeadline, retryAdmitted := operatorAdminV1BridgeRetryStateLocked(coordinator, association.reference, ski, now)
+		retryState, retryDeadline, retryAdmitted := operatorAdminV1BridgeRetryStateLocked(coordinator, association.reference, ski)
 		raw.trusted = append(raw.trusted, operatorAdminV1BridgeRawPartner{
 			target: hex.EncodeToString(association.reference[:]), ski: ski, association: association.reference,
 			durable: true, trustState: "trusted", shipID: association.service, connectionState: "idle",
@@ -965,27 +961,26 @@ func operatorAdminV1BridgeRetryStateLocked(
 	coordinator *firstTrustCoordinator,
 	associationRef [32]byte,
 	ski string,
-	capturedAt time.Time,
 ) (string, time.Time, bool) {
 	scope := firstTrustRuntimeRetryScope(ski)
 	_, record, exists := coordinator.firstTrustQuarantineLocked(scope)
 	if !exists || !firstTrustQuarantineRecordValid(record, coordinator.backoffPolicy) {
 		return "", time.Time{}, false
 	}
+	state := record.state
 	deadline := time.Time{}
-	if record.state == "BACKOFF_ACTIVE" {
-		remaining := record.remainingDelay
-		if arm, armed := coordinator.retryArms[scope]; armed && coordinator.monotonicNow != nil {
-			now := coordinator.monotonicNow()
-			remaining = 0
-			if now < arm.deadline {
-				remaining = arm.deadline - now
-			}
+	if state == "BACKOFF_ACTIVE" {
+		ready := coordinator.firstTrustOutgoingAttemptRetryReadyLocked(record)
+		if ready {
+			state = "RETRY_READY"
+		} else if arm, armed := coordinator.retryArms[scope]; armed {
+			deadline = arm.wallDeadline
+		} else {
+			return "", time.Time{}, false
 		}
-		deadline = capturedAt.Add(remaining)
 	}
 	_, _, failure := coordinator.operatorAdminV1RetryResolutionLocked(associationRef, ski)
-	return record.state, deadline, failure == ""
+	return state, deadline, state != "BACKOFF_ACTIVE" && failure == ""
 }
 
 func (bridge *operatorAdminV1Bridge) sanitizeSnapshot(raw operatorAdminV1BridgeRawSnapshot) (operatorAdminV1BridgeSnapshot, string) {
@@ -1297,7 +1292,10 @@ func (coordinator *firstTrustCoordinator) operatorAdminV1RetryResolutionLocked(
 		return [32]byte{}, false, "trust_denied"
 	}
 	switch record.state {
-	case "RETRY_READY":
+	case "RETRY_READY", "BACKOFF_ACTIVE":
+		if !coordinator.firstTrustOutgoingAttemptRetryReadyLocked(record) {
+			return [32]byte{}, false, "backoff_active"
+		}
 		if coordinator.recovery != "QUARANTINED" {
 			return scope, false, ""
 		}
@@ -1309,8 +1307,6 @@ func (coordinator *firstTrustCoordinator) operatorAdminV1RetryResolutionLocked(
 			return [32]byte{}, false, "candidate_busy"
 		}
 		return scope, true, ""
-	case "BACKOFF_ACTIVE":
-		return [32]byte{}, false, "backoff_active"
 	case "ADMIN_HOLD":
 		return [32]byte{}, false, "terminal_quarantine"
 	default:

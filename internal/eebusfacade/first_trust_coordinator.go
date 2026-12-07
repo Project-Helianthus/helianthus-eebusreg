@@ -375,12 +375,11 @@ func (coordinator *firstTrustCoordinator) loadFirstTrustRetryArmsLocked() {
 	if coordinator.monotonicNow == nil {
 		return
 	}
-	now := coordinator.monotonicNow()
 	for _, record := range coordinator.controlView.control.quarantines {
 		if record.state != "BACKOFF_ACTIVE" || record.remainingDelay < 0 {
 			continue
 		}
-		coordinator.retryArms[record.scope] = firstTrustRetryArm{armedAt: now, deadline: firstTrustSaturatingDurationAdd(now, record.remainingDelay)}
+		coordinator.armFirstTrustRetryLocked(record.scope, record.remainingDelay)
 	}
 }
 

@@ -71,9 +71,7 @@ func (coordinator *firstTrustCoordinator) admitRetry(ctx context.Context, scope 
 	case "BACKOFF_ACTIVE":
 		arm, armed := coordinator.retryArms[scope]
 		if !armed {
-			now := coordinator.monotonicNow()
-			arm = firstTrustRetryArm{armedAt: now, deadline: firstTrustSaturatingDurationAdd(now, record.remainingDelay)}
-			coordinator.retryArms[scope] = arm
+			arm = coordinator.armFirstTrustRetryLocked(scope, record.remainingDelay)
 		}
 		if coordinator.monotonicNow() < arm.deadline {
 			return "backoff_active"
@@ -155,8 +153,7 @@ func (coordinator *firstTrustCoordinator) recordRetryFailure(ctx context.Context
 		delete(coordinator.retryArms, scope)
 		return "admin_hold"
 	}
-	now := coordinator.monotonicNow()
-	coordinator.retryArms[scope] = firstTrustRetryArm{armedAt: now, deadline: firstTrustSaturatingDurationAdd(now, delay)}
+	coordinator.armFirstTrustRetryLocked(scope, delay)
 	return "backoff_active"
 }
 
@@ -209,10 +206,22 @@ func (coordinator *firstTrustCoordinator) checkpointRetry(ctx context.Context, s
 	}
 	if remaining == 0 {
 		delete(coordinator.retryArms, scope)
-	} else {
-		coordinator.retryArms[scope] = firstTrustRetryArm{armedAt: now, deadline: firstTrustSaturatingDurationAdd(now, remaining)}
 	}
 	return "checkpoint_durable"
+}
+
+func (coordinator *firstTrustCoordinator) armFirstTrustRetryLocked(scope [32]byte, delay time.Duration) firstTrustRetryArm {
+	arm := newFirstTrustRetryArm(coordinator.monotonicNow(), coordinator.now(), delay)
+	coordinator.retryArms[scope] = arm
+	return arm
+}
+
+func newFirstTrustRetryArm(monotonicNow time.Duration, wallNow time.Time, delay time.Duration) firstTrustRetryArm {
+	return firstTrustRetryArm{
+		armedAt:      monotonicNow,
+		deadline:     firstTrustSaturatingDurationAdd(monotonicNow, delay),
+		wallDeadline: wallNow.Add(delay).UTC(),
+	}
 }
 
 func (coordinator *firstTrustCoordinator) firstTrustQuarantineLocked(scope [32]byte) (int, firstTrustQuarantineRecord, bool) {

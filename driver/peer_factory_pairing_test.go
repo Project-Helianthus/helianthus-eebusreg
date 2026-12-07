@@ -30,6 +30,7 @@ type pairingWorld struct {
 
 type pairingRuntime struct {
 	snapshot     eebusruntime.SnapshotV1
+	snapshotErr  error
 	reads        int
 	readData     eebusraw.FeatureDataGetDataV1
 	sourceNotice eebusfacade.RemoteSourceFunc
@@ -38,6 +39,7 @@ type pairingRuntime struct {
 
 type pairingAdmin struct {
 	revision   uint64
+	status     string
 	trusted    []eebusruntime.TrustedPartnerV1
 	discovered []eebusruntime.DiscoveredPartnerV1
 	candidates []eebusruntime.CandidateV1
@@ -49,13 +51,14 @@ type pairingAdmin struct {
 
 type pairingSession struct {
 	eebusservicebridge.PairingSessionSurface
-	root    semdriver.NodeRef
-	methods map[string]semdriver.NativeMethod
-	members []semdriver.MemberSpec
-	nodes   []semdriver.NodeSpec
-	view    semdriver.ViewSpec
-	sources []semdriver.Source
-	readers map[string]semdriver.NativeReader
+	root     semdriver.NodeRef
+	methods  map[string]semdriver.NativeMethod
+	members  []semdriver.MemberSpec
+	nodes    []semdriver.NodeSpec
+	view     semdriver.ViewSpec
+	sources  []semdriver.Source
+	readers  map[string]semdriver.NativeReader
+	beginErr error
 }
 
 var (
@@ -141,7 +144,7 @@ func (runtime *pairingRuntime) Start(ctx context.Context) error {
 }
 func (runtime *pairingRuntime) Shutdown() error { return nil }
 func (runtime *pairingRuntime) Snapshot() (eebusruntime.SnapshotV1, error) {
-	return runtime.snapshot, nil
+	return runtime.snapshot, runtime.snapshotErr
 }
 func (runtime *pairingRuntime) PairingState() ([]eebusruntime.PairingObservationV1, error) {
 	return runtime.snapshot.Pairing, nil
@@ -156,7 +159,7 @@ func (runtime *pairingRuntime) FeaturesDataGet(context.Context, eebusraw.ReadAut
 }
 
 func (admin *pairingAdmin) Snapshot(_ context.Context, request eebusruntime.AdminSnapshotRequestV1) (eebusruntime.AdminSnapshotV1, *eebusruntime.AdminErrorV1) {
-	snapshot := eebusruntime.AdminSnapshotV1{StateRevision: admin.revision}
+	snapshot := eebusruntime.AdminSnapshotV1{StateRevision: admin.revision, Status: admin.status}
 	switch request.View {
 	case eebusruntime.AdminViewV1Trusted:
 		snapshot.Trusted = append([]eebusruntime.TrustedPartnerV1(nil), admin.trusted...)
@@ -242,6 +245,9 @@ func (session *pairingSession) View(spec semdriver.ViewSpec) error {
 	return nil
 }
 func (session *pairingSession) Begin(context.Context) (semdriver.PublicationTransaction, error) {
+	if session.beginErr != nil {
+		return nil, session.beginErr
+	}
 	return session, nil
 }
 func (session *pairingSession) OperatorLinks([]semreg.NativeBinding) []semreg.IdentityLink {
@@ -275,6 +281,26 @@ func (session *pairingSession) reader(local string) semdriver.NativeReader {
 	return session.readers[local]
 }
 
+func TestPairingNativeStatusReportsOpenEmptyBeforeCandidate(t *testing.T) {
+	world := newPairingWorld(t, "heating.east")
+	confirm := world.session.methods["confirm"]
+	input, err := json.Marshal(map[string]string{"ski": strings.Repeat("a", 40)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	world.admin.status = "OPEN_EMPTY"
+	if status := world.read(t, "pairing_status"); string(status) != `{"status":"OPEN_EMPTY"}` {
+		t.Fatalf("pending status = %s", status)
+	}
+	if _, err := confirm(ctx, input); err == nil || err.Error() != "candidate is absent" {
+		t.Fatalf("pending confirm = %v, want candidate is absent", err)
+	}
+	if len(world.admin.calls) != 0 {
+		t.Fatalf("confirmation reached the backend: %v", world.admin.calls)
+	}
+}
+
 func TestPairingUnpairedRemoteIsListedAndPublishesAfterPairing(t *testing.T) {
 	ski := strings.Repeat("a", 40)
 	world := newPairingWorld(t, "heating.east")
@@ -294,6 +320,21 @@ func TestPairingUnpairedRemoteIsListedAndPublishesAfterPairing(t *testing.T) {
 		t.Fatalf("unpaired remote declared %#v", world.session.sources)
 	}
 	world.runtime.snapshot = remoteSnapshot(ski, eebusruntime.ObservedSessionStateV1Connected, eebusraw.PairingStatePaired, true)
+	reader := world.session.reader("remotes")
+	ctx := context.Background()
+	world.session.beginErr = errors.New("synthetic source declaration failure")
+	var declaration *pairingSourceDeclarationError
+	if err := world.instance.publishReady(ctx); !errors.As(err, &declaration) || !errors.Is(err, world.session.beginErr) {
+		t.Fatalf("publishReady declaration error = %v", err)
+	}
+	listed = nil
+	if err := json.Unmarshal(world.read(t, "remotes"), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 1 || listed[0] != (pairingRemote{SKI: ski, ShipState: "connected", PairingState: "paired"}) {
+		t.Fatalf("remotes while source declaration fails = %+v", listed)
+	}
+	world.session.beginErr = nil
 	if listedAgain := world.read(t, "remotes"); len(listedAgain) == 0 {
 		t.Fatal("paired remote was not listed")
 	}
@@ -303,6 +344,11 @@ func TestPairingUnpairedRemoteIsListedAndPublishesAfterPairing(t *testing.T) {
 	if err := world.session.sources[0].Validate(); err != nil {
 		t.Fatal(err)
 	}
+	world.runtime.snapshotErr = errors.New("synthetic snapshot failure")
+	if body, err := reader(ctx); len(body) != 0 || !errors.Is(err, world.runtime.snapshotErr) {
+		t.Fatalf("remotes while runtime snapshot fails = %s, %v", body, err)
+	}
+	world.runtime.snapshotErr = nil
 	world.admin.discovered = []eebusruntime.DiscoveredPartnerV1{{SKI: ski}}
 	world.admin.trusted = []eebusruntime.TrustedPartnerV1{{SKI: ski}}
 	world.admin.candidates = []eebusruntime.CandidateV1{{SKI: ski}}

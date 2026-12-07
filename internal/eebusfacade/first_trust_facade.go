@@ -159,8 +159,11 @@ func (facade *firstTrustFacade) RemoteSKIConnected(_ eebusapi.ServiceInterface, 
 	if !ok {
 		return
 	}
-	if facade.beginAttempt(remote, normalized, false) == nil {
-		facade.cancelBySKI(normalized)
+	attempt, rejected := facade.beginAttempt(remote, normalized)
+	if attempt == nil {
+		if !rejected {
+			facade.cancelBySKI(normalized)
+		}
 		return
 	}
 	var stale *firstTrustConnection
@@ -169,6 +172,7 @@ func (facade *firstTrustFacade) RemoteSKIConnected(_ eebusapi.ServiceInterface, 
 	var generation uint64
 	facade.mu.Lock()
 	connection := facade.connections[normalized]
+	preserveTrust := attempt.preservesTrust()
 	switch {
 	case connection == nil:
 		cancel = true
@@ -195,7 +199,7 @@ func (facade *firstTrustFacade) RemoteSKIConnected(_ eebusapi.ServiceInterface, 
 		cancel = !facade.bindAttemptTLSUnderCallbackLock(remote, normalized, generation)
 	}
 	if cancel {
-		facade.cancelBySKI(normalized)
+		facade.rejectConnection(normalized, preserveTrust)
 	}
 }
 
@@ -246,7 +250,7 @@ func (facade *firstTrustFacade) outgoingAttemptTerminated(remote []byte, generat
 	facade.mu.Lock()
 	connection := facade.connections[normalized]
 	if connection == nil || connection.generation != generation || connection.attemptClass != "pairing_authorized" ||
-		connection.failureRecorded || connection.cancelled || connection.blocked {
+		connection.failureRecorded || connection.cancelled || connection.blocked || connection.preservesTrust() {
 		facade.mu.Unlock()
 		facade.callbackMu.Unlock()
 		return
@@ -425,7 +429,7 @@ func (facade *firstTrustFacade) ServiceShipIDUpdate(ski string, shipID string) {
 	if facade.connectionCallbackBlocked(normalized) {
 		return
 	}
-	connection := facade.beginAttempt(remote, normalized, false)
+	connection, _ := facade.beginAttempt(remote, normalized)
 	facade.mu.Lock()
 	connection = facade.connections[normalized]
 	if connection == nil || connection.cancelled || connection.blocked {
@@ -466,13 +470,13 @@ func (facade *firstTrustFacade) servicePairingDetailUpdateForGeneration(
 	if facade.connectionCallbackBlocked(normalized) {
 		facade.callbackMu.Unlock()
 		if firstTrustPairingCallbackRequiresCancellation(state) {
-			facade.cancelBySKI(normalized)
+			facade.cancelBlockedPairing(normalized)
 		}
 		return
 	}
 	defer facade.callbackMu.Unlock()
 	if state == shipapi.ConnectionStatePin {
-		facade.beginAttempt(remote, normalized, false)
+		facade.beginAttempt(remote, normalized)
 	}
 	if generation != 0 && !facade.operatorAdminV1ConnectionGenerationCurrent(normalized, generation) {
 		return
@@ -480,7 +484,7 @@ func (facade *firstTrustFacade) servicePairingDetailUpdateForGeneration(
 	facade.recordOperatorAdminV1PairingDetail(normalized, generation, detail)
 	switch state {
 	case shipapi.ConnectionStateQueued, shipapi.ConnectionStateInitiated, shipapi.ConnectionStateInProgress:
-		facade.beginAttempt(remote, normalized, false)
+		facade.beginAttempt(remote, normalized)
 	case shipapi.ConnectionStateReceivedPairingRequest:
 		facade.handlePairingRequest(remote, normalized)
 	case shipapi.ConnectionStateError, shipapi.ConnectionStateRemoteDeniedTrust:
@@ -504,7 +508,7 @@ func (facade *firstTrustFacade) rejectBlockedPairingCallback(normalized string, 
 		return
 	}
 	facade.callbackMu.Unlock()
-	facade.cancelBySKI(normalized)
+	facade.cancelBlockedPairing(normalized)
 }
 
 func firstTrustPairingCallbackRequiresCancellation(state shipapi.ConnectionState) bool {
@@ -525,12 +529,14 @@ func (facade *firstTrustFacade) connectionCallbackBlocked(normalized string) boo
 }
 
 func (facade *firstTrustFacade) handlePairingRequest(remote []byte, normalized string) {
-	connection := facade.beginAttempt(remote, normalized, false)
+	connection, rejected := facade.beginAttempt(remote, normalized)
 	facade.mu.Lock()
 	connection = facade.connections[normalized]
 	if connection == nil || connection.cancelled || connection.blocked {
 		facade.mu.Unlock()
-		facade.cancelBySKI(normalized)
+		if !rejected {
+			facade.cancelBlockedOrAbsentPairing(normalized)
+		}
 		return
 	}
 	connection.active = true
@@ -549,44 +555,38 @@ func (facade *firstTrustFacade) handlePairingRequest(remote []byte, normalized s
 	}
 }
 
-func (facade *firstTrustFacade) beginAttempt(remote []byte, normalized string, connected bool) *firstTrustConnection {
+func (facade *firstTrustFacade) beginAttempt(remote []byte, normalized string) (*firstTrustConnection, bool) {
 	facade.attemptMu.Lock()
 	defer facade.attemptMu.Unlock()
 	facade.mu.Lock()
 	connection := facade.connections[normalized]
 	if connection != nil && connection.attemptStarted {
-		if connected {
-			connection.connected = true
-		}
 		facade.mu.Unlock()
-		return connection
+		return connection, false
 	}
 	facade.mu.Unlock()
 
 	authorizer, ok := facade.coordinator.(firstTrustAttemptAuthorizer)
 	if !ok {
-		return nil
+		return nil, false
 	}
 	attemptClass := authorizer.authorizeRuntimeAttempt(remote)
 	if attemptClass != "pairing_authorized" && attemptClass != "reconnect_authorized" {
-		return nil
+		return nil, false
 	}
 
 	facade.mu.Lock()
 	connection = facade.connections[normalized]
 	if connection == nil {
-		connection = facade.newConnectionLocked(normalized, connected)
+		connection = facade.newConnectionLocked(normalized, false)
 	}
 	if connection == nil || connection.cancelled || connection.blocked {
 		facade.mu.Unlock()
-		return nil
+		return nil, false
 	}
 	if connection.attemptStarted {
-		if connected {
-			connection.connected = true
-		}
 		facade.mu.Unlock()
-		return connection
+		return connection, false
 	}
 	connection.attemptStarted = true
 	connection.attemptClass = attemptClass
@@ -603,7 +603,7 @@ func (facade *firstTrustFacade) beginAttempt(remote []byte, normalized string, c
 	if retry, ok := facade.retrySink(); ok && !outgoingOwnsRetry {
 		if result := retry.admitRetry(context.Background(), scope); result != "retry_admitted" {
 			facade.discardRetryGeneration(remote, normalized, generation)
-			return nil
+			return nil, true
 		}
 	}
 	if attemptClass == "pairing_authorized" {
@@ -613,7 +613,7 @@ func (facade *firstTrustFacade) beginAttempt(remote []byte, normalized string, c
 				retry.completeRetry(scope)
 			}
 			facade.discardRetryGeneration(remote, normalized, generation)
-			return nil
+			return nil, true
 		}
 	}
 	facade.mu.Lock()
@@ -623,7 +623,7 @@ func (facade *firstTrustFacade) beginAttempt(remote []byte, normalized string, c
 		connection.outgoingRetry = outgoingOwnsRetry
 	}
 	facade.mu.Unlock()
-	return connection
+	return connection, false
 }
 
 func (facade *firstTrustFacade) discardRetryGeneration(remote []byte, normalized string, generation uint64) {
@@ -633,12 +633,12 @@ func (facade *firstTrustFacade) discardRetryGeneration(remote []byte, normalized
 		facade.mu.Unlock()
 		return
 	}
-	delete(facade.connections, normalized)
+	connection.active, connection.cancelled, connection.blocked = false, true, true
 	facade.mu.Unlock()
 	if facade.coordinator != nil {
 		facade.coordinator.connectionClosed(remote, generation)
 	}
-	facade.cancelBySKI(normalized)
+	facade.rejectRetryGeneration(normalized, connection)
 }
 
 func (facade *firstTrustFacade) handlePairingFailure(remote []byte, normalized string) {
@@ -651,7 +651,7 @@ func (facade *firstTrustFacade) handlePairingFailure(remote []byte, normalized s
 	connection.failureRecorded = true
 	generation := connection.generation
 	scope := connection.retryScope
-	outgoingRetry := connection.outgoingRetry
+	outgoingRetry, preserveTrust := connection.outgoingRetry, connection.preservesTrust()
 	connection.retryAdmitted = false
 	connection.outgoingRetry = false
 	facade.mu.Unlock()
@@ -687,7 +687,7 @@ func (facade *firstTrustFacade) handlePairingFailure(remote []byte, normalized s
 	facade.mu.Lock()
 	delete(facade.connections, normalized)
 	facade.mu.Unlock()
-	facade.cancelBySKI(normalized)
+	facade.cancelUnconfirmed(normalized, preserveTrust)
 }
 
 func (facade *firstTrustFacade) handlePairingSuccess(remote []byte, normalized string, completed bool) {
@@ -1179,12 +1179,12 @@ func (facade *firstTrustFacade) cancelGeneration(remote []byte, generation uint6
 	connection.active = false
 	connection.blocked = true
 	connection.shipID = ""
-	connected := connection.connected
+	connected, preserveTrust := connection.connected, connection.preservesTrust()
 	if !connected {
 		delete(facade.connections, normalized)
 	}
 	facade.mu.Unlock()
-	facade.cancelBySKI(normalized)
+	facade.cancelUnconfirmed(normalized, preserveTrust)
 	if connected {
 		facade.disconnectCancelledBySKI(normalized)
 	}

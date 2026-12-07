@@ -1,7 +1,6 @@
 package eebusruntime
 
 import (
-	"time"
 	"unicode/utf8"
 )
 
@@ -54,7 +53,7 @@ func validateOperatorAdminV1Facts(facts operatorAdminV1SnapshotFacts) *AdminErro
 			!validOperatorAdminV1Status(fact.connectionState) || !validOperatorAdminV1OptionalText(fact.shipID) ||
 			!validOperatorAdminV1OptionalText(fact.name) || !validOperatorAdminV1OptionalText(fact.identifier) ||
 			!validOperatorAdminV1OptionalText(fact.brand) || !validOperatorAdminV1OptionalText(fact.typeName) ||
-			!validOperatorAdminV1OptionalText(fact.model) || !validOperatorAdminV1RetryFact(facts.capturedAt, fact) {
+			!validOperatorAdminV1OptionalText(fact.model) || !validOperatorAdminV1RetryFact(fact) {
 			return newAdminBoundaryUnavailableV1()
 		}
 		if _, duplicate := seenTrusted[fact.reference]; duplicate {
@@ -99,14 +98,14 @@ func validateOperatorAdminV1Facts(facts operatorAdminV1SnapshotFacts) *AdminErro
 	return nil
 }
 
-func validOperatorAdminV1RetryFact(capturedAt time.Time, fact operatorAdminV1TrustedFact) bool {
+func validOperatorAdminV1RetryFact(fact operatorAdminV1TrustedFact) bool {
 	switch fact.retryState {
 	case "":
 		return fact.retryDeadline.IsZero() && !fact.retryAdmitted
 	case "RETRY_READY":
 		return fact.retryDeadline.IsZero()
 	case "BACKOFF_ACTIVE":
-		return !fact.retryDeadline.IsZero() && !fact.retryDeadline.Before(capturedAt) && !fact.retryAdmitted
+		return !fact.retryDeadline.IsZero() && !fact.retryAdmitted
 	case "ADMIN_HOLD":
 		return fact.retryDeadline.IsZero() && !fact.retryAdmitted
 	default:
