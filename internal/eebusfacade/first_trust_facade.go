@@ -496,13 +496,8 @@ func (facade *firstTrustFacade) servicePairingDetailUpdateForGeneration(
 	}
 	facade.recordOperatorAdminV1PairingDetail(normalized, generation, detail)
 	switch state {
-	case shipapi.ConnectionStateQueued:
-		if sink, ok := facade.coordinator.(firstTrustCandidateSelectionSink); ok && sink.awaitingOperatorConnect(remote) {
-			return
-		}
-		fallthrough
-	case shipapi.ConnectionStateInitiated, shipapi.ConnectionStateInProgress:
-		facade.beginAttempt(remote, normalized)
+	case shipapi.ConnectionStateQueued, shipapi.ConnectionStateInitiated, shipapi.ConnectionStateInProgress:
+		facade.beginAttemptFromPairingDetail(remote, normalized, state)
 	case shipapi.ConnectionStateReceivedPairingRequest:
 		facade.handlePairingRequest(remote, normalized)
 	case shipapi.ConnectionStateError, shipapi.ConnectionStateRemoteDeniedTrust:

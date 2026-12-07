@@ -352,6 +352,16 @@ func (selection *firstTrustCandidateSelection) replaceableBy(candidateRef, expec
 		selection.candidateRef == candidateRef && selection.expectedSKI == expectedSKI
 }
 
+func (facade *firstTrustFacade) beginAttemptFromPairingDetail(remote []byte, normalized string, state shipapi.ConnectionState) {
+	// Select can report Queued while the operator still holds a reservation.
+	if state == shipapi.ConnectionStateQueued {
+		if sink, ok := facade.coordinator.(firstTrustCandidateSelectionSink); ok && sink.awaitingOperatorConnect(remote) {
+			return
+		}
+	}
+	facade.beginAttempt(remote, normalized)
+}
+
 func (coordinator *firstTrustCoordinator) awaitingOperatorConnect(remote []byte) bool {
 	coordinator.mu.Lock()
 	defer coordinator.mu.Unlock()
