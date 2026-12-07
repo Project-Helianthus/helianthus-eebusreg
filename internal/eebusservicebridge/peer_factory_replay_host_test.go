@@ -687,14 +687,20 @@ func replayStop(t *testing.T, ctx context.Context, site *host.Site, instance hos
 
 func replayReconnect(t *testing.T, ctx context.Context, site *host.Site, instance semdriver.InstanceKey, previous replayConnection) replayConnection {
 	t.Helper()
-	connection := awaitReplayReconnect(t, ctx, site, instance, previous.peer)
+	peer := previous.peer
+	// The hub's reconnect schedule can delay a dial by up to 20 seconds.
+	connection := awaitReplayReconnect(t, ctx, peer, 21*time.Second, func() error {
+		return replayPairingCall(ctx, site, instance, "retry_trusted", map[string]any{"ski": peer.ski})
+	}, func() time.Time {
+		return readReplayBackoff(t, ctx, site, instance, peer.ski)
+	})
 	if connection.ski != previous.ski {
 		t.Fatal("reopened instance changed its SHIP identity")
 	}
 	return connection
 }
 
-func awaitReplayReconnect(t *testing.T, ctx context.Context, site *host.Site, instance semdriver.InstanceKey, peer *replayPeer) replayConnection {
+func awaitReplayReconnect(t *testing.T, ctx context.Context, peer *replayPeer, busyWait time.Duration, retryTrusted func() error, readBackoff func() time.Time) replayConnection {
 	t.Helper()
 	for {
 		select {
@@ -704,15 +710,17 @@ func awaitReplayReconnect(t *testing.T, ctx context.Context, site *host.Site, in
 			t.Fatalf("waiting for trusted peer rediscovery: %v", ctx.Err())
 		default:
 		}
-		err := replayPairingCall(ctx, site, instance, "retry_trusted", map[string]any{"ski": peer.ski})
-		switch replayPairingAnswer(err) {
+		answer := replayPairingAnswer(retryTrusted())
+		t.Logf("trusted retry: %s", answer)
+		switch answer {
 		case "ok":
 			return nextReplayConnection(t, ctx, peer)
 		case "candidate_busy":
-			t.Log("trusted retry: candidate_busy")
-			return nextReplayConnection(t, ctx, peer)
+			if connection, ready := waitReplayReconnect(t, ctx, peer, busyWait); ready {
+				return connection
+			}
 		case "backoff_active":
-			deadline := readReplayBackoff(t, ctx, site, instance, peer.ski)
+			deadline := readBackoff()
 			if connection, ready := waitReplayReconnect(t, ctx, peer, time.Until(deadline)); ready {
 				return connection
 			}
@@ -721,8 +729,36 @@ func awaitReplayReconnect(t *testing.T, ctx context.Context, site *host.Site, in
 				return connection
 			}
 		default:
-			t.Fatalf("trusted retry: %s", replayPairingAnswer(err))
+			t.Fatalf("trusted retry: %s", answer)
 		}
+	}
+}
+
+func TestReplayReconnectRetriesAfterCandidateBusy(t *testing.T) {
+	const busyWait = 10 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	peer := &replayPeer{connections: make(chan replayConnection, 1)}
+	want := replayConnection{ski: "fixture-peer", done: make(chan struct{})}
+	attempts := 0
+	var busyAt time.Time
+	connection := awaitReplayReconnect(t, ctx, peer, busyWait, func() error {
+		attempts++
+		if attempts == 1 {
+			busyAt = time.Now()
+			return errors.New("candidate_busy")
+		}
+		if elapsed := time.Since(busyAt); elapsed < busyWait {
+			t.Fatalf("retried after %s, before the %s wait expired", elapsed, busyWait)
+		}
+		peer.connections <- want
+		return nil
+	}, func() time.Time {
+		t.Fatal("retry unexpectedly read backoff")
+		return time.Time{}
+	})
+	if attempts != 2 || connection.ski != want.ski || connection.done != want.done {
+		t.Fatalf("retry attempts = %d, received connection for %q, want two attempts and the queued connection for %q", attempts, connection.ski, want.ski)
 	}
 }
 

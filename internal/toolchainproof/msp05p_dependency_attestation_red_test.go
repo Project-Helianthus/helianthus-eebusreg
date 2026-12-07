@@ -45,7 +45,7 @@ func TestMSP05PToolchainScriptDeclaresReviewedRuntimeClosure(t *testing.T) {
 		{
 			name:    "ship",
 			path:    "github.com/Project-Helianthus/helianthus-ship-go",
-			version: "v0.6.1-helianthus.19.0.20261207013824-46e97770177b",
+			version: "v0.6.1-helianthus.19.0.20261207141802-092cda19bf30",
 		},
 		{
 			name:    "spine",
