@@ -24,6 +24,7 @@ type firstTrustCandidateQueuer interface {
 type firstTrustCandidateSelectionSink interface {
 	configureCandidateSelection(firstTrustCandidateQueuer)
 	visiblePairingCandidatesUpdated([]shipapi.PairingCandidateRef)
+	awaitingOperatorConnect([]byte) bool
 }
 
 type firstTrustTLSBindingSink interface {
@@ -65,18 +66,19 @@ type firstTrustCandidateSnapshotView struct {
 }
 
 type firstTrustCandidateSelection struct {
-	key           string
-	request       firstTrustRequest
-	candidateRef  string
-	expectedSKI   string
-	remote        []byte
-	done          chan struct{}
-	completed     bool
-	connectIssued bool
-	cancelled     bool
-	cancelIssued  bool
-	abortOutcome  string
-	outcome       string
+	key                 string
+	request             firstTrustRequest
+	candidateRef        string
+	expectedSKI         string
+	remote              []byte
+	done                chan struct{}
+	operatorReservation bool
+	completed           bool
+	connectIssued       bool
+	cancelled           bool
+	cancelIssued        bool
+	abortOutcome        string
+	outcome             string
 }
 
 func (coordinator *firstTrustCoordinator) configureCandidateSelection(queuer firstTrustCandidateQueuer) {
@@ -281,10 +283,11 @@ func (coordinator *firstTrustCoordinator) reserveOperatorAdminV1Selection(candid
 			candidateRef: candidateRef,
 			expectedSKI:  expectedSKI,
 		},
-		candidateRef: candidateRef,
-		expectedSKI:  expectedSKI,
-		remote:       bytes.Clone(remote),
-		done:         make(chan struct{}),
+		candidateRef:        candidateRef,
+		expectedSKI:         expectedSKI,
+		remote:              bytes.Clone(remote),
+		done:                make(chan struct{}),
+		operatorReservation: true,
 	}
 	coordinator.candidateSelection = selection
 	candidate.lifecycle = "reserved"
@@ -347,6 +350,23 @@ func (selection *firstTrustCandidateSelection) replaceableBy(candidateRef, expec
 	return selection.completed && !selection.cancelled && !selection.connectIssued &&
 		selection.outcome == "candidate_selected" &&
 		selection.candidateRef == candidateRef && selection.expectedSKI == expectedSKI
+}
+
+func (facade *firstTrustFacade) beginAttemptFromPairingDetail(remote []byte, normalized string, state shipapi.ConnectionState) {
+	// Select can report Queued while the operator still holds a reservation.
+	if state == shipapi.ConnectionStateQueued {
+		if sink, ok := facade.coordinator.(firstTrustCandidateSelectionSink); ok && sink.awaitingOperatorConnect(remote) {
+			return
+		}
+	}
+	facade.beginAttempt(remote, normalized)
+}
+
+func (coordinator *firstTrustCoordinator) awaitingOperatorConnect(remote []byte) bool {
+	coordinator.mu.Lock()
+	defer coordinator.mu.Unlock()
+	selection := coordinator.candidateSelection
+	return selection != nil && selection.operatorReservation && !selection.connectIssued && bytes.Equal(selection.remote, remote)
 }
 
 func (coordinator *firstTrustCoordinator) markSelectedConnectIssued(candidateRef, expectedSKI string) *firstTrustCandidateSelection {

@@ -378,9 +378,9 @@ func newIssue124OperatorRealPath(t *testing.T) *issue124OperatorRealPath {
 	}
 
 	var permit shipapi.OutgoingAttemptPermit
-	service.selectHook = func(_ string, expectedSKI string) error {
-		facade.ServicePairingDetailUpdate(expectedSKI, shipapi.NewConnectionStateDetail(shipapi.ConnectionStateQueued, nil))
-		handle, prepareErr := outgoing.Prepare(issue75SHIPRequest(expectedSKI, "peer.invalid"))
+	service.connectHook = func(_ shipapi.PairingCandidateReservation) error {
+		facade.ServicePairingDetailUpdate(issue56SKIA, shipapi.NewConnectionStateDetail(shipapi.ConnectionStateQueued, nil))
+		handle, prepareErr := outgoing.Prepare(issue75SHIPRequest(issue56SKIA, "peer.invalid"))
 		if prepareErr != nil {
 			return prepareErr
 		}
