@@ -80,6 +80,7 @@ type runtimeGraphObservation struct {
 	PairingState      string
 	Visible           bool
 	Paired            bool
+	pairingLineage    [32]byte
 	Since             time.Time
 	ServiceIDs        []string
 	Devices           []runtimeDeviceObservation

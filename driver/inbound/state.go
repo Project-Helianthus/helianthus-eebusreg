@@ -1,8 +1,10 @@
 package inbound
 
 import (
-	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	"maps"
 	"slices"
+
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 )
 
 type world struct {
@@ -12,11 +14,23 @@ type world struct {
 	notes            []note
 	stopped          map[string]map[uint64]struct{}
 	revoked          map[string]struct{}
+	pairings         map[string]pairedGeneration
+	retiredPairings  map[peerLineage]struct{}
 	withdrawn        []builtLink
 	writes           map[string]writeCall
 	commands         []commandRoute
 	curveWithdrawals []semreg.CandidateID
 	targets          map[string]callTarget
+}
+
+type pairedGeneration struct {
+	lineage    [32]byte
+	generation uint64
+}
+
+type peerLineage struct {
+	ski     string
+	lineage [32]byte
 }
 
 type note struct {
@@ -75,13 +89,15 @@ type placedFact struct {
 
 func freshWorld() *world {
 	return &world{
-		nodes:   map[string]placedNode{},
-		facts:   map[string]placedFact{},
-		extras:  map[string]map[string]string{},
-		stopped: map[string]map[uint64]struct{}{},
-		revoked: map[string]struct{}{},
-		writes:  map[string]writeCall{},
-		targets: map[string]callTarget{},
+		nodes:           map[string]placedNode{},
+		facts:           map[string]placedFact{},
+		extras:          map[string]map[string]string{},
+		stopped:         map[string]map[uint64]struct{}{},
+		revoked:         map[string]struct{}{},
+		pairings:        map[string]pairedGeneration{},
+		retiredPairings: map[peerLineage]struct{}{},
+		writes:          map[string]writeCall{},
+		targets:         map[string]callTarget{},
 	}
 }
 
@@ -106,9 +122,9 @@ func (w *world) clone() *world {
 			next.stopped[ski][generation] = struct{}{}
 		}
 	}
-	for ski := range w.revoked {
-		next.revoked[ski] = struct{}{}
-	}
+	next.revoked = maps.Clone(w.revoked)
+	next.pairings = maps.Clone(w.pairings)
+	next.retiredPairings = maps.Clone(w.retiredPairings)
 	for key, call := range w.writes {
 		next.writes[key] = call
 	}
@@ -137,6 +153,20 @@ func copyFact(fact placedFact) placedFact {
 		fact.text = &value
 	}
 	return fact
+}
+
+func (w *world) settleFactRevisions(previous *world) {
+	for path, fact := range w.facts {
+		prior, ok := previous.facts[path]
+		if !ok || fact.revision <= prior.revision+1 {
+			continue
+		}
+		fact.revision = prior.revision
+		if !sameObservation(prior, fact) {
+			fact.revision++
+		}
+		w.facts[path] = fact
+	}
 }
 
 func (w *world) extra(slot, local, value string) {

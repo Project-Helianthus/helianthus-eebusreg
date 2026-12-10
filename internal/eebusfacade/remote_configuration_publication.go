@@ -39,6 +39,7 @@ func (useCases *remoteUseCases) qualifiedReadings(observation runtimeGraphObserv
 	if !observation.Paired || observation.SessionState != "connected" || session == 0 {
 		return notice
 	}
+	notice.PairingLineage = observation.pairingLineage
 	useCases.mu.Lock()
 	defer useCases.mu.Unlock()
 	remote := useCases.remotes[observation.RemoteSKI]
@@ -319,7 +320,7 @@ func (handler *runtimeServiceHandler) reconcileQualifiedReadingsTrust() {
 			useCases.requestInboundCommands(observation.RemoteSKI, observation.SessionIndex)
 		}
 		notice := useCases.qualifiedReadings(observation)
-		if !observation.Paired || len(notice.Configuration) != 0 || len(notice.AggregateEnergy) != 0 || len(notice.BatterySOC) != 0 ||
+		if !observation.Paired || notice.PairingLineage != ([32]byte{}) || len(notice.Configuration) != 0 || len(notice.AggregateEnergy) != 0 || len(notice.BatterySOC) != 0 ||
 			len(notice.RoomSetpoints) != 0 || len(notice.Commands) != 0 {
 			handler.notifySource(notice)
 		}

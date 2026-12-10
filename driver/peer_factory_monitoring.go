@@ -21,9 +21,10 @@ type peerMonitoring struct {
 }
 
 type peerMonitoringGeneration struct {
-	generation uint64
-	published  bool
-	retired    bool
+	generation      uint64
+	published       bool
+	retired         bool
+	lineageRequired bool
 }
 
 func (monitoring *peerMonitoring) start(session semdriver.Session) error {
@@ -92,15 +93,13 @@ func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice) e
 		(notice.Generation == current.generation && current.retired) {
 		return nil
 	}
-	if current.published && (current.generation < notice.Generation || notice.Kind == eebusfacade.RemoteSourceGenerationStopped) {
-		if _, err := monitoring.publisher.StopGeneration(context.Background(), monitoring.session, notice.SKI, current.generation); err != nil {
-			return err
-		}
-		current = peerMonitoringGeneration{generation: notice.Generation}
-		monitoring.active[notice.SKI] = current
-	}
 	if notice.Kind == eebusfacade.RemoteSourceGenerationStopped {
-		monitoring.active[notice.SKI] = peerMonitoringGeneration{generation: notice.Generation, retired: true}
+		if current.published || current.lineageRequired {
+			if _, err := monitoring.publisher.StopGeneration(context.Background(), monitoring.session, notice.SKI, current.generation); err != nil {
+				return err
+			}
+		}
+		monitoring.active[notice.SKI] = peerMonitoringGeneration{generation: notice.Generation, retired: true, lineageRequired: current.lineageRequired}
 		return nil
 	}
 	remote := configurationRemote(notice.SKI, notice.Generation, notice.Configuration)
@@ -108,18 +107,46 @@ func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice) e
 	appendBatterySOC(&remote, notice.BatterySOC)
 	appendRoomSetpoints(&remote, notice.RoomSetpoints)
 	appendInboundCommandEntities(&remote, notice.Commands)
-	if len(remote.Entities) == 0 {
-		if current.generation != notice.Generation || !current.published {
-			monitoring.active[notice.SKI] = peerMonitoringGeneration{generation: notice.Generation}
-			return nil
+	remote.Ready = len(remote.Entities) != 0
+	if !remote.Ready && !current.published && current.lineageRequired && notice.Generation == current.generation {
+		return nil
+	}
+	if notice.PairingLineage != ([32]byte{}) {
+		pairing := eebusfacade.InboundPairing{SKI: notice.SKI, Generation: notice.Generation, Lineage: notice.PairingLineage}
+		ctx := pairing.Context(context.Background(), notice.Commands)
+		if _, err := monitoring.publisher.Apply(ctx, monitoring.session, []inbound.Remote{remote}); err != nil {
+			return err
 		}
-		remote.Ready = false
+		if pairing.Admitted {
+			monitoring.active[notice.SKI] = peerMonitoringGeneration{
+				generation: notice.Generation, lineageRequired: true,
+				published: remote.Ready || (current.published && current.generation == notice.Generation),
+			}
+		}
+		return nil
 	}
 	ctx := eebusfacade.WithInboundCommands(context.Background(), notice.SKI, notice.Generation, notice.Commands)
+	if current.lineageRequired && (remote.Ready || notice.Generation != current.generation) {
+		return nil
+	}
+	if current.published && current.generation < notice.Generation {
+		if _, err := monitoring.publisher.StopGeneration(ctx, monitoring.session, notice.SKI, current.generation); err != nil {
+			return err
+		}
+		current = peerMonitoringGeneration{generation: notice.Generation}
+		monitoring.active[notice.SKI] = current
+	}
+	if !remote.Ready {
+		if current.generation != notice.Generation || !current.published {
+			current.generation = notice.Generation
+			monitoring.active[notice.SKI] = current
+			return nil
+		}
+	}
 	if _, err := monitoring.publisher.Apply(ctx, monitoring.session, []inbound.Remote{remote}); err != nil {
 		return err
 	}
-	monitoring.active[notice.SKI] = peerMonitoringGeneration{generation: notice.Generation, published: true}
+	monitoring.active[notice.SKI] = peerMonitoringGeneration{generation: notice.Generation, published: true, lineageRequired: current.lineageRequired}
 	return nil
 }
 
@@ -134,7 +161,8 @@ func (monitoring *peerMonitoring) revoke(ctx context.Context, ski string) error 
 	}
 	_, err := monitoring.publisher.Revoke(ctx, monitoring.session, ski)
 	if err == nil {
-		delete(monitoring.active, ski)
+		current := monitoring.active[ski]
+		monitoring.active[ski] = peerMonitoringGeneration{generation: current.generation, retired: true, lineageRequired: true}
 	}
 	return err
 }
@@ -143,7 +171,8 @@ func configurationRemote(ski string, generation uint64, values []eebusfacade.Qua
 	remote := inbound.Remote{SKI: ski, Generation: generation, Ready: true}
 	entities := make(map[string]int)
 	for _, value := range values {
-		if value.Generation != generation || value.ObservedAt.IsZero() || len(value.Entity) == 0 {
+		if value.Generation != generation || value.ObservedAt.IsZero() || len(value.Entity) == 0 || value.Device == "" ||
+			(remote.Device != "" && remote.Device != value.Device) {
 			continue
 		}
 		remote.Device = value.Device

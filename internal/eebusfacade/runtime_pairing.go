@@ -77,6 +77,7 @@ type RemoteSourceNotice struct {
 	Kind            string
 	SKI             string
 	Generation      uint64
+	PairingLineage  [32]byte
 	Value           string
 	ObservedAt      time.Time
 	Priority        int32

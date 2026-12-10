@@ -23,6 +23,7 @@ type trustAdminRemoteProjection struct {
 	configuredIndex int
 	state           string
 	paired          bool
+	lineage         [32]byte
 }
 
 type trustAdminProjectionBinding struct {
@@ -101,6 +102,7 @@ func applyTrustAdminProjection(graph []runtimeGraphObservation, remotes []string
 		for index := range graph {
 			graph[index].PairingState = "unknown"
 			graph[index].Paired = false
+			graph[index].pairingLineage = [32]byte{}
 			graph[index].TrustDegradation = "denied-trust"
 		}
 		return
@@ -112,6 +114,7 @@ func applyTrustAdminProjection(graph []runtimeGraphObservation, remotes []string
 		}
 		graph[index].PairingState = result.state
 		graph[index].Paired = result.paired
+		graph[index].pairingLineage = result.lineage
 		graph[index].TrustDegradation = projection.degradation
 	}
 }
@@ -199,6 +202,7 @@ func (coordinator *firstTrustCoordinator) captureTrustAdminProjectionLocked() tr
 
 	for index, remote := range coordinator.trustAdminProjection.remotes {
 		matches := 0
+		var lineage [32]byte
 		for _, association := range coordinator.controlView.associations {
 			if !bytes.Equal(association.subject, remote) ||
 				!firstTrustAssociationUsable(association, coordinator.controlView.control.associationLineage) ||
@@ -206,10 +210,12 @@ func (coordinator *firstTrustCoordinator) captureTrustAdminProjectionLocked() tr
 				continue
 			}
 			matches++
+			lineage = association.lineage
 		}
 		if matches == 1 {
 			projection.remotes[index].state = "paired"
 			projection.remotes[index].paired = true
+			projection.remotes[index].lineage = lineage
 		}
 	}
 	return projection
