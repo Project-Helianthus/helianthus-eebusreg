@@ -60,9 +60,6 @@ func (w *world) ingest(remotes []Remote) error {
 }
 
 func (w *world) ingestRemote(remote Remote) error {
-	if _, revoked := w.revoked[remote.SKI]; revoked {
-		return nil
-	}
 	if !remote.Ready {
 		w.markUnavailable(remote.SKI)
 		return nil
@@ -207,8 +204,10 @@ func (w *world) noteUnresolved(device string) {
 }
 
 func (w *world) markUnavailable(ski string) {
+	current := w.pairings[ski]
 	for path, fact := range w.facts {
-		if fact.ski != ski || fact.withdrawn || fact.availability == semreg.AvailabilityUnavailable {
+		if fact.ski != ski || fact.withdrawn || fact.availability == semreg.AvailabilityUnavailable ||
+			(current.generation != 0 && fact.generation != current.generation) {
 			continue
 		}
 		fact.availability = semreg.AvailabilityUnavailable
@@ -254,16 +253,23 @@ func (w *world) stop(ski string, generation uint64) {
 
 func (w *world) revoke(ski string) {
 	w.revoked[ski] = struct{}{}
+	if current, ok := w.pairings[ski]; ok {
+		w.retiredPairings[peerLineage{ski, current.lineage}] = struct{}{}
+	}
 	for path, fact := range w.facts {
 		if fact.ski != ski || fact.withdrawn {
 			continue
 		}
-		fact.withdrawn = true
-		fact.availability = semreg.AvailabilityWithdrawn
-		fact.revision++
-		w.facts[path] = fact
+		w.facts[path] = withdrawFact(fact)
 	}
 	w.dropRemote(ski)
+}
+
+func withdrawFact(fact placedFact) placedFact {
+	fact.withdrawn = true
+	fact.availability = semreg.AvailabilityWithdrawn
+	fact.revision++
+	return fact
 }
 
 type elementKey struct {
@@ -271,23 +277,41 @@ type elementKey struct {
 	fact string
 }
 
+type rankedElement struct {
+	elementKey
+	priority int32
+}
+
 func (w *world) equalPriorities() error {
-	seen := map[elementKey]placedFact{}
+	seen := map[rankedElement]placedFact{}
 	for _, fact := range w.facts {
 		if fact.withdrawn {
 			continue
 		}
-		key := elementKey{fact.slot, fact.fact}
+		key := rankedElement{elementKey{fact.slot, fact.fact}, fact.priority}
 		previous, ok := seen[key]
 		if !ok {
 			seen[key] = fact
 			continue
 		}
-		if previous.path != fact.path && previous.priority == fact.priority {
+		previousCurrent, current := currentFact(previous), currentFact(fact)
+		if previous.ski == "" || previous.ski != fact.ski || previousCurrent == current {
 			return errors.New("inbound: two sources of one element declare the same priority")
 		}
+		if current {
+			previous, fact = fact, previous
+		}
+		if previous.generation < fact.generation {
+			return errors.New("inbound: a predecessor cannot replace a newer source")
+		}
+		seen[key] = previous
+		w.facts[fact.path] = withdrawFact(fact)
 	}
 	return nil
+}
+
+func currentFact(fact placedFact) bool {
+	return fact.availability == semreg.AvailabilityAvailable && fact.freshness != semreg.FreshnessStale
 }
 
 func trim(value string) string {

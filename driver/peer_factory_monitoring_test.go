@@ -10,12 +10,165 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/inbound"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusservicebridge"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusservicebridge/hostsession"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/manifestresult"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 )
+
+func TestManagedMonitoringReadmitsOnlyNewPairingLineage(t *testing.T) {
+	ctx := context.Background()
+	monitoring := newManagedMonitoringTest(t)
+	makeNotice := managedConfigurationNotice
+	const ski, otherSKI = "synthetic-peer", "synthetic-other-peer"
+	const device, otherDevice = "synthetic-grid", "synthetic-other-grid"
+	send := func(notice eebusfacade.RemoteSourceNotice) {
+		t.Helper()
+		if err := monitoring.source(notice); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(wantFirst, wantOther string, firstWithdrawn bool) {
+		t.Helper()
+		result, err := monitoring.publisher.Apply(ctx, monitoring.session, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		first, other := managedConfigurationFact(result, device, 3, 5, 7), managedConfigurationFact(result, otherDevice, 3, 5, 7)
+		if first.Native != wantFirst || first.Withdrawn != firstWithdrawn || first.Authoritative == firstWithdrawn ||
+			(!firstWithdrawn && (first.Availability != "available" || first.Freshness != "fresh")) ||
+			other.Native != wantOther || other.Withdrawn || !other.Authoritative || other.Freshness != "fresh" {
+			t.Fatalf("managed pairing state: first=%+v other=%+v", first, other)
+		}
+	}
+	send(makeNotice(ski, device, 1, 4, 35))
+	send(makeNotice(otherSKI, otherDevice, 1, 4, 20))
+	send(makeNotice(ski, device, 2, 5, 99))
+	check("35e0", "20e0", false)
+
+	if err := monitoring.revoke(ctx, ski); err != nil {
+		t.Fatal(err)
+	}
+	send(makeNotice(ski, device, 1, 4, 99))
+	send(makeNotice(ski, device, 1, 8, 99))
+	send(makeNotice(ski, device, 0, 8, 99))
+	send(makeNotice(ski, device, 2, 4, 99))
+	check("35e0", "20e0", true)
+
+	successor := makeNotice(ski, device, 2, 5, 40)
+	handoff := successor
+	handoff.Configuration = nil
+	send(handoff)
+	send(makeNotice(ski, device, 1, 5, 99))
+	check("35e0", "20e0", true)
+	lateValue := makeNotice(ski, device, 1, 4, 99).Configuration[0]
+	successor.Configuration = append(successor.Configuration, lateValue)
+	send(successor)
+	send(makeNotice(ski, device, 1, 5, 99))
+	send(makeNotice(ski, device, 2, 4, 99))
+	send(makeNotice(ski, device, 0, 5, 99))
+	send(eebusfacade.RemoteSourceNotice{Kind: eebusfacade.RemoteSourceGenerationStopped, SKI: ski, Generation: 4})
+	send(makeNotice(otherSKI, otherDevice, 1, 5, 25))
+	check("40e0", "25e0", false)
+
+	if err := monitoring.revoke(ctx, ski); err != nil {
+		t.Fatal(err)
+	}
+	send(makeNotice(ski, device, 1, 9, 99))
+	check("40e0", "25e0", true)
+}
+
+func TestManagedMonitoringSelectsOneCurrentAddress(t *testing.T) {
+	ctx := context.Background()
+	for _, field := range []string{"feature", "key"} {
+		t.Run(field, func(t *testing.T) {
+			monitoring := newManagedMonitoringTest(t)
+			const ski, device = "synthetic-peer", "synthetic-grid"
+			first := managedConfigurationNotice(ski, device, 1, 4, 35)
+			if err := monitoring.source(first); err != nil {
+				t.Fatal(err)
+			}
+			successor := managedConfigurationNotice(ski, device, 1, 5, 40)
+			handoff := successor
+			handoff.Configuration = nil
+			for range 2 {
+				if err := monitoring.source(handoff); err != nil {
+					t.Fatal(err)
+				}
+			}
+			retained, err := monitoring.publisher.Apply(ctx, monitoring.session, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			old := managedConfigurationFact(retained, device, 3, 5, 7)
+			if old.Native != "35e0" || old.Generation != 4 || old.Freshness != "stale" || old.Availability != "available" || !old.Authoritative {
+				t.Fatalf("lineage-only handoff changed the retained reading: %+v", old)
+			}
+			if field == "feature" {
+				successor.Configuration[0].Feature++
+			} else {
+				successor.Configuration[0].Key++
+			}
+			if err := monitoring.source(successor); err != nil {
+				t.Fatalf("address replacement: %v", err)
+			}
+			alternative := first.Configuration[0]
+			alternative.Generation = successor.Generation
+			alternative.Coefficient = 99
+			ambiguous := successor
+			ambiguous.Configuration = append([]eebusfacade.QualifiedConfigurationValue{alternative}, successor.Configuration...)
+			if err := monitoring.source(ambiguous); err == nil || !strings.Contains(err.Error(), "same priority") {
+				t.Fatalf("competing current %s: %v", field, err)
+			}
+			result, err := monitoring.publisher.Apply(ctx, monitoring.session, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			old = managedConfigurationFact(result, device, 3, 5, 7)
+			address := successor.Configuration[0]
+			current := managedConfigurationFact(result, device, 3, address.Feature, address.Key)
+			if old.Native != "35e0" || old.Generation != 4 || old.Freshness != "stale" || !old.Withdrawn || old.Authoritative ||
+				current.Native != "40e0" || current.Generation != 5 || current.Freshness != "fresh" || current.Withdrawn || !current.Authoritative {
+				t.Fatalf("address history and authority: old=%+v current=%+v", old, current)
+			}
+		})
+	}
+}
+
+func newManagedMonitoringTest(t *testing.T) *peerMonitoring {
+	t.Helper()
+	session := hostsession.Open(t, Kind, "monitoring", NewFactory().Descriptor())
+	monitoring := new(peerMonitoring)
+	if err := monitoring.start(session); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(monitoring.close)
+	return monitoring
+}
+
+func managedConfigurationNotice(ski, device string, lineage byte, generation uint64, value int64) eebusfacade.RemoteSourceNotice {
+	return eebusfacade.RemoteSourceNotice{
+		Kind: eebusfacade.RemoteSourceQualifiedReadings, SKI: ski, Generation: generation, PairingLineage: [32]byte{lineage},
+		Configuration: []eebusfacade.QualifiedConfigurationValue{{
+			Device: device, Entity: []uint64{3}, Actor: "GridConnectionPoint", EntityType: "GridConnectionPointOfPremises",
+			Feature: 5, Key: 7, Field: "powerLimitationFactor", Unit: "%", Generation: generation,
+			ObservedAt: time.Unix(int64(generation), 0), Carrier: "reply", Coefficient: value,
+		}},
+	}
+}
+
+func managedConfigurationFact(result inbound.Result, device string, entity, feature, key uint64) inbound.FactView {
+	suffix := fmt.Sprintf("/device/%s/entity/%d/fact/infrastructure.limit.pv_curtailment_factor/feature/device_configuration/%d/key/%d", device, entity, feature, key)
+	for _, fact := range result.Facts {
+		if strings.HasSuffix(fact.Path, suffix) {
+			return fact
+		}
+	}
+	return inbound.FactView{}
+}
 
 func TestGridCurtailmentSourcePreservesNativeCarrierAndRank(t *testing.T) {
 	for _, test := range []struct{ entity, rank string }{

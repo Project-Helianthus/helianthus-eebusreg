@@ -35,18 +35,67 @@ func New(scope Scope) (*Publisher, error) {
 func (p *Publisher) Apply(ctx context.Context, session driver.Session, remotes []Remote) (Result, error) {
 	p.pass <- struct{}{}
 	defer func() { <-p.pass }()
-	p.remember(remotes)
-	return p.publish(ctx, session, func(next *world) error {
+	return p.apply(ctx, session, remotes, nil)
+}
+
+func (p *Publisher) ApplyPaired(ctx context.Context, session driver.Session, remote Remote, lineage [32]byte) (bool, error) {
+	p.pass <- struct{}{}
+	defer func() { <-p.pass }()
+	current := p.world.pairings[remote.SKI]
+	_, revoked := p.world.revoked[remote.SKI]
+	_, retired := p.world.retiredPairings[peerLineage{remote.SKI, lineage}]
+	_, stopped := p.world.stopped[remote.SKI][remote.Generation]
+	if remote.SKI == "" || remote.Generation == 0 || lineage == ([32]byte{}) || retired || stopped ||
+		remote.Generation < current.generation ||
+		(revoked && remote.Generation == current.generation) ||
+		(!revoked && current.generation != 0 && current.lineage != lineage) {
+		return false, nil
+	}
+
+	paired := pairedGeneration{lineage: lineage, generation: remote.Generation}
+	if !remote.Ready && (current.generation == 0 || revoked) {
+		delete(p.world.revoked, remote.SKI)
+		p.world.pairings[remote.SKI] = paired
+		return true, nil
+	}
+
+	var remotes []Remote
+	if remote.Ready || remote.Generation == current.generation {
+		remotes = []Remote{remote}
+	}
+	_, err := p.apply(ctx, session, remotes, func(next *world) {
+		if !revoked && current.generation != 0 && current.generation < remote.Generation {
+			next.stop(remote.SKI, current.generation)
+			next.dropScopedCommands(remote.SKI, current.generation)
+		}
+		delete(next.revoked, remote.SKI)
+		next.pairings[remote.SKI] = paired
+	})
+	return err == nil, err
+}
+
+func (p *Publisher) apply(ctx context.Context, session driver.Session, remotes []Remote, prepare func(*world)) (Result, error) {
+	admitted := make([]Remote, 0, len(remotes))
+	result, err := p.publish(ctx, session, func(next *world) error {
+		if prepare != nil {
+			prepare(next)
+		}
 		for _, remote := range remotes {
+			_, revoked := next.revoked[remote.SKI]
+			current := next.pairings[remote.SKI]
+			if revoked || (prepare == nil && current.generation != 0 && (remote.Ready || remote.Generation != current.generation)) {
+				continue
+			}
+			admitted = append(admitted, remote)
 			if !remote.Ready {
 				next.dropScopedCommands(remote.SKI, remote.Generation)
 			}
 		}
-		if err := next.ingest(remotes); err != nil {
+		if err := next.ingest(admitted); err != nil {
 			return err
 		}
 		if source, ok := ctx.(inboundCommandSource); ok {
-			for _, remote := range remotes {
+			for _, remote := range admitted {
 				if !remote.Ready || remote.Generation == 0 || remote.Device == "" {
 					continue
 				}
@@ -61,6 +110,10 @@ func (p *Publisher) Apply(ctx context.Context, session driver.Session, remotes [
 		}
 		return nil
 	})
+	if err == nil {
+		p.remember(admitted)
+	}
+	return result, err
 }
 
 // The managed source supplies qualified commands for this publication without adding
@@ -100,6 +153,7 @@ func (p *Publisher) publish(ctx context.Context, session driver.Session, mutate 
 	if err := mutate(next); err != nil {
 		return Result{}, err
 	}
+	next.settleFactRevisions(p.world)
 	next.curveWithdrawals = nil
 	for _, prior := range p.world.commands {
 		if prior.operation == withdrawCurveSlot && !slices.ContainsFunc(next.commands, func(command commandRoute) bool {

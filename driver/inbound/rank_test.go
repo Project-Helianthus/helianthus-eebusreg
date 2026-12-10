@@ -194,6 +194,49 @@ func TestEqualPriorityIsRejected(t *testing.T) {
 	}
 }
 
+func TestRetiredMonitoringAddressCanBeReplaced(t *testing.T) {
+	for _, retired := range []string{"stopped", "omitted"} {
+		t.Run(retired, func(t *testing.T) {
+			ctx := context.Background()
+			publisher, err := New(heatingScope("instance.heating"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			session := newHost()
+			first := rankedRemote()
+			first.Entities = append(first.Entities, Entity{Type: "TemperatureSensor", Address: []uint64{10}, Readings: []Reading{heat("outdoor_air_temperature", "-5")}})
+			if _, err := publisher.Apply(ctx, session, []Remote{first}); err != nil {
+				t.Fatal(err)
+			}
+			if retired == "stopped" {
+				if _, err := publisher.StopGeneration(ctx, session, first.SKI, first.Generation); err != nil {
+					t.Fatal(err)
+				}
+			}
+			next := rankedRemote()
+			next.Generation = first.Generation + 1
+			replacement := heat("outdoor_air_temperature", "-4")
+			replacement.Generation = next.Generation
+			next.Entities = append(next.Entities, Entity{Type: "TemperatureSensor", Address: []uint64{11}, Readings: []Reading{replacement}})
+			result, err := publisher.Apply(ctx, session, []Remote{next})
+			if err != nil {
+				t.Fatal(err)
+			}
+			historical, current := false, false
+			for _, fact := range result.Facts {
+				if fact.FactID != "thermal.measurement.outdoor_air_temperature" {
+					continue
+				}
+				historical = historical || (strings.Contains(fact.Path, "/entity/10/") && fact.Native == "-5" && !fact.Authoritative)
+				current = current || (strings.Contains(fact.Path, "/entity/11/") && fact.Native == "-4" && fact.Authoritative)
+			}
+			if !historical || !current {
+				t.Fatalf("historical address or current authority missing: %+v", result.Facts)
+			}
+		})
+	}
+}
+
 func publishRanked(t *testing.T, remote Remote) (Result, error) {
 	t.Helper()
 	publisher, err := New(heatingScope("instance.heating"))
