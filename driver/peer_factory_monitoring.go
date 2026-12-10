@@ -111,17 +111,21 @@ func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice) e
 	if !remote.Ready && !current.published && current.lineageRequired && notice.Generation == current.generation {
 		return nil
 	}
-	ctx := eebusfacade.WithInboundCommands(context.Background(), notice.SKI, notice.Generation, notice.Commands)
 	if notice.PairingLineage != ([32]byte{}) {
-		applied, err := monitoring.publisher.ApplyPaired(ctx, monitoring.session, remote, notice.PairingLineage)
-		if applied {
+		pairing := eebusfacade.InboundPairing{SKI: notice.SKI, Generation: notice.Generation, Lineage: notice.PairingLineage}
+		ctx := pairing.Context(context.Background(), notice.Commands)
+		if _, err := monitoring.publisher.Apply(ctx, monitoring.session, []inbound.Remote{remote}); err != nil {
+			return err
+		}
+		if pairing.Admitted {
 			monitoring.active[notice.SKI] = peerMonitoringGeneration{
 				generation: notice.Generation, lineageRequired: true,
 				published: remote.Ready || (current.published && current.generation == notice.Generation),
 			}
 		}
-		return err
+		return nil
 	}
+	ctx := eebusfacade.WithInboundCommands(context.Background(), notice.SKI, notice.Generation, notice.Commands)
 	if current.lineageRequired && (remote.Ready || notice.Generation != current.generation) {
 		return nil
 	}

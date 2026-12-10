@@ -35,7 +35,31 @@ func New(scope Scope) (*Publisher, error) {
 func (p *Publisher) Apply(ctx context.Context, session driver.Session, remotes []Remote) (Result, error) {
 	p.pass <- struct{}{}
 	defer func() { <-p.pass }()
+	if source, ok := ctx.(inboundPairingSource); ok {
+		ski, generation, lineage, admitted := source.InboundPairing()
+		if admitted == nil {
+			return Result{}, nil
+		}
+		*admitted = false
+		if len(remotes) != 1 || remotes[0].SKI != ski || remotes[0].Generation != generation {
+			return Result{}, nil
+		}
+		observation := pairedRemote{remote: remotes[0], lineage: lineage}
+		result, accepted, err := observation.ApplyPaired(ctx, session, p)
+		*admitted = accepted
+		return result, err
+	}
 	return p.apply(ctx, session, remotes, nil)
+}
+
+// The managed source supplies pairing provenance for a single publication.
+type inboundPairingSource interface {
+	InboundPairing() (ski string, generation uint64, lineage [32]byte, admitted *bool)
+}
+
+type pairedRemote struct {
+	remote  Remote
+	lineage [32]byte
 }
 
 // ApplyPaired admits an observation using the peer's authorized pairing lineage.
@@ -45,13 +69,12 @@ func (p *Publisher) Apply(ctx context.Context, session driver.Session, remotes [
 // After Revoke, admission requires a lineage that has never been retired for
 // this SKI and a newer generation. Stopped generations are rejected.
 //
-// A rejected observation returns (false, nil). A publication error returns
-// (false, err). A true result confirms admission, including a handoff that
-// publishes no readings when the remote is not ready. After admission, Apply
-// accepts only not-ready updates at the admitted generation for this SKI.
-func (p *Publisher) ApplyPaired(ctx context.Context, session driver.Session, remote Remote, lineage [32]byte) (bool, error) {
-	p.pass <- struct{}{}
-	defer func() { <-p.pass }()
+// The admission flag is false for a rejection or publication error.
+// It is true for an accepted observation, including a handoff that
+// publishes no readings when the remote is not ready. After admission,
+// an update without lineage must be not-ready and at the admitted generation.
+func (observation pairedRemote) ApplyPaired(ctx context.Context, session driver.Session, p *Publisher) (Result, bool, error) {
+	remote, lineage := observation.remote, observation.lineage
 	current := p.world.pairings[remote.SKI]
 	_, revoked := p.world.revoked[remote.SKI]
 	_, retired := p.world.retiredPairings[peerLineage{remote.SKI, lineage}]
@@ -60,21 +83,21 @@ func (p *Publisher) ApplyPaired(ctx context.Context, session driver.Session, rem
 		remote.Generation < current.generation ||
 		(revoked && remote.Generation == current.generation) ||
 		(!revoked && current.generation != 0 && current.lineage != lineage) {
-		return false, nil
+		return Result{}, false, nil
 	}
 
 	paired := pairedGeneration{lineage: lineage, generation: remote.Generation}
 	if !remote.Ready && (current.generation == 0 || revoked) {
 		delete(p.world.revoked, remote.SKI)
 		p.world.pairings[remote.SKI] = paired
-		return true, nil
+		return Result{}, true, nil
 	}
 
 	var remotes []Remote
 	if remote.Ready || remote.Generation == current.generation {
 		remotes = []Remote{remote}
 	}
-	_, err := p.apply(ctx, session, remotes, func(next *world) {
+	result, err := p.apply(ctx, session, remotes, func(next *world) {
 		if !revoked && current.generation != 0 && current.generation < remote.Generation {
 			next.stop(remote.SKI, current.generation)
 			next.dropScopedCommands(remote.SKI, current.generation)
@@ -82,7 +105,7 @@ func (p *Publisher) ApplyPaired(ctx context.Context, session driver.Session, rem
 		delete(next.revoked, remote.SKI)
 		next.pairings[remote.SKI] = paired
 	})
-	return err == nil, err
+	return result, err == nil, err
 }
 
 func (p *Publisher) apply(ctx context.Context, session driver.Session, remotes []Remote, prepare func(*world)) (Result, error) {
