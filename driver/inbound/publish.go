@@ -38,6 +38,17 @@ func (p *Publisher) Apply(ctx context.Context, session driver.Session, remotes [
 	return p.apply(ctx, session, remotes, nil)
 }
 
+// ApplyPaired admits an observation using the peer's authorized pairing lineage.
+// It requires a nonempty SKI and a nonzero SHIP generation and lineage. While
+// paired, the lineage must match and the generation must be at least the
+// admitted generation.
+// After Revoke, admission requires a lineage that has never been retired for
+// this SKI and a newer generation. Stopped generations are rejected.
+//
+// A rejected observation returns (false, nil). A publication error returns
+// (false, err). A true result confirms admission, including a handoff that
+// publishes no readings when the remote is not ready. After admission, Apply
+// accepts only not-ready updates at the admitted generation for this SKI.
 func (p *Publisher) ApplyPaired(ctx context.Context, session driver.Session, remote Remote, lineage [32]byte) (bool, error) {
 	p.pass <- struct{}{}
 	defer func() { <-p.pass }()
