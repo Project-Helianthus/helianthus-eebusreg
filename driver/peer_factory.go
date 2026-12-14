@@ -439,9 +439,16 @@ func preparePairingPublication(session semdriver.Session) (semreg.PublicationBat
 
 func inboundFamily() catalog.Family {
 	return catalog.Family{
-		FamilyID:    "eebus-inbound",
-		Name:        "eeBUS inbound",
-		NativeOwner: "Project-Helianthus/helianthus-eebusreg",
+		FamilyID:     "eebus-inbound",
+		Name:         "eeBUS inbound",
+		NativeOwner:  "Project-Helianthus/helianthus-eebusreg",
+		SemanticPack: "helianthus.pack.evse@1.0.0",
+		FurtherSemanticPacks: []string{
+			"helianthus.pack.infrastructure@1.0.0",
+			"helianthus.pack.pv@1.0.0",
+			"helianthus.pack.storage@1.1.0",
+			"helianthus.pack.thermal@1.0.0",
+		},
 		State:       semreg.QualificationQualified,
 		Composition: catalog.CompositionNotComposed,
 		Reason:      catalog.ReasonDeclaredBySpecification,
