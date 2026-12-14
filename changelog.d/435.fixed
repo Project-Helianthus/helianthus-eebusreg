@@ -1,0 +1,1 @@
+Keep reported battery state of charge in native eeBUS observations when it falls outside 0–100 pct.
