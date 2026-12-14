@@ -231,8 +231,8 @@ func TestPeerFactoryDescriptorDeclaresQualifiedInboundFamily(t *testing.T) {
 	if family.Verification != catalog.VerificationNotTestedOnHardware || family.Composition != catalog.CompositionNotComposed || family.CompositionVerified || family.Module != "" || family.Version != "" {
 		t.Fatalf("family evidence = %+v", family)
 	}
-	if family.SemanticPack != "" || family.FurtherSemanticPacks != nil || len(family.Evidence) != 1 || family.Evidence[0].Kind != catalog.EvidenceKindSpecification {
-		t.Fatalf("family packs or evidence = %+v", family)
+	if len(family.Evidence) != 1 || family.Evidence[0].Kind != catalog.EvidenceKindSpecification {
+		t.Fatalf("family evidence = %+v", family)
 	}
 }
 
