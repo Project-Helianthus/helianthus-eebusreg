@@ -670,9 +670,8 @@ func (entity *remoteRetainedEntity) observations(
 		}
 		var observations []RemoteMonitoringObservation
 		for _, sample := range entity.batteryMeasurements(announcement.announced.session) {
-			retained := remoteRetainedValue{at: sample.ObservedAt, source: sample.Carrier, session: sample.Generation}
-			number := float64(sample.Coefficient) * math.Pow10(int(sample.Scale))
-			observations = append(observations, batterySOCRule.observation("", retained.asNumber(number), sessionIndex, connected))
+			number := float64(sample.coefficient) * math.Pow10(int(sample.scale))
+			observations = append(observations, batterySOCRule.observation("", sample.observed.asNumber(number), sessionIndex, connected))
 		}
 		return observations
 	}

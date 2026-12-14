@@ -3,7 +3,7 @@ package eebusfacade
 import (
 	"context"
 	"fmt"
-	"math"
+	"math/big"
 	"slices"
 	"strconv"
 	"strings"
@@ -156,6 +156,14 @@ type remoteBatteryMeasurement struct {
 	observed map[spinemodel.MeasurementIdType]remoteRetainedValue
 }
 
+type remoteBatterySOCSample struct {
+	feature     spinemodel.AddressFeatureType
+	measurement spinemodel.MeasurementIdType
+	observed    remoteRetainedValue
+	coefficient int64
+	scale       int8
+}
+
 func (entity *remoteRetainedEntity) recordBatteryMeasurement(payload spineapi.EventPayload, value remoteRetainedValue) {
 	feature := payload.Feature
 	if isNilRawRuntimeValue(feature) || feature.Address() == nil || feature.Address().Feature == nil ||
@@ -206,18 +214,25 @@ func (remote *remoteRetainedRemote) qualifiedBatterySOC(session uint64) []Qualif
 			continue
 		}
 		for _, sample := range entity.batteryMeasurements(session) {
-			sample.Device = remote.deviceAddress
-			out = append(out, sample)
+			percent, ok := new(big.Rat).SetString(fmt.Sprintf("%de%d", sample.coefficient, sample.scale))
+			if !ok || percent.Sign() < 0 || percent.Cmp(big.NewRat(100, 1)) > 0 {
+				continue
+			}
+			out = append(out, QualifiedBatterySOC{
+				Device: remote.deviceAddress, Entity: slices.Clone(entity.address), Feature: uint64(sample.feature), Measurement: uint64(sample.measurement),
+				Generation: session, ObservedAt: sample.observed.at, Carrier: sample.observed.source,
+				Coefficient: sample.coefficient, Scale: sample.scale,
+			})
 		}
 	}
 	return out
 }
 
-func (entity *remoteRetainedEntity) batteryMeasurements(session uint64) []QualifiedBatterySOC {
+func (entity *remoteRetainedEntity) batteryMeasurements(session uint64) []remoteBatterySOCSample {
 	if entity.entityType != string(spinemodel.EntityTypeTypeBattery) || len(entity.address) == 0 {
 		return nil
 	}
-	var out []QualifiedBatterySOC
+	var out []remoteBatterySOCSample
 	for _, feature := range remoteSortedKeys(entity.batterySOC) {
 		measurement := entity.batterySOC[feature]
 		descriptions, values := measurement.descriptions.current(session), measurement.values.current(session)
@@ -235,14 +250,9 @@ func (entity *remoteRetainedEntity) batteryMeasurements(session uint64) []Qualif
 			if seen.session != session || seen.at.IsZero() || !batterySOCDescription(descriptions, id) {
 				continue
 			}
-			percent := row.Value.GetValue()
-			if math.IsNaN(percent) || percent < 0 || percent > 100 {
-				continue
-			}
-			out = append(out, QualifiedBatterySOC{
-				Entity: slices.Clone(entity.address), Feature: uint64(feature), Measurement: uint64(id),
-				Generation: session, ObservedAt: seen.at, Carrier: seen.source,
-				Coefficient: int64(*row.Value.Number), Scale: int8(remoteDeref(row.Value.Scale)),
+			out = append(out, remoteBatterySOCSample{
+				feature: feature, measurement: id, observed: seen,
+				coefficient: int64(*row.Value.Number), scale: int8(remoteDeref(row.Value.Scale)),
 			})
 		}
 	}

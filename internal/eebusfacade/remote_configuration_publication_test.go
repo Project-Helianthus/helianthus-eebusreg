@@ -788,8 +788,8 @@ func TestManagedBatterySOCQualifiesPairedMeasurement(t *testing.T) {
 			},
 		})
 	}
-	sample := func(id uint, coefficient int64, state spinemodel.MeasurementValueStateType) {
-		row := useCaseValue(id, coefficient, -2)
+	sample := func(id uint, coefficient int64, scale int, state spinemodel.MeasurementValueStateType) {
+		row := useCaseValue(id, coefficient, scale)
 		row.ValueState = &state
 		value := spinemodel.MeasurementValueTypeTypeValue
 		row.ValueType = &value
@@ -801,31 +801,81 @@ func TestManagedBatterySOCQualifiesPairedMeasurement(t *testing.T) {
 			t.Fatalf("%s supplied pack SOC: %+v", reason, got)
 		}
 	}
+	assertNative := func(want float64, observedAt time.Time, stale bool) RemoteMonitoringObservation {
+		t.Helper()
+		var native []RemoteMonitoringObservation
+		for _, monitored := range rig.snapshot().Entities {
+			if monitored.UseCase == string(spinemodel.UseCaseNameTypeMonitoringOfBattery) {
+				native = append(native, monitored.Observations...)
+			}
+		}
+		if len(native) != 1 || native[0].Name != "stateOfCharge" || native[0].Scenario != 2 ||
+			native[0].Kind != RemoteMonitoringKindNumber || native[0].Unit != "pct" || !(math.Abs(native[0].Number-want) <= 1e-12) ||
+			native[0].Source != RemoteMonitoringSourceNotify || !native[0].Updated.Equal(observedAt) || native[0].Stale != stale {
+			t.Fatalf("native MOB-021 observations = %+v, want %g pct at %s from NOTIFY (stale: %t)", native, want, observedAt, stale)
+		}
+		return native[0]
+	}
+	assertQualified := func(got []QualifiedBatterySOC, coefficient int64, observedAt time.Time) {
+		t.Helper()
+		if len(got) != 1 || got[0].Device != rig.address || !slices.Equal(got[0].Entity, []uint64{3}) ||
+			got[0].Feature != 7 || got[0].Measurement != 47 || got[0].Coefficient != coefficient || got[0].Scale != -2 ||
+			got[0].Generation != 1 || got[0].Carrier != RemoteMonitoringSourceNotify || !got[0].ObservedAt.Equal(observedAt) {
+			t.Fatalf("qualified native MOB-021 witness = %+v, want %de-2 pct at %s", got, coefficient, observedAt)
+		}
+	}
 	normal := spinemodel.MeasurementValueStateTypeNormal
 	describe(spinemodel.UnitOfMeasurementTypepct)
-	sample(47, 6739, normal)
+	sample(47, 6739, -2, normal)
 	absent("unannounced measurement")
 	announce(spinemodel.UseCaseActorTypeBatterySystem, 2)
 	absent("wrong actor")
 	announce(spinemodel.UseCaseActorTypeBattery, 1)
 	absent("wrong scenario")
-	sample(48, 6739, normal)
+	sample(48, 6739, -2, normal)
 	announce(spinemodel.UseCaseActorTypeBattery, 2)
 	absent("wrong ID")
 	original := feature
 	feature = spine.NewFeatureRemote(8, entity, spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeServer)
 	entity.AddFeature(feature)
-	sample(47, 6739, normal)
+	sample(47, 6739, -2, normal)
 	absent("value from a different Measurement feature")
 	feature = original
 	describe("")
-	sample(47, 6739, normal)
+	sample(47, 6739, -2, normal)
 	absent("missing unit")
 	describe(spinemodel.UnitOfMeasurementTypepct)
-	sample(47, 6739, spinemodel.MeasurementValueStateTypeError)
+	sample(47, 6739, -2, spinemodel.MeasurementValueStateTypeError)
 	absent("invalid native value state")
-	sample(47, 10001, normal)
-	absent("out-of-range percentage")
+	rig.clock.set(rig.clock.Now().Add(time.Second))
+	for _, percentage := range []struct {
+		coefficient int64
+		scale       int
+		number      float64
+		qualified   bool
+	}{
+		{10001, -2, 100.01, false},
+		{-1, -2, -0.01, false},
+		{100000000000000001, -15, 100, false},
+		{0, -2, 0, true},
+		{10000, -2, 100, true},
+	} {
+		observedAt := rig.clock.Now()
+		sample(47, percentage.coefficient, percentage.scale, normal)
+		rig.clock.set(observedAt.Add(time.Second))
+		if percentage.qualified {
+			got := rig.useCases.qualifiedReadings(handler.remoteMonitoringObservations()[0]).BatterySOC
+			assertQualified(got, percentage.coefficient, observedAt)
+		} else {
+			absent("out-of-range percentage")
+		}
+		assertNative(percentage.number, observedAt, false)
+		if !percentage.qualified {
+			rig.sessions.set(1, false)
+			assertNative(percentage.number, observedAt, true)
+			rig.sessions.set(1, true)
+		}
+	}
 
 	before := len(notices)
 	selected := useCaseValue(47, 6739, -2)
@@ -840,28 +890,14 @@ func TestManagedBatterySOCQualifiesPairedMeasurement(t *testing.T) {
 	if len(notices) != before+1 {
 		t.Fatal("Battery Measurement event did not reach managed publication")
 	}
-	got := notices[before].BatterySOC
-	if len(got) != 1 || got[0].Device != rig.address || !slices.Equal(got[0].Entity, []uint64{3}) ||
-		got[0].Feature != 7 || got[0].Measurement != 47 || got[0].Coefficient != 6739 || got[0].Scale != -2 ||
-		got[0].Generation != 1 || got[0].Carrier != RemoteMonitoringSourceNotify || !got[0].ObservedAt.Equal(rig.clock.Now()) {
-		t.Fatalf("qualified native MOB-021 witness = %+v", got)
-	}
-	var native []RemoteMonitoringObservation
-	for _, monitored := range rig.snapshot().Entities {
-		if monitored.UseCase == string(spinemodel.UseCaseNameTypeMonitoringOfBattery) {
-			native = append(native, monitored.Observations...)
-		}
-	}
-	if len(native) != 1 || native[0].Name != "stateOfCharge" || native[0].Scenario != 2 ||
-		native[0].Unit != "pct" || math.Abs(native[0].Number-67.39) > 1e-12 || native[0].Stale {
-		t.Fatalf("native MOB-021 observations = %+v", native)
-	}
-	t.Logf("MANIFEST_FIELD field=native.stateOfCharge.value expected=67.39 observed=%.2f", native[0].Number)
-	t.Logf("MANIFEST_FIELD field=native.stateOfCharge.unit expected=pct observed=%s", native[0].Unit)
+	assertQualified(notices[before].BatterySOC, 6739, rig.clock.Now())
+	native := assertNative(67.39, rig.clock.Now(), false)
+	t.Logf("MANIFEST_FIELD field=native.stateOfCharge.value expected=67.39 observed=%.2f", native.Number)
+	t.Logf("MANIFEST_FIELD field=native.stateOfCharge.unit expected=pct observed=%s", native.Unit)
 	paired = false
 	absent("unpaired peer")
 	before = len(notices)
-	sample(47, 6739, normal)
+	sample(47, 6739, -2, normal)
 	if len(notices) != before {
 		t.Fatalf("unpaired peer emitted managed notices: %+v", notices[before:])
 	}
@@ -869,6 +905,6 @@ func TestManagedBatterySOCQualifiesPairedMeasurement(t *testing.T) {
 	rig.sessions.set(2, true)
 	handler.observations[ski] = rig.observation(true)
 	announce(spinemodel.UseCaseActorTypeBattery, 2)
-	sample(47, 6739, normal)
+	sample(47, 6739, -2, normal)
 	absent("previous generation description")
 }
