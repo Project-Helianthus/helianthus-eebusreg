@@ -34,6 +34,7 @@ const Kind semdriver.DriverKind = "eebus-inbound"
 type Factory struct {
 	gate    chan struct{}
 	planned map[semdriver.InstanceKey]eebusruntime.Config
+	vehiclePeerFixtures
 }
 
 // NewFactory returns the eeBUS driver factory a host registers.
@@ -101,7 +102,7 @@ func (f *Factory) Construct(_ context.Context, plan semdriver.InstancePlan) (sem
 	if !ok {
 		return nil, errors.New("instance was not planned by this factory")
 	}
-	return New(plan.Instance, config)
+	return f.constructPeer(plan.Instance, config)
 }
 
 // New validates key and config and returns one stopped instance. It does not
