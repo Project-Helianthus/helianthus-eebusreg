@@ -1,8 +1,17 @@
 const Kind
+func Factory.AttachVehiclePeerFixture
 func Factory.BindFlags
 func Factory.Construct
 func Factory.Descriptor
 func Factory.Plan
 func New
 func NewFactory
+func VehiclePeerFixture.Attach
+func VehiclePeerFixturePeer.Disconnect
+func VehiclePeerFixturePeer.Notify
+func VehiclePeerFixturePeer.Reply
+func VehiclePeerFixturePeer.Traffic
 type Factory
+type VehiclePeerFixture
+type VehiclePeerFixturePeer
+type VehiclePeerFixtureRead

@@ -2,6 +2,7 @@ package eebusfacade
 
 import (
 	"errors"
+	"io"
 	"sort"
 	"sync"
 	"time"
@@ -86,6 +87,11 @@ func (session *outputSession) open() (*OutputNode, error) {
 // service is prepared. Without one it fails and composes nothing.
 func OpenOutputNode(backend Backend) (*OutputNode, error) {
 	owner, ok := backend.(*serviceBackend)
+	if !ok {
+		if prepared, wrapped := backend.(interface{ PreparedOutputServiceOwner() io.Closer }); wrapped {
+			owner, ok = prepared.PreparedOutputServiceOwner().(*serviceBackend)
+		}
+	}
 	if !ok || owner == nil {
 		return nil, errOutputNode
 	}
