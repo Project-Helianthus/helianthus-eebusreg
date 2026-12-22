@@ -182,6 +182,12 @@ func TestChargerOutputFeatureReject(t *testing.T) {
 	// measurement: power monitoring is withdrawn and named. Commissioning keeps device diagnosis.
 	// electrical connection: power monitoring is withdrawn and named, and the measurement it
 	// would add is not added. Commissioning keeps device diagnosis.
+	// The withdrawn use case is not announced and the other one still is.
+	rejectedUseCases := map[string]string{
+		"device diagnosis":      useCaseEVSECommissioning,
+		"measurement":           useCasePowerMonitoring,
+		"electrical connection": useCasePowerMonitoring,
+	}
 	cases := map[string][]string{
 		"device diagnosis":      {"device diagnosis"},
 		"measurement":           {"measurement", "electrical connection"},
@@ -193,6 +199,11 @@ func TestChargerOutputFeatureReject(t *testing.T) {
 			outcome := Serve(chargerLens("bay"), evsePlacement(), board.attach)
 			if !listed(outcome.Loss, feature) {
 				t.Fatalf("loss %v", outcome.Loss)
+			}
+			for _, useCase := range []string{useCaseEVSECommissioning, useCasePowerMonitoring} {
+				if listed(outcome.Announced, useCase) == (useCase == rejectedUseCases[feature]) {
+					t.Fatalf("rejected %s announced %v", rejectedUseCases[feature], outcome.Announced)
+				}
 			}
 			for _, name := range []string{"device diagnosis", "measurement", "electrical connection"} {
 				if listed(board.names, name) == listed(withdrawn, name) {

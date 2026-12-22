@@ -262,9 +262,9 @@ func publishDetailedStates(entity spineapi.EntityLocalInterface, facts []fact, l
 	feature := serverFeature(entity, model.FeatureTypeTypeStateInformation)
 	if feature == nil {
 		feature = spine.NewFeatureLocal(entity.NextFeatureId(), entity, model.FeatureTypeTypeStateInformation, model.RoleTypeServer)
-		feature.AddFunctionType(function, true, false)
 		entity.AddFeature(feature)
 	}
+	feature.AddFunctionType(function, true, false)
 	list, _ := spine.LocalFeatureDataCopyOfType[*model.StateInformationListDataType](feature, function)
 	if list == nil {
 		list = &model.StateInformationListDataType{}

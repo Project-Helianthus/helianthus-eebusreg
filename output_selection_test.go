@@ -1,11 +1,17 @@
 package eebusruntime
 
 import (
+	"encoding/json"
 	"go/parser"
 	"go/token"
+	"net/netip"
 	"reflect"
+	"slices"
 	"strconv"
 	"testing"
+
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 )
 
 const outputSelectionTrustedSKI = "1111111111111111111111111111111111111111"
@@ -237,4 +243,173 @@ func TestOutputSelectionIsImplementationFile(t *testing.T) {
 		}
 	}
 	t.Fatal("output_selection.go does not import the facade, so the public contract type-check sees it without LensResult")
+}
+
+// A cleared reading keeps its measurement slot when the vehicle is rebuilt under
+// a moved EVSE, and a reading that never had a value gets none.
+func TestOutputSelectionRebuiltVehicleKeepsClearedMeasurementSlots(t *testing.T) {
+	service, err := eebusfacade.NewPreparedOutputService(eebusfacade.RuntimeConfig{
+		Interface: "fixture-slots", ListenPort: 4711,
+		ListenAddress: netip.MustParseAddrPort("192.0.2.1:4711"),
+	}, "0123456789abcdef0123456789abcdef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(service.Shutdown)
+	node, err := eebusfacade.OpenOutputNode(eebusfacade.NewOutputServiceBackend(service))
+	if err != nil {
+		t.Fatal(err)
+	}
+	useOutputBindingNode(t, func() (shipNode, error) { return node, nil })
+	binding, err := NewOutputBinding(nil, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	meter := LensResult{Family: "meter", ResourceID: "sub", LensAdmitted: true, RuntimeEnabled: true}
+	bay := LensResult{Family: "charger", ResourceID: "bay", LensAdmitted: true, RuntimeEnabled: true}
+	car := LensResult{Family: "ev", ResourceID: "car", ParentResourceID: "bay", ContainsCited: true, LensAdmitted: true, RuntimeEnabled: true}
+	binding.Apply(meter)
+	binding.Apply(bay)
+
+	reading := func(element, phase, unit, coefficient string, exponent int32) LensFact {
+		return LensFact{Element: element, Phase: phase, Unit: unit,
+			Value:   LensValue{Kind: "quantity", Coefficient: coefficient, Exponent: exponent},
+			Quality: LensQuality{Assertion: "observed"}}
+	}
+	held := []LensFact{
+		reading("evse.vehicle.state_of_charge", "", "unit.ratio", "5", -1),
+		reading("evse.vehicle.travel_range", "", "unit.metre", "27", 4),
+		reading("evse.ac.current", "a", "unit.ampere", "7", 0),
+		reading("evse.ac.current", "b", "unit.ampere", "8", 0),
+		reading("evse.ac.active_power", "b", "unit.watt", "16", 2),
+		reading("evse.energy.session", "", "unit.joule", "72", 5),
+	}
+	cleared := []LensFact{
+		{Element: "evse.vehicle.state_of_health"}, {Element: "evse.ac.current", Phase: "c"},
+		{Element: "evse.ac.active_power", Phase: "a"},
+	}
+	for _, fact := range held {
+		cleared = append(cleared, LensFact{Element: fact.Element, Phase: fact.Phase})
+	}
+	car.Facts = append(slices.Clone(held), reading("evse.ac.connected_phases", "", "unit.one", "3", 0))
+	binding.Apply(car)
+	car.Facts = cleared
+	binding.Apply(car)
+
+	type slot struct {
+		ID    int             `json:"measurementId"`
+		Value json.RawMessage `json:"value"`
+	}
+	want := []int{1, 9, 14, 15, 19, 21}
+	check := func(stage string) (path string) {
+		t.Helper()
+		var rows struct {
+			Values       []slot `json:"measurementData"`
+			Descriptions []slot `json:"measurementDescriptionData"`
+		}
+		for _, entity := range service.LocalDevice().Entities() {
+			if entity.EntityType() != "EV" {
+				continue
+			}
+			wire, _ := json.Marshal(entity.Address().Entity)
+			path = string(wire)
+			feature := entity.FeatureOfTypeAndRole("Measurement", "server")
+			if feature == nil {
+				t.Fatalf("%s: measurement server is missing", stage)
+			}
+			for _, data := range []any{feature.DataCopy("measurementListData"), feature.DataCopy("measurementDescriptionListData")} {
+				wire, err := json.Marshal(data)
+				if err == nil {
+					err = json.Unmarshal(wire, &rows)
+				}
+				if err != nil {
+					t.Fatalf("%s: measurement data: %v", stage, err)
+				}
+			}
+		}
+		var ids, described []int
+		for _, value := range rows.Values {
+			ids = append(ids, value.ID)
+			if value.Value != nil {
+				t.Errorf("%s: slot %d carries a cleared value %s", stage, value.ID, value.Value)
+			}
+		}
+		for _, description := range rows.Descriptions {
+			described = append(described, description.ID)
+		}
+		slices.Sort(ids)
+		slices.Sort(described)
+		if !slices.Equal(ids, want) || !slices.Equal(described, want) {
+			t.Fatalf("%s: slots %v, descriptions %v, want %v", stage, ids, described, want)
+		}
+		if !node.HasUseCaseSupport(binding.byResource["car"].address, "EV", "evStateOfCharge") {
+			t.Fatalf("%s: state of charge is not announced", stage)
+		}
+		return path
+	}
+	before := check("cleared")
+	for _, parent := range []string{"sub", "", "sub"} {
+		bay.ParentResourceID, bay.ContainsCited = parent, parent != ""
+		binding.Apply(bay)
+		after := check("rebuilt under " + strconv.Quote(parent))
+		if after == before {
+			t.Fatalf("parent %q did not move the vehicle from %s", parent, before)
+		}
+		before = after
+	}
+}
+
+func TestOutputSelectionHeldVehicleSlots(t *testing.T) {
+	observed := func(element, phase string) vehicleLeafFact {
+		return vehicleLeafFact{Element: element, Phase: phase, Assertion: semreg.AssertionObserved,
+			Value: semreg.Value{Kind: semreg.ValueQuantity, Quantity: &semreg.Quantity{}}}
+	}
+	bound := func(phase, resource string) vehicleLeafFact {
+		fact := observed("bound", phase)
+		fact.PhaseResource = resource
+		return fact
+	}
+	inferred := observed("inferred", "")
+	inferred.Assertion = semreg.AssertionInferred
+	unknown := observed("unknown", "")
+	unknown.Assertion = ""
+	empty := observed("empty", "")
+	empty.Value = semreg.Value{}
+	native := observed("native", "")
+	native.Key = &semreg.FactKey{}
+	facts := holdVehicleSlots([]vehicleLeafFact{
+		observed("element", ""), observed("other", ""), observed("phase", "a"), observed("phase", "b"),
+		bound("a", "left"), bound("b", "stale"), inferred, unknown, empty, native,
+		observed("twice", ""), observed("twice", ""),
+	}, map[string]string{"a": "left", "b": "right"})
+	slots := func(facts []vehicleLeafFact) []string {
+		var names []string
+		for _, fact := range facts {
+			if fact.Assertion == vehicleSlotHeld {
+				names = append(names, fact.Element+"/"+fact.Phase)
+			}
+		}
+		slices.Sort(names)
+		return names
+	}
+	want := []string{"bound/a", "element/", "inferred/", "other/", "phase/a", "phase/b"}
+	if got := slots(facts); !slices.Equal(got, want) {
+		t.Fatalf("held slots %v, want %v", got, want)
+	}
+	if got := slots(holdVehicleSlots(facts, map[string]string{"a": "left"})); !slices.Equal(got, want) {
+		t.Fatalf("held slots recorded again %v, want %v", got, want)
+	}
+
+	cleared := []vehicleLeafFact{{Element: "element"}, {Element: "phase", Phase: "a"}}
+	for _, partial := range []bool{false, true} {
+		for _, sameConnector := range []bool{false, true} {
+			previous := holdVehicleSlots([]vehicleLeafFact{observed("element", ""), observed("phase", "a"),
+				observed("evse.ac.current", "a")}, nil)
+			retained := retainVehicleFacts(previous, slices.Clone(cleared), partial, sameConnector)
+			kept := []string{"element/", "evse.ac.current/a", "phase/a"}
+			if got := slots(retained); !slices.Equal(got, kept) {
+				t.Fatalf("partial %v, same connector %v: held slots %v, want %v", partial, sameConnector, got, kept)
+			}
+		}
+	}
 }

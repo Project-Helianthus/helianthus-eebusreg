@@ -55,6 +55,8 @@ const (
 	electricalConnectionFeature = "electrical connection"
 )
 
+const slotHeld semreg.AssertionKind = "held"
+
 // Serialize EV updates across the handoff from fact publication to the
 // facade methods, which acquire the node lock themselves.
 var serveMu sync.Mutex
@@ -121,6 +123,14 @@ func publishVehicleFacts(node *eebusfacade.OutputNode, address, parent string, f
 		return nil, errors.New("existing EV is outside the named EVSE")
 	}
 
+	held := map[factKey]semreg.Value{}
+	for _, input := range facts {
+		if input.Assertion == slotHeld {
+			held[factKey{input.Element, input.Phase}] = input.Value
+		}
+	}
+	facts = slices.DeleteFunc(slices.Clone(facts), func(input fact) bool { return input.Assertion == slotHeld })
+
 	selected := make(map[factKey]fact, len(facts))
 	for _, input := range facts {
 		if input.PhaseResource != "" {
@@ -137,7 +147,7 @@ func publishVehicleFacts(node *eebusfacade.OutputNode, address, parent string, f
 		}
 		selected[key] = input
 	}
-	losses, err := publishMeasurements(vehicle, selected, ready)
+	losses, err := publishMeasurements(vehicle, selected, held, ready)
 	if err != nil {
 		return losses, err
 	}
