@@ -64,7 +64,7 @@ jobs:
         run: python3 scripts/preflight/routing.py checkout-tool --dest "$RUNNER_TEMP/docs-semantic" --result "$RUNNER_TEMP/routing-result.json" --head "${{ github.event.pull_request.head.sha }}" --base "${{ github.event.pull_request.base.sha }}"
       - name: Install pinned golangci-lint
         if: github.event_name != 'pull_request' || steps.route.outputs.suppress != 'true'
-        uses: golangci/golangci-lint-action@v8
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.11.4
           install-only: true
