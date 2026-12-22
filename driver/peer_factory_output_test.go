@@ -156,7 +156,7 @@ func startFactoryOutput(t *testing.T, key, iface, address string, port int, toke
 		t.Fatal(err)
 	}
 	session := &pairingSession{
-		root:    semdriver.NodeRef{Bridge: "bridge.eebus", ID: semreg.ResourceID("installations/lab/instances/eebus-inbound/" + key)},
+		root:    semdriver.NodeRef{Bridge: "bridge.eebus", ID: semreg.ResourceID("installations/lab/instances/eebusreg/" + key)},
 		methods: map[string]semdriver.NativeMethod{},
 	}
 	session.PairingSessionSurface = eebusservicebridge.NewPairingSessionSurface(session).WithInput(script)

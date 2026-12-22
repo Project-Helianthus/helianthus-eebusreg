@@ -358,7 +358,7 @@ func (*vehicleSession) RegisterExecutor(semdriver.SettingRoute, semdriver.Execut
 type vehicleNative struct{ semdriver.NativeRegistry }
 
 func (vehicleNative) Root() semdriver.NodeRef {
-	return semdriver.NodeRef{Bridge: "bridge.eebus", ID: "installations/test/instances/eebus-inbound/test.vehicle"}
+	return semdriver.NodeRef{Bridge: "bridge.eebus", ID: "installations/test/instances/eebusreg/test.vehicle"}
 }
 func (vehicleNative) Method(semdriver.NodeRef, semdriver.MethodSpec, semdriver.NativeMethod) error {
 	return nil

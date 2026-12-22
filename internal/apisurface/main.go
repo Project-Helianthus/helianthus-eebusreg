@@ -46,7 +46,7 @@ var stdlibApproval = map[string]struct{}{
 }
 
 func approvedStandardLibrary(from, packagePath string) bool {
-	if from == modulePath+"/driver" && packagePath == "flag" {
+	if from == modulePath+"/driver" && (packagePath == "flag" || packagePath == "net/http") {
 		return true
 	}
 	_, approved := stdlibApproval[packagePath]

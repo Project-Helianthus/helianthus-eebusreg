@@ -1,0 +1,1 @@
+Serve every eeBUS capability of a registered driver from the `eebusreg` namespace: administration status, partner views, the SPINE tree, native reads, snapshots, raw features and mutations. Add the owner-only operator socket and the read-only fallback, and keep the trust an existing state root holds.

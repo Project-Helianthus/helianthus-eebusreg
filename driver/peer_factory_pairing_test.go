@@ -77,7 +77,7 @@ func newPairingWorld(t *testing.T, key string) *pairingWorld {
 		t.Fatal(err)
 	}
 	session := &pairingSession{
-		root:    semdriver.NodeRef{Bridge: "bridge.eebus", ID: semreg.ResourceID("installations/lab/instances/eebus-inbound/" + key)},
+		root:    semdriver.NodeRef{Bridge: "bridge.eebus", ID: semreg.ResourceID("installations/lab/instances/eebusreg/" + key)},
 		methods: map[string]semdriver.NativeMethod{},
 	}
 	session.PairingSessionSurface = eebusservicebridge.NewPairingSessionSurface(session)
@@ -111,6 +111,10 @@ func (world *pairingWorld) call(t *testing.T, name string, body any) []byte {
 		t.Fatalf("%s: %v", name, err)
 	}
 	return result
+}
+
+func (world *pairingWorld) invoke(ctx context.Context, name string, raw []byte) ([]byte, error) {
+	return world.session.methods[name](ctx, append([]byte(nil), raw...))
 }
 
 func (world *pairingWorld) read(t *testing.T, local string) []byte {
@@ -365,11 +369,18 @@ func TestPairingUnpairedRemoteIsListedAndPublishesAfterPairing(t *testing.T) {
 	if strings.Join(world.admin.calls, ",") != strings.Join(want, ",") {
 		t.Fatalf("calls = %v", world.admin.calls)
 	}
-	if strings.Contains(string(world.call(t, "features_data_get", map[string]any{"targets": []any{}})), "pin") {
-		t.Fatal("feature read echoed a pin")
+	read := rawRequest(t, "features_data_get")
+	world.runtime.readData = eebusraw.FeatureDataGetDataV1{
+		Results: []eebusraw.ReadObservationV1{rawObservation(t, rawReadTarget(), rawBinding(), "48.5", at)}, Complete: true,
 	}
-	body, err := world.session.methods["features_data_set"](context.Background(), []byte(`{}`))
-	if err == nil || !strings.Contains(err.Error(), "raw mutation runtime is unavailable") || len(body) != 0 && strings.Contains(string(body), "abcdef12") {
+	if body, err := world.invoke(ctx, "features_data_get", read); err == nil || err.Error() != "permission_denied" || strings.Contains(string(body), "48.5") || world.runtime.reads != 0 {
+		t.Fatalf("ordinary feature read = %s, %v after %d reads", body, err, world.runtime.reads)
+	}
+	if body, err := world.invoke(withOperatorCaller(ctx), "features_data_get", read); err != nil || strings.Contains(string(body), "abcdef12") {
+		t.Fatalf("owner feature read = %s, %v", body, err)
+	}
+	body, err := world.invoke(withOperatorCaller(ctx), "features_data_set", rawRequest(t, "features_data_set"))
+	if err == nil || err.Error() != "internal" || !strings.Contains(string(body), "raw eeBUS command router is unavailable") || strings.Contains(string(body), "abcdef12") {
 		t.Fatalf("features_data_set = %s, %v", body, err)
 	}
 	if world.runtime.reads != 1 {
@@ -541,11 +552,11 @@ func TestPairingTwoInstancesPublishDistinctNamespaceMembers(t *testing.T) {
 }
 
 func TestPairingIdentityFieldsChangeIndependently(t *testing.T) {
-	base := pairingMemberKey("eebus-inbound", "heating.east", "node.east", "remotes")
+	base := pairingMemberKey("eebusreg", "heating.east", "node.east", "remotes")
 	namespace := pairingMemberKey("eebus-other", "heating.east", "node.east", "remotes")
-	instance := pairingMemberKey("eebus-inbound", "heating.west", "node.east", "remotes")
-	node := pairingMemberKey("eebus-inbound", "heating.east", "node.west", "remotes")
-	local := pairingMemberKey("eebus-inbound", "heating.east", "node.east", "sources")
+	instance := pairingMemberKey("eebusreg", "heating.west", "node.east", "remotes")
+	node := pairingMemberKey("eebusreg", "heating.east", "node.west", "remotes")
+	local := pairingMemberKey("eebusreg", "heating.east", "node.east", "sources")
 	if namespace.Namespace == base.Namespace || namespace.Instance != base.Instance || namespace.Node != base.Node || namespace.Local != base.Local {
 		t.Fatalf("namespace mutation = %+v", namespace)
 	}
@@ -709,39 +720,40 @@ func TestPairingSourceNoticeRecordsAndStopsOneRemote(t *testing.T) {
 }
 
 func TestPairingFeatureReadRecordsTheRemoteSource(t *testing.T) {
-	ski := strings.Repeat("c", 40)
+	target, binding := rawReadTarget(), rawBinding()
+	ski := target.RemoteSKI
 	world := newPairingWorld(t, "heating.east")
 	if world.runtime.sourceNotice == nil {
 		t.Fatal("start did not install the native source notice")
 	}
 	world.runtime.snapshot = remoteSnapshot(ski, eebusruntime.ObservedSessionStateV1Connected, eebusraw.PairingStatePaired, true)
 	at := time.Date(2030, 6, 7, 8, 9, 10, 0, time.UTC)
-	value, err := eebusraw.NewTypedValueV1("48.5")
-	if err != nil {
-		t.Fatal(err)
+	request := rawRequest(t, "features_data_get")
+	first := rawObservation(t, target, binding, "48.5", at)
+	world.runtime.readData = eebusraw.FeatureDataGetDataV1{Results: []eebusraw.ReadObservationV1{first}, Complete: true}
+	if _, err := world.invoke(context.Background(), "features_data_get", request); err == nil {
+		t.Fatal("an ordinary caller read raw feature data")
 	}
-	world.runtime.readData = eebusraw.FeatureDataGetDataV1{Results: []eebusraw.ReadObservationV1{{
-		Target: eebusraw.FeatureTargetV1{RemoteSKI: ski}, Runtime: eebusraw.RuntimeBindingV1{RuntimeEpoch: 2, ConnectionGeneration: 6},
-		Value: value, DataTimestamp: at,
-	}}, Complete: true}
-	if strings.Contains(string(world.call(t, "features_data_get", map[string]any{"targets": []any{}})), "pin") {
-		t.Fatal("feature read echoed a pin")
+	if _, ok := world.instance.sourceForSKI(ski); ok || world.runtime.reads != 0 {
+		t.Fatal("a refused read recorded a source")
 	}
-	encoded, err := json.Marshal(value)
+	owner := withOperatorCaller(context.Background())
+	if body, err := world.invoke(owner, "features_data_get", request); err != nil {
+		t.Fatalf("owner read = %s, %v", body, err)
+	}
+	encoded, err := json.Marshal(first.Value)
 	if err != nil {
 		t.Fatal(err)
 	}
 	recorded, ok := world.instance.sourceForSKI(ski)
-	if !ok || recorded.generation != 6 || recorded.priority != 3 || !recorded.at.Equal(at) || recorded.value != string(encoded) || len(world.session.sources) != 1 {
+	if !ok || recorded.generation != binding.ConnectionGeneration || recorded.priority != 3 || !recorded.at.Equal(first.DataTimestamp) || recorded.value != string(encoded) || len(world.session.sources) != 1 {
 		t.Fatalf("read source = %+v ok=%v declarations %d", recorded, ok, len(world.session.sources))
 	}
-	world.runtime.sourceNotice(eebusfacade.RemoteSourceNotice{Kind: eebusfacade.RemoteSourceGenerationStopped, SKI: ski, Generation: 6})
-	later, err := eebusraw.NewTypedValueV1("99")
-	if err != nil {
-		t.Fatal(err)
+	world.runtime.sourceNotice(eebusfacade.RemoteSourceNotice{Kind: eebusfacade.RemoteSourceGenerationStopped, SKI: ski, Generation: binding.ConnectionGeneration})
+	world.runtime.readData.Results = []eebusraw.ReadObservationV1{rawObservation(t, target, binding, "99", at)}
+	if body, err := world.invoke(owner, "features_data_get", request); err != nil {
+		t.Fatalf("second owner read = %s, %v", body, err)
 	}
-	world.runtime.readData.Results[0].Value = later
-	world.call(t, "features_data_get", map[string]any{"targets": []any{}})
 	recorded, _ = world.instance.sourceForSKI(ski)
 	if recorded.value != string(encoded) || !recorded.stopped || recorded.availability != "stale" {
 		t.Fatalf("retired generation accepted a read: %+v", recorded)

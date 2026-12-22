@@ -91,6 +91,15 @@ func (f *Factory) BindFlags(fs *flag.FlagSet) func() (enabled bool, options semd
 		cfg.PairingWindowMode = mode
 		return nil
 	})
+	var socketDir string
+	fs.Func("eebus-operator-socket-dir", "directory of the owner-only eeBUS operator socket (default beside the state root)", func(value string) error {
+		dir, err := validateOperatorSocketDir(value)
+		if err != nil {
+			return err
+		}
+		socketDir = dir
+		return nil
+	})
 	return func() (bool, semdriver.Config) {
 		options := peerRuntimeOptions{
 			Config: eebusruntime.Config{
@@ -98,6 +107,7 @@ func (f *Factory) BindFlags(fs *flag.FlagSet) func() (enabled bool, options semd
 			},
 			Interfaces: &cfg.Interfaces, Subnets: &cfg.Subnets, ListenPort: &cfg.ListenPort, CertificatePath: cfg.CertificatePath,
 			PrivateKeyPath: cfg.PrivateKeyPath, TrustStorePath: cfg.TrustStorePath, RemoteSKIAllowlist: &cfg.RemoteSKIAllowlist,
+			OperatorSocketDir: socketDir,
 		}
 		raw, _ := json.Marshal(options)
 		return cfg.Enabled, semdriver.Config{Enabled: cfg.Enabled, Options: raw}

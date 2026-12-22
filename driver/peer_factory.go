@@ -27,14 +27,29 @@ import (
 )
 
 // Kind is the driver kind of every instance this factory plans.
-const Kind semdriver.DriverKind = "eebus-inbound"
+const Kind semdriver.DriverKind = "eebusreg"
+
+// PrimaryInstance is the instance key a host gives the one instance it configures from flags.
+const PrimaryInstance semdriver.InstanceKey = "eebus.primary"
+
+// MetricLabel is the label value a host uses for the metrics of this driver.
+const MetricLabel = "eebus"
+
+// ReadinessKey is the key under which a host reports the readiness of this driver.
+const ReadinessKey = "eebus_readiness"
 
 // Factory plans one eeBUS instance per configured key. Each instance keeps its
 // own runtime. Create a factory with NewFactory.
 type Factory struct {
 	gate    chan struct{}
-	planned map[semdriver.InstanceKey]eebusruntime.Config
+	planned map[semdriver.InstanceKey]plannedPeer
 	vehiclePeerFixtures
+}
+
+type plannedPeer struct {
+	config    eebusruntime.Config
+	socketDir string
+	endpoint  *operatorEndpoint
 }
 
 // NewFactory returns the eeBUS driver factory a host registers.
@@ -76,14 +91,22 @@ func (f *Factory) plan(config semdriver.Config, resolve eebusInterfaceAddressRes
 	if err != nil {
 		return nil, err
 	}
+	socketDir, err := validateOperatorSocketDir(options.OperatorSocketDir)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := eebusruntime.New(decoded); err != nil {
 		return nil, err
 	}
 	f.lock()
 	if f.planned == nil {
-		f.planned = map[semdriver.InstanceKey]eebusruntime.Config{}
+		f.planned = map[semdriver.InstanceKey]plannedPeer{}
 	}
-	f.planned[key] = detachRuntimeConfig(decoded)
+	endpoint := f.planned[key].endpoint
+	if endpoint == nil {
+		endpoint = newOperatorEndpoint()
+	}
+	f.planned[key] = plannedPeer{config: detachRuntimeConfig(decoded), socketDir: socketDir, endpoint: endpoint}
 	f.unlock()
 	return []semdriver.InstancePlan{{Driver: Kind, Instance: key}}, nil
 }
@@ -97,12 +120,23 @@ func (f *Factory) Construct(_ context.Context, plan semdriver.InstancePlan) (sem
 		return nil, errors.New("plan is for another driver")
 	}
 	f.lock()
-	config, ok := f.planned[plan.Instance]
+	planned, ok := f.planned[plan.Instance]
 	f.unlock()
 	if !ok {
 		return nil, errors.New("instance was not planned by this factory")
 	}
-	return f.constructPeer(plan.Instance, config)
+	config, err := withMutationLabProfile(planned.config)
+	if err != nil {
+		return nil, err
+	}
+	instance, err := f.constructPeer(plan.Instance, config)
+	if err != nil {
+		return nil, err
+	}
+	if peer, ok := instance.(*peerInstance); ok {
+		peer.endpoint = planned.endpoint
+	}
+	return instance, nil
 }
 
 // New validates key and config and returns one stopped instance. It does not
@@ -119,8 +153,7 @@ func New(key semdriver.InstanceKey, config eebusruntime.Config) (semdriver.Insta
 	if err != nil {
 		return nil, err
 	}
-	_ = checked
-	return &peerInstance{key: key, runtime: runtime, admin: admin, config: detachRuntimeConfig(config)}, nil
+	return &peerInstance{key: key, runtime: runtime, admin: admin, readOnly: checked, config: detachRuntimeConfig(config)}, nil
 }
 
 func (f *Factory) lock() { f.gate <- struct{}{} }
@@ -132,8 +165,14 @@ type peerInstance struct {
 	key          semdriver.InstanceKey
 	runtime      eebusruntime.Runtime
 	admin        eebusruntime.AdminV1
+	readOnly     eebusruntime.Runtime
+	degraded     degradedReason
+	console      *operatorConsole
+	reads        *nativeReads
+	endpoint     *operatorEndpoint
 	config       eebusruntime.Config
 	session      semdriver.Session
+	starting     bool
 	started      bool
 	fenced       bool
 	pairing      pairingState
@@ -170,20 +209,22 @@ func (instance *peerInstance) Start(ctx context.Context, session semdriver.Sessi
 		instance.mu.Unlock()
 		return errors.New("instance withdrawn")
 	}
-	if instance.started {
+	if instance.started || instance.starting {
 		instance.mu.Unlock()
 		return errors.New("instance already started")
 	}
+	instance.starting = true
 	instance.mu.Unlock()
-	var monitoring *peerMonitoring
-	if session != nil {
-		monitoring = new(peerMonitoring)
+	if instance.config.Enabled {
+		clearStaleOperatorSocket(filepath.Clean(strings.TrimSpace(instance.config.StateRoot)))
 	}
-	if err := instance.runtime.Start(instance.transportContext(ctx, monitoring)); err != nil {
-		monitoring.close()
+	monitoring, err := instance.startRuntime(ctx, session != nil)
+	instance.mu.Lock()
+	instance.starting = false
+	if err != nil {
+		instance.mu.Unlock()
 		return err
 	}
-	instance.mu.Lock()
 	if instance.fenced {
 		instance.mu.Unlock()
 		monitoring.close()
@@ -529,6 +570,7 @@ var runtimeOptionKeys = map[string]struct{}{
 	"private_key_path":          {},
 	"trust_store_path":          {},
 	"remote_ski_allowlist":      {},
+	"operator_socket_dir":       {},
 }
 
 func (instance *peerInstance) readPairingStatus(ctx context.Context) ([]byte, error) {

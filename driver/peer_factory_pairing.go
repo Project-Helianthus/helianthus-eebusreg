@@ -1,7 +1,6 @@
 package driver
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,6 +25,7 @@ type pairingState struct {
 	nodes      map[string]semdriver.NodeRef
 	stopped    map[string]struct{}
 	seq        uint64
+	terminal   *eebusruntime.ActiveActionV1
 }
 
 const producerPriority int32 = 3
@@ -61,22 +61,6 @@ type pairingSourceView struct {
 	Stopped       bool   `json:"stopped"`
 	Declared      bool   `json:"declared"`
 	Authoritative bool   `json:"authoritative"`
-}
-
-type pairingArgs struct {
-	SKI                   string `json:"ski"`
-	DurationNS            int64  `json:"duration_ns"`
-	PIN                   string `json:"pin"`
-	IdempotencyKey        string `json:"idempotency_key"`
-	ExpectedStateRevision uint64 `json:"expected_state_revision"`
-}
-
-type pairingCallResult struct {
-	StateRevision uint64 `json:"state_revision,omitempty"`
-	Outcome       string `json:"outcome,omitempty"`
-	Replayed      bool   `json:"replayed,omitempty"`
-	ActionID      string `json:"action_id,omitempty"`
-	Code          string `json:"code,omitempty"`
 }
 
 func (instance *peerInstance) onSource(ctx context.Context, notice eebusfacade.RemoteSourceNotice) {
@@ -149,17 +133,30 @@ func (instance *peerInstance) registerPairingMethods(native semdriver.NativeRegi
 		local string
 		call  semdriver.NativeMethod
 	}{
-		{"open_pairing_window", instance.openPairingWindow},
-		{"close_pairing_window", instance.closePairingWindow},
-		{"select", instance.selectRemote},
-		{"connect", instance.connectRemote},
-		{"connect_with_pin", instance.connectRemoteWithPIN},
-		{"confirm", instance.confirmRemote},
-		{"cancel", instance.cancelRemote},
-		{"retry_trusted", instance.retryTrusted},
-		{"untrust", instance.untrustRemote},
-		{"features_data_get", instance.featuresDataGet},
-		{"features_data_set", instance.featuresDataSet},
+		{"open_pairing_window", instance.pairingMutation("open_pairing_window", instance.openPairingWindow)},
+		{"close_pairing_window", instance.pairingMutation("close_pairing_window", instance.closePairingWindow)},
+		{"select", instance.pairingMutation("select_observation", instance.selectRemote)},
+		{"connect", instance.connectMutation(false)},
+		{"connect_with_pin", instance.connectMutation(true)},
+		{"confirm", instance.pairingMutation("confirm_candidate", instance.confirmRemote)},
+		{"cancel", instance.pairingMutation("cancel_candidate", instance.cancelRemote)},
+		{"retry_trusted", instance.pairingMutation("retry_trusted_partner", instance.retryTrusted)},
+		{"untrust", instance.pairingMutation("untrust_partner", instance.untrustRemote)},
+		{"status", instance.operatorStatus},
+		{"partners", instance.operatorPartners},
+		{"spine", instance.operatorSpine},
+	}
+	for _, read := range nativeReadSpecs {
+		methods = append(methods, struct {
+			local string
+			call  semdriver.NativeMethod
+		}{read.method, instance.nativeRead(read)})
+	}
+	for _, command := range rawCommandSpecs {
+		methods = append(methods, struct {
+			local string
+			call  semdriver.NativeMethod
+		}{command.method, instance.rawCommand(command)})
 	}
 	for _, method := range methods {
 		if err := native.Method(root, pairingMethodSpec(method.local), method.call); err != nil {
@@ -200,201 +197,6 @@ func (instance *peerInstance) registerPairingView(native semdriver.NativeRegistr
 	})
 }
 
-func (instance *peerInstance) openPairingWindow(ctx context.Context, raw []byte) ([]byte, error) {
-	args, err := decodePairingArgs(raw)
-	if err != nil {
-		return nil, err
-	}
-	snapshot, err := instance.adminSnapshot(ctx, eebusruntime.AdminViewV1Trusted)
-	if err != nil {
-		return nil, err
-	}
-	result, failure := instance.admin.OpenPairingWindow(ctx, eebusruntime.OpenPairingWindowRequestV1{
-		MutationPreconditionV1: instance.precondition(args, snapshot.StateRevision),
-		Duration:               time.Duration(args.DurationNS),
-	})
-	return encodeAdminResult(result.StateRevision, string(result.Outcome), result.Replayed, "", failure)
-}
-
-func (instance *peerInstance) closePairingWindow(ctx context.Context, raw []byte) ([]byte, error) {
-	args, err := decodePairingArgs(raw)
-	if err != nil {
-		return nil, err
-	}
-	snapshot, err := instance.adminSnapshot(ctx, eebusruntime.AdminViewV1Trusted)
-	if err != nil {
-		return nil, err
-	}
-	result, failure := instance.admin.ClosePairingWindow(ctx, eebusruntime.ClosePairingWindowRequestV1{
-		MutationPreconditionV1: instance.precondition(args, snapshot.StateRevision),
-	})
-	return encodeAdminResult(result.StateRevision, string(result.Outcome), result.Replayed, "", failure)
-}
-
-func (instance *peerInstance) selectRemote(ctx context.Context, raw []byte) ([]byte, error) {
-	args, err := decodePairingArgs(raw)
-	if err != nil {
-		return nil, err
-	}
-	snapshot, err := instance.adminSnapshot(ctx, eebusruntime.AdminViewV1Discovered)
-	if err != nil {
-		return nil, err
-	}
-	observation, ok := discoveredObservation(snapshot, args.SKI)
-	if !ok {
-		return nil, errors.New("discovered partner is absent")
-	}
-	result, failure := instance.admin.Select(ctx, eebusruntime.SelectRequestV1{
-		MutationPreconditionV1: instance.precondition(args, snapshot.StateRevision),
-		Observation:            observation,
-		ExpectedSKI:            normalizeSKI(args.SKI),
-	})
-	if failure == nil {
-		instance.rememberSelection(args.SKI, result.Selection)
-	}
-	return encodeAdminResult(result.StateRevision, string(result.Outcome), result.Replayed, "", failure)
-}
-
-func (instance *peerInstance) connectRemote(ctx context.Context, raw []byte) ([]byte, error) {
-	return instance.connect(ctx, raw, false)
-}
-
-func (instance *peerInstance) connectRemoteWithPIN(ctx context.Context, raw []byte) ([]byte, error) {
-	return instance.connect(ctx, raw, true)
-}
-
-func (instance *peerInstance) connect(ctx context.Context, raw []byte, withPIN bool) ([]byte, error) {
-	args, err := decodePairingArgs(raw)
-	if err != nil {
-		return nil, err
-	}
-	selection, ok := instance.selectionFor(args.SKI)
-	if !ok {
-		return nil, errors.New("selection is absent")
-	}
-	snapshot, err := instance.adminSnapshot(ctx, eebusruntime.AdminViewV1Trusted)
-	if err != nil {
-		return nil, err
-	}
-	request := eebusruntime.ConnectRequestV1{
-		MutationPreconditionV1: instance.precondition(args, snapshot.StateRevision),
-		Selection:              selection,
-	}
-	if withPIN {
-		if args.PIN == "" {
-			return nil, errors.New("pin is required")
-		}
-		request.PIN = []byte(args.PIN)
-	}
-	result, failure := instance.admin.Connect(ctx, request)
-	for index := range request.PIN {
-		request.PIN[index] = 0
-	}
-	return encodeAdminResult(result.StateRevision, string(result.Outcome), result.Replayed, result.ActionID, failure)
-}
-
-func (instance *peerInstance) confirmRemote(ctx context.Context, raw []byte) ([]byte, error) {
-	return instance.answerCandidate(ctx, raw, true)
-}
-
-func (instance *peerInstance) cancelRemote(ctx context.Context, raw []byte) ([]byte, error) {
-	return instance.answerCandidate(ctx, raw, false)
-}
-
-func (instance *peerInstance) answerCandidate(ctx context.Context, raw []byte, confirm bool) ([]byte, error) {
-	args, err := decodePairingArgs(raw)
-	if err != nil {
-		return nil, err
-	}
-	snapshot, err := instance.adminSnapshot(ctx, eebusruntime.AdminViewV1Candidate)
-	if err != nil {
-		return nil, err
-	}
-	candidate, ok := candidateHandle(snapshot, args.SKI)
-	if !ok {
-		return nil, errors.New("candidate is absent")
-	}
-	precondition := instance.precondition(args, snapshot.StateRevision)
-	if confirm {
-		result, failure := instance.admin.Confirm(ctx, eebusruntime.ConfirmRequestV1{
-			MutationPreconditionV1: precondition,
-			Candidate:              candidate,
-			ExpectedSKI:            normalizeSKI(args.SKI),
-		})
-		return encodeAdminResult(result.StateRevision, string(result.Outcome), result.Replayed, "", failure)
-	}
-	result, failure := instance.admin.Cancel(ctx, eebusruntime.CancelRequestV1{
-		MutationPreconditionV1: precondition,
-		Candidate:              candidate,
-	})
-	return encodeAdminResult(result.StateRevision, string(result.Outcome), result.Replayed, "", failure)
-}
-
-func (instance *peerInstance) retryTrusted(ctx context.Context, raw []byte) ([]byte, error) {
-	args, partner, snapshot, err := instance.trustedPartner(ctx, raw)
-	if err != nil {
-		return nil, err
-	}
-	result, failure := instance.admin.RetryTrusted(ctx, eebusruntime.RetryTrustedRequestV1{
-		MutationPreconditionV1: instance.precondition(args, snapshot.StateRevision),
-		Partner:                partner,
-	})
-	return encodeAdminResult(result.StateRevision, string(result.Outcome), result.Replayed, "", failure)
-}
-
-func (instance *peerInstance) untrustRemote(ctx context.Context, raw []byte) ([]byte, error) {
-	args, partner, snapshot, err := instance.trustedPartner(ctx, raw)
-	if err != nil {
-		return nil, err
-	}
-	result, failure := instance.admin.Untrust(ctx, eebusruntime.UntrustRequestV1{
-		MutationPreconditionV1: instance.precondition(args, snapshot.StateRevision),
-		Partner:                partner,
-	})
-	if failure == nil {
-		instance.withdrawRemote(args.SKI)
-		instance.mu.Lock()
-		monitoring := instance.monitoring
-		instance.mu.Unlock()
-		if err := monitoring.revoke(ctx, normalizeSKI(args.SKI)); err != nil && ctx.Err() == nil {
-			slog.Error("eeBUS monitoring withdrawal failed")
-		}
-	}
-	return encodeAdminResult(result.StateRevision, string(result.Outcome), result.Replayed, "", failure)
-}
-
-func (instance *peerInstance) trustedPartner(ctx context.Context, raw []byte) (pairingArgs, eebusruntime.PartnerHandleV1, eebusruntime.AdminSnapshotV1, error) {
-	args, err := decodePairingArgs(raw)
-	if err != nil {
-		return pairingArgs{}, eebusruntime.PartnerHandleV1{}, eebusruntime.AdminSnapshotV1{}, err
-	}
-	snapshot, err := instance.adminSnapshot(ctx, eebusruntime.AdminViewV1Trusted)
-	if err != nil {
-		return pairingArgs{}, eebusruntime.PartnerHandleV1{}, eebusruntime.AdminSnapshotV1{}, err
-	}
-	partner, ok := trustedHandle(snapshot, args.SKI)
-	if !ok {
-		return pairingArgs{}, eebusruntime.PartnerHandleV1{}, eebusruntime.AdminSnapshotV1{}, errors.New("trusted partner is absent")
-	}
-	return args, partner, snapshot, nil
-}
-
-func (instance *peerInstance) featuresDataGet(ctx context.Context, raw []byte) ([]byte, error) {
-	request := eebusraw.FeatureDataGetRequestV1{}
-	if err := json.Unmarshal(raw, &request); err != nil {
-		return nil, errors.New("feature request is invalid")
-	}
-	data, terminal := instance.runtime.FeaturesDataGet(ctx, eebusraw.ReadAuthorizationV1{
-		PrincipalClass: "operator", Scope: eebusraw.AuthScopeV1RawRead, Tool: eebusraw.ToolV1FeaturesDataGet, MaskTier: eebusraw.MaskTierRaw,
-	}, request)
-	if terminal != nil {
-		return encodeCode(string(terminal.Code))
-	}
-	instance.recordRead(ctx, data)
-	body, err := json.Marshal(data)
-	return body, err
-}
-
 func (instance *peerInstance) recordRead(ctx context.Context, data eebusraw.FeatureDataGetDataV1) {
 	for _, result := range data.Results {
 		if result.Runtime.ConnectionGeneration == 0 || strings.TrimSpace(result.Target.RemoteSKI) == "" {
@@ -414,25 +216,6 @@ func (instance *peerInstance) recordRead(ctx context.Context, data eebusraw.Feat
 			logPairedValueError(ski, path, err)
 		}
 	}
-}
-
-func (instance *peerInstance) featuresDataSet(ctx context.Context, raw []byte) ([]byte, error) {
-	request := eebusraw.FeatureDataSetRequestV1{}
-	if err := json.Unmarshal(raw, &request); err != nil {
-		return nil, errors.New("feature request is invalid")
-	}
-	mutation, ok := instance.runtime.(eebusruntime.RawMutationRuntimeV1)
-	if !ok || mutation == nil {
-		return nil, errors.New("raw mutation runtime is unavailable")
-	}
-	outcome, terminal := mutation.FeaturesDataSet(ctx, eebusraw.WriteAuthorizationV1{
-		PrincipalClass: "operator", Scope: eebusraw.AuthScopeV1RawWrite, Tool: eebusraw.ToolV1FeaturesDataSet, MaskTier: eebusraw.MaskTierRaw,
-	}, request)
-	if terminal != nil {
-		return encodeCode(string(terminal.Code))
-	}
-	body, err := json.Marshal(outcome)
-	return body, err
 }
 
 func (instance *peerInstance) readRemotes(ctx context.Context) ([]byte, error) {
@@ -796,29 +579,14 @@ func (instance *peerInstance) adminSnapshot(ctx context.Context, view eebusrunti
 	admin := instance.admin
 	instance.mu.Unlock()
 	if admin == nil {
-		return eebusruntime.AdminSnapshotV1{}, errors.New("admin is unavailable")
+		return eebusruntime.AdminSnapshotV1{}, adminFailure(eebusruntime.AdminErrorCodeV1AdminBoundaryUnavailable)
 	}
 	snapshot, failure := admin.Snapshot(ctx, eebusruntime.AdminSnapshotRequestV1{View: view})
 	if failure != nil {
 		return eebusruntime.AdminSnapshotV1{}, failure
 	}
+	instance.retainTerminalAction(snapshot.ActiveAction)
 	return snapshot, nil
-}
-
-func (instance *peerInstance) precondition(args pairingArgs, revision uint64) eebusruntime.MutationPreconditionV1 {
-	key := args.IdempotencyKey
-	if key == "" {
-		instance.pairing.mu.Lock()
-		instance.pairing.seq++
-		seq := instance.pairing.seq
-		instance.pairing.mu.Unlock()
-		key = "pairing-" + strconv.FormatUint(seq, 10)
-	}
-	expected := args.ExpectedStateRevision
-	if expected == 0 {
-		expected = revision
-	}
-	return eebusruntime.MutationPreconditionV1{IdempotencyKey: key, ExpectedStateRevision: expected}
 }
 
 func (instance *peerInstance) rememberSelection(ski string, selection eebusruntime.SelectionHandleV1) {
@@ -855,38 +623,6 @@ func (instance *peerInstance) producer(ski string) semdriver.NodeRef {
 
 func (instance *peerInstance) defaultPath(ski string, generation uint64) string {
 	return string(instance.key) + "/" + ski + "/" + strconv.FormatUint(generation, 10)
-}
-
-func decodePairingArgs(raw []byte) (pairingArgs, error) {
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return pairingArgs{}, nil
-	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	args := pairingArgs{}
-	if err := decoder.Decode(&args); err != nil {
-		return pairingArgs{}, errors.New("pairing request is invalid")
-	}
-	return args, nil
-}
-
-func encodeAdminResult(revision uint64, outcome string, replayed bool, actionID string, failure *eebusruntime.AdminErrorV1) ([]byte, error) {
-	if failure != nil {
-		return encodeCode(string(failure.Code))
-	}
-	body, err := json.Marshal(pairingCallResult{StateRevision: revision, Outcome: outcome, Replayed: replayed, ActionID: actionID})
-	return body, err
-}
-
-func encodeCode(code string) ([]byte, error) {
-	if code == "" {
-		code = string(eebusruntime.AdminErrorCodeV1UnknownState)
-	}
-	body, err := json.Marshal(pairingCallResult{Code: code})
-	if err != nil {
-		return nil, err
-	}
-	return body, errors.New(code)
 }
 
 func trustedHandle(snapshot eebusruntime.AdminSnapshotV1, ski string) (eebusruntime.PartnerHandleV1, bool) {
