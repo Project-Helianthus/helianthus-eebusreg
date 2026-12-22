@@ -215,7 +215,7 @@ func TestWritableRouteSendsOnInvoke(t *testing.T) {
 	if completion.Outcome != operation.OutcomeAcknowledgedUnverified || completion.Dispatch == nil || completion.Dispatch.Delivery != operation.DeliverySent {
 		t.Fatalf("completion = %+v", completion)
 	}
-	if len(calls) != 1 || calls[0] != "semreg thermal.room.operation_set_temperature "+feature+" 6 29415" {
+	if len(calls) != 1 || calls[0] != "semreg thermal.room.operation_set_temperature "+feature+" 6 294.15" {
 		t.Fatalf("command = %v", calls)
 	}
 	if before != "29315" || setpointCoefficient(t, session.batches, route.For.Subject.ID) != "29415" {
@@ -330,7 +330,7 @@ func TestExecutorSelectsTheRegisteredSettingArgument(t *testing.T) {
 	dispatch.Request.Arguments = append([]semreg.TypedField{unrelated}, dispatch.Request.Arguments...)
 	completion, err := executor.Execute(context.Background(), dispatch)
 	if err != nil || completion.Outcome != operation.OutcomeAcknowledgedUnverified ||
-		len(sentValues) != 1 || sentValues[0] != "29415" {
+		len(sentValues) != 1 || sentValues[0] != "294.15" {
 		t.Fatalf("selected setting sent %v, completion %+v, error %v", sentValues, completion, err)
 	}
 }

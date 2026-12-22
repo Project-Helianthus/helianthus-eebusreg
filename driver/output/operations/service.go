@@ -285,12 +285,16 @@ func (s *Service) Obligation() Obligation {
 func (s *Service) obligation() Obligation {
 	switch s.state {
 	case StateInit, StateFailsafe:
+		wire := s.failsafeWatts
+		if s.use == UseCaseProduction {
+			wire = -wire
+		}
 		return Obligation{
 			State:       s.state,
 			InForce:     true,
 			Kind:        ObligationKindFailsafe,
 			Watts:       s.failsafeWatts,
-			WireWatts:   s.failsafeWatts,
+			WireWatts:   wire,
 			PowerOrigin: s.powerOrigin,
 		}
 	case StateLimited:
