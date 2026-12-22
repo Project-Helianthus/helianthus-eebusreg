@@ -303,6 +303,7 @@ func (b *OutputBinding) applyVehicle(result LensResult, original *LensResult) er
 		}
 	}
 	facts = retainVehicleFacts(entity.vehicleFacts, facts, targets.Partial, sameConnector)
+	facts = holdVehicleSlots(facts, targets.Phases)
 	resource := result.ResourceID
 	missing := slices.Clone(result.MissingElements)
 	if err := b.serveVehicle(resource, facts, targets, missing); err != nil {
@@ -354,8 +355,14 @@ func bindVehicleSetting(settings map[string]vehicleSetting, feed outputSettingFe
 }
 
 func retainVehicleFacts(previous, update []vehicleLeafFact, partial, sameConnector bool) []vehicleLeafFact {
-	type scope struct{ element, phase, resource, native string }
+	type scope struct {
+		element, phase, resource, native string
+		held                             bool
+	}
 	key := func(fact vehicleLeafFact) scope {
+		if fact.Assertion == vehicleSlotHeld {
+			return scope{element: fact.Element, phase: fact.Phase, held: true}
+		}
 		if fact.Key == nil {
 			return scope{element: fact.Element, phase: fact.Phase, resource: fact.PhaseResource}
 		}
@@ -373,7 +380,7 @@ func retainVehicleFacts(previous, update []vehicleLeafFact, partial, sameConnect
 		if _, present := replaced[key(fact)]; present {
 			continue
 		}
-		if !sameConnector && (fact.PhaseResource != "" || strings.HasPrefix(fact.Element, "evse.ac.") ||
+		if !sameConnector && fact.Assertion != vehicleSlotHeld && (fact.PhaseResource != "" || strings.HasPrefix(fact.Element, "evse.ac.") ||
 			strings.HasPrefix(fact.Element, "evse.session.") || fact.Element == "evse.energy.session") {
 			if fact.PhaseResource != "" {
 				continue
@@ -383,6 +390,38 @@ func retainVehicleFacts(previous, update []vehicleLeafFact, partial, sameConnect
 		update = append(update, fact)
 	}
 	return update
+}
+
+const vehicleSlotHeld semreg.AssertionKind = "held"
+
+func holdVehicleSlots(facts []vehicleLeafFact, phases map[string]string) []vehicleLeafFact {
+	type scope struct{ element, phase string }
+	published := map[scope][]vehicleLeafFact{}
+	for _, fact := range facts {
+		if fact.Assertion == vehicleSlotHeld || fact.PhaseResource == "" && fact.Key != nil ||
+			fact.PhaseResource != "" && phases[fact.Phase] != fact.PhaseResource {
+			continue
+		}
+		id := scope{fact.Element, fact.Phase}
+		published[id] = append(published[id], fact)
+	}
+	for id, values := range published {
+		fact := values[0]
+		if len(values) != 1 || fact.Value.Quantity == nil ||
+			fact.Assertion != semreg.AssertionObserved && fact.Assertion != semreg.AssertionInferred {
+			continue
+		}
+		held := vehicleLeafFact{Element: id.element, Phase: id.phase, Value: fact.Value, Assertion: vehicleSlotHeld}
+		index := slices.IndexFunc(facts, func(prior vehicleLeafFact) bool {
+			return prior.Assertion == vehicleSlotHeld && prior.Element == id.element && prior.Phase == id.phase
+		})
+		if index < 0 {
+			facts = append(facts, held)
+		} else {
+			facts[index] = held
+		}
+	}
+	return facts
 }
 
 type outputSessionFeed = struct {

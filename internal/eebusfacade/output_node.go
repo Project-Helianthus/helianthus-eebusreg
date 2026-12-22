@@ -661,6 +661,8 @@ func attachServerFeature(entity spineapi.EntityLocalInterface, featureType spine
 		return nil
 	case spinemodel.FeatureTypeTypeDeviceConfiguration:
 		_, err = server.NewDeviceConfiguration(entity)
+	case spinemodel.FeatureTypeTypeStateInformation:
+		return nil
 	default:
 		return errOutputNode
 	}
@@ -765,6 +767,8 @@ func serverFeatureType(name string) (spinemodel.FeatureTypeType, bool) {
 		return spinemodel.FeatureTypeTypeHvac, true
 	case "setpoint":
 		return spinemodel.FeatureTypeTypeSetpoint, true
+	case "state information":
+		return spinemodel.FeatureTypeTypeStateInformation, true
 	default:
 		return "", false
 	}
