@@ -56,6 +56,13 @@ var peerWriters = map[semreg.DefinitionID]peerWriter{
 	"energy.operation.set_consumption_limit":           {packEnergy, "LPC-sc1", "energy.capability.set_consumption_limit"},
 }
 
+// hybridScenarios holds the scenario of a general storage limit on a hybrid
+// inverter. Its peerWriters row holds the scenario on a storage inverter.
+var hybridScenarios = map[semreg.DefinitionID]string{
+	"storage.operation.set_charge_limit":    "COB-024",
+	"storage.operation.set_discharge_limit": "COB-025",
+}
+
 func peerDefinition(pack, id string) semreg.DefinitionRef {
 	ref := definitionRef(pack, id)
 	if pack == packStorage {
@@ -76,7 +83,11 @@ func peerCapability(operation semreg.DefinitionRef, arguments []semreg.TypedFiel
 	if len(actorAndScenario) == 0 {
 		return "", unknownOutcome(reasonCapability), true
 	}
-	if len(actorAndScenario) != 2 || actorAndScenario[1] != writer.scenario {
+	if len(actorAndScenario) != 2 {
+		return "", unknownOutcome(reasonPeerScenario), true
+	}
+	hybrid, general := hybridScenarios[operation.ID]
+	if scenario := actorAndScenario[1]; scenario != writer.scenario && (!general || scenario != hybrid) {
 		return "", unknownOutcome(reasonPeerScenario), true
 	}
 	actor := actorAndScenario[0]

@@ -1,0 +1,1 @@
+Offer the general charge and discharge limits of a storage interface as the maximum charge and discharge power of Control of Battery, on the alternating-current side of a storage inverter and the direct-current side of a hybrid inverter. An energy manager can write both limits, and a limit specific to that side takes precedence.
