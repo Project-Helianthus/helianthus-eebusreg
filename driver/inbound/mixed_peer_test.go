@@ -114,3 +114,49 @@ func TestUnresolvedHeatingIdentityDoesNotOmitRetainedValues(t *testing.T) {
 		t.Fatalf("unresolved heating identity changed retained availability to %s", retained.Availability)
 	}
 }
+
+func TestMixedPeerKeepsElectricalEntitiesBesideHeatingValues(t *testing.T) {
+	for _, kind := range []string{"Inverter", "PVSystem", "HeatPumpAppliance"} {
+		t.Run(kind, func(t *testing.T) {
+			mixed := heatingRemote()
+			electrical := Remote{Entities: []Entity{{Type: kind, Address: []uint64{23}, Readings: []Reading{
+				measure("power", "900", "W", ""), measure("frequency", "50", "Hz", ""),
+			}}}}
+			electrical.Device, electrical.SKI, electrical.Ready, electrical.Generation = mixed.Device, mixed.SKI, true, mixed.Generation
+			publisher, err := New(heatingScope("instance.mixed"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			alone, err := New(heatingScope("instance.mixed"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			expected, err := alone.Apply(context.Background(), newHost(), []Remote{electrical})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mixed.Entities = append(mixed.Entities, electrical.Entities...)
+			result, err := publisher.Apply(context.Background(), newHost(), []Remote{mixed})
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireFact(t, result, "resource.domestic_hot_water", "thermal.measurement.dhw_temperature", "48.5")
+			for _, fact := range expected.Facts {
+				if _, ok := findFact(result, fact.SubjectKind, fact.FactID, fact.Native); !ok {
+					t.Errorf("electrical fact %s was lost beside heating values", fact.FactID)
+				}
+			}
+			for _, member := range expected.Members {
+				local := member.Member.Key.Local
+				if local == "power_total" || local == "frequency" {
+					if _, ok := memberValue(result, string(local)); !ok {
+						t.Errorf("electrical member %s was lost beside heating values", local)
+					}
+				}
+			}
+			if len(expected.Facts)+len(expected.Members) == 0 {
+				t.Fatalf("%s published nothing on its own", kind)
+			}
+		})
+	}
+}

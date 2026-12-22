@@ -91,6 +91,9 @@ type Reading struct {
 
 	// EnergyDirection is the effective AC direction of a managed aggregate measurement.
 	EnergyDirection string
+
+	WithdrawOnStop    bool
+	WithdrawOnAbsence bool
 }
 
 // Result is one publication of the current graph.

@@ -46,6 +46,17 @@ type Factory struct {
 	vehiclePeerFixtures
 }
 
+const (
+	startAttempts   = 3
+	startRetryDelay = 5 * time.Second
+)
+
+type startFailure struct{ error }
+
+func (startFailure) Retryable() bool { return true }
+
+func (failure startFailure) Unwrap() error { return failure.error }
+
 type plannedPeer struct {
 	config    eebusruntime.Config
 	socketDir string
@@ -108,7 +119,9 @@ func (f *Factory) plan(config semdriver.Config, resolve eebusInterfaceAddressRes
 	}
 	f.planned[key] = plannedPeer{config: detachRuntimeConfig(decoded), socketDir: socketDir, endpoint: endpoint}
 	f.unlock()
-	return []semdriver.InstancePlan{{Driver: Kind, Instance: key}}, nil
+	return []semdriver.InstancePlan{{Driver: Kind, Instance: key, RetryPolicy: semdriver.RetryPolicy{
+		Budget: startAttempts - 1, InitialDelay: startRetryDelay, MaxDelay: startRetryDelay, JitterRatio: -1,
+	}}}, nil
 }
 
 // Construct builds the instance this factory planned for the plan's key.
@@ -223,7 +236,7 @@ func (instance *peerInstance) Start(ctx context.Context, session semdriver.Sessi
 	instance.starting = false
 	if err != nil {
 		instance.mu.Unlock()
-		return err
+		return startFailure{err}
 	}
 	if instance.fenced {
 		instance.mu.Unlock()
@@ -244,15 +257,15 @@ func (instance *peerInstance) Start(ctx context.Context, session semdriver.Sessi
 		return nil
 	}
 	if err := instance.registerPairingNamespace(session); err != nil {
-		return instance.abortStart(err)
+		return startFailure{instance.abortStart(err)}
 	}
 	if instance.config.Enabled {
 		if err := monitoring.start(session); err != nil {
-			return instance.abortStart(err)
+			return startFailure{instance.abortStart(err)}
 		}
 	}
 	if err := instance.startOutput(); err != nil {
-		return err
+		return startFailure{err}
 	}
 	instance.pairing.mu.Lock()
 	hasRetainedValues := len(instance.pairing.records) > 0

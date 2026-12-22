@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -261,6 +262,7 @@ func TestManagedRoomSetpointDriverHandoff(t *testing.T) {
 	if err := monitoring.start(session); err != nil {
 		t.Fatal(err)
 	}
+	var published semreg.CandidateID
 	expectFact := func(availability semreg.Availability, freshness semreg.Freshness) {
 		t.Helper()
 		for _, fact := range session.batch.FactUpserts {
@@ -272,6 +274,7 @@ func TestManagedRoomSetpointDriverHandoff(t *testing.T) {
 				fact.Quality.Availability != availability || fact.Quality.Freshness != freshness {
 				t.Fatalf("wrong published setpoint: %+v", fact)
 			}
+			published = fact.CandidateID
 			return
 		}
 		t.Fatalf("missing published setpoint: %+v", session.batch.FactUpserts)
@@ -311,7 +314,9 @@ func TestManagedRoomSetpointDriverHandoff(t *testing.T) {
 	deliver(eebusfacade.RemoteSourceNotice{Kind: notice.Kind, SKI: notice.SKI, Generation: notice.Generation})
 	expectFact(semreg.AvailabilityUnavailable, semreg.FreshnessFresh)
 	deliver(eebusfacade.RemoteSourceNotice{Kind: eebusfacade.RemoteSourceGenerationStopped, SKI: notice.SKI, Generation: notice.Generation})
-	expectFact(semreg.AvailabilityUnavailable, semreg.FreshnessStale)
+	if !slices.Contains(session.batch.FactWithdrawals, published) {
+		t.Fatalf("stopped setpoint %q was not withdrawn: %+v", published, session.batch)
+	}
 	passes := session.passes
 	deliver(notice)
 	deliver(eebusfacade.RemoteSourceNotice{Kind: notice.Kind, SKI: notice.SKI, Generation: 5})

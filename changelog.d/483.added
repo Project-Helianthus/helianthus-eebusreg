@@ -1,0 +1,1 @@
+The registered eeBUS driver publishes the hot water, heating zone, room and outdoor temperature values of a paired heating device, with its brand and vendor, withdraws them when the device disconnects, is replaced, stops reporting them or is no longer trusted, and attempts a failed start three times, five seconds apart.

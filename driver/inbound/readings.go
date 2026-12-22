@@ -66,7 +66,8 @@ func (w *world) observation(remote Remote, row heatingRow, reading Reading, slot
 		path: sourcePath(reading.Rank, remote.Device, entity, row.Fact, ""), ski: remote.SKI, device: remote.Device, slot: slot, kind: kind,
 		fact: row.Fact, rank: rankName(reading.Rank), priority: priority, generation: generation, carrier: reading.Carrier,
 		native: reading.Text, unit: reading.Unit, availability: semreg.AvailabilityAvailable, freshness: semreg.FreshnessFresh,
-		observed: reading.ObservedUnix, revision: 1,
+		observed: reading.ObservedUnix, revision: 1, withdrawOnStop: reading.WithdrawOnStop,
+		withdrawOnAbsence: reading.WithdrawOnAbsence,
 	}
 	if row.Kelvin {
 		number, err := convertTemperature(row, reading.Text, reading.Unit)

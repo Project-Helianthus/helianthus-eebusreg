@@ -381,7 +381,7 @@ func (bridge *rawFeatureRuntimeBridge) readRoomSetpoint(entry *remoteSubscriptio
 	if isNilRawRuntimeValue(feature) {
 		return
 	}
-	for _, function := range roomSetpointFunctions(feature) {
+	for _, function := range append(roomSetpointFunctions(feature), heatingReadFunctions(entry.lease.remote, feature)...) {
 		if !roomSetpointReadable(feature, function) {
 			continue
 		}
