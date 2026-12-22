@@ -763,7 +763,10 @@ class WorkflowTest(BaselineCase):
             self.assertNotIn("workflow_dispatch:", body)
         readability = self.text(".github/workflows/go-readability.yml")
         self.assertIn(
-            'GOBIN="$RUNNER_TEMP/golangci-bin" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.11.4',
+            "uses: golangci/golangci-lint-action@v8\n"
+            "        with:\n"
+            "          version: v2.11.4\n"
+            "          install-only: true\n",
             readability,
         )
         proof = ci.split("- name: Run toolchain proof in build container\n", 1)[1]
