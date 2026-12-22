@@ -12,7 +12,7 @@ import (
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
 )
 
-const driverKind = "eebus-inbound"
+const driverKind = "eebusreg"
 
 type nativeProofBody struct {
 	Text string `json:"text"`

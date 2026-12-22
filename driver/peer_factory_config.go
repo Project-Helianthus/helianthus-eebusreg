@@ -30,6 +30,7 @@ type peerRuntimeOptions struct {
 	PrivateKeyPath     string    `json:"private_key_path,omitempty"`
 	TrustStorePath     string    `json:"trust_store_path,omitempty"`
 	RemoteSKIAllowlist *[]string `json:"remote_ski_allowlist,omitempty"`
+	OperatorSocketDir  string    `json:"operator_socket_dir,omitempty"`
 }
 
 func (options peerRuntimeOptions) resolve(resolve eebusInterfaceAddressResolver) (eebusruntime.Config, error) {

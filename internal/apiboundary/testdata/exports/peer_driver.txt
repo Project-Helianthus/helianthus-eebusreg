@@ -1,9 +1,13 @@
 const Kind
+const MetricLabel
+const PrimaryInstance
+const ReadinessKey
 func Factory.AttachVehiclePeerFixture
 func Factory.BindFlags
 func Factory.Construct
 func Factory.Descriptor
 func Factory.Plan
+func Factory.ServeOperator
 func New
 func NewFactory
 func VehiclePeerFixture.Attach

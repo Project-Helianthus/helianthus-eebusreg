@@ -28,7 +28,7 @@ func TestTwoInstancesPublishDistinctSourcesAndMembers(t *testing.T) {
 		t.Fatal("instances published the same node identity")
 	}
 	for _, member := range east.Members {
-		if member.Member.Key.Instance == "instance.west" || member.Member.Key.Namespace != "eebus-inbound" {
+		if member.Member.Key.Instance == "instance.west" || member.Member.Key.Namespace != "eebusreg" {
 			t.Fatalf("east member = %+v", member.Member.Key)
 		}
 	}
@@ -44,8 +44,8 @@ func TestNodeIdentityFields(t *testing.T) {
 	base := publishOne(t, heatingScope("instance.heating"), oneZone("device.heat", 1))
 	system := requireNode(t, base, "resource.thermal_system", "device/device.heat")
 	zone := requireNode(t, base, "resource.zone", "device/device.heat/entity/1")
-	if system.Key.Driver != "eebus-inbound" || zone.Key.Driver != "eebus-inbound" {
-		t.Fatal("driver kind is not eebus-inbound")
+	if system.Key.Driver != "eebusreg" || zone.Key.Driver != "eebusreg" {
+		t.Fatal("driver kind is not eebusreg")
 	}
 	if system.Key.Anchor.Slot == "" || system.Key.Anchor.Parent != "" || system.Key.Anchor.Scheme != "" || system.Key.Anchor.Issuer != "" || system.Key.Anchor.Key != "" {
 		t.Fatalf("anchor = %+v", system.Key.Anchor)

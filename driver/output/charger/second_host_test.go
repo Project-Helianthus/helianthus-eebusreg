@@ -298,7 +298,7 @@ func startChargerHost(t *testing.T, key, address, token string, script *hostScri
 		t.Fatal(err)
 	}
 	setPeerField(instance, "runtime", &hostRuntime{node: node})
-	session := &hostSession{root: semdriver.NodeRef{Bridge: "bridge.eebus", ID: semreg.ResourceID("installations/lab/instances/eebus-inbound/" + key)}}
+	session := &hostSession{root: semdriver.NodeRef{Bridge: "bridge.eebus", ID: semreg.ResourceID("installations/lab/instances/eebusreg/" + key)}}
 	session.PairingSessionSurface = eebusservicebridge.NewPairingSessionSurface(session).WithInput(script)
 	if err := instance.Start(context.Background(), session); err != nil {
 		t.Fatal(err)
