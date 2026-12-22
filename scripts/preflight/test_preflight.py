@@ -761,11 +761,16 @@ class WorkflowTest(BaselineCase):
             self.assertIn("actions: read", body)
             self.assertIn("contents: read", body)
             self.assertNotIn("workflow_dispatch:", body)
+        # install-only is ignored by the v8 action, which then lints without the baseline.
         readability = self.text(".github/workflows/go-readability.yml")
-        self.assertIn(
-            'GOBIN="$RUNNER_TEMP/golangci-bin" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.11.4',
-            readability,
-        )
+        for body in (ci, readability):
+            self.assertIn(
+                "uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0\n"
+                "        with:\n"
+                "          version: v2.11.4\n"
+                "          install-only: true\n",
+                body,
+            )
         proof = ci.split("- name: Run toolchain proof in build container\n", 1)[1]
         self.assertTrue(proof.startswith("        if: " + routing.FULL_SUITE_IF))
 
