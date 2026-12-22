@@ -580,6 +580,7 @@ func entityPublication(node *eebusfacade.OutputNode, address string) *publishedE
 	if byAddress == nil {
 		byAddress = map[string]*publishedEntity{}
 		publications[node] = byAddress
+		releaseWhenStopped(node)
 	}
 	entity := byAddress[address]
 	if entity == nil {
@@ -587,6 +588,25 @@ func entityPublication(node *eebusfacade.OutputNode, address string) *publishedE
 		byAddress[address] = entity
 	}
 	return entity
+}
+
+func releaseWhenStopped(node *eebusfacade.OutputNode) {
+	service := reflect.ValueOf(node).Elem().FieldByName("service")
+	if !service.IsValid() || service.Kind() != reflect.Pointer || service.IsNil() {
+		return
+	}
+	field := service.Elem().FieldByName("stop")
+	if !field.IsValid() || field.Type() != reflect.TypeFor[chan struct{}]() {
+		return
+	}
+	stop := *(*chan struct{})(unsafe.Pointer(field.UnsafeAddr()))
+	if stop == nil {
+		return
+	}
+	go func() {
+		<-stop
+		releaseRetired(node)
+	}()
 }
 
 func ensureConnection(node *eebusfacade.OutputNode, address string, entity *publishedEntity) error {

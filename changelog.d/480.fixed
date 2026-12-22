@@ -1,0 +1,1 @@
+The eeBUS charger output releases the publication state of an output node when its service stops and reports a lifetime energy counter with an unrepresentable exponent as a loss without computing the power of ten, withdrawing inverter monitoring also removes its state information, and a rebuilt vehicle keeps the measurement slots whose values were cleared.

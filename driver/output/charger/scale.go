@@ -6,6 +6,8 @@ import (
 	"strconv"
 )
 
+const maximumScaledDigits = len("9223372036854775807") + len("3600")
+
 func energyLosses(result Result) []string {
 	var loss []string
 	for _, fact := range result.Facts {
@@ -30,10 +32,14 @@ func inexactEnergy(fact quantityFact, missing []string) (string, bool) {
 	if listed(missing, fact.Element) || fact.Kind != kindQuantity || fact.Unit != unitJoule {
 		return "", false
 	}
-	rat, ok := decimalRat(fact.Coefficient, fact.Exponent)
-	if !ok || (produced && rat.Sign() < 0) {
+	integer, ok := new(big.Int).SetString(fact.Coefficient, 10)
+	if !ok || (produced && integer.Sign() < 0) {
 		return "", false
 	}
+	if !scaledExponent(integer, fact.Exponent) {
+		return fact.Element, true
+	}
+	rat := decimalRat(integer, fact.Exponent)
 	rat.Quo(rat, big.NewRat(3600, 1))
 	if produced {
 		rat.Neg(rat)
@@ -56,13 +62,11 @@ func copyScaled(coefficient string, exponent int32) (int64, int8, bool) {
 }
 
 func jouleToWattHour(coefficient string, exponent int32, produced bool) (int64, int8, bool) {
-	rat, ok := decimalRat(coefficient, exponent)
-	if !ok {
+	integer, ok := new(big.Int).SetString(coefficient, 10)
+	if !ok || (produced && integer.Sign() < 0) || !scaledExponent(integer, exponent) {
 		return 0, 0, false
 	}
-	if produced && rat.Sign() < 0 {
-		return 0, 0, false
-	}
+	rat := decimalRat(integer, exponent)
 	rat.Quo(rat, big.NewRat(3600, 1))
 	if produced {
 		rat.Neg(rat)
@@ -70,27 +74,29 @@ func jouleToWattHour(coefficient string, exponent int32, produced bool) (int64, 
 	return ratToScaled(rat)
 }
 
-func decimalRat(coefficient string, exponent int32) (*big.Rat, bool) {
-	integer := new(big.Int)
-	if _, ok := integer.SetString(coefficient, 10); !ok {
-		return nil, false
+func scaledExponent(integer *big.Int, exponent int32) bool {
+	if exponent == 0 || integer.Sign() == 0 {
+		return true
 	}
+	magnitude := int64(exponent) + int64(len(new(big.Int).Abs(integer).String()))
+	return magnitude >= -math.MaxInt8 && magnitude <= int64(math.MaxInt8+maximumScaledDigits)
+}
+
+func decimalRat(integer *big.Int, exponent int32) *big.Rat {
 	rat := new(big.Rat).SetInt(integer)
-	if exponent == 0 {
-		return rat, true
+	if exponent == 0 || integer.Sign() == 0 {
+		return rat
 	}
-	abs := exponent
+	abs := int64(exponent)
 	if abs < 0 {
 		abs = -abs
 	}
-	pow := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(abs)), nil)
+	pow := new(big.Int).Exp(big.NewInt(10), big.NewInt(abs), nil)
 	scale := new(big.Rat).SetInt(pow)
 	if exponent > 0 {
-		rat.Mul(rat, scale)
-	} else {
-		rat.Quo(rat, scale)
+		return rat.Mul(rat, scale)
 	}
-	return rat, true
+	return rat.Quo(rat, scale)
 }
 
 func ratToScaled(rat *big.Rat) (int64, int8, bool) {

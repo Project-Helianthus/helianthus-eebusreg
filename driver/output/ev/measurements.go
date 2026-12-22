@@ -12,7 +12,7 @@ var phaseNames = []model.ElectricalConnectionPhaseNameType{"", "a", "b", "c"}
 
 const connectionID model.ElectricalConnectionIdType = 1
 
-func publishMeasurements(entity spineapi.EntityLocalInterface, selected map[factKey]fact, ready map[scenarioKey]bool) ([]string, error) {
+func publishMeasurements(entity spineapi.EntityLocalInterface, selected map[factKey]fact, held map[factKey]semreg.Value, ready map[scenarioKey]bool) ([]string, error) {
 	var losses []string
 	feature := entity.FeatureOfTypeAndRole(model.FeatureTypeTypeMeasurement, model.RoleTypeServer)
 	values := localData[*model.MeasurementListDataType](feature, model.FunctionTypeMeasurementListData)
@@ -37,22 +37,24 @@ func publishMeasurements(entity spineapi.EntityLocalInterface, selected map[fact
 			slot := slices.IndexFunc(values.MeasurementData, func(data model.MeasurementDataType) bool {
 				return data.MeasurementId != nil && *data.MeasurementId == id
 			})
-			input, present := selected[factKey{row.element, string(phase)}]
-			if present {
-				reading := measurementValue(id, row, input)
-				if reading.Value == nil {
-					losses = append(losses, row.element)
-				}
-				if slot >= 0 {
+			key := factKey{row.element, string(phase)}
+			input, present := selected[key]
+			reading := measurementValue(id, row, input)
+			if present && reading.Value == nil {
+				losses = append(losses, row.element)
+			}
+			switch {
+			case slot >= 0:
+				if present {
 					values.MeasurementData[slot] = reading
 					changed = true
-				} else if reading.Value != nil {
-					values.MeasurementData = append(values.MeasurementData, reading)
-					descriptions.MeasurementDescriptionData = append(descriptions.MeasurementDescriptionData, measureDescription(id, row, useCase))
-					newParameters = newParameters || useCase == evcem
-					slot = len(values.MeasurementData) - 1
-					changed = true
 				}
+			case reading.Value != nil || scaled(held[key], row.quantity) != nil:
+				values.MeasurementData = append(values.MeasurementData, reading)
+				descriptions.MeasurementDescriptionData = append(descriptions.MeasurementDescriptionData, measureDescription(id, row, useCase))
+				newParameters = newParameters || useCase == evcem
+				slot = len(values.MeasurementData) - 1
+				changed = true
 			}
 			if slot < 0 {
 				continue

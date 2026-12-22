@@ -59,7 +59,7 @@ func Serve(surface any, address string, facts []fact) ([]string, error) {
 
 	for _, support := range []eebusfacade.OutputUseCase{
 		useCase("Inverter", "monitoringOfInverter", inverterScenarios,
-			[]string{"measurement", "electrical connection", "device diagnosis", "device classification", "device configuration"}),
+			[]string{"measurement", "electrical connection", "device diagnosis", "device classification", "device configuration", "state information"}),
 		useCase("MonitoredUnit", "monitoringOfPowerConsumption", powerScenarios, []string{"measurement", "electrical connection"}),
 	} {
 		if !entity.HasUseCaseSupport(support.Actor, support.Name) {
