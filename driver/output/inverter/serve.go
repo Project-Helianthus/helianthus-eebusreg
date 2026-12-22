@@ -108,6 +108,52 @@ func outputEntity(node *eebusfacade.OutputNode, address string) spineapi.EntityL
 	return resolved
 }
 
+type configurationValueAccess struct {
+	entity             spineapi.EntityLocalInterface
+	readOnly, writable spineapi.OperationsInterface
+}
+
+func (access configurationValueAccess) current() spineapi.OperationsInterface {
+	_, battery := serverFeature(access.entity, model.FeatureTypeTypeSetpoint).(interface {
+		ApproveBatteryConfiguration(*spineapi.Message) (model.ErrorType, bool)
+	})
+	if battery || access.entity.HasUseCaseSupport(model.UseCaseActorTypeControllableSystem, model.UseCaseNameTypeLimitationOfPowerProduction) {
+		return access.writable
+	}
+	return access.readOnly
+}
+
+func (access configurationValueAccess) Read() bool         { return access.current().Read() }
+func (access configurationValueAccess) ReadPartial() bool  { return access.current().ReadPartial() }
+func (access configurationValueAccess) Write() bool        { return access.current().Write() }
+func (access configurationValueAccess) WritePartial() bool { return access.current().WritePartial() }
+func (access configurationValueAccess) String() string     { return access.current().String() }
+func (access configurationValueAccess) Information() *model.PossibleOperationsType {
+	return access.current().Information()
+}
+
+func declareConfigurationValues(entity spineapi.EntityLocalInterface, feature spineapi.FeatureLocalInterface) error {
+	const function = model.FunctionTypeDeviceConfigurationKeyValueListData
+	feature.AddFunctionType(function, true, false)
+	declared := feature.Operations()[function]
+	if _, installed := declared.(configurationValueAccess); installed || declared.Write() {
+		return nil
+	}
+	writer := spine.NewFeatureLocal(0, entity, model.FeatureTypeTypeDeviceConfiguration, model.RoleTypeServer)
+	writer.AddFunctionType(function, true, true)
+	value := reflect.ValueOf(feature).Elem()
+	mutexField, operationsField := value.FieldByName("localOperationsMu"), value.FieldByName("operations")
+	if !mutexField.IsValid() || !operationsField.IsValid() {
+		return errors.New("configuration access declaration is unavailable")
+	}
+	mutex := *(**sync.RWMutex)(unsafe.Pointer(mutexField.UnsafeAddr()))
+	mutex.Lock()
+	defer mutex.Unlock()
+	operations := *(*map[model.FunctionType]spineapi.OperationsInterface)(unsafe.Pointer(operationsField.UnsafeAddr()))
+	operations[function] = configurationValueAccess{entity: entity, readOnly: declared, writable: writer.Operations()[function]}
+	return nil
+}
+
 func serverFeature(entity spineapi.EntityLocalInterface, feature model.FeatureTypeType) spineapi.FeatureLocalInterface {
 	return entity.FeatureOfTypeAndRole(feature, model.RoleTypeServer)
 }

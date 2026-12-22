@@ -119,6 +119,10 @@ func publishConfiguration(node *eebusfacade.OutputNode, address string, entity s
 		if !present {
 			continue
 		}
+		feature.AddFunctionType(function, true, false)
+		if err := declareConfigurationValues(entity, feature); err != nil {
+			return err
+		}
 		descriptions, _ := spine.LocalFeatureDataCopyOfType[*model.DeviceConfigurationKeyValueDescriptionListDataType](feature, function)
 		id, found := configurationID(descriptions, row.name)
 		if !found {
