@@ -200,7 +200,7 @@ func TestFamilySecondHostBatteryAdmissionRefusals(t *testing.T) {
 			"keyId": id, "value": map[string]any{"scaledNumber": map[string]int{"number": 365, "scale": 0}},
 		}},
 	}, json.RawMessage(`[{"cmdControl":{"partial":{}}}]`))
-	if err := sendFamilySetting(t, peer, write, 2*time.Second); err == nil || !strings.Contains(err.Error(), "storage.operation.set_failsafe_pcc_power: capability instance") ||
+	if err := sendFamilySetting(t, peer, write, familyPhaseTimeout); err == nil || !strings.Contains(err.Error(), "storage.operation.set_failsafe_pcc_power: capability instance") ||
 		len(scoped()) != before {
 		t.Fatalf("missing capability must refuse locally, got %v, scoped %v", err, scoped()[before:])
 	}
@@ -289,7 +289,7 @@ func assertFamilyBatteryConfiguration(t *testing.T, peer *vehicleReader, client,
 				request := peer.settingRequest(t, client, server, "write", "deviceConfigurationKeyValueListData", map[string]any{
 					"deviceConfigurationKeyValueData": []any{map[string]any{"keyId": id, "value": map[string]any{wireKey: value}}},
 				}, filter)
-				err = sendFamilySetting(t, peer, request, 2*time.Second)
+				err = sendFamilySetting(t, peer, request, familyPhaseTimeout)
 				if (err == nil) != accepted {
 					t.Errorf("configuration %s accepted=%v, got %v", row.key, accepted, err)
 				}

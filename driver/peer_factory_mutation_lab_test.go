@@ -35,7 +35,7 @@ func planFixture(t *testing.T, stateRoot, socketDir string) (*Factory, semdriver
 	bound := factory.BindFlags(flags)
 	if err := flags.Parse([]string{
 		"-eebus-enabled", "-eebus-interfaces=fixture0", "-eebus-subnets=192.0.2.0/24", "-eebus-listen-port=4712",
-		"-eebus-remote-ski-allowlist=", "-eebus-state-root=" + stateRoot, "-eebus-operator-socket-dir=" + socketDir,
+		"-eebus-remote-ski-allowlist=" + rawReadTarget().RemoteSKI, "-eebus-state-root=" + stateRoot, "-eebus-operator-socket-dir=" + socketDir,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -94,6 +94,13 @@ func TestMutationLabAbsentProfileLeavesTheConfigurationEmpty(t *testing.T) {
 	for name, prepare := range map[string]func(*testing.T) string{
 		"no state root": func(t *testing.T) string { return filepath.Join(privateStateRoot(t), "missing") },
 		"no directory":  privateStateRoot,
+		"no directory in a root with open permissions": func(t *testing.T) string {
+			root := privateStateRoot(t)
+			if err := os.Chmod(root, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			return root
+		},
 		"no file": func(t *testing.T) string {
 			root := privateStateRoot(t)
 			if err := os.Mkdir(filepath.Join(root, "eebusmutation"), 0o700); err != nil {

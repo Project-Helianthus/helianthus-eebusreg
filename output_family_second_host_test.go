@@ -75,7 +75,9 @@ func TestBatteryMonitoringRetainsSOCWhenInverterReparents(t *testing.T) {
 	}
 }
 
-const familyPhaseTimeout = 30 * time.Second
+// familyPhaseTimeout bounds one phase of the family proof. Startup alone takes
+// about 25 s under the race detector on a loaded machine.
+const familyPhaseTimeout = 90 * time.Second
 
 func TestFamilySecondHostReadinessRequiresPublication(t *testing.T) {
 	firstResume := make(chan struct{})

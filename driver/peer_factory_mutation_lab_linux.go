@@ -42,6 +42,9 @@ func readMutationLabProfile(stateRoot string) ([]byte, bool, error) {
 		return nil, false, err
 	}
 	defer func() { _ = unix.Close(directoryFD) }()
+	if err := requirePrivateStateRoot(rootFD); err != nil {
+		return nil, false, err
+	}
 
 	fd, err := unix.Openat(
 		directoryFD,
@@ -165,14 +168,18 @@ func openMutationLabStateRoot(stateRoot string) (int, bool, error) {
 		}
 		current = next
 	}
-
-	var stat unix.Stat_t
-	if err := unix.Fstat(current, &stat); err != nil ||
-		!mutationLabRootMetadataValid(stat.Mode, stat.Uid, uint32(os.Geteuid())) {
-		_ = unix.Close(current)
-		return -1, false, errMutationLabProfile
-	}
 	return current, true, nil
+}
+
+// requirePrivateStateRoot applies only when the profile directory exists. Without one there is
+// nothing to load, and the runtime checks its own state root when it starts.
+func requirePrivateStateRoot(rootFD int) error {
+	var stat unix.Stat_t
+	if err := unix.Fstat(rootFD, &stat); err != nil ||
+		!mutationLabRootMetadataValid(stat.Mode, stat.Uid, uint32(os.Geteuid())) {
+		return errMutationLabProfile
+	}
+	return nil
 }
 
 func mutationLabRootMetadataValid(mode, uid, euid uint32) bool {
