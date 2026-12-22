@@ -190,7 +190,7 @@ func checkSettingResult(t *testing.T, results <-chan error, classifier, function
 		if (err == nil) != accepted {
 			t.Fatalf("peer %s for %s accepted=%v, got %v", classifier, function, accepted, err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(familyPhaseTimeout):
 		t.Fatalf("peer %s for %s produced no result", classifier, function)
 	}
 }

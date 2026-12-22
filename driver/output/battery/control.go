@@ -58,6 +58,10 @@ func ServeControl(surface any, address string, facts []fact, modeChangeable bool
 			continue
 		}
 		item, present := selected(facts, row.element)
+		if general, ok := generalLimits[row.clause]; ok && !present && !advertised(owner, row) {
+			row.operation, row.element = general.operation, general.element
+			item, present = selected(facts, row.element)
+		}
 		id := model.SetpointIdType(index + 1)
 		if row.scope != "" {
 			if present || advertised(owner, row) {
@@ -170,8 +174,11 @@ func (control *controlFeature) publishSetpoint(id model.SetpointIdType, row cont
 func (control *controlFeature) publishConfiguration(row controlRow, value semreg.Value, present, changeable bool, losses *[]string) error {
 	descriptions := localData[model.DeviceConfigurationKeyValueDescriptionListDataType](control.config, model.FunctionTypeDeviceConfigurationKeyValueDescriptionListData)
 	if id, exists := configurationID(descriptions, row.key); exists && !present {
-		control.keys[id] = row
-		return nil
+		// A value read from another element is not the value of this one.
+		if previous, owned := control.keys[id]; !owned || previous.element == row.element {
+			control.keys[id] = row
+			return nil
+		}
 	}
 	var native *model.DeviceConfigurationKeyValueValueType
 	var unit model.UnitOfMeasurementType

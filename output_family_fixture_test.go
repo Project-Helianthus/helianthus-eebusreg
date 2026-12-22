@@ -104,6 +104,8 @@ var hybridBatteryRows = []familyBatteryRow{
 	{"set_failsafe_dc_power", "storage.configuration.failsafe_dc_power", "-246", "unit.watt"},
 	{"set_failsafe_pcc_power", "storage.configuration.failsafe_pcc_power", "365", "unit.watt"},
 	{"set_failsafe_duration_minimum", "storage.configuration.failsafe_duration_minimum", "10800", "unit.second"},
+	{"set_charge_limit", "storage.limit.charge_power", "831", "unit.watt"},
+	{"set_discharge_limit", "storage.limit.discharge_power", "947", "unit.watt"},
 }
 
 func addFamilyBatteryOwnerRows(batch *semreg.PublicationBatch, owner *secondHostPowerOwner, rows []familyBatteryRow) {
@@ -223,6 +225,32 @@ func (f *SecondHostPowerOwnerFactory) RemoveFamilyBatteryExecutors() {
 	unregister := owner.unregister
 	owner.unregister = nil
 	unregister()
+}
+
+// OfferOnlyGeneralFamilyBatteryLimits leaves each storage interface with its
+// general charge and discharge limits, which its owner refuses above 5000 W.
+func (f *SecondHostPowerOwnerFactory) OfferOnlyGeneralFamilyBatteryLimits() {
+	specific := []string{"ac_charge_power", "ac_discharge_power", "dc_charge_power", "dc_discharge_power"}
+	for _, instance := range []semdriver.InstanceKey{"storage-interface", "ac-storage-interface"} {
+		owner := f.owners[instance]
+		for _, limit := range specific {
+			owner.additionalSettings = slices.DeleteFunc(owner.additionalSettings, func(route semdriver.SettingRoute) bool {
+				return route.Operation.ID == semreg.DefinitionID("storage.operation.set_"+limit+"_limit")
+			})
+			owner.plant.snapshot.Capabilities = slices.DeleteFunc(owner.plant.snapshot.Capabilities, func(capability semreg.CapabilityInstance) bool {
+				return capability.Definition.ID == semreg.DefinitionID("storage.capability.set_"+limit+"_limit")
+			})
+			owner.plant.snapshot.Facts = slices.DeleteFunc(owner.plant.snapshot.Facts, func(fact semreg.FactEnvelope) bool {
+				return fact.Key.FactID == semreg.DefinitionID("storage.limit."+limit)
+			})
+		}
+		for index := range owner.additionalSettings {
+			route := &owner.additionalSettings[index]
+			if route.Operation.ID == "storage.operation.set_charge_limit" || route.Operation.ID == "storage.operation.set_discharge_limit" {
+				route.Limits.Max = routerSettingQuantity("5", 3, "unit.watt").Quantity
+			}
+		}
+	}
 }
 
 func (f *SecondHostPowerOwnerFactory) WithholdFamilyBatteryAdmission() {

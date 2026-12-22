@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -20,6 +21,7 @@ import (
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/host"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/operation"
 )
 
 func TestBatteryMonitoringRetainsSOCWhenInverterReparents(t *testing.T) {
@@ -75,7 +77,9 @@ func TestBatteryMonitoringRetainsSOCWhenInverterReparents(t *testing.T) {
 	}
 }
 
-const familyPhaseTimeout = 30 * time.Second
+// familyPhaseTimeout bounds one phase of the family proof. Startup alone takes
+// about 25 s under the race detector on a loaded machine.
+const familyPhaseTimeout = 90 * time.Second
 
 func TestFamilySecondHostReadinessRequiresPublication(t *testing.T) {
 	firstResume := make(chan struct{})
@@ -288,6 +292,119 @@ func assertFamilyScalarOwnerRefusal(t *testing.T, stale bool, configure ...func(
 	assertFamilyRoomSettings(t, ctx, peer, map[string]familyPlacement{
 		"resource:family-room-a": {wire: rooms[0]}, "resource:family-room-b": {wire: rooms[1]},
 	}, owners, startup.session, false)
+}
+
+func TestFamilySecondHostGeneralBatteryLimits(t *testing.T) {
+	startupCtx, cancelStartup := context.WithTimeout(context.Background(), familyPhaseTimeout)
+	defer cancelStartup()
+	factory, startup, owners := startSecondHostFamilies(t, startupCtx, t.TempDir(), true,
+		(*eebusruntime.SecondHostPowerOwnerFactory).OfferOnlyGeneralFamilyBatteryLimits)
+	cancelStartup()
+	ctx, cancel := context.WithTimeout(context.Background(), familyPhaseTimeout)
+	defer cancel()
+	peer := familyPeer(t, factory)
+	placements := readFamilyPlacements(t, peer, startup.binding)
+	client := peer.installSettingClient(t, "CEM", []string{"DeviceConfiguration"})[0]
+	cut, err := startup.session.SemanticInput().Capture(ctx, semdriver.Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scoped := offlinepeer.FamilyScopedResults(startup.session)
+	for _, inverter := range []struct {
+		entity              string
+		instance            semdriver.InstanceKey
+		resource            semreg.ResourceID
+		charge, discharge   string
+		charging, releasing float64
+	}{
+		{"resource:hybrid-inverter", "storage-interface", "resource:storage-interface", "maxDcChargePower", "maxDcDischargePower", 831, 947},
+		{"resource:family-ac-inverter", "ac-storage-interface", "resource:family-ac-interface", "maxAcChargePower", "maxAcDischargePower", 151, 152},
+	} {
+		t.Run(inverter.entity, func(t *testing.T) {
+			server := peer.discovery(t).server(t, placements[inverter.entity].wire, "DeviceConfiguration")
+			bindFamilyBatteryFeature(t, peer, client, server, "DeviceConfiguration")
+			for _, limit := range []struct {
+				key, name, field string
+				published        float64
+				watts            int
+			}{
+				{inverter.charge, "set_charge_limit", "storage.limit.charge_power", inverter.charging, 181},
+				{inverter.discharge, "set_discharge_limit", "storage.limit.discharge_power", inverter.releasing, 193},
+			} {
+				id := requireFamilyLimit(t, peer, server, limit.key, limit.published)
+				write := func(watts int) error {
+					request := peer.settingRequest(t, client, server, "write", "deviceConfigurationKeyValueListData", map[string]any{
+						"deviceConfigurationKeyValueData": []any{map[string]any{
+							"keyId": id, "value": map[string]any{"scaledNumber": map[string]int{"number": watts, "scale": 0}},
+						}},
+					}, json.RawMessage(`[{"cmdControl":{"partial":{}}}]`))
+					// The native approval window can outlast a shorter wait.
+					return sendFamilySetting(t, peer, request, familyPhaseTimeout)
+				}
+				before := len(owners.PeerDispatches(inverter.instance))
+				if err := write(limit.watts); err != nil {
+					t.Fatalf("%s write: %v", limit.key, err)
+				}
+				calls := owners.PeerDispatches(inverter.instance)
+				if len(calls) != before+1 {
+					t.Fatalf("%s reached the owner %d times, want once", limit.key, len(calls)-before)
+				}
+				assertFamilyBatteryDispatch(t, cut, calls[before], inverter.resource, limit.name,
+					[]semreg.TypedField{familyBatteryQuantity(limit.field, limit.watts, "unit.watt")})
+
+				invokes := len(scoped())
+				err := write(5001)
+				results := scoped()[invokes:]
+				if err == nil || len(results) != 1 || results[0].Delivery != operation.DeliveryNotSent ||
+					len(owners.PeerDispatches(inverter.instance)) != before+1 {
+					t.Fatalf("%s refusal = %v, scoped results %+v", limit.key, err, results)
+				}
+				t.Logf("%s refused by its owner: %s %s", limit.key, results[0].Status, results[0].Reason)
+			}
+		})
+	}
+}
+
+// requireFamilyLimit requires one writable key of that name with the published value.
+func requireFamilyLimit(t *testing.T, peer *vehicleReader, server vehicleWireAddress, name string, watts float64) uint {
+	t.Helper()
+	var descriptions struct {
+		DeviceConfigurationKeyValueDescriptionData []struct {
+			KeyID   uint `json:"keyId"`
+			KeyName string
+		}
+	}
+	peer.read(t, server, "deviceConfigurationKeyValueDescriptionListData", &descriptions)
+	var ids []uint
+	for _, row := range descriptions.DeviceConfigurationKeyValueDescriptionData {
+		if row.KeyName == name {
+			ids = append(ids, row.KeyID)
+		}
+	}
+	if len(ids) != 1 {
+		t.Fatalf("%s is described %d times: %+v", name, len(ids), descriptions)
+	}
+	var values struct {
+		DeviceConfigurationKeyValueData []struct {
+			KeyID             uint `json:"keyId"`
+			IsValueChangeable bool
+			Value             struct {
+				ScaledNumber *struct {
+					Number float64
+					Scale  int
+				}
+			}
+		}
+	}
+	peer.read(t, server, "deviceConfigurationKeyValueListData", &values)
+	for _, row := range values.DeviceConfigurationKeyValueData {
+		if row.KeyID == ids[0] && row.IsValueChangeable && row.Value.ScaledNumber != nil &&
+			row.Value.ScaledNumber.Number*math.Pow10(row.Value.ScaledNumber.Scale) == watts {
+			return ids[0]
+		}
+	}
+	t.Fatalf("%s is not writable at %v W: %+v", name, watts, values)
+	return 0
 }
 
 func familyPeer(t *testing.T, factory *secondHostPeerFactory) *vehicleReader {
