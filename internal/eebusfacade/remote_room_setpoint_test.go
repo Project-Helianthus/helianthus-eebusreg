@@ -471,7 +471,7 @@ func TestManagedRoomSetpointOrdinarySession(t *testing.T) {
 			}
 			var want []string
 			if tc.want == operation.DeliverySent {
-				want = []string{"semreg thermal.room.operation_set_temperature setpoint/9/key/11 7.3 " + tc.coefficient}
+				want = []string{"semreg thermal.room.operation_set_temperature setpoint/9/key/11 7.3 294.65"}
 			}
 			if !slices.Equal(i.sends, want) {
 				t.Fatalf("native sends = %v, want %v", i.sends, want)

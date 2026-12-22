@@ -533,7 +533,7 @@ func TestSecondHostReadsAndWrites(t *testing.T) {
 		t.Fatalf("outcome %+v", outcome.Operation)
 	}
 	sent := log.snapshot()
-	if len(sent) != 1 || sent[0] != "semreg thermal.room.operation_set_temperature feature.room.setpoint.circuit 6 29315" {
+	if len(sent) != 1 || sent[0] != "semreg thermal.room.operation_set_temperature feature.room.setpoint.circuit 6 293.15" {
 		t.Fatalf("native command %v", sent)
 	}
 	readback := captureCut(t, ctx, site)

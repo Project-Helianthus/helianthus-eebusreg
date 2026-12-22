@@ -1,0 +1,2 @@
+The production power limit reports its failsafe wire watts with the production sign, the same as an accepted production limit.
+The inbound driver hands the host command callback a commanded quantity as plain decimal text of the whole value (10 A as `10`, 294.15 K as `294.15`) instead of its bare coefficient, and retains the same text after the command. A host that read the bare coefficient as a fixed scale reads the decimal instead.

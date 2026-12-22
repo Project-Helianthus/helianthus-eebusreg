@@ -898,7 +898,7 @@ func applyValue(fact *placedFact, value semreg.Value) {
 		}
 		quantity := *value.Quantity
 		fact.quantity = &quantity
-		fact.native = quantity.Number.Coefficient
+		fact.native = commandedText(value)
 		fact.unit = string(quantity.Unit)
 	case semreg.ValueSymbol:
 		if value.Symbol == nil {
@@ -931,7 +931,10 @@ func commandedText(value semreg.Value) string {
 	switch value.Kind {
 	case semreg.ValueQuantity:
 		if value.Quantity != nil {
-			return value.Quantity.Number.Coefficient
+			number := value.Quantity.Number
+			if exact, err := decimalRat(number); err == nil {
+				return exact.FloatString(int(max(-number.Exponent10, 0)))
+			}
 		}
 	case semreg.ValueSymbol:
 		if value.Symbol != nil {
