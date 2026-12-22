@@ -1,0 +1,298 @@
+package eebusfacade
+
+import (
+	"fmt"
+	"maps"
+	"strings"
+	"testing"
+
+	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
+	spinemodel "github.com/Project-Helianthus/helianthus-spine-go/model"
+	"github.com/Project-Helianthus/helianthus-spine-go/spine"
+	"github.com/Project-Helianthus/helianthus-spine-go/util"
+)
+
+type heatingDevicePlan struct {
+	circuits, zones, rooms []uint
+	change                 func(entity uint, data any)
+}
+
+type heatingRig struct {
+	*useCaseRig
+}
+
+func (rig heatingRig) serve(t *testing.T, address uint, entityType spinemodel.EntityTypeType,
+	features map[spinemodel.FeatureTypeType]map[spinemodel.FunctionType]any, change func(uint, any),
+) {
+	t.Helper()
+	entity := spine.NewEntityRemote(rig.peer, entityType, []spinemodel.AddressEntityType{spinemodel.AddressEntityType(address)})
+	rig.peer.AddEntity(entity)
+	var events []spineapi.EventPayload
+	number := uint(10)
+	for featureType, functions := range features {
+		feature := spine.NewFeatureRemote(number, entity, featureType, spinemodel.RoleTypeServer)
+		number++
+		var operations []spinemodel.FunctionPropertyType
+		for function := range functions {
+			operations = append(operations, spinemodel.FunctionPropertyType{
+				Function:           util.Ptr(function),
+				PossibleOperations: &spinemodel.PossibleOperationsType{Read: &spinemodel.PossibleOperationsReadType{}},
+			})
+		}
+		feature.SetOperations(operations)
+		entity.AddFeature(feature)
+		for function, data := range functions {
+			if change != nil {
+				change(address, data)
+			}
+			event := addressedUseCaseEvent(rig.ski, rig.peer, entity, function, data, spinemodel.CmdClassifierTypeReply)
+			event.Feature = feature
+			events = append(events, event)
+		}
+	}
+	for _, event := range events {
+		rig.useCases.HandleEvent(event)
+	}
+}
+
+func heatingScaledNumber(tenths int64) *spinemodel.ScaledNumberType {
+	number, scale := spinemodel.NumberType(tenths), spinemodel.ScaleType(-1)
+	return &spinemodel.ScaledNumberType{Number: &number, Scale: &scale}
+}
+
+func heatingTestMeasurement(
+	commodity spinemodel.CommodityTypeType, scope spinemodel.ScopeTypeType, tenths int64,
+) map[spinemodel.FunctionType]any {
+	id := spinemodel.MeasurementIdType(2)
+	return map[spinemodel.FunctionType]any{
+		spinemodel.FunctionTypeMeasurementDescriptionListData: &spinemodel.MeasurementDescriptionListDataType{
+			MeasurementDescriptionData: []spinemodel.MeasurementDescriptionDataType{{
+				MeasurementId: &id, CommodityType: util.Ptr(commodity), ScopeType: util.Ptr(scope),
+				MeasurementType: util.Ptr(spinemodel.MeasurementTypeTypeTemperature),
+				Unit:            util.Ptr(spinemodel.UnitOfMeasurementTypedegC),
+			}},
+		},
+		spinemodel.FunctionTypeMeasurementListData: &spinemodel.MeasurementListDataType{
+			MeasurementData: []spinemodel.MeasurementDataType{{MeasurementId: &id, Value: heatingScaledNumber(tenths)}},
+		},
+	}
+}
+
+func heatingTestSystemFunction(
+	functionType spinemodel.HvacSystemFunctionTypeType, mode spinemodel.HvacOperationModeIdType, overrun bool,
+) map[spinemodel.FunctionType]any {
+	id := spinemodel.HvacSystemFunctionIdType(3)
+	on, off := spinemodel.HvacOperationModeIdType(1), spinemodel.HvacOperationModeIdType(2)
+	data := map[spinemodel.FunctionType]any{
+		spinemodel.FunctionTypeHvacSystemFunctionDescriptionListData: &spinemodel.HvacSystemFunctionDescriptionListDataType{
+			HvacSystemFunctionDescriptionData: []spinemodel.HvacSystemFunctionDescriptionDataType{{
+				SystemFunctionId: &id, SystemFunctionType: util.Ptr(functionType),
+			}},
+		},
+		spinemodel.FunctionTypeHvacOperationModeDescriptionListData: &spinemodel.HvacOperationModeDescriptionListDataType{
+			HvacOperationModeDescriptionData: []spinemodel.HvacOperationModeDescriptionDataType{
+				{OperationModeId: &on, OperationModeType: util.Ptr(spinemodel.HvacOperationModeTypeTypeOn)},
+				{OperationModeId: &off, OperationModeType: util.Ptr(spinemodel.HvacOperationModeTypeTypeOff)},
+			},
+		},
+		spinemodel.FunctionTypeHvacSystemFunctionOperationModeRelationListData: &spinemodel.HvacSystemFunctionOperationModeRelationListDataType{
+			HvacSystemFunctionOperationModeRelationData: []spinemodel.HvacSystemFunctionOperationModeRelationDataType{{
+				SystemFunctionId: &id, OperationModeId: []spinemodel.HvacOperationModeIdType{on, off},
+			}},
+		},
+		spinemodel.FunctionTypeHvacSystemFunctionListData: &spinemodel.HvacSystemFunctionListDataType{
+			HvacSystemFunctionData: []spinemodel.HvacSystemFunctionDataType{{
+				SystemFunctionId: &id, CurrentOperationModeId: &mode,
+				IsOperationModeIdChangeable: util.Ptr(false), IsOverrunActive: util.Ptr(true),
+			}},
+		},
+	}
+	if overrun {
+		data[spinemodel.FunctionTypeHvacOverrunDescriptionListData] = &spinemodel.HvacOverrunDescriptionListDataType{
+			HvacOverrunDescriptionData: []spinemodel.HvacOverrunDescriptionDataType{{
+				OverrunId: util.Ptr(spinemodel.HvacOverrunIdType(0)), OverrunType: util.Ptr(spinemodel.HvacOverrunTypeTypeOneTimeDhw),
+				AffectedSystemFunctionId: []spinemodel.HvacSystemFunctionIdType{id},
+			}},
+		}
+	}
+	return data
+}
+
+func newHeatingRig(t *testing.T, plan heatingDevicePlan) heatingRig {
+	t.Helper()
+	rig := heatingRig{newUseCaseRig(t, "heating", strings.Repeat("a", 40), 90, nil)}
+	for _, address := range plan.circuits {
+		rig.serve(t, address, spinemodel.EntityTypeTypeDHWCircuit, map[spinemodel.FeatureTypeType]map[spinemodel.FunctionType]any{
+			spinemodel.FeatureTypeTypeMeasurement: heatingTestMeasurement(
+				spinemodel.CommodityTypeTypeDomestichotwater, spinemodel.ScopeTypeTypeDhwTemperature, 485),
+			spinemodel.FeatureTypeTypeSetpoint: {
+				spinemodel.FunctionTypeSetpointDescriptionListData: &spinemodel.SetpointDescriptionListDataType{
+					SetpointDescriptionData: []spinemodel.SetpointDescriptionDataType{{
+						SetpointId: util.Ptr(spinemodel.SetpointIdType(4)), ScopeType: util.Ptr(spinemodel.ScopeTypeTypeDhwTemperature),
+						Unit:         util.Ptr(spinemodel.UnitOfMeasurementTypedegC),
+						SetpointType: util.Ptr(spinemodel.SetpointTypeTypeValueAbsolute),
+					}},
+				},
+				spinemodel.FunctionTypeSetpointListData: &spinemodel.SetpointListDataType{
+					SetpointData: []spinemodel.SetpointDataType{{
+						SetpointId: util.Ptr(spinemodel.SetpointIdType(4)), Value: heatingScaledNumber(500),
+					}},
+				},
+			},
+			spinemodel.FeatureTypeTypeHvac: heatingTestSystemFunction(spinemodel.HvacSystemFunctionTypeTypeDhw, 1, true),
+		}, plan.change)
+	}
+	for _, address := range plan.zones {
+		label := spinemodel.LabelType("synthetic label")
+		rig.serve(t, address, spinemodel.EntityTypeTypeHeatingZone, map[spinemodel.FeatureTypeType]map[spinemodel.FunctionType]any{
+			spinemodel.FeatureTypeTypeDeviceClassification: {
+				spinemodel.FunctionTypeDeviceClassificationUserData: &spinemodel.DeviceClassificationUserDataType{UserLabel: &label},
+			},
+		}, plan.change)
+	}
+	for _, address := range plan.rooms {
+		rig.serve(t, address, spinemodel.EntityTypeTypeHvacRoom, map[spinemodel.FeatureTypeType]map[spinemodel.FunctionType]any{
+			spinemodel.FeatureTypeTypeMeasurement: heatingTestMeasurement(
+				spinemodel.CommodityTypeTypeAir, spinemodel.ScopeTypeTypeRoomAirTemperature, 200+int64(address)),
+			spinemodel.FeatureTypeTypeHvac: heatingTestSystemFunction(
+				spinemodel.HvacSystemFunctionTypeTypeHeating, spinemodel.HvacOperationModeIdType(1+address%2), false),
+		}, plan.change)
+	}
+	rig.serve(t, 40, spinemodel.EntityTypeTypeTemperatureSensor, map[spinemodel.FeatureTypeType]map[spinemodel.FunctionType]any{
+		spinemodel.FeatureTypeTypeMeasurement: heatingTestMeasurement(
+			spinemodel.CommodityTypeTypeAir, spinemodel.ScopeTypeTypeOutsideAirTemperature, 75),
+	}, plan.change)
+	return rig
+}
+
+func (rig heatingRig) values() map[string]string {
+	published := map[string]string{}
+	for _, value := range rig.useCases.qualifiedReadings(rig.observation(true)).Heating {
+		published[fmt.Sprint(value.Entity, value.Field)] = value.Text
+	}
+	return published
+}
+
+func TestQualifiedHeatingPairsZonesWithRoomsInEntityOrder(t *testing.T) {
+	got := newHeatingRig(t, heatingDevicePlan{circuits: []uint{1}, zones: []uint{12, 3}, rooms: []uint{13, 6}}).values()
+	want := map[string]string{
+		"[1]dhw_temperature": "485e-1", "[1]dhw_temperature_setpoint": "500e-1", "[1]dhw_mode": "on",
+		"[1]operation_mode_changeable": "false", "[1]one_time_dhw": "true",
+		"[40]outdoor_air_temperature": "75e-1",
+		"[3]name":                     "Zone 1", "[3]air_temperature": "206e-1", "[3]zone_mode": "on", "[3]operation_mode_changeable": "false",
+		"[12]name": "Zone 2", "[12]air_temperature": "213e-1", "[12]zone_mode": "off", "[12]operation_mode_changeable": "false",
+		"[6]room_air_temperature": "206e-1", "[6]room_mode": "on", "[6]operation_mode_changeable": "false",
+		"[13]room_air_temperature": "213e-1", "[13]room_mode": "off", "[13]operation_mode_changeable": "false",
+	}
+	if !maps.Equal(got, want) {
+		t.Fatalf("heating values\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestQualifiedHeatingWithUnequalZoneAndRoomCountsPublishesNeither(t *testing.T) {
+	for name, plan := range map[string]heatingDevicePlan{
+		"more zones": {circuits: []uint{1}, zones: []uint{3, 12}, rooms: []uint{6}},
+		"more rooms": {circuits: []uint{1}, zones: []uint{3}, rooms: []uint{6, 13}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := newHeatingRig(t, plan).values()
+			want := map[string]string{
+				"[1]dhw_temperature": "485e-1", "[1]dhw_temperature_setpoint": "500e-1", "[1]dhw_mode": "on",
+				"[1]operation_mode_changeable": "false", "[1]one_time_dhw": "true",
+				"[40]outdoor_air_temperature": "75e-1",
+			}
+			if !maps.Equal(got, want) {
+				t.Fatalf("heating values\n got %q\nwant %q", got, want)
+			}
+		})
+	}
+}
+
+func TestQualifiedHeatingWithholdsAmbiguousAndMismatchedSources(t *testing.T) {
+	complete := []string{"dhw_temperature", "dhw_temperature_setpoint", "dhw_mode", "operation_mode_changeable", "one_time_dhw"}
+	for name, test := range map[string]struct {
+		circuits []uint
+		change   func(any)
+		withheld []string
+	}{
+		"two hot water circuits": {circuits: []uint{1, 2}, withheld: complete},
+		"measurement scope": {withheld: []string{"dhw_temperature"}, change: func(data any) {
+			if list, ok := data.(*spinemodel.MeasurementDescriptionListDataType); ok {
+				list.MeasurementDescriptionData[0].ScopeType = util.Ptr(spinemodel.ScopeTypeTypeRoomAirTemperature)
+			}
+		}},
+		"measurement commodity": {withheld: []string{"dhw_temperature"}, change: func(data any) {
+			if list, ok := data.(*spinemodel.MeasurementDescriptionListDataType); ok {
+				list.MeasurementDescriptionData[0].CommodityType = util.Ptr(spinemodel.CommodityTypeTypeAir)
+			}
+		}},
+		"measurement unit": {withheld: []string{"dhw_temperature"}, change: func(data any) {
+			if list, ok := data.(*spinemodel.MeasurementDescriptionListDataType); ok {
+				list.MeasurementDescriptionData[0].Unit = util.Ptr(spinemodel.UnitOfMeasurementTypeW)
+			}
+		}},
+		"measurement identifier": {withheld: []string{"dhw_temperature"}, change: func(data any) {
+			if list, ok := data.(*spinemodel.MeasurementListDataType); ok {
+				list.MeasurementData[0].MeasurementId = util.Ptr(spinemodel.MeasurementIdType(8))
+			}
+		}},
+		"setpoint identifier": {withheld: []string{"dhw_temperature_setpoint"}, change: func(data any) {
+			if list, ok := data.(*spinemodel.SetpointListDataType); ok {
+				list.SetpointData[0].SetpointId = util.Ptr(spinemodel.SetpointIdType(8))
+			}
+		}},
+		"setpoint scope": {withheld: []string{"dhw_temperature_setpoint"}, change: func(data any) {
+			if list, ok := data.(*spinemodel.SetpointDescriptionListDataType); ok {
+				list.SetpointDescriptionData[0].ScopeType = util.Ptr(spinemodel.ScopeTypeTypeRoomAirTemperature)
+			}
+		}},
+		"system function identifier": {
+			withheld: []string{"dhw_mode", "operation_mode_changeable", "one_time_dhw"},
+			change: func(data any) {
+				if list, ok := data.(*spinemodel.HvacSystemFunctionListDataType); ok {
+					list.HvacSystemFunctionData[0].SystemFunctionId = util.Ptr(spinemodel.HvacSystemFunctionIdType(8))
+				}
+			},
+		},
+		"mode outside the relation": {withheld: []string{"dhw_mode"}, change: func(data any) {
+			if list, ok := data.(*spinemodel.HvacSystemFunctionOperationModeRelationListDataType); ok {
+				list.HvacSystemFunctionOperationModeRelationData[0].OperationModeId = []spinemodel.HvacOperationModeIdType{2}
+			}
+		}},
+		"overrun of another function": {withheld: []string{"one_time_dhw"}, change: func(data any) {
+			if list, ok := data.(*spinemodel.HvacOverrunDescriptionListDataType); ok {
+				list.HvacOverrunDescriptionData[0].AffectedSystemFunctionId = []spinemodel.HvacSystemFunctionIdType{8}
+			}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			circuits := test.circuits
+			if circuits == nil {
+				circuits = []uint{1}
+			}
+			got := newHeatingRig(t, heatingDevicePlan{circuits: circuits, change: func(entity uint, data any) {
+				if entity == 1 && test.change != nil {
+					test.change(data)
+				}
+			}}).values()
+			for _, field := range complete {
+				_, published := got["[1]"+field]
+				withheld := strings.Contains(" "+strings.Join(test.withheld, " ")+" ", " "+field+" ")
+				if published == withheld {
+					t.Errorf("%s published = %t, want %t in %q", field, published, !withheld, got)
+				}
+			}
+		})
+	}
+}
+
+func TestQualifiedHeatingDoesNotCrossConnections(t *testing.T) {
+	rig := newHeatingRig(t, heatingDevicePlan{circuits: []uint{1}, zones: []uint{3}, rooms: []uint{6}})
+	if len(rig.values()) == 0 {
+		t.Fatal("no heating value on the connection that delivered the data")
+	}
+	rig.sessions.set(2, true)
+	if got := rig.values(); len(got) != 0 {
+		t.Fatalf("a new connection published values of the previous one: %q", got)
+	}
+}

@@ -106,8 +106,9 @@ func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice) e
 	appendAggregateEnergy(&remote, notice.AggregateEnergy)
 	appendBatterySOC(&remote, notice.BatterySOC)
 	appendRoomSetpoints(&remote, notice.RoomSetpoints)
+	appendHeating(&remote, notice)
 	appendInboundCommandEntities(&remote, notice.Commands)
-	remote.Ready = len(remote.Entities) != 0
+	remote.Ready = len(remote.Entities) != 0 || len(remote.Readings) != 0
 	if !remote.Ready && !current.published && current.lineageRequired && notice.Generation == current.generation {
 		return nil
 	}
@@ -240,5 +241,48 @@ func appendBatterySOC(remote *inbound.Remote, values []eebusfacade.QualifiedBatt
 			Carrier: value.Carrier, Generation: value.Generation, ObservedUnix: value.ObservedAt.UnixNano(),
 			Feature: fmt.Sprintf("ski/%s/measurement/%d/value/%d", remote.SKI, value.Feature, value.Measurement),
 		})
+	}
+}
+
+func appendHeating(remote *inbound.Remote, notice eebusfacade.RemoteSourceNotice) {
+	for _, value := range notice.Heating {
+		if value.Generation != remote.Generation || value.Device == "" || len(value.Entity) == 0 || value.ObservedAt.IsZero() ||
+			(remote.Device != "" && remote.Device != value.Device) {
+			continue
+		}
+		remote.Device = value.Device
+		switch value.Field {
+		case "brand_name":
+			remote.Brand = value.Text
+			continue
+		case "vendor_name":
+			remote.Vendor = value.Text
+			continue
+		}
+		reading := inbound.Reading{
+			Field: value.Field, Text: value.Text, Unit: value.Unit, Carrier: value.Carrier, Generation: value.Generation,
+			ObservedUnix: value.ObservedAt.UnixNano(), WithdrawOnStop: true, WithdrawOnAbsence: true,
+			Feature: fmt.Sprintf("ski/%s/feature/%d/selector/%d", remote.SKI, value.Feature, value.Selector),
+		}
+		if value.Field == "one_time_dhw" {
+			remote.Readings = append(remote.Readings, reading)
+			continue
+		}
+		index := slices.IndexFunc(remote.Entities, func(entity inbound.Entity) bool {
+			return slices.Equal(entity.Address, value.Entity)
+		})
+		if index == -1 {
+			index = len(remote.Entities)
+			remote.Entities = append(remote.Entities, inbound.Entity{Type: value.EntityType, Address: value.Entity})
+		}
+		entity := &remote.Entities[index]
+		if entity.Type != value.EntityType {
+			continue
+		}
+		if value.Field == "name" {
+			entity.Name = value.Text
+			continue
+		}
+		entity.Readings = append(entity.Readings, reading)
 	}
 }

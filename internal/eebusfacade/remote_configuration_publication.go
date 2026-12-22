@@ -51,6 +51,7 @@ func (useCases *remoteUseCases) qualifiedReadings(observation runtimeGraphObserv
 	notice.BatterySOC = remote.qualifiedBatterySOC(session)
 	notice.RoomSetpoints = useCases.qualifiedRoomSetpoints(observation.RemoteSKI, remote, session)
 	notice.Commands = useCases.qualifiedInboundCommands(observation.RemoteSKI, remote, session)
+	notice.Heating = useCases.qualifiedHeating(observation.RemoteSKI, remote, session)
 	return notice
 }
 
@@ -285,13 +286,21 @@ func (useCases *remoteUseCases) publishReadings(ski string, payload spineapi.Eve
 	case *spinemodel.DeviceConfigurationKeyValueDescriptionListDataType, *spinemodel.DeviceConfigurationKeyValueListDataType,
 		*spinemodel.NodeManagementUseCaseDataType, *spinemodel.SetpointDescriptionListDataType,
 		*spinemodel.SetpointConstraintsListDataType, *spinemodel.SetpointListDataType,
-		*spinemodel.HvacSystemFunctionSetpointRelationListDataType:
+		*spinemodel.HvacSystemFunctionSetpointRelationListDataType,
+		*spinemodel.HvacSystemFunctionDescriptionListDataType, *spinemodel.HvacOperationModeDescriptionListDataType,
+		*spinemodel.HvacSystemFunctionOperationModeRelationListDataType, *spinemodel.HvacSystemFunctionListDataType,
+		*spinemodel.HvacOverrunDescriptionListDataType, *spinemodel.DeviceClassificationUserDataType:
 		useCases.publish(useCases, ski)
+	case *spinemodel.DeviceClassificationManufacturerDataType:
+		if heatingDevice(payload.Device) {
+			useCases.publish(useCases, ski)
+		}
 	case *spinemodel.MeasurementDescriptionListDataType, *spinemodel.MeasurementListDataType,
 		*spinemodel.ElectricalConnectionDescriptionListDataType, *spinemodel.ElectricalConnectionParameterDescriptionListDataType:
 		if !isNilRawRuntimeValue(payload.Entity) {
 			switch payload.Entity.EntityType() {
-			case spinemodel.EntityTypeTypeBatterySystem, spinemodel.EntityTypeTypePVSystem, spinemodel.EntityTypeTypeBattery,
+			case spinemodel.EntityTypeTypeDHWCircuit, spinemodel.EntityTypeTypeHvacRoom, spinemodel.EntityTypeTypeTemperatureSensor,
+				spinemodel.EntityTypeTypeBatterySystem, spinemodel.EntityTypeTypePVSystem, spinemodel.EntityTypeTypeBattery,
 				spinemodel.EntityTypeTypeGridConnectionPointOfPremises, spinemodel.EntityTypeTypeCEM,
 				spinemodel.EntityTypeTypeEV, spinemodel.EntityTypeTypeEVSE:
 				useCases.publish(useCases, ski)
@@ -331,7 +340,7 @@ func (handler *runtimeServiceHandler) reconcileQualifiedReadingsTrust() {
 		}
 		notice := useCases.qualifiedReadings(observation)
 		if !observation.Paired || notice.PairingLineage != ([32]byte{}) || len(notice.Configuration) != 0 || len(notice.AggregateEnergy) != 0 || len(notice.BatterySOC) != 0 ||
-			len(notice.RoomSetpoints) != 0 || len(notice.Commands) != 0 {
+			len(notice.RoomSetpoints) != 0 || len(notice.Commands) != 0 || len(notice.Heating) != 0 {
 			handler.notifySource(notice)
 		}
 	}
@@ -924,7 +933,7 @@ func (useCases *remoteUseCases) HandleEvent(payload spineapi.EventPayload) {
 		return
 	}
 	if payload.EventType == spineapi.EventTypeEntityChange && !isNilRawRuntimeValue(payload.Entity) &&
-		payload.Entity.EntityType() == spinemodel.EntityTypeTypeHvacRoom && useCases.publish != nil && useCases.owns(payload) {
+		heatingEntityType(payload.Entity.EntityType()) && useCases.publish != nil && useCases.owns(payload) {
 		useCases.publish(useCases, strings.ToLower(strings.TrimSpace(payload.Ski)))
 	}
 	if payload.EventType != spineapi.EventTypeDataChange || payload.CmdClassifier == nil {

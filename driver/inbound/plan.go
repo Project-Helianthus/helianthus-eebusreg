@@ -83,6 +83,12 @@ func (w *world) ingestRemote(remote Remote) error {
 		return err
 	}
 	for _, entity := range grid.Entities {
+		if entity.Type == "Battery" && entity.Actor == "Battery" {
+			if err := w.ingestBatterySOC(grid, entity, updated); err != nil {
+				return err
+			}
+			continue
+		}
 		w.placeElectricalEntity(grid, entity)
 		if err := w.ingestElectricalEntity(grid, entity, updated); err != nil {
 			return err
@@ -98,9 +104,10 @@ func splitGridEntities(remote Remote) (Remote, Remote) {
 	heating, grid := remote, remote
 	heating.Entities, grid.Entities = nil, nil
 	for _, entity := range remote.Entities {
-		if electricalEntityType(entity) == "GridConnectionPointOfPremises" {
+		switch electricalEntityType(entity) {
+		case "GridConnectionPointOfPremises", "HeatPumpAppliance", "Inverter", "PVSystem", "Battery", "BatterySystem":
 			grid.Entities = append(grid.Entities, entity)
-		} else {
+		default:
 			heating.Entities = append(heating.Entities, entity)
 		}
 	}
@@ -137,7 +144,7 @@ func (w *world) placeSystem(remote Remote) placedNode {
 		kind: "resource.thermal_system", slot: deviceSlot(remote.Device), device: remote.Device,
 		entityType: "device", ski: remote.SKI, brand: remote.Brand, vendor: remote.Vendor,
 		manufacturer: trim(remote.Manufacturer), serial: trim(remote.Serial), identityToken: trim(remote.IdentityToken),
-		identity: true,
+		identity: true, generation: remote.Generation,
 	}
 	if len(node.slot) > 128 {
 		node.incomplete = true
@@ -179,7 +186,7 @@ func (w *world) placeEntity(remote Remote, entity Entity) (placedNode, bool) {
 	}
 	node := placedNode{
 		kind: kind, slot: entitySlot(remote.Device, text), device: remote.Device, entity: text,
-		entityType: entity.Type, parent: entityText(entity.Parent), ski: remote.SKI, name: entity.Name,
+		entityType: entity.Type, parent: entityText(entity.Parent), ski: remote.SKI, name: entity.Name, generation: remote.Generation,
 	}
 	if len(node.slot) > 128 {
 		node.incomplete = true
@@ -206,13 +213,31 @@ func (w *world) noteUnresolved(device string) {
 func (w *world) markUnavailable(ski string) {
 	current := w.pairings[ski]
 	for path, fact := range w.facts {
-		if fact.ski != ski || fact.withdrawn || fact.availability == semreg.AvailabilityUnavailable ||
-			(current.generation != 0 && fact.generation != current.generation) {
+		if fact.ski != ski || fact.withdrawn || (current.generation != 0 && fact.generation != current.generation) {
+			continue
+		}
+		if fact.withdrawOnAbsence {
+			w.facts[path] = withdrawFact(fact)
+			continue
+		}
+		if fact.availability == semreg.AvailabilityUnavailable {
 			continue
 		}
 		fact.availability = semreg.AvailabilityUnavailable
 		fact.revision++
 		w.facts[path] = fact
+	}
+	w.dropPeerMembers(ski, current.generation)
+}
+
+func (w *world) dropPeerMembers(ski string, generation uint64) {
+	for slot, node := range w.nodes {
+		if node.ski != ski || (generation != 0 && node.generation != generation) {
+			continue
+		}
+		for _, local := range []string{"gateway_brand", "gateway_vendor", "zone_name", "mode_changeable"} {
+			delete(w.extras[slot], local)
+		}
 	}
 }
 
@@ -225,6 +250,10 @@ func (w *world) omitAbsent(ski string, updated map[string]struct{}) {
 			continue
 		}
 		if _, stopped := w.stopped[ski][fact.generation]; stopped {
+			continue
+		}
+		if fact.withdrawOnAbsence {
+			w.facts[path] = withdrawFact(fact)
 			continue
 		}
 		if fact.availability == semreg.AvailabilityUnavailable {
@@ -242,13 +271,21 @@ func (w *world) stop(ski string, generation uint64) {
 	}
 	w.stopped[ski][generation] = struct{}{}
 	for path, fact := range w.facts {
-		if fact.ski != ski || fact.generation != generation || fact.withdrawn || fact.freshness == semreg.FreshnessStale {
+		if fact.ski != ski || fact.generation != generation || fact.withdrawn {
+			continue
+		}
+		if fact.withdrawOnStop {
+			w.facts[path] = withdrawFact(fact)
+			continue
+		}
+		if fact.freshness == semreg.FreshnessStale {
 			continue
 		}
 		fact.freshness = semreg.FreshnessStale
 		fact.revision++
 		w.facts[path] = fact
 	}
+	w.dropPeerMembers(ski, generation)
 }
 
 func (w *world) revoke(ski string) {
@@ -262,6 +299,7 @@ func (w *world) revoke(ski string) {
 		}
 		w.facts[path] = withdrawFact(fact)
 	}
+	w.dropPeerMembers(ski, 0)
 	w.dropRemote(ski)
 }
 

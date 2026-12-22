@@ -54,7 +54,7 @@ func appendRoomSetpoints(remote *inbound.Remote, values []eebusfacade.QualifiedR
 		remote.Device = value.Device
 		reading := inbound.Reading{
 			Field: "room_temperature_setpoint", Text: roomSetpointDecimal(value.Value), Unit: "degC",
-			Carrier: value.Carrier, Generation: value.Generation, ObservedUnix: value.ObservedAt.UnixNano(),
+			Carrier: value.Carrier, Generation: value.Generation, ObservedUnix: value.ObservedAt.UnixNano(), WithdrawOnStop: true,
 			Feature: fmt.Sprintf("setpoint/%d/key/%d", value.Feature, value.Selector), Writable: value.Limits != nil,
 		}
 		if limits := value.Limits; limits != nil {

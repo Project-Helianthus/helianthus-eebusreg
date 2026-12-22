@@ -135,6 +135,7 @@ type remoteRetainedAnnouncement struct {
 }
 
 type remoteRetainedEntity struct {
+	heating       map[spinemodel.AddressFeatureType]*remoteHeatingFeature
 	batterySOC    map[spinemodel.AddressFeatureType]*remoteBatteryMeasurement
 	roomSetpoints map[spinemodel.AddressFeatureType]*remoteRoomSetpoint
 	address       []uint64
@@ -317,6 +318,7 @@ func (entity *remoteRetainedEntity) record(payload spineapi.EventPayload, value 
 	if entity.entityType == string(spinemodel.EntityTypeTypeBattery) {
 		entity.recordBatteryMeasurement(payload, value)
 	}
+	entity.recordHeating(payload, value)
 	switch data := payload.Data.(type) {
 	case *spinemodel.SetpointDescriptionListDataType, *spinemodel.SetpointConstraintsListDataType,
 		*spinemodel.SetpointListDataType, *spinemodel.HvacSystemFunctionSetpointRelationListDataType:

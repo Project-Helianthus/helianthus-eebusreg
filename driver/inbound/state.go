@@ -58,6 +58,7 @@ type placedNode struct {
 	parentSlot    string
 	retired       bool
 	identity      bool
+	generation    uint64
 }
 
 type placedFact struct {
@@ -85,6 +86,9 @@ type placedFact struct {
 	boolean      *bool
 	text         *string
 	policy       string
+
+	withdrawOnStop    bool
+	withdrawOnAbsence bool
 }
 
 func freshWorld() *world {
