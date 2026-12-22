@@ -13,6 +13,11 @@ func publishMeasurements(entity spineapi.EntityLocalInterface, facts []fact, los
 	measurement := serverFeature(entity, model.FeatureTypeTypeMeasurement)
 	electrical := serverFeature(entity, model.FeatureTypeTypeElectricalConnection)
 	measurement.AddFunctionType(model.FunctionTypeMeasurementSeriesListData, true, false)
+	measurement.AddFunctionType(model.FunctionTypeMeasurementDescriptionListData, true, false)
+	measurement.AddFunctionType(model.FunctionTypeMeasurementListData, true, false)
+	electrical.AddFunctionType(model.FunctionTypeElectricalConnectionDescriptionListData, true, false)
+	electrical.AddFunctionType(model.FunctionTypeElectricalConnectionParameterDescriptionListData, true, false)
+	electrical.AddFunctionType(model.FunctionTypeElectricalConnectionCharacteristicListData, true, false)
 
 	connection := &model.ElectricalConnectionDescriptionListDataType{
 		ElectricalConnectionDescriptionData: []model.ElectricalConnectionDescriptionDataType{{

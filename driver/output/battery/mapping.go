@@ -113,3 +113,12 @@ var controlRows = []controlRow{
 	{"COB-043", "set_failsafe_pcc_power", "storage.configuration.failsafe_pcc_power", watt, "", "", "failsafePccPowerSetpoint", "scaledNumber", false},
 	{"COB-044", "set_failsafe_duration_minimum", "storage.configuration.failsafe_duration_minimum", second, "", "", "failsafeDurationMinimum", "duration", false},
 }
+
+// generalLimits holds the storage limit without a side of the inverter that
+// fills the key of a clause when the device does not offer its specific limit.
+var generalLimits = map[string]struct{ operation, element string }{
+	"COB-022": {"set_charge_limit", "storage.limit.charge_power"},
+	"COB-023": {"set_discharge_limit", "storage.limit.discharge_power"},
+	"COB-024": {"set_charge_limit", "storage.limit.charge_power"},
+	"COB-025": {"set_discharge_limit", "storage.limit.discharge_power"},
+}
