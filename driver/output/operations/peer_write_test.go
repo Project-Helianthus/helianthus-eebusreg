@@ -3,6 +3,7 @@ package operations
 import (
 	"context"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -69,6 +70,33 @@ func TestPeerWriteReplyFollowsOwnerOutcome(t *testing.T) {
 				if calls := fixture.ops.count(); calls != 1 {
 					t.Fatalf("owner calls %d, want 1", calls)
 				}
+			})
+		}
+	}
+}
+
+func TestPeerWriteGeneralLimitScenarios(t *testing.T) {
+	for _, limit := range []struct {
+		operation, element string
+		scenarios          []string
+	}{
+		{"set_charge_limit", "storage.limit.charge_power", []string{"COB-022", "COB-024"}},
+		{"set_discharge_limit", "storage.limit.discharge_power", []string{"COB-023", "COB-025"}},
+	} {
+		ref := peerDefinition(packStorage, "storage.operation."+limit.operation)
+		args := []semreg.TypedField{quantityArgument(limit.element, 151, unitWatt)}
+		for _, scenario := range []string{"COB-021", "COB-022", "COB-023", "COB-024", "COB-025", ""} {
+			t.Run(limit.operation+"/"+scenario, func(t *testing.T) {
+				if slices.Contains(limit.scenarios, scenario) {
+					requirePeerACK(t, ref, args, args, "CEM", scenario)
+					return
+				}
+				fixture := newPeerRoute(ref)
+				outcome, err := fixture.invoke(ref, args, "CEM", scenario)
+				if err != nil || outcome.Result != RouteResultUnknown || outcome.Reason != reasonPeerScenario || outcome.Reply != ReplyNACK {
+					t.Fatalf("outcome %+v, error %v", outcome, err)
+				}
+				fixture.requireNoOwner(t)
 			})
 		}
 	}
@@ -272,6 +300,8 @@ func newPeerRoute(ref semreg.DefinitionRef) peerRouteFixture {
 		capability = "storage.capability.set_dc_power"
 	case "storage.operation.set_charge_limit":
 		capability = "storage.capability.set_charge_limit"
+	case "storage.operation.set_discharge_limit":
+		capability = "storage.capability.set_discharge_limit"
 	case "storage.operation.set_default_ac_power":
 		capability = "storage.capability.set_default_ac_power"
 	case "storage.operation.set_default_dc_power":
