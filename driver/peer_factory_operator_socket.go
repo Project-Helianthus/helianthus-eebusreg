@@ -58,6 +58,16 @@ func (endpoint *operatorEndpoint) update(serving, down bool) {
 	endpoint.serving, endpoint.down = serving, down
 }
 
+// releaseAfter returns a stop function that closes the socket and lets the instance be served
+// again. Only its first call releases the endpoint.
+func (endpoint *operatorEndpoint) releaseAfter(closeSocket func(context.Context) error) func(context.Context) error {
+	var released sync.Once
+	return func(ctx context.Context) error {
+		defer released.Do(func() { endpoint.update(false, false) })
+		return closeSocket(ctx)
+	}
+}
+
 // ServeOperator serves handler on the owner-only operator socket of one planned, enabled
 // instance. A request that arrives on that socket reads raw values and may call the raw feature
 // and mutation methods. The factory owns the socket, so an instance restart leaves it in place.
@@ -77,14 +87,10 @@ func (f *Factory) ServeOperator(key semdriver.InstanceKey, handler http.Handler)
 	if !endpoint.claim() {
 		return nil, errors.New("operator socket is already served")
 	}
-	stop, err = openOperatorSocket(planned, handler)
+	closeSocket, err := openOperatorSocket(planned, handler)
 	if err == nil {
 		endpoint.update(true, false)
-		var released sync.Once
-		return func(ctx context.Context) error {
-			defer released.Do(func() { endpoint.update(false, false) })
-			return stop(ctx)
-		}, nil
+		return endpoint.releaseAfter(closeSocket), nil
 	}
 	if planned.socketDir != "" {
 		endpoint.update(false, false)

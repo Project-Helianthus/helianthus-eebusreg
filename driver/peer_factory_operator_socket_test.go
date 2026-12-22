@@ -92,6 +92,34 @@ func TestOperatorSocketRequestsReadRawValues(t *testing.T) {
 	}
 }
 
+func TestOperatorSocketStopClosesTheSocketAndReleasesTheEndpoint(t *testing.T) {
+	path := filepath.Join(shortTempDir(t), "socket")
+	endpoint := newOperatorEndpoint()
+	if !endpoint.claim() {
+		t.Fatal("a new endpoint was already served")
+	}
+	resolve := func(net.Conn) (int, error) { return os.Geteuid(), nil }
+	stop := endpoint.releaseAfter(serveOperatorSocket(listenFixture(t, path), resolve, http.NotFoundHandler()))
+	if endpoint.claim() {
+		t.Fatal("a served endpoint was claimed again")
+	}
+	if err := stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := requestSocket(path, "/"); err == nil {
+		t.Fatal("a stopped socket answered")
+	}
+	if !endpoint.claim() {
+		t.Fatal("a stopped endpoint could not be served again")
+	}
+	if err := stop(context.Background()); err != nil {
+		t.Fatalf("second stop = %v", err)
+	}
+	if endpoint.claim() {
+		t.Fatal("a second stop released the endpoint of a later server")
+	}
+}
+
 func TestOperatorSocketRefusesAnotherUser(t *testing.T) {
 	for name, resolve := range map[string]peerUserResolver{
 		"another user id": func(net.Conn) (int, error) { return os.Geteuid() + 1, nil },
