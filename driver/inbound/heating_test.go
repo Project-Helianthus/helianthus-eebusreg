@@ -235,7 +235,7 @@ func assertMembers(t *testing.T, result Result) {
 	names := map[string]bool{}
 	activityNodes := []string{}
 	for _, member := range result.Members {
-		if member.Member.Key.Namespace != "eebus-inbound" || member.Member.Scope != "instance" || member.Member.Key.Instance != "instance.heating" {
+		if member.Member.Key.Namespace != "eebusreg" || member.Member.Scope != "instance" || member.Member.Key.Instance != "instance.heating" {
 			t.Fatalf("member key = %+v", member.Member)
 		}
 		names[string(member.Member.Key.Local)+"="+member.Value] = true

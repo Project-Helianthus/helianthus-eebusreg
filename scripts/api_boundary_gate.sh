@@ -77,6 +77,11 @@ unexpected_runtime="$(printf '%s\n' "$runtime_matches" | awk '
   line == "driver/peer_factory_config.go: cfg.TrustStorePath == \"\" &&" { next }
   line == "driver/peer_factory_flags.go: cfg.TrustStorePath = path" { next }
   line == "driver/peer_factory_flags.go: PrivateKeyPath: cfg.PrivateKeyPath, TrustStorePath: cfg.TrustStorePath, RemoteSKIAllowlist: &cfg.RemoteSKIAllowlist," { next }
+  line == "driver/peer_factory_operator_socket.go: func serveOperatorSocket(listener net.Listener, resolve peerUserResolver, handler http.Handler) func(context.Context) error {" { next }
+  line == "driver/peer_factory_operator_socket.go: net.Listener" { next }
+  line == "driver/peer_factory_operator_socket_linux.go: func listenOperatorSocket(socketPath string) (net.Listener, error) {" { next }
+  line == "driver/peer_factory_operator_socket_linux.go: base, err := net.ListenUnix(\"unix\", address)" { next }
+  line == "driver/peer_factory_operator_socket_unsupported.go: func listenOperatorSocket(string) (net.Listener, error) {" { next }
   { print }
 ')"
 if [ -n "$unexpected_runtime" ]; then

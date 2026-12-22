@@ -1,0 +1,3037 @@
+[
+  {
+    "name": "remotes",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "remotes"
+    },
+    "input": null,
+    "reply": [
+      {
+        "ski": "0123456789abcdef0123456789abcdef01234567",
+        "ship_state": "connected",
+        "pairing_state": "paired"
+      }
+    ],
+    "error": ""
+  },
+  {
+    "name": "sources",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "sources"
+    },
+    "input": null,
+    "reply": [
+      {
+        "ski": "0123456789abcdef0123456789abcdef01234567",
+        "path": "eebus.primary/0123456789abcdef0123456789abcdef01234567/4",
+        "priority": 3,
+        "generation": 4,
+        "value": "48.5",
+        "observed_at": "2030-01-02T03:04:05Z",
+        "availability": "available",
+        "stopped": false,
+        "declared": true,
+        "authoritative": true
+      }
+    ],
+    "error": ""
+  },
+  {
+    "name": "pairing_status",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "pairing_status"
+    },
+    "input": null,
+    "reply": {
+      "status": "OPEN_EMPTY"
+    },
+    "error": ""
+  },
+  {
+    "name": "status",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "status"
+    },
+    "input": {},
+    "reply": {
+      "contract": "helianthus.eebus.operator-admin.v1",
+      "request_id": "0735e26d0d8fb6312e5f61133b813451",
+      "state_revision": 21,
+      "data": {
+        "readiness": {
+          "process_readiness": "READY",
+          "eebus_readiness": "READY"
+        },
+        "status": "OPEN_EMPTY",
+        "pairing_window": "open",
+        "pairing_window_deadline": "2030-01-02T03:05:05Z",
+        "register": "advertised",
+        "listener": "listening",
+        "discovery": "browsing",
+        "trusted_count": 1,
+        "connected_count": 1,
+        "discovered_count": 2,
+        "candidate_count": 1,
+        "active_action": {
+          "action_id": "action-1",
+          "kind": "connect",
+          "state": "terminal",
+          "outcome": "connected",
+          "retryable": false,
+          "expiry": "2030-01-02T03:05:05Z"
+        }
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "partners invalid view",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "partners"
+    },
+    "input": {
+      "view": "other"
+    },
+    "reply": {
+      "contract": "helianthus.eebus.operator-admin.v1",
+      "request_id": "60c5946f2c5854e676e88620f232a9f8",
+      "state_revision": 0,
+      "data": null,
+      "error": {
+        "code": "invalid_request"
+      }
+    },
+    "error": "invalid_request"
+  },
+  {
+    "name": "partners candidate",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "partners"
+    },
+    "input": {
+      "view": "candidate"
+    },
+    "reply": {
+      "contract": "helianthus.eebus.operator-admin.v1",
+      "request_id": "e32475f394ea78272ff3cb1f4832be1b",
+      "state_revision": 21,
+      "data": {
+        "partners": [
+          {
+            "view": "candidate",
+            "remote_ski": "0123456789abcdef0123456789abcdef01234567",
+            "last_seen": "0001-01-01T00:00:00Z",
+            "candidate_state": "tls_bound",
+            "candidate_expires_at": "2030-01-02T03:05:05Z"
+          }
+        ]
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "partners trusted",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "partners"
+    },
+    "input": {
+      "view": "trusted"
+    },
+    "reply": {
+      "contract": "helianthus.eebus.operator-admin.v1",
+      "request_id": "8f385f4c9e4642f2a135b6ea9effec0b",
+      "state_revision": 21,
+      "data": {
+        "partners": [
+          {
+            "partner_id": "aopFcQkM8pz2bdhq520uX--3kEV8JCr1yGqXRmggykU",
+            "view": "trusted",
+            "remote_ski": "0123456789abcdef0123456789abcdef01234567",
+            "remote_ship_id": "ship-1",
+            "trust_state": "durably_trusted",
+            "last_seen": "2030-01-02T03:04:05Z",
+            "candidate_expires_at": "0001-01-01T00:00:00Z"
+          }
+        ]
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "partners connected",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "partners"
+    },
+    "input": {
+      "view": "connected"
+    },
+    "reply": {
+      "contract": "helianthus.eebus.operator-admin.v1",
+      "request_id": "fbf98fa8cd72b9b17d83555920b8372c",
+      "state_revision": 21,
+      "data": {
+        "partners": [
+          {
+            "partner_id": "O4mL517dcrlSmdTXy1np7_b3a1bED4ElGGIEc0lz5N8",
+            "view": "connected",
+            "remote_ski": "0123456789abcdef0123456789abcdef01234567",
+            "remote_ship_id": "ship-1",
+            "endpoint": "192.0.2.10:4712",
+            "trust_state": "durably_trusted",
+            "connection_state": "connected",
+            "last_seen": "2030-01-02T03:04:05Z",
+            "candidate_expires_at": "0001-01-01T00:00:00Z"
+          }
+        ]
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "partners discovered",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "partners"
+    },
+    "input": {
+      "view": "discovered"
+    },
+    "reply": {
+      "contract": "helianthus.eebus.operator-admin.v1",
+      "request_id": "3e4a8c5d11ef74dddc9f7574b8b367c1",
+      "state_revision": 21,
+      "data": {
+        "partners": [
+          {
+            "observation_id": "fGmaAdblG8PK1SNtGJse1FCagurtfLp8f8b3mtTFnV4",
+            "view": "discovered",
+            "remote_ski": "0123456789abcdef0123456789abcdef01234567",
+            "brand": "Example",
+            "device_type": "HeatingSystem",
+            "model": "Example family",
+            "endpoint": "192.0.2.10:4712",
+            "last_seen": "2030-01-02T03:04:05Z",
+            "observation_revision": 3,
+            "candidate_expires_at": "0001-01-01T00:00:00Z"
+          },
+          {
+            "observation_id": "NP0QZR8Jjn0UQsB9_ztKQWKsFCbqws6aUvZdVfN0hhw",
+            "view": "discovered",
+            "remote_ski": "0123456789abcdef0123456789abcdef01234567",
+            "brand": "Example",
+            "device_type": "HeatingSystem",
+            "model": "Example family",
+            "endpoint": "192.0.2.11:4712",
+            "last_seen": "2030-01-02T03:04:05Z",
+            "observation_revision": 4,
+            "candidate_expires_at": "0001-01-01T00:00:00Z"
+          }
+        ]
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "spine root",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "spine"
+    },
+    "input": {
+      "partner_id": "O4mL517dcrlSmdTXy1np7_b3a1bED4ElGGIEc0lz5N8",
+      "request": "root"
+    },
+    "reply": {
+      "contract": "helianthus.eebus.operator-admin.v1",
+      "request_id": "0da06dde60cd2f7825422daedca12642",
+      "state_revision": 21,
+      "data": {
+        "snapshot_id": "Canu2_yy-ZwBneyOvxVa75tcETXeVRHGZaBufoSlUAE",
+        "snapshot_hash": "sha256:879e4e056f04711787b0f6363c5b8f3dd697145c3afe7e3112a063208178d587",
+        "parent_node_id": null,
+        "nodes": [
+          {
+            "node_id": "MClhUgxkXJxt0gMbkibOLs7g52SxZAwjl7QJHgzfXqQ",
+            "parent_node_id": null,
+            "kind": "device",
+            "sort_key": "device|device-1",
+            "payload": {
+              "ski": "0123456789abcdef0123456789abcdef01234567",
+              "ship_id": "fixture-ship",
+              "address": "device-1",
+              "type": "HeatingSystem",
+              "description": "fixture device"
+            }
+          }
+        ]
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "spine children",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "spine"
+    },
+    "input": {
+      "parent_node_id": "MClhUgxkXJxt0gMbkibOLs7g52SxZAwjl7QJHgzfXqQ",
+      "partner_id": "O4mL517dcrlSmdTXy1np7_b3a1bED4ElGGIEc0lz5N8",
+      "request": "children",
+      "snapshot_id": "Canu2_yy-ZwBneyOvxVa75tcETXeVRHGZaBufoSlUAE"
+    },
+    "reply": {
+      "contract": "helianthus.eebus.operator-admin.v1",
+      "request_id": "ba7a423139966029908c39ed56f0548d",
+      "state_revision": 21,
+      "data": {
+        "snapshot_id": "Canu2_yy-ZwBneyOvxVa75tcETXeVRHGZaBufoSlUAE",
+        "snapshot_hash": "sha256:879e4e056f04711787b0f6363c5b8f3dd697145c3afe7e3112a063208178d587",
+        "parent_node_id": "MClhUgxkXJxt0gMbkibOLs7g52SxZAwjl7QJHgzfXqQ",
+        "nodes": [
+          {
+            "node_id": "YglLVPe_WkXC7Zq1mLknezycU7nAohsd3I4e2oWV4Vw",
+            "parent_node_id": "MClhUgxkXJxt0gMbkibOLs7g52SxZAwjl7QJHgzfXqQ",
+            "kind": "entity",
+            "sort_key": "entity|device-1:a",
+            "payload": {
+              "device_address": "device-1",
+              "entity_address": "device-1:a",
+              "type": "Zone"
+            }
+          },
+          {
+            "node_id": "BECHaVeTggqHLr-JxMOmfp3smV1Bds3rWkd6Pkdt1ng",
+            "parent_node_id": "MClhUgxkXJxt0gMbkibOLs7g52SxZAwjl7QJHgzfXqQ",
+            "kind": "entity",
+            "sort_key": "entity|device-1:b",
+            "payload": {
+              "device_address": "device-1",
+              "entity_address": "device-1:b",
+              "type": "Zone"
+            }
+          },
+          {
+            "node_id": "UbbiJ5xiaDkvJuZmd_F_Gy697CZ8yDihiwcxcCz1DTY",
+            "parent_node_id": "MClhUgxkXJxt0gMbkibOLs7g52SxZAwjl7QJHgzfXqQ",
+            "kind": "entity",
+            "sort_key": "entity|device-1:c",
+            "payload": {
+              "device_address": "device-1",
+              "entity_address": "device-1:c",
+              "type": "Zone"
+            }
+          },
+          {
+            "node_id": "jD1N5JbuaRgAKpRvh2gPkfwDc85eadAuB1h2qyq10rA",
+            "parent_node_id": "MClhUgxkXJxt0gMbkibOLs7g52SxZAwjl7QJHgzfXqQ",
+            "kind": "entity",
+            "sort_key": "entity|device-1:d",
+            "payload": {
+              "device_address": "device-1",
+              "entity_address": "device-1:d",
+              "type": "Zone"
+            }
+          },
+          {
+            "node_id": "lekRN6zgx5Z3YZHFi3qn9km_7DJM_3p4zV8BpzCPQHA",
+            "parent_node_id": "MClhUgxkXJxt0gMbkibOLs7g52SxZAwjl7QJHgzfXqQ",
+            "kind": "entity",
+            "sort_key": "entity|device-1:e",
+            "payload": {
+              "device_address": "device-1",
+              "entity_address": "device-1:e",
+              "type": "Zone"
+            }
+          },
+          {
+            "node_id": "vgCuvXdxsNJ2qsZ46mWg3ddDKPZkmNh2htBlcIvNgpE",
+            "parent_node_id": "MClhUgxkXJxt0gMbkibOLs7g52SxZAwjl7QJHgzfXqQ",
+            "kind": "entity",
+            "sort_key": "entity|device-1:f",
+            "payload": {
+              "device_address": "device-1",
+              "entity_address": "device-1:f",
+              "type": "Zone"
+            }
+          },
+          {
+            "node_id": "rz9iGw1xN00CKKz6futIPejmQLkCS7Yj26U2CvMfj7o",
+            "parent_node_id": "MClhUgxkXJxt0gMbkibOLs7g52SxZAwjl7QJHgzfXqQ",
+            "kind": "entity",
+            "sort_key": "entity|device-1:g",
+            "payload": {
+              "device_address": "device-1",
+              "entity_address": "device-1:g",
+              "type": "Zone"
+            }
+          },
+          {
+            "node_id": "JVCCS8L787XuKYBqhxcZXr0jUon8BLxxa4ecBu-nal4",
+            "parent_node_id": "MClhUgxkXJxt0gMbkibOLs7g52SxZAwjl7QJHgzfXqQ",
+            "kind": "entity",
+            "sort_key": "entity|device-1:h",
+            "payload": {
+              "device_address": "device-1",
+              "entity_address": "device-1:h",
+              "type": "Zone"
+            }
+          }
+        ],
+        "next_cursor": "tZSsolfOTSmHkAfK77YUHhmTJUQO__1INyazlR_CGkQ"
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "spine continuation",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "spine"
+    },
+    "input": {
+      "cursor": "tZSsolfOTSmHkAfK77YUHhmTJUQO__1INyazlR_CGkQ",
+      "parent_node_id": "MClhUgxkXJxt0gMbkibOLs7g52SxZAwjl7QJHgzfXqQ",
+      "partner_id": "O4mL517dcrlSmdTXy1np7_b3a1bED4ElGGIEc0lz5N8",
+      "request": "continue",
+      "snapshot_id": "Canu2_yy-ZwBneyOvxVa75tcETXeVRHGZaBufoSlUAE"
+    },
+    "reply": {
+      "contract": "helianthus.eebus.operator-admin.v1",
+      "request_id": "bde8b3b7d0376379119c70d75e4366e0",
+      "state_revision": 21,
+      "data": {
+        "snapshot_id": "Canu2_yy-ZwBneyOvxVa75tcETXeVRHGZaBufoSlUAE",
+        "snapshot_hash": "sha256:879e4e056f04711787b0f6363c5b8f3dd697145c3afe7e3112a063208178d587",
+        "parent_node_id": "MClhUgxkXJxt0gMbkibOLs7g52SxZAwjl7QJHgzfXqQ",
+        "nodes": [
+          {
+            "node_id": "ahdJFhq1hORc8G8hRUl87LHJkFHwFqaJylCSQzhUUVs",
+            "parent_node_id": "MClhUgxkXJxt0gMbkibOLs7g52SxZAwjl7QJHgzfXqQ",
+            "kind": "entity",
+            "sort_key": "entity|device-1:i",
+            "payload": {
+              "device_address": "device-1",
+              "entity_address": "device-1:i",
+              "type": "Zone"
+            }
+          }
+        ]
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "spine used continuation",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "spine"
+    },
+    "input": {
+      "cursor": "tZSsolfOTSmHkAfK77YUHhmTJUQO__1INyazlR_CGkQ",
+      "parent_node_id": "MClhUgxkXJxt0gMbkibOLs7g52SxZAwjl7QJHgzfXqQ",
+      "partner_id": "O4mL517dcrlSmdTXy1np7_b3a1bED4ElGGIEc0lz5N8",
+      "request": "continue",
+      "snapshot_id": "Canu2_yy-ZwBneyOvxVa75tcETXeVRHGZaBufoSlUAE"
+    },
+    "reply": {
+      "contract": "helianthus.eebus.operator-admin.v1",
+      "request_id": "6184b95de6fc2c188c14de3d9f120438",
+      "state_revision": 0,
+      "data": null,
+      "error": {
+        "code": "snapshot_expired"
+      }
+    },
+    "error": "snapshot_expired"
+  },
+  {
+    "name": "select",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "select"
+    },
+    "input": {
+      "expected_state_revision": 21,
+      "idempotency_key": "fixture-select",
+      "observation_id": "fGmaAdblG8PK1SNtGJse1FCagurtfLp8f8b3mtTFnV4",
+      "ski": "0123456789abcdef0123456789abcdef01234567"
+    },
+    "reply": {
+      "state_revision": 22,
+      "outcome": "selected",
+      "selection_id": "7i_dbHOgj7p00XxWY3v9iOLfnmV960guBKnUPrWfeHE"
+    },
+    "error": ""
+  },
+  {
+    "name": "select replay",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "select"
+    },
+    "input": {
+      "expected_state_revision": 21,
+      "idempotency_key": "fixture-select",
+      "observation_id": "fGmaAdblG8PK1SNtGJse1FCagurtfLp8f8b3mtTFnV4",
+      "ski": "0123456789abcdef0123456789abcdef01234567"
+    },
+    "reply": {
+      "state_revision": 22,
+      "outcome": "selected",
+      "replayed": true,
+      "selection_id": "7i_dbHOgj7p00XxWY3v9iOLfnmV960guBKnUPrWfeHE"
+    },
+    "error": ""
+  },
+  {
+    "name": "select conflict",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "select"
+    },
+    "input": {
+      "expected_state_revision": 21,
+      "idempotency_key": "fixture-select",
+      "observation_id": "fGmaAdblG8PK1SNtGJse1FCagurtfLp8f8b3mtTFnV4",
+      "ski": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "reply": {
+      "code": "idempotency_conflict"
+    },
+    "error": "idempotency_conflict"
+  },
+  {
+    "name": "connect_with_pin",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "connect_with_pin"
+    },
+    "input": {
+      "expected_state_revision": 22,
+      "idempotency_key": "fixture-connect-pin",
+      "pin": "<PIN>",
+      "selection_id": "7i_dbHOgj7p00XxWY3v9iOLfnmV960guBKnUPrWfeHE"
+    },
+    "reply": {
+      "state_revision": 23,
+      "outcome": "connection_started",
+      "action_id": "action-1"
+    },
+    "error": ""
+  },
+  {
+    "name": "partners discovered",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "partners"
+    },
+    "input": {
+      "view": "discovered"
+    },
+    "reply": {
+      "contract": "helianthus.eebus.operator-admin.v1",
+      "request_id": "e7e59b8b33c3840c516fe0d63578fb5a",
+      "state_revision": 23,
+      "data": {
+        "partners": [
+          {
+            "observation_id": "LxsLtHmIJ6bnBbGE5vUD8nmgEJAfnZUtxesW69vkAv8",
+            "view": "discovered",
+            "remote_ski": "0123456789abcdef0123456789abcdef01234567",
+            "brand": "Example",
+            "device_type": "HeatingSystem",
+            "model": "Example family",
+            "endpoint": "192.0.2.10:4712",
+            "last_seen": "2030-01-02T03:04:05Z",
+            "observation_revision": 3,
+            "candidate_expires_at": "0001-01-01T00:00:00Z"
+          },
+          {
+            "observation_id": "hePW_QVSHqps6QxFj9YDi3d5AgCzdjklSS1EGRNesWE",
+            "view": "discovered",
+            "remote_ski": "0123456789abcdef0123456789abcdef01234567",
+            "brand": "Example",
+            "device_type": "HeatingSystem",
+            "model": "Example family",
+            "endpoint": "192.0.2.11:4712",
+            "last_seen": "2030-01-02T03:04:05Z",
+            "observation_revision": 4,
+            "candidate_expires_at": "0001-01-01T00:00:00Z"
+          }
+        ]
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "select again",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "select"
+    },
+    "input": {
+      "expected_state_revision": 23,
+      "idempotency_key": "fixture-select-2",
+      "observation_id": "LxsLtHmIJ6bnBbGE5vUD8nmgEJAfnZUtxesW69vkAv8",
+      "ski": "0123456789abcdef0123456789abcdef01234567"
+    },
+    "reply": {
+      "state_revision": 24,
+      "outcome": "selected",
+      "selection_id": "ipitAYNEyNbPQ_8dPwxNa85xULG7B6BU4hgfTfEKDRE"
+    },
+    "error": ""
+  },
+  {
+    "name": "connect",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "connect"
+    },
+    "input": {
+      "expected_state_revision": 24,
+      "idempotency_key": "fixture-connect",
+      "selection_id": "ipitAYNEyNbPQ_8dPwxNa85xULG7B6BU4hgfTfEKDRE"
+    },
+    "reply": {
+      "state_revision": 25,
+      "outcome": "connection_started",
+      "action_id": "action-1"
+    },
+    "error": ""
+  },
+  {
+    "name": "open_pairing_window",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "open_pairing_window"
+    },
+    "input": {
+      "duration_ns": 60000000000
+    },
+    "reply": {
+      "state_revision": 26,
+      "outcome": "opened"
+    },
+    "error": ""
+  },
+  {
+    "name": "confirm",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "confirm"
+    },
+    "input": {
+      "ski": "0123456789abcdef0123456789abcdef01234567"
+    },
+    "reply": {
+      "state_revision": 27,
+      "outcome": "confirmed"
+    },
+    "error": ""
+  },
+  {
+    "name": "cancel",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "cancel"
+    },
+    "input": {
+      "ski": "0123456789abcdef0123456789abcdef01234567"
+    },
+    "reply": {
+      "state_revision": 28,
+      "outcome": "cancelled"
+    },
+    "error": ""
+  },
+  {
+    "name": "close_pairing_window",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "close_pairing_window"
+    },
+    "input": {},
+    "reply": {
+      "state_revision": 29,
+      "outcome": "closed"
+    },
+    "error": ""
+  },
+  {
+    "name": "partners trusted",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "partners"
+    },
+    "input": {
+      "view": "trusted"
+    },
+    "reply": {
+      "contract": "helianthus.eebus.operator-admin.v1",
+      "request_id": "97db91adfc1c0192e7c5a8cb5c235d2d",
+      "state_revision": 29,
+      "data": {
+        "partners": [
+          {
+            "partner_id": "iO_nXlBGIbl5nDlr9ySwHFBTNXYqNQG9lHYZfgpuNC4",
+            "view": "trusted",
+            "remote_ski": "0123456789abcdef0123456789abcdef01234567",
+            "remote_ship_id": "ship-1",
+            "trust_state": "durably_trusted",
+            "last_seen": "2030-01-02T03:04:05Z",
+            "candidate_expires_at": "0001-01-01T00:00:00Z"
+          }
+        ]
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "retry_trusted",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "retry_trusted"
+    },
+    "input": {
+      "expected_state_revision": 29,
+      "idempotency_key": "fixture-retry_trusted",
+      "partner_id": "iO_nXlBGIbl5nDlr9ySwHFBTNXYqNQG9lHYZfgpuNC4"
+    },
+    "reply": {
+      "state_revision": 30,
+      "outcome": "retrying"
+    },
+    "error": ""
+  },
+  {
+    "name": "partners trusted",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "partners"
+    },
+    "input": {
+      "view": "trusted"
+    },
+    "reply": {
+      "contract": "helianthus.eebus.operator-admin.v1",
+      "request_id": "0943667203c0823b53722906677146c5",
+      "state_revision": 30,
+      "data": {
+        "partners": [
+          {
+            "partner_id": "Iil4mR17tKnybkvAZ03_oYNC_7VZs4307IO5JlzPvUU",
+            "view": "trusted",
+            "remote_ski": "0123456789abcdef0123456789abcdef01234567",
+            "remote_ship_id": "ship-1",
+            "trust_state": "durably_trusted",
+            "last_seen": "2030-01-02T03:04:05Z",
+            "candidate_expires_at": "0001-01-01T00:00:00Z"
+          }
+        ]
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "untrust",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "untrust"
+    },
+    "input": {
+      "expected_state_revision": 30,
+      "idempotency_key": "fixture-untrust",
+      "partner_id": "Iil4mR17tKnybkvAZ03_oYNC_7VZs4307IO5JlzPvUU"
+    },
+    "reply": {
+      "state_revision": 31,
+      "outcome": "untrusted"
+    },
+    "error": ""
+  },
+  {
+    "name": "runtime_status_get",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "runtime_status_get"
+    },
+    "input": {},
+    "reply": {
+      "meta": {
+        "contract": {
+          "name": "helianthus-eebus-mcp",
+          "major": 1,
+          "minor": 0
+        },
+        "tool": "eebus_v1_runtime_status_get",
+        "scope": "runtime-status",
+        "mask_tier": "redacted",
+        "auth_scope": "eebus.public.read",
+        "mode": "live",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:446b0df54b4295951495eba7fb1ff8a685fd9b017963e5c0d8d4688ac44b36de",
+        "runtime": {
+          "state": "ready"
+        }
+      },
+      "data": {
+        "state": "ready"
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "services_list",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "services_list"
+    },
+    "input": {},
+    "reply": {
+      "meta": {
+        "contract": {
+          "name": "helianthus-eebus-mcp",
+          "major": 1,
+          "minor": 0
+        },
+        "tool": "eebus_v1_services_list",
+        "scope": "services",
+        "mask_tier": "redacted",
+        "auth_scope": "eebus.public.read",
+        "mode": "live",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:f7872f8c5f2178e930ebbaa761b8291eba6e37bb7c75dafcad14a04bd6aba2cd",
+        "runtime": {
+          "state": "ready"
+        }
+      },
+      "data": {
+        "services": [
+          {
+            "id": {
+              "kind": "peer",
+              "masked": "[redacted]",
+              "digest": "sha256:e1535b34851ba305f844ac3dae13dcd8ac1123d34565df66d766a7ad3bf1338f"
+            },
+            "kind": "remote",
+            "visible": true,
+            "paired": true
+          }
+        ]
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "services_get",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "services_get"
+    },
+    "input": {
+      "id_digest": "sha256:e1535b34851ba305f844ac3dae13dcd8ac1123d34565df66d766a7ad3bf1338f"
+    },
+    "reply": {
+      "meta": {
+        "contract": {
+          "name": "helianthus-eebus-mcp",
+          "major": 1,
+          "minor": 0
+        },
+        "tool": "eebus_v1_services_get",
+        "scope": "service",
+        "mask_tier": "redacted",
+        "auth_scope": "eebus.public.read",
+        "mode": "live",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:5334359e1a4a542011780c281f8c46392a359be91d1e0fe3a57df0cd504d8568",
+        "runtime": {
+          "state": "ready"
+        }
+      },
+      "data": {
+        "id": {
+          "kind": "peer",
+          "masked": "[redacted]",
+          "digest": "sha256:e1535b34851ba305f844ac3dae13dcd8ac1123d34565df66d766a7ad3bf1338f"
+        },
+        "kind": "remote",
+        "visible": true,
+        "paired": true
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "sessions_list",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "sessions_list"
+    },
+    "input": {},
+    "reply": {
+      "meta": {
+        "contract": {
+          "name": "helianthus-eebus-mcp",
+          "major": 1,
+          "minor": 0
+        },
+        "tool": "eebus_v1_sessions_list",
+        "scope": "sessions",
+        "mask_tier": "redacted",
+        "auth_scope": "eebus.public.read",
+        "mode": "live",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:17ce595a70adcc066faf115e8d98fd5c78f5e7ecb69a761e262940e4d70d011d",
+        "runtime": {
+          "state": "ready"
+        }
+      },
+      "data": {
+        "sessions": [
+          {
+            "id": {
+              "kind": "session",
+              "masked": "[redacted]",
+              "digest": "sha256:c2c4ebcc84596521182df62bafd3eafee7c78275b0ef97612e6320bac94237bf"
+            },
+            "remote": {
+              "kind": "remote-ski",
+              "masked": "[redacted]",
+              "digest": "sha256:f2afe988207198cd128a637e59de6f3d8b45d01a9c35f5f0dc4894697a98c2a4"
+            },
+            "state": "connected",
+            "since": "2030-01-02T03:04:05Z"
+          }
+        ]
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "sessions_get",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "sessions_get"
+    },
+    "input": {
+      "id_digest": "sha256:c2c4ebcc84596521182df62bafd3eafee7c78275b0ef97612e6320bac94237bf"
+    },
+    "reply": {
+      "meta": {
+        "contract": {
+          "name": "helianthus-eebus-mcp",
+          "major": 1,
+          "minor": 0
+        },
+        "tool": "eebus_v1_sessions_get",
+        "scope": "session",
+        "mask_tier": "redacted",
+        "auth_scope": "eebus.public.read",
+        "mode": "live",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:598efb24d15d4d1b06c12050e890948ba770dad4ab2fdbca9b155d84407a0b93",
+        "runtime": {
+          "state": "ready"
+        }
+      },
+      "data": {
+        "id": {
+          "kind": "session",
+          "masked": "[redacted]",
+          "digest": "sha256:c2c4ebcc84596521182df62bafd3eafee7c78275b0ef97612e6320bac94237bf"
+        },
+        "remote": {
+          "kind": "remote-ski",
+          "masked": "[redacted]",
+          "digest": "sha256:f2afe988207198cd128a637e59de6f3d8b45d01a9c35f5f0dc4894697a98c2a4"
+        },
+        "state": "connected",
+        "since": "2030-01-02T03:04:05Z"
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "topology_get",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "topology_get"
+    },
+    "input": {},
+    "reply": {
+      "meta": {
+        "contract": {
+          "name": "helianthus-eebus-mcp",
+          "major": 1,
+          "minor": 0
+        },
+        "tool": "eebus_v1_topology_get",
+        "scope": "topology",
+        "mask_tier": "redacted",
+        "auth_scope": "eebus.public.read",
+        "mode": "live",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:0f75eee13200aef4a32257ba7cd469ca5dd6eea4be81e3793691b489a3ed1321",
+        "runtime": {
+          "state": "ready"
+        }
+      },
+      "data": {
+        "devices": [
+          {
+            "id": {
+              "kind": "device",
+              "masked": "[redacted]",
+              "digest": "sha256:c9a376afd14fffac714a379d648149e83db0622d3eee94069d77374029d33cc5"
+            },
+            "entities": [
+              {
+                "id": {
+                  "kind": "entity",
+                  "masked": "[redacted]",
+                  "digest": "sha256:11530cdbe3cfa4bd2415bd72a805ca25364fff11ee31c0566831d154ec3bb11d"
+                },
+                "features": null
+              },
+              {
+                "id": {
+                  "kind": "entity",
+                  "masked": "[redacted]",
+                  "digest": "sha256:1331fe1e67a486bc24ec0d4c698d61395a81dee79847a88cc9ec3558ad774446"
+                },
+                "features": null
+              },
+              {
+                "id": {
+                  "kind": "entity",
+                  "masked": "[redacted]",
+                  "digest": "sha256:2df256ed08d5de53239e56167ca8ce022093e72818323375fda41129318d8fe5"
+                },
+                "features": null
+              },
+              {
+                "id": {
+                  "kind": "entity",
+                  "masked": "[redacted]",
+                  "digest": "sha256:429f213f0d7e45b89fab9720e2870cbdd9b3879b05f6a45dbb2721a77f394c2a"
+                },
+                "features": null
+              },
+              {
+                "id": {
+                  "kind": "entity",
+                  "masked": "[redacted]",
+                  "digest": "sha256:674f6c23135a206e10bc542d516b4f45ede747aba0356eb219e051596d464eaa"
+                },
+                "features": [
+                  {
+                    "id": {
+                      "kind": "feature",
+                      "masked": "[redacted]",
+                      "digest": "sha256:13ba57fd8d5e9461378a4e05cd2816969962532dcb8fcdc15a7d6edea1da23e6"
+                    },
+                    "role": "server"
+                  },
+                  {
+                    "id": {
+                      "kind": "feature",
+                      "masked": "[redacted]",
+                      "digest": "sha256:ba5668436d08192972250ba6aec4f1b4fc0a9e6a9c0812a77bf23e91eee80fda"
+                    },
+                    "role": "server"
+                  }
+                ]
+              },
+              {
+                "id": {
+                  "kind": "entity",
+                  "masked": "[redacted]",
+                  "digest": "sha256:682e40713eeffa06bb833f3e49eeee1d6a58005b98acf760760f2ba18c8249d6"
+                },
+                "features": null
+              },
+              {
+                "id": {
+                  "kind": "entity",
+                  "masked": "[redacted]",
+                  "digest": "sha256:c7e63177bb470fa806d5257494a569fc277b906fb96b6bfb0d05c1185c7324a0"
+                },
+                "features": null
+              },
+              {
+                "id": {
+                  "kind": "entity",
+                  "masked": "[redacted]",
+                  "digest": "sha256:ce313dc58c681f638427d2d1e62cefa46048618d53c69088864f26583512f9b4"
+                },
+                "features": null
+              },
+              {
+                "id": {
+                  "kind": "entity",
+                  "masked": "[redacted]",
+                  "digest": "sha256:d006e88aaea4c1d483131776f8895bab51c42884b65ea3c7918e8bc7d9f6a959"
+                },
+                "features": null
+              }
+            ],
+            "usecase_claims": null
+          }
+        ]
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "pairing_status_get",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "pairing_status_get"
+    },
+    "input": {},
+    "reply": {
+      "meta": {
+        "contract": {
+          "name": "helianthus-eebus-mcp",
+          "major": 1,
+          "minor": 0
+        },
+        "tool": "eebus_v1_pairing_status_get",
+        "scope": "pairing-status",
+        "mask_tier": "redacted",
+        "auth_scope": "eebus.public.read",
+        "mode": "live",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:1d709e1312154ba2e9e4e215f65c717b29f30c865d831a812c20bdcea8ad19d7",
+        "runtime": {
+          "state": "ready"
+        }
+      },
+      "data": {
+        "pairing": [
+          "paired"
+        ]
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "snapshot_capture",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "snapshot_capture"
+    },
+    "input": {},
+    "reply": {
+      "meta": {
+        "contract": {
+          "name": "helianthus-eebus-mcp",
+          "major": 1,
+          "minor": 0
+        },
+        "tool": "eebus_v1_snapshot_capture",
+        "scope": "whole-root",
+        "mask_tier": "redacted",
+        "auth_scope": "eebus.public.read",
+        "mode": "live",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:b402b79c35732eba1f0b7522307f61c56112e9aefd1da8130b7c233679c14926",
+        "runtime": {
+          "state": "ready"
+        }
+      },
+      "data": {
+        "snapshot_ref": "OI0Moq9TOCPKC-soHj3M1Vq8C81xuRXWpoC1MfGKXhU",
+        "expires_at": "2030-01-02T03:09:05Z",
+        "snapshot_content_hash": "sha256:3f5e006feb3a83264d662b4c3764549fd8ef5ac5f5f0d0ccf72cf3fd7de1b8ef",
+        "evidence_refs": {
+          "runtime_status_ref": "XwGw9g2-AD4thRTgZxzyZtIaHEGjj3QDMGkaXkPra6I",
+          "services_list_ref": "L-IkAuHE5IOvMVVeiPUqCs_xeDzrd-5NZfGhiwC1iRQ",
+          "services_get_ref": "TcpqxuKfMJylt-Ya212S8mpm_vYdTXabBxkAT8G-Bqs",
+          "sessions_list_ref": "T9zSwvsoOziXA7n_yrVilV-8eEb65ppdZ6bMoZLbbuY",
+          "sessions_get_ref": "245wDaoyh9W3TTvBC30_9pqTLcYBv0-D63PsnGoOla0",
+          "topology_ref": "9D6e-SjxiirkPym4FP9TnFgnuTnsZLDK4BmGbqEdzN8",
+          "pairing_status_ref": "qREezgdSmgR4aZpADIPugY0a0JZndOYEo3m47MUZnlc"
+        },
+        "snapshot": {
+          "meta": {
+            "contract": "helianthus.eebus.runtime.raw-snapshot.v1",
+            "runtime": {
+              "kind": "peer",
+              "masked": "[redacted]",
+              "digest": "sha256:bf66b9f81cbfa16757788fd73e91a5d79fa6ba2b0a22d5184145f55c4dcf13bd"
+            },
+            "mask_tier": "redacted",
+            "captured_at": "2030-01-02T03:04:06Z",
+            "data_timestamp": "2030-01-02T03:04:05Z",
+            "data_hash": "sha256:3f5e006feb3a83264d662b4c3764549fd8ef5ac5f5f0d0ccf72cf3fd7de1b8ef"
+          },
+          "status": {
+            "state": "ready"
+          },
+          "pairing": [
+            "paired"
+          ],
+          "services": [
+            {
+              "id": {
+                "kind": "peer",
+                "masked": "[redacted]",
+                "digest": "sha256:e1535b34851ba305f844ac3dae13dcd8ac1123d34565df66d766a7ad3bf1338f"
+              },
+              "kind": "remote",
+              "visible": true,
+              "paired": true
+            }
+          ],
+          "sessions": [
+            {
+              "id": {
+                "kind": "session",
+                "masked": "[redacted]",
+                "digest": "sha256:c2c4ebcc84596521182df62bafd3eafee7c78275b0ef97612e6320bac94237bf"
+              },
+              "remote": {
+                "kind": "remote-ski",
+                "masked": "[redacted]",
+                "digest": "sha256:f2afe988207198cd128a637e59de6f3d8b45d01a9c35f5f0dc4894697a98c2a4"
+              },
+              "state": "connected",
+              "since": "2030-01-02T03:04:05Z"
+            }
+          ],
+          "topology": {
+            "devices": [
+              {
+                "id": {
+                  "kind": "device",
+                  "masked": "[redacted]",
+                  "digest": "sha256:c9a376afd14fffac714a379d648149e83db0622d3eee94069d77374029d33cc5"
+                },
+                "entities": [
+                  {
+                    "id": {
+                      "kind": "entity",
+                      "masked": "[redacted]",
+                      "digest": "sha256:11530cdbe3cfa4bd2415bd72a805ca25364fff11ee31c0566831d154ec3bb11d"
+                    },
+                    "features": null
+                  },
+                  {
+                    "id": {
+                      "kind": "entity",
+                      "masked": "[redacted]",
+                      "digest": "sha256:1331fe1e67a486bc24ec0d4c698d61395a81dee79847a88cc9ec3558ad774446"
+                    },
+                    "features": null
+                  },
+                  {
+                    "id": {
+                      "kind": "entity",
+                      "masked": "[redacted]",
+                      "digest": "sha256:2df256ed08d5de53239e56167ca8ce022093e72818323375fda41129318d8fe5"
+                    },
+                    "features": null
+                  },
+                  {
+                    "id": {
+                      "kind": "entity",
+                      "masked": "[redacted]",
+                      "digest": "sha256:429f213f0d7e45b89fab9720e2870cbdd9b3879b05f6a45dbb2721a77f394c2a"
+                    },
+                    "features": null
+                  },
+                  {
+                    "id": {
+                      "kind": "entity",
+                      "masked": "[redacted]",
+                      "digest": "sha256:674f6c23135a206e10bc542d516b4f45ede747aba0356eb219e051596d464eaa"
+                    },
+                    "features": [
+                      {
+                        "id": {
+                          "kind": "feature",
+                          "masked": "[redacted]",
+                          "digest": "sha256:13ba57fd8d5e9461378a4e05cd2816969962532dcb8fcdc15a7d6edea1da23e6"
+                        },
+                        "role": "server"
+                      },
+                      {
+                        "id": {
+                          "kind": "feature",
+                          "masked": "[redacted]",
+                          "digest": "sha256:ba5668436d08192972250ba6aec4f1b4fc0a9e6a9c0812a77bf23e91eee80fda"
+                        },
+                        "role": "server"
+                      }
+                    ]
+                  },
+                  {
+                    "id": {
+                      "kind": "entity",
+                      "masked": "[redacted]",
+                      "digest": "sha256:682e40713eeffa06bb833f3e49eeee1d6a58005b98acf760760f2ba18c8249d6"
+                    },
+                    "features": null
+                  },
+                  {
+                    "id": {
+                      "kind": "entity",
+                      "masked": "[redacted]",
+                      "digest": "sha256:c7e63177bb470fa806d5257494a569fc277b906fb96b6bfb0d05c1185c7324a0"
+                    },
+                    "features": null
+                  },
+                  {
+                    "id": {
+                      "kind": "entity",
+                      "masked": "[redacted]",
+                      "digest": "sha256:ce313dc58c681f638427d2d1e62cefa46048618d53c69088864f26583512f9b4"
+                    },
+                    "features": null
+                  },
+                  {
+                    "id": {
+                      "kind": "entity",
+                      "masked": "[redacted]",
+                      "digest": "sha256:d006e88aaea4c1d483131776f8895bab51c42884b65ea3c7918e8bc7d9f6a959"
+                    },
+                    "features": null
+                  }
+                ],
+                "usecase_claims": null
+              }
+            ]
+          }
+        }
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "runtime_status_get evidence",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "runtime_status_get"
+    },
+    "input": {
+      "evidence_ref": "XwGw9g2-AD4thRTgZxzyZtIaHEGjj3QDMGkaXkPra6I"
+    },
+    "reply": {
+      "meta": {
+        "contract": {
+          "name": "helianthus-eebus-mcp",
+          "major": 1,
+          "minor": 0
+        },
+        "tool": "eebus_v1_runtime_status_get",
+        "scope": "runtime-status",
+        "mask_tier": "redacted",
+        "auth_scope": "eebus.public.read",
+        "mode": "evidence",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:cae6be0a6e79efd4cc324353a7ce894b5c882bb2c5480294da2e81f6d06f916f",
+        "runtime": {
+          "state": "ready"
+        }
+      },
+      "data": {
+        "state": "ready"
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "snapshot_drop",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "snapshot_drop"
+    },
+    "input": {
+      "snapshot_ref": "OI0Moq9TOCPKC-soHj3M1Vq8C81xuRXWpoC1MfGKXhU"
+    },
+    "reply": {
+      "meta": {
+        "contract": {
+          "name": "helianthus-eebus-mcp",
+          "major": 1,
+          "minor": 0
+        },
+        "tool": "eebus_v1_snapshot_drop",
+        "scope": "whole-root",
+        "mask_tier": "redacted",
+        "auth_scope": "eebus.public.read",
+        "mode": "live",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:d5485b1c87011168baf867c31747e099e47598e14471ee1fcaeb6b97167fa1c7",
+        "runtime": {
+          "state": "stopped"
+        }
+      },
+      "data": {
+        "status": "dropped"
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "snapshot_drop repeated",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "snapshot_drop"
+    },
+    "input": {
+      "snapshot_ref": "OI0Moq9TOCPKC-soHj3M1Vq8C81xuRXWpoC1MfGKXhU"
+    },
+    "reply": {
+      "meta": {
+        "contract": {
+          "name": "helianthus-eebus-mcp",
+          "major": 1,
+          "minor": 0
+        },
+        "tool": "eebus_v1_snapshot_drop",
+        "scope": "whole-root",
+        "mask_tier": "redacted",
+        "auth_scope": "eebus.public.read",
+        "mode": "live",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:77f0ed960347f8f81af318918377925ea072795b04ed151a0c52b8524b38f51c",
+        "runtime": {
+          "state": "stopped"
+        }
+      },
+      "data": {
+        "status": "already_gone"
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "runtime_status_get after drop",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "runtime_status_get"
+    },
+    "input": {
+      "evidence_ref": "XwGw9g2-AD4thRTgZxzyZtIaHEGjj3QDMGkaXkPra6I"
+    },
+    "reply": {
+      "meta": {
+        "contract": {
+          "name": "helianthus-eebus-mcp",
+          "major": 1,
+          "minor": 0
+        },
+        "tool": "eebus_v1_runtime_status_get",
+        "scope": "runtime-status",
+        "mask_tier": "redacted",
+        "auth_scope": "eebus.public.read",
+        "mode": "evidence",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:437fad5ebfd61e6e84a2213daa1b2e7405ed45dd513ac0097d5519bad993bb4e",
+        "runtime": {
+          "state": "ready"
+        }
+      },
+      "data": null,
+      "error": {
+        "code": "snapshot_gone",
+        "message": "snapshot no longer available",
+        "retriable": false,
+        "source_layer": "snapshot-store"
+      }
+    },
+    "error": "snapshot_gone"
+  },
+  {
+    "name": "features_get",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "features_get"
+    },
+    "input": {
+      "target": {
+        "device_address": "0",
+        "entity_address": [
+          1
+        ],
+        "feature_address": 2,
+        "feature_role": "server",
+        "feature_type": "Measurement",
+        "remote_ski": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "ship_id": "fixture-ship-id"
+      }
+    },
+    "reply": {
+      "meta": {
+        "contract": "helianthus.eebus.raw-feature-runtime.v1",
+        "tool": "eebus.v1.features.get",
+        "scope": "eebus.raw.read",
+        "mask_tier": "raw",
+        "auth_scope": "eebus.raw.read",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:7da28184734d2489911b966f0fab7b5c7bb712e1481a56c26b46c1ae3cf84c9b",
+        "runtime": null
+      },
+      "request": {
+        "target": {
+          "remote_ski": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "ship_id": "fixture-ship-id",
+          "device_address": "0",
+          "entity_address": [
+            1
+          ],
+          "feature_address": 2,
+          "feature_type": "Measurement",
+          "feature_role": "server"
+        }
+      },
+      "data": null,
+      "error": {
+        "code": "permission_denied",
+        "message": "raw eeBUS commands require the owner-only operator boundary",
+        "retriable": false,
+        "source_layer": "gateway-router"
+      }
+    },
+    "error": "permission_denied"
+  },
+  {
+    "name": "features_data_get",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "features_data_get"
+    },
+    "input": {
+      "targets": [
+        {
+          "device_address": "0",
+          "entity_address": [
+            1
+          ],
+          "feature_address": 2,
+          "feature_role": "server",
+          "feature_type": "Measurement",
+          "function": "measurementListData",
+          "operation": "READ",
+          "remote_ski": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "ship_id": "fixture-ship-id"
+        }
+      ]
+    },
+    "reply": {
+      "meta": {
+        "contract": "helianthus.eebus.raw-feature-runtime.v1",
+        "tool": "eebus.v1.features.data.get",
+        "scope": "eebus.raw.read",
+        "mask_tier": "raw",
+        "auth_scope": "eebus.raw.read",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:200842a864195e43e6f07e862de1e4f0b5401bd9028cf31b06d649b8ddd6f634",
+        "runtime": null
+      },
+      "request": {
+        "targets": [
+          {
+            "remote_ski": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "ship_id": "fixture-ship-id",
+            "device_address": "0",
+            "entity_address": [
+              1
+            ],
+            "feature_address": 2,
+            "feature_type": "Measurement",
+            "feature_role": "server",
+            "function": "measurementListData",
+            "operation": "READ"
+          }
+        ]
+      },
+      "data": null,
+      "error": {
+        "code": "permission_denied",
+        "message": "raw eeBUS commands require the owner-only operator boundary",
+        "retriable": false,
+        "source_layer": "gateway-router"
+      }
+    },
+    "error": "permission_denied"
+  },
+  {
+    "name": "features_data_set",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "features_data_set"
+    },
+    "input": {
+      "idempotency_key": "fixture-set-key-01",
+      "mode": "apply",
+      "read_token": "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE",
+      "target": {
+        "device_address": "0",
+        "entity_address": [
+          1
+        ],
+        "feature_address": 2,
+        "feature_role": "server",
+        "feature_type": "Measurement",
+        "function": "measurementListData",
+        "operation": "WRITE",
+        "remote_ski": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "ship_id": "fixture-ship-id"
+      },
+      "value": "fixture-value"
+    },
+    "reply": {
+      "meta": {
+        "contract": "helianthus.eebus.raw-feature-runtime.v1",
+        "tool": "eebus.v1.features.data.set",
+        "scope": "eebus.raw.write",
+        "mask_tier": "raw",
+        "auth_scope": "eebus.raw.write",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:00020641b3666be8540d5e892dce01fd543c71adf8c72881e431e840c1c50fe1",
+        "runtime": null
+      },
+      "request": {
+        "target": {
+          "remote_ski": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "ship_id": "fixture-ship-id",
+          "device_address": "0",
+          "entity_address": [
+            1
+          ],
+          "feature_address": 2,
+          "feature_type": "Measurement",
+          "feature_role": "server",
+          "function": "measurementListData",
+          "operation": "WRITE"
+        },
+        "value": "fixture-value",
+        "read_token": "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE",
+        "idempotency_key": "fixture-set-key-01",
+        "mode": "apply"
+      },
+      "data": null,
+      "error": {
+        "code": "permission_denied",
+        "message": "raw eeBUS commands require the owner-only operator boundary",
+        "retriable": false,
+        "source_layer": "gateway-router"
+      }
+    },
+    "error": "permission_denied"
+  },
+  {
+    "name": "mutations_get",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "mutations_get"
+    },
+    "input": {
+      "mutation_ref": "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM"
+    },
+    "reply": {
+      "meta": {
+        "contract": "helianthus.eebus.raw-feature-runtime.v1",
+        "tool": "eebus.v1.mutations.get",
+        "scope": "eebus.raw.read",
+        "mask_tier": "raw",
+        "auth_scope": "eebus.raw.read",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:904f4ed8f2298e80cb0733100579e2bbb4962c55c3c4aaede6f5bd652ef6f435",
+        "runtime": null
+      },
+      "request": {
+        "mutation_ref": "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM"
+      },
+      "data": null,
+      "error": {
+        "code": "permission_denied",
+        "message": "raw eeBUS commands require the owner-only operator boundary",
+        "retriable": false,
+        "source_layer": "gateway-router"
+      }
+    },
+    "error": "permission_denied"
+  },
+  {
+    "name": "mutations_rollback",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "mutations_rollback"
+    },
+    "input": {
+      "idempotency_key": "fixture-rollback-key-01",
+      "mutation_ref": "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM"
+    },
+    "reply": {
+      "meta": {
+        "contract": "helianthus.eebus.raw-feature-runtime.v1",
+        "tool": "eebus.v1.mutations.rollback",
+        "scope": "eebus.raw.write",
+        "mask_tier": "raw",
+        "auth_scope": "eebus.raw.write",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:b741c6502055553fd73ea2971512b488b68b3a07d38e8c4916df7006f4d9e998",
+        "runtime": null
+      },
+      "request": {
+        "mutation_ref": "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM",
+        "idempotency_key": "fixture-rollback-key-01"
+      },
+      "data": null,
+      "error": {
+        "code": "permission_denied",
+        "message": "raw eeBUS commands require the owner-only operator boundary",
+        "retriable": false,
+        "source_layer": "gateway-router"
+      }
+    },
+    "error": "permission_denied"
+  },
+  {
+    "name": "runtime_status_get",
+    "caller": "operator",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "runtime_status_get"
+    },
+    "input": {},
+    "reply": {
+      "meta": {
+        "contract": {
+          "name": "helianthus-eebus-mcp",
+          "major": 1,
+          "minor": 0
+        },
+        "tool": "eebus_v1_runtime_status_get",
+        "scope": "runtime-status",
+        "mask_tier": "raw",
+        "auth_scope": "eebus.raw.read",
+        "mode": "live",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:f8ab6cc6330833a125711bfa4e7d0627c06deed93861be9006d8f1bcd035d545",
+        "runtime": {
+          "state": "ready"
+        }
+      },
+      "data": {
+        "state": "ready"
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "services_list",
+    "caller": "operator",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "services_list"
+    },
+    "input": {},
+    "reply": {
+      "meta": {
+        "contract": {
+          "name": "helianthus-eebus-mcp",
+          "major": 1,
+          "minor": 0
+        },
+        "tool": "eebus_v1_services_list",
+        "scope": "services",
+        "mask_tier": "raw",
+        "auth_scope": "eebus.raw.read",
+        "mode": "live",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:51df1867d88609923f776a0201f2c6332c618e748f0a92e4d7f2854da5120af8",
+        "runtime": {
+          "state": "ready"
+        }
+      },
+      "data": {
+        "services": [
+          {
+            "id_digest": "sobY2X1qDcUv283nGy9jXuQqDZQbmGxc2EO2omXWFtw",
+            "ski": "0123456789abcdef0123456789abcdef01234567",
+            "ship_id": "fixture-ship",
+            "kind": "remote",
+            "visible": true,
+            "paired": true,
+            "name": "fixture name",
+            "identifier": "fixture-identifier"
+          }
+        ]
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "services_get",
+    "caller": "operator",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "services_get"
+    },
+    "input": {
+      "id_digest": "sobY2X1qDcUv283nGy9jXuQqDZQbmGxc2EO2omXWFtw"
+    },
+    "reply": {
+      "meta": {
+        "contract": {
+          "name": "helianthus-eebus-mcp",
+          "major": 1,
+          "minor": 0
+        },
+        "tool": "eebus_v1_services_get",
+        "scope": "service",
+        "mask_tier": "raw",
+        "auth_scope": "eebus.raw.read",
+        "mode": "live",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:2a45489edc49391ce7f170a4c7ec75cbd7925ceb748a7feb9c3420005f264a11",
+        "runtime": {
+          "state": "ready"
+        }
+      },
+      "data": {
+        "id_digest": "sobY2X1qDcUv283nGy9jXuQqDZQbmGxc2EO2omXWFtw",
+        "ski": "0123456789abcdef0123456789abcdef01234567",
+        "ship_id": "fixture-ship",
+        "kind": "remote",
+        "visible": true,
+        "paired": true,
+        "name": "fixture name",
+        "identifier": "fixture-identifier"
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "sessions_list",
+    "caller": "operator",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "sessions_list"
+    },
+    "input": {},
+    "reply": {
+      "meta": {
+        "contract": {
+          "name": "helianthus-eebus-mcp",
+          "major": 1,
+          "minor": 0
+        },
+        "tool": "eebus_v1_sessions_list",
+        "scope": "sessions",
+        "mask_tier": "raw",
+        "auth_scope": "eebus.raw.read",
+        "mode": "live",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:275ddbed2ed97cc65ee07a55d33d836adb836c95831b99ebf8b6140a9de42558",
+        "runtime": {
+          "state": "ready"
+        }
+      },
+      "data": {
+        "sessions": [
+          {
+            "id_digest": "1kQJg8RUwuWZn9tmu-nPX4mo9YR9bJV47xSv0m7uEiw",
+            "id": "fixture-session",
+            "remote_ski": "0123456789abcdef0123456789abcdef01234567",
+            "state": "connected",
+            "since": "2030-01-02T03:04:05Z"
+          }
+        ]
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "sessions_get",
+    "caller": "operator",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "sessions_get"
+    },
+    "input": {
+      "id_digest": "1kQJg8RUwuWZn9tmu-nPX4mo9YR9bJV47xSv0m7uEiw"
+    },
+    "reply": {
+      "meta": {
+        "contract": {
+          "name": "helianthus-eebus-mcp",
+          "major": 1,
+          "minor": 0
+        },
+        "tool": "eebus_v1_sessions_get",
+        "scope": "session",
+        "mask_tier": "raw",
+        "auth_scope": "eebus.raw.read",
+        "mode": "live",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:94c42020fcf2d3845bd25206da43a6fd2f8576ce661405cef3862f36d123b43c",
+        "runtime": {
+          "state": "ready"
+        }
+      },
+      "data": {
+        "id_digest": "1kQJg8RUwuWZn9tmu-nPX4mo9YR9bJV47xSv0m7uEiw",
+        "id": "fixture-session",
+        "remote_ski": "0123456789abcdef0123456789abcdef01234567",
+        "state": "connected",
+        "since": "2030-01-02T03:04:05Z"
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "topology_get",
+    "caller": "operator",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "topology_get"
+    },
+    "input": {},
+    "reply": {
+      "meta": {
+        "contract": {
+          "name": "helianthus-eebus-mcp",
+          "major": 1,
+          "minor": 0
+        },
+        "tool": "eebus_v1_topology_get",
+        "scope": "topology",
+        "mask_tier": "raw",
+        "auth_scope": "eebus.raw.read",
+        "mode": "live",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:7a89e597c249c5207057a57b6c476fdf7c92b678cc8d9aed348495e14f863926",
+        "runtime": {
+          "state": "ready"
+        }
+      },
+      "data": {
+        "devices": [
+          {
+            "ski": "0123456789abcdef0123456789abcdef01234567",
+            "ship_id": "fixture-ship",
+            "address": "device-1",
+            "type": "HeatingSystem",
+            "description": "fixture device"
+          }
+        ],
+        "entities": [
+          {
+            "device_address": "device-1",
+            "entity_address": "device-1:a",
+            "type": "Zone"
+          },
+          {
+            "device_address": "device-1",
+            "entity_address": "device-1:b",
+            "type": "Zone"
+          },
+          {
+            "device_address": "device-1",
+            "entity_address": "device-1:c",
+            "type": "Zone"
+          },
+          {
+            "device_address": "device-1",
+            "entity_address": "device-1:d",
+            "type": "Zone"
+          },
+          {
+            "device_address": "device-1",
+            "entity_address": "device-1:e",
+            "type": "Zone"
+          },
+          {
+            "device_address": "device-1",
+            "entity_address": "device-1:f",
+            "type": "Zone"
+          },
+          {
+            "device_address": "device-1",
+            "entity_address": "device-1:g",
+            "type": "Zone"
+          },
+          {
+            "device_address": "device-1",
+            "entity_address": "device-1:h",
+            "type": "Zone"
+          },
+          {
+            "device_address": "device-1",
+            "entity_address": "device-1:i",
+            "type": "Zone"
+          }
+        ],
+        "features": [
+          {
+            "device_address": "device-1",
+            "entity_address": "device-1:a",
+            "feature_address": "device-1:a:1",
+            "type": "Measurement",
+            "role": "server"
+          },
+          {
+            "device_address": "device-1",
+            "entity_address": "device-1:a",
+            "feature_address": "device-1:a:2",
+            "type": "Setpoint",
+            "role": "server"
+          }
+        ],
+        "use_cases": [
+          {
+            "context_address": "device-1:a:1",
+            "name": "fixtureUseCase",
+            "actor": "fixtureActor",
+            "availability": true
+          }
+        ],
+        "opaque": []
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "pairing_status_get",
+    "caller": "operator",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "pairing_status_get"
+    },
+    "input": {},
+    "reply": {
+      "meta": {
+        "contract": {
+          "name": "helianthus-eebus-mcp",
+          "major": 1,
+          "minor": 0
+        },
+        "tool": "eebus_v1_pairing_status_get",
+        "scope": "pairing-status",
+        "mask_tier": "raw",
+        "auth_scope": "eebus.raw.read",
+        "mode": "live",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:45a0ae51ba0de1474efa89344c8cc1009984c873b28b88959123b7ead36e6da2",
+        "runtime": {
+          "state": "ready"
+        }
+      },
+      "data": {
+        "pairing": [
+          {
+            "remote_ski": "0123456789abcdef0123456789abcdef01234567",
+            "state": "paired",
+            "since": "2030-01-02T03:04:05Z"
+          }
+        ]
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "snapshot_capture",
+    "caller": "operator",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "snapshot_capture"
+    },
+    "input": {},
+    "reply": {
+      "meta": {
+        "contract": {
+          "name": "helianthus-eebus-mcp",
+          "major": 1,
+          "minor": 0
+        },
+        "tool": "eebus_v1_snapshot_capture",
+        "scope": "whole-root",
+        "mask_tier": "raw",
+        "auth_scope": "eebus.raw.read",
+        "mode": "live",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:c1d0e420f8a729a6b05992a2cc2bfde56e3bbb1ebd787185a79df94441137167",
+        "runtime": {
+          "state": "ready"
+        }
+      },
+      "data": {
+        "snapshot_ref": "KAQw15kvVYr8eIqL-IO9qjGgnkS1N-bc4E61uE9vJug",
+        "expires_at": "2030-01-02T03:09:05Z",
+        "snapshot_content_hash": "sha256:879e4e056f04711787b0f6363c5b8f3dd697145c3afe7e3112a063208178d587",
+        "evidence_refs": {
+          "runtime_status_ref": "VAeQMucBlgPVOFW35G3Y51n-j57B_s2qmWRLFAIfYxg",
+          "services_list_ref": "4JQ_WRmr37HXX7p3Ef1Vyq_b42dxMFYFaTSUkwWTcdw",
+          "services_get_ref": "JC9lTAGcDmG9jAibKg5PktuBlc3GYLoU4FhcpjJYU8g",
+          "sessions_list_ref": "1_uuhMbG_DY-aezF1ofYO1HbvyvQxxGA1ZBa2F4a7po",
+          "sessions_get_ref": "sWR63T0PtWVUXtz3MJ9vqf-XsOIBlC7uljC56ia8U8E",
+          "topology_ref": "n2yW1K7-0BsNEbwTG9qUHdxP8XuEvS4dqhhzs2i1gqs",
+          "pairing_status_ref": "m0b9WN9CGrez7fj_miJ39X7RL5SQN43921Isy4RhxG8"
+        },
+        "snapshot": {
+          "devices": [
+            {
+              "address": "device-1",
+              "description": "fixture device",
+              "ship_id": "fixture-ship",
+              "ski": "0123456789abcdef0123456789abcdef01234567",
+              "type": "HeatingSystem"
+            }
+          ],
+          "entities": [
+            {
+              "device_address": "device-1",
+              "entity_address": "device-1:a",
+              "type": "Zone"
+            },
+            {
+              "device_address": "device-1",
+              "entity_address": "device-1:b",
+              "type": "Zone"
+            },
+            {
+              "device_address": "device-1",
+              "entity_address": "device-1:c",
+              "type": "Zone"
+            },
+            {
+              "device_address": "device-1",
+              "entity_address": "device-1:d",
+              "type": "Zone"
+            },
+            {
+              "device_address": "device-1",
+              "entity_address": "device-1:e",
+              "type": "Zone"
+            },
+            {
+              "device_address": "device-1",
+              "entity_address": "device-1:f",
+              "type": "Zone"
+            },
+            {
+              "device_address": "device-1",
+              "entity_address": "device-1:g",
+              "type": "Zone"
+            },
+            {
+              "device_address": "device-1",
+              "entity_address": "device-1:h",
+              "type": "Zone"
+            },
+            {
+              "device_address": "device-1",
+              "entity_address": "device-1:i",
+              "type": "Zone"
+            }
+          ],
+          "features": [
+            {
+              "device_address": "device-1",
+              "entity_address": "device-1:a",
+              "feature_address": "device-1:a:1",
+              "role": "server",
+              "type": "Measurement"
+            },
+            {
+              "device_address": "device-1",
+              "entity_address": "device-1:a",
+              "feature_address": "device-1:a:2",
+              "role": "server",
+              "type": "Setpoint"
+            }
+          ],
+          "meta": {
+            "captured_at": "2030-01-02T03:04:06Z",
+            "contract": "helianthus.eebus.runtime.raw-snapshot.v1",
+            "data_hash": "sha256:879e4e056f04711787b0f6363c5b8f3dd697145c3afe7e3112a063208178d587",
+            "data_timestamp": "2030-01-02T03:04:05Z",
+            "local_ski": "4444444444444444444444444444444444444444",
+            "mask_tier": "raw",
+            "runtime": {
+              "digest": "sha256:8ca1dbdf9a94a5bec8cddda37f8dcce6ad179da7e25e899cc80226a44672f047",
+              "kind": "peer",
+              "masked": "[redacted]"
+            }
+          },
+          "opaque": [],
+          "pairing": [
+            {
+              "remote_ski": "0123456789abcdef0123456789abcdef01234567",
+              "since": "2030-01-02T03:04:05Z",
+              "state": "paired"
+            }
+          ],
+          "services": [
+            {
+              "identifier": "fixture-identifier",
+              "kind": "remote",
+              "name": "fixture name",
+              "paired": true,
+              "ship_id": "fixture-ship",
+              "ski": "0123456789abcdef0123456789abcdef01234567",
+              "visible": true
+            }
+          ],
+          "sessions": [
+            {
+              "id": "fixture-session",
+              "remote_ski": "0123456789abcdef0123456789abcdef01234567",
+              "since": "2030-01-02T03:04:05Z",
+              "state": "connected"
+            }
+          ],
+          "status": {
+            "state": "ready"
+          },
+          "use_cases": [
+            {
+              "actor": "fixtureActor",
+              "availability": true,
+              "context_address": "device-1:a:1",
+              "name": "fixtureUseCase"
+            }
+          ]
+        }
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "runtime_status_get evidence",
+    "caller": "operator",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "runtime_status_get"
+    },
+    "input": {
+      "evidence_ref": "VAeQMucBlgPVOFW35G3Y51n-j57B_s2qmWRLFAIfYxg"
+    },
+    "reply": {
+      "meta": {
+        "contract": {
+          "name": "helianthus-eebus-mcp",
+          "major": 1,
+          "minor": 0
+        },
+        "tool": "eebus_v1_runtime_status_get",
+        "scope": "runtime-status",
+        "mask_tier": "raw",
+        "auth_scope": "eebus.raw.read",
+        "mode": "evidence",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:bab9efe175f84d36138e0c8dfedb7f53feff8b2b510416e708eb3f4131915c0a",
+        "runtime": {
+          "state": "ready"
+        }
+      },
+      "data": {
+        "state": "ready"
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "snapshot_drop",
+    "caller": "operator",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "snapshot_drop"
+    },
+    "input": {
+      "snapshot_ref": "KAQw15kvVYr8eIqL-IO9qjGgnkS1N-bc4E61uE9vJug"
+    },
+    "reply": {
+      "meta": {
+        "contract": {
+          "name": "helianthus-eebus-mcp",
+          "major": 1,
+          "minor": 0
+        },
+        "tool": "eebus_v1_snapshot_drop",
+        "scope": "whole-root",
+        "mask_tier": "raw",
+        "auth_scope": "eebus.raw.read",
+        "mode": "live",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:56a4fad233e413f2352b3b8297514724a13770a1f1bf132b4c6cb266df2bad10",
+        "runtime": {
+          "state": "stopped"
+        }
+      },
+      "data": {
+        "status": "dropped"
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "snapshot_drop repeated",
+    "caller": "operator",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "snapshot_drop"
+    },
+    "input": {
+      "snapshot_ref": "KAQw15kvVYr8eIqL-IO9qjGgnkS1N-bc4E61uE9vJug"
+    },
+    "reply": {
+      "meta": {
+        "contract": {
+          "name": "helianthus-eebus-mcp",
+          "major": 1,
+          "minor": 0
+        },
+        "tool": "eebus_v1_snapshot_drop",
+        "scope": "whole-root",
+        "mask_tier": "raw",
+        "auth_scope": "eebus.raw.read",
+        "mode": "live",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:07224ff19477d9afee64d012ab594dacdb5d386a74feb76b907893d41d0e4c7b",
+        "runtime": {
+          "state": "stopped"
+        }
+      },
+      "data": {
+        "status": "already_gone"
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "runtime_status_get after drop",
+    "caller": "operator",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "runtime_status_get"
+    },
+    "input": {
+      "evidence_ref": "VAeQMucBlgPVOFW35G3Y51n-j57B_s2qmWRLFAIfYxg"
+    },
+    "reply": {
+      "meta": {
+        "contract": {
+          "name": "helianthus-eebus-mcp",
+          "major": 1,
+          "minor": 0
+        },
+        "tool": "eebus_v1_runtime_status_get",
+        "scope": "runtime-status",
+        "mask_tier": "raw",
+        "auth_scope": "eebus.raw.read",
+        "mode": "evidence",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:06423e48d1e780046f0d4b9f691f5783140ee1db7b453507262c8616a703a9b5",
+        "runtime": {
+          "state": "ready"
+        }
+      },
+      "data": null,
+      "error": {
+        "code": "snapshot_gone",
+        "message": "snapshot no longer available",
+        "retriable": false,
+        "source_layer": "snapshot-store"
+      }
+    },
+    "error": "snapshot_gone"
+  },
+  {
+    "name": "features_get",
+    "caller": "operator",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "features_get"
+    },
+    "input": {
+      "target": {
+        "device_address": "0",
+        "entity_address": [
+          1
+        ],
+        "feature_address": 2,
+        "feature_role": "server",
+        "feature_type": "Measurement",
+        "remote_ski": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "ship_id": "fixture-ship-id"
+      }
+    },
+    "reply": {
+      "meta": {
+        "contract": "helianthus.eebus.raw-feature-runtime.v1",
+        "tool": "eebus.v1.features.get",
+        "scope": "eebus.raw.read",
+        "mask_tier": "raw",
+        "auth_scope": "eebus.raw.read",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:5975243a4d06d29f2ad162460e1df111c7bf23148446dff5201a9ac7fed9688b",
+        "runtime": {
+          "runtime_epoch": 7,
+          "connection_generation": 3
+        }
+      },
+      "request": {
+        "target": {
+          "remote_ski": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "ship_id": "fixture-ship-id",
+          "device_address": "0",
+          "entity_address": [
+            1
+          ],
+          "feature_address": 2,
+          "feature_type": "Measurement",
+          "feature_role": "server"
+        }
+      },
+      "data": {
+        "feature": {
+          "remote_ski": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "ship_id": "fixture-ship-id",
+          "device_address": "0",
+          "entity_address": [
+            1
+          ],
+          "feature_address": 2,
+          "feature_type": "Measurement",
+          "feature_role": "server"
+        },
+        "description": "fixture feature",
+        "functions": null,
+        "runtime": {
+          "runtime_epoch": 7,
+          "connection_generation": 3
+        },
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "source": "live",
+        "data_hash": "sha256:757356538ff4ee0ea0ab303905ebe1f4fc11d29f4a2bd33101c355a30ce23711"
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "features_data_get",
+    "caller": "operator",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "features_data_get"
+    },
+    "input": {
+      "targets": [
+        {
+          "device_address": "0",
+          "entity_address": [
+            1
+          ],
+          "feature_address": 2,
+          "feature_role": "server",
+          "feature_type": "Measurement",
+          "function": "measurementListData",
+          "operation": "READ",
+          "remote_ski": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "ship_id": "fixture-ship-id"
+        }
+      ]
+    },
+    "reply": {
+      "meta": {
+        "contract": "helianthus.eebus.raw-feature-runtime.v1",
+        "tool": "eebus.v1.features.data.get",
+        "scope": "eebus.raw.read",
+        "mask_tier": "raw",
+        "auth_scope": "eebus.raw.read",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:ffb7b378f17cbc811e95b98fa382062fef3219650f3821498c97011b7cf57f1c",
+        "runtime": {
+          "runtime_epoch": 7,
+          "connection_generation": 3
+        }
+      },
+      "request": {
+        "targets": [
+          {
+            "remote_ski": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "ship_id": "fixture-ship-id",
+            "device_address": "0",
+            "entity_address": [
+              1
+            ],
+            "feature_address": 2,
+            "feature_type": "Measurement",
+            "feature_role": "server",
+            "function": "measurementListData",
+            "operation": "READ"
+          }
+        ]
+      },
+      "data": {
+        "results": [
+          {
+            "target": {
+              "remote_ski": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "ship_id": "fixture-ship-id",
+              "device_address": "0",
+              "entity_address": [
+                1
+              ],
+              "feature_address": 2,
+              "feature_type": "Measurement",
+              "feature_role": "server",
+              "function": "measurementListData",
+              "operation": "READ"
+            },
+            "runtime": {
+              "runtime_epoch": 7,
+              "connection_generation": 3
+            },
+            "raw_request": {
+              "classifier": "READ",
+              "correlation_key": 1,
+              "function": "measurementListData"
+            },
+            "raw_response": {
+              "classifier": "REPLY",
+              "correlation_key": 1,
+              "function": "measurementListData",
+              "data": "48.5"
+            },
+            "value": "48.5",
+            "requested_at": "2030-01-02T03:04:05Z",
+            "received_at": "2030-01-02T03:04:05.001Z",
+            "data_timestamp": "2030-01-02T03:04:05.001Z",
+            "source": "live",
+            "read_token": {
+              "read_token": "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE",
+              "reusable": false,
+              "expires_at": "2030-01-02T03:05:05Z",
+              "binding_hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+            },
+            "data_hash": "sha256:0162f5658e312985190fbbc4e8440572f71379e146fe4a1007d037eedcbb6091"
+          }
+        ],
+        "failures": null,
+        "complete": true
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "features_data_set",
+    "caller": "operator",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "features_data_set"
+    },
+    "input": {
+      "idempotency_key": "fixture-set-key-01",
+      "mode": "apply",
+      "read_token": "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE",
+      "target": {
+        "device_address": "0",
+        "entity_address": [
+          1
+        ],
+        "feature_address": 2,
+        "feature_role": "server",
+        "feature_type": "Measurement",
+        "function": "measurementListData",
+        "operation": "WRITE",
+        "remote_ski": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "ship_id": "fixture-ship-id"
+      },
+      "value": "fixture-value"
+    },
+    "reply": {
+      "meta": {
+        "contract": "helianthus.eebus.raw-feature-runtime.v1",
+        "tool": "eebus.v1.features.data.set",
+        "scope": "eebus.raw.write",
+        "mask_tier": "raw",
+        "auth_scope": "eebus.raw.write",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:27846b834bc36d0ea83c824054264e88597ca561801be57afbc4f5fe60ebacc9",
+        "runtime": {
+          "runtime_epoch": 7,
+          "connection_generation": 3
+        }
+      },
+      "request": {
+        "target": {
+          "remote_ski": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "ship_id": "fixture-ship-id",
+          "device_address": "0",
+          "entity_address": [
+            1
+          ],
+          "feature_address": 2,
+          "feature_type": "Measurement",
+          "feature_role": "server",
+          "function": "measurementListData",
+          "operation": "WRITE"
+        },
+        "value": "fixture-value",
+        "read_token": "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE",
+        "idempotency_key": "fixture-set-key-01",
+        "mode": "apply"
+      },
+      "data": {
+        "mutation_ref": "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM",
+        "state": "prepared",
+        "mode": "apply",
+        "target": {
+          "remote_ski": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "ship_id": "fixture-ship-id",
+          "device_address": "0",
+          "entity_address": [
+            1
+          ],
+          "feature_address": 2,
+          "feature_type": "Measurement",
+          "feature_role": "server",
+          "function": "measurementListData",
+          "operation": "WRITE"
+        },
+        "runtime": {
+          "runtime_epoch": 7,
+          "connection_generation": 3
+        },
+        "before": "before-value",
+        "requested": "fixture-value",
+        "protocol_accepted": null,
+        "observed_after": null,
+        "created_at": "2030-01-02T03:04:05Z",
+        "updated_at": "2030-01-02T03:04:05Z",
+        "audit": [
+          {
+            "sequence": 1,
+            "state": "prepared",
+            "transitioned_at": "2030-01-02T03:04:05Z",
+            "previous_hash": null,
+            "transition_hash": "sha256:06761f28c844ef38bd470c665160c36b066ce58403de4ffc25151d9bf2f5bae4"
+          }
+        ]
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "mutations_get",
+    "caller": "operator",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "mutations_get"
+    },
+    "input": {
+      "mutation_ref": "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM"
+    },
+    "reply": {
+      "meta": {
+        "contract": "helianthus.eebus.raw-feature-runtime.v1",
+        "tool": "eebus.v1.mutations.get",
+        "scope": "eebus.raw.read",
+        "mask_tier": "raw",
+        "auth_scope": "eebus.raw.read",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:c5523d4d83659c6e0394ee55e4553254a4e2e03c21b9218e00a65d429cfde559",
+        "runtime": {
+          "runtime_epoch": 7,
+          "connection_generation": 3
+        }
+      },
+      "request": {
+        "mutation_ref": "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM"
+      },
+      "data": {
+        "mutation_ref": "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM",
+        "state": "prepared",
+        "mode": "apply",
+        "target": {
+          "remote_ski": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "ship_id": "fixture-ship-id",
+          "device_address": "0",
+          "entity_address": [
+            1
+          ],
+          "feature_address": 2,
+          "feature_type": "Measurement",
+          "feature_role": "server",
+          "function": "measurementListData",
+          "operation": "WRITE"
+        },
+        "runtime": {
+          "runtime_epoch": 7,
+          "connection_generation": 3
+        },
+        "before": "before-value",
+        "requested": "fixture-value",
+        "protocol_accepted": null,
+        "observed_after": null,
+        "created_at": "2030-01-02T03:04:05Z",
+        "updated_at": "2030-01-02T03:04:05Z",
+        "audit": [
+          {
+            "sequence": 1,
+            "state": "prepared",
+            "transitioned_at": "2030-01-02T03:04:05Z",
+            "previous_hash": null,
+            "transition_hash": "sha256:06761f28c844ef38bd470c665160c36b066ce58403de4ffc25151d9bf2f5bae4"
+          }
+        ]
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "mutations_rollback",
+    "caller": "operator",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "mutations_rollback"
+    },
+    "input": {
+      "idempotency_key": "fixture-rollback-key-01",
+      "mutation_ref": "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM"
+    },
+    "reply": {
+      "meta": {
+        "contract": "helianthus.eebus.raw-feature-runtime.v1",
+        "tool": "eebus.v1.mutations.rollback",
+        "scope": "eebus.raw.write",
+        "mask_tier": "raw",
+        "auth_scope": "eebus.raw.write",
+        "data_timestamp": "2030-01-02T03:04:05Z",
+        "data_hash": "sha256:19058b953dc1913edddf5552737a76a7aeb01f5d9aa2f344c0a8c8676c1b1f91",
+        "runtime": {
+          "runtime_epoch": 7,
+          "connection_generation": 3
+        }
+      },
+      "request": {
+        "mutation_ref": "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM",
+        "idempotency_key": "fixture-rollback-key-01"
+      },
+      "data": {
+        "mutation_ref": "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM",
+        "state": "prepared",
+        "mode": "apply",
+        "target": {
+          "remote_ski": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "ship_id": "fixture-ship-id",
+          "device_address": "0",
+          "entity_address": [
+            1
+          ],
+          "feature_address": 2,
+          "feature_type": "Measurement",
+          "feature_role": "server",
+          "function": "measurementListData",
+          "operation": "WRITE"
+        },
+        "runtime": {
+          "runtime_epoch": 7,
+          "connection_generation": 3
+        },
+        "before": "before-value",
+        "requested": "fixture-value",
+        "protocol_accepted": null,
+        "observed_after": null,
+        "created_at": "2030-01-02T03:04:05Z",
+        "updated_at": "2030-01-02T03:04:05Z",
+        "audit": [
+          {
+            "sequence": 1,
+            "state": "prepared",
+            "transitioned_at": "2030-01-02T03:04:05Z",
+            "previous_hash": null,
+            "transition_hash": "sha256:06761f28c844ef38bd470c665160c36b066ce58403de4ffc25151d9bf2f5bae4"
+          }
+        ]
+      },
+      "error": null
+    },
+    "error": ""
+  },
+  {
+    "name": "status read-only",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "status"
+    },
+    "input": {},
+    "reply": {
+      "contract": "helianthus.eebus.operator-admin.v1",
+      "request_id": "726203d109e43a103761273987acb9d3",
+      "state_revision": 0,
+      "data": {
+        "readiness": {
+          "process_readiness": "READY",
+          "eebus_readiness": "DEGRADED",
+          "eebus_degraded_reason": "LISTENER_UNAVAILABLE"
+        },
+        "status": "",
+        "pairing_window": "",
+        "pairing_window_deadline": "0001-01-01T00:00:00Z",
+        "register": "",
+        "listener": "",
+        "discovery": "",
+        "trusted_count": 0,
+        "connected_count": 0,
+        "discovered_count": 0,
+        "candidate_count": 0
+      },
+      "error": {
+        "code": "admin_boundary_unavailable"
+      }
+    },
+    "error": "admin_boundary_unavailable"
+  },
+  {
+    "name": "partners read-only",
+    "caller": "ordinary",
+    "member": {
+      "namespace": "eebusreg",
+      "instance": "eebus.primary",
+      "node": "installations/lab/instances/eebusreg/eebus.primary",
+      "local": "partners"
+    },
+    "input": {
+      "view": "trusted"
+    },
+    "reply": {
+      "contract": "helianthus.eebus.operator-admin.v1",
+      "request_id": "d289ceb53ff4476b8c01eefec3a58ef0",
+      "state_revision": 0,
+      "data": null,
+      "error": {
+        "code": "admin_boundary_unavailable"
+      }
+    },
+    "error": "admin_boundary_unavailable"
+  }
+]

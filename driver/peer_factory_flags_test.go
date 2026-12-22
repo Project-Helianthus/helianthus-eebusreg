@@ -28,7 +28,7 @@ func TestBindFlagsRegistersHelpAndKeepsInvocationsIndependent(t *testing.T) {
 	}
 	want := []string{
 		"eebus-certificate-path", "eebus-discovery-enabled", "eebus-enabled", "eebus-interfaces",
-		"eebus-listen-port", "eebus-pairing-window-mode", "eebus-private-key-path",
+		"eebus-listen-port", "eebus-operator-socket-dir", "eebus-pairing-window-mode", "eebus-private-key-path",
 		"eebus-remote-ski-allowlist", "eebus-state-root", "eebus-subnets", "eebus-trust-store-path",
 	}
 	var names []string
@@ -207,7 +207,7 @@ func TestBindFlagsPlansExactNativeAddress(t *testing.T) {
 			if err := fs.Parse([]string{
 				"-eebus-enabled", "-eebus-interfaces", test.intf,
 				"-eebus-subnets", test.subnet, "-eebus-listen-port", test.port,
-				"-eebus-state-root", t.TempDir(), "-eebus-remote-ski-allowlist", "",
+				"-eebus-state-root", privateStateRoot(t), "-eebus-remote-ski-allowlist", "",
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -268,7 +268,7 @@ func TestBindFlagsDisabledPlansWithoutResolving(t *testing.T) {
 	if err != nil || len(plans) != 1 || enabled || calls != 0 {
 		t.Fatalf("plan=%v error=%v enabled=%t resolver calls=%d", plans, err, enabled, calls)
 	}
-	if got := factory.planned["disabled-fixture"]; !reflect.DeepEqual(got, eebusruntime.Config{}) {
+	if got := factory.planned["disabled-fixture"]; !reflect.DeepEqual(got.config, eebusruntime.Config{}) || got.socketDir != "" {
 		t.Fatalf("disabled configuration planned active fields: %+v", got)
 	}
 	instance, err := factory.Construct(context.Background(), plans[0])
