@@ -94,7 +94,7 @@ func TestSelectPicksOneOfTwoEndpointsOfTheSameSKI(t *testing.T) {
 			selected, err := world.mutate(t, "select", map[string]any{
 				"ski": fixtureSKI, "observation_id": row.ObservationID, "idempotency_key": "select-1", "expected_state_revision": 21,
 			})
-			if err != nil || selected.StateRevision != 22 || selected.Outcome != "selected" || !canonicalToken(selected.SelectionID) {
+			if err != nil || selected.StateRevision != 22 || selected.Outcome != "candidate_selected" || !canonicalToken(selected.SelectionID) {
 				t.Fatalf("select = %+v, %v", selected, err)
 			}
 			request := world.admin.selected[0]
@@ -231,8 +231,8 @@ func TestMutationReplayReturnsTheFirstResult(t *testing.T) {
 	assertFailure(t, err, "idempotency_conflict")
 	events := world.audit.take()
 	assertAudit(t, events[:3], "select_observation",
-		[4]string{"executed", "precondition_accepted", "changed", "selected"},
-		[4]string{"replayed", "request_received", "changed", "selected"},
+		[4]string{"executed", "precondition_accepted", "changed", "candidate_selected"},
+		[4]string{"replayed", "request_received", "changed", "candidate_selected"},
 		[4]string{"conflict", "request_received", "rejected", "idempotency_conflict"})
 	assertNoSecret(t, fmt.Sprintf("%+v", events), fixtureSKI, "lost-reply", first.SelectionID)
 	world.clock.advance(mutationReplayLife)
@@ -255,7 +255,7 @@ func TestMutationFailureLeavesTheKeyUsable(t *testing.T) {
 		t.Fatalf("current = %+v, %v", current, err)
 	}
 	retry, err := open(21)
-	if err != nil || !retry.Replayed || retry.StateRevision != 22 || retry.Outcome != "opened" || len(world.admin.opened) != 2 {
+	if err != nil || !retry.Replayed || retry.StateRevision != 22 || retry.Outcome != "open_empty" || len(world.admin.opened) != 2 {
 		t.Fatalf("retry = %+v, %v after %d calls", retry, err, len(world.admin.opened))
 	}
 	for index := range maximumMutationReplays - 1 {
@@ -419,10 +419,10 @@ func TestConcurrentConnectsShareOneAction(t *testing.T) {
 func TestAuditFailureDoesNotChangeTheResult(t *testing.T) {
 	world := newConsoleWorld(t)
 	world.instance.console.audit = func(operatorAuditEvent) { panic("audit") }
-	if result, err := world.mutate(t, "open_pairing_window", map[string]any{"duration_ns": int64(time.Second)}); err != nil || result.Outcome != "opened" {
+	if result, err := world.mutate(t, "open_pairing_window", map[string]any{"duration_ns": int64(time.Second)}); err != nil || result.Outcome != "open_empty" {
 		t.Fatalf("open = %+v, %v", result, err)
 	}
-	for value, want := range map[string]string{"": "unknown_state", "opened": "opened", "Bearer x": "unknown_state", strings.Repeat("a", 65): "unknown_state", "9a": "unknown_state", "a9_b": "a9_b"} {
+	for value, want := range map[string]string{"": "unknown_state", "open_empty": "open_empty", "Bearer x": "unknown_state", strings.Repeat("a", 65): "unknown_state", "9a": "unknown_state", "a9_b": "a9_b"} {
 		if got := auditReason(value); got != want {
 			t.Fatalf("reason %q = %q; want %q", value, got, want)
 		}

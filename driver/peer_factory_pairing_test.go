@@ -176,15 +176,15 @@ func (admin *pairingAdmin) OpenPairingWindow(_ context.Context, request eebusrun
 	admin.calls = append(admin.calls, "open_pairing_window")
 	admin.duration = request.Duration
 	admin.expected = request.ExpectedStateRevision
-	return eebusruntime.AdminMutationResultV1{StateRevision: admin.revision, Outcome: "opened"}, nil
+	return eebusruntime.AdminMutationResultV1{StateRevision: admin.revision, Outcome: "open_empty"}, nil
 }
 func (admin *pairingAdmin) ClosePairingWindow(context.Context, eebusruntime.ClosePairingWindowRequestV1) (eebusruntime.AdminMutationResultV1, *eebusruntime.AdminErrorV1) {
 	admin.calls = append(admin.calls, "close_pairing_window")
-	return eebusruntime.AdminMutationResultV1{StateRevision: admin.revision, Outcome: "closed"}, nil
+	return eebusruntime.AdminMutationResultV1{StateRevision: admin.revision, Outcome: "pairing_closed"}, nil
 }
 func (admin *pairingAdmin) Select(context.Context, eebusruntime.SelectRequestV1) (eebusruntime.AdminSelectionResultV1, *eebusruntime.AdminErrorV1) {
 	admin.calls = append(admin.calls, "select")
-	return eebusruntime.AdminSelectionResultV1{AdminMutationResultV1: eebusruntime.AdminMutationResultV1{StateRevision: admin.revision, Outcome: "selected"}}, nil
+	return eebusruntime.AdminSelectionResultV1{AdminMutationResultV1: eebusruntime.AdminMutationResultV1{StateRevision: admin.revision, Outcome: "candidate_selected"}}, nil
 }
 func (admin *pairingAdmin) Connect(_ context.Context, request eebusruntime.ConnectRequestV1) (eebusruntime.ConnectResultV1, *eebusruntime.AdminErrorV1) {
 	name := "connect"
@@ -193,11 +193,11 @@ func (admin *pairingAdmin) Connect(_ context.Context, request eebusruntime.Conne
 		admin.pin = append([]byte(nil), request.PIN...)
 	}
 	admin.calls = append(admin.calls, name)
-	return eebusruntime.ConnectResultV1{AdminMutationResultV1: eebusruntime.AdminMutationResultV1{StateRevision: admin.revision, Outcome: "connecting"}, ActionID: "action-1"}, nil
+	return eebusruntime.ConnectResultV1{AdminMutationResultV1: eebusruntime.AdminMutationResultV1{StateRevision: admin.revision, Outcome: "connection_started"}, ActionID: "action-1"}, nil
 }
 func (admin *pairingAdmin) Confirm(context.Context, eebusruntime.ConfirmRequestV1) (eebusruntime.AdminMutationResultV1, *eebusruntime.AdminErrorV1) {
 	admin.calls = append(admin.calls, "confirm")
-	return eebusruntime.AdminMutationResultV1{StateRevision: admin.revision, Outcome: "confirmed"}, nil
+	return eebusruntime.AdminMutationResultV1{StateRevision: admin.revision, Outcome: "trusted"}, nil
 }
 func (admin *pairingAdmin) Cancel(context.Context, eebusruntime.CancelRequestV1) (eebusruntime.AdminMutationResultV1, *eebusruntime.AdminErrorV1) {
 	admin.calls = append(admin.calls, "cancel")
@@ -205,11 +205,11 @@ func (admin *pairingAdmin) Cancel(context.Context, eebusruntime.CancelRequestV1)
 }
 func (admin *pairingAdmin) RetryTrusted(context.Context, eebusruntime.RetryTrustedRequestV1) (eebusruntime.AdminMutationResultV1, *eebusruntime.AdminErrorV1) {
 	admin.calls = append(admin.calls, "retry_trusted")
-	return eebusruntime.AdminMutationResultV1{StateRevision: admin.revision, Outcome: "retrying"}, nil
+	return eebusruntime.AdminMutationResultV1{StateRevision: admin.revision, Outcome: "retry_requested"}, nil
 }
 func (admin *pairingAdmin) Untrust(context.Context, eebusruntime.UntrustRequestV1) (eebusruntime.AdminMutationResultV1, *eebusruntime.AdminErrorV1) {
 	admin.calls = append(admin.calls, "untrust")
-	return eebusruntime.AdminMutationResultV1{StateRevision: admin.revision, Outcome: "untrusted"}, nil
+	return eebusruntime.AdminMutationResultV1{StateRevision: admin.revision, Outcome: "revoked"}, nil
 }
 
 func (session *pairingSession) ScopedOperations() semdriver.ScopedOperations { return session }
