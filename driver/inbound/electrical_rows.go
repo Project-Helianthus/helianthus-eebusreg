@@ -46,11 +46,6 @@ var readinessSymbols = map[string]string{
 	"off":                 "not_ready",
 }
 
-var chargeSymbols = map[string]string{
-	"normalOperation": "charging",
-	"finished":        "complete",
-}
-
 func electricalRows() []elecRow {
 	rows := gridElectricalRows()
 	rows = append(rows, monitoredElectricalRows()...)
