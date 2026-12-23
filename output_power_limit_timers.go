@@ -98,8 +98,10 @@ func (m *powerLimitMachine) queueFailsafe(obligation operations.Obligation, kind
 
 func (m *powerLimitMachine) queueUnpromptedFailsafe(obligation operations.Obligation, kind eebusfacade.PowerLimitKind) {
 	untouched := !m.owned && m.pending == nil && m.inFlight == nil
-	if untouched && (obligation.PowerOrigin == operations.OriginNominal ||
-		obligation.State == operations.StateInit && m.configured != nil && obligation.Watts >= *m.configured) {
+	// The output's own failsafe write sets owned, so owned alone does not show
+	// that a manager has written a limit.
+	if obligation.PowerOrigin == operations.OriginNominal && (untouched || !m.managed) ||
+		untouched && obligation.State == operations.StateInit && m.configured != nil && obligation.Watts >= *m.configured {
 		return
 	}
 	m.queueFailsafe(obligation, kind)

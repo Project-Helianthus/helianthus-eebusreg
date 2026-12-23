@@ -61,6 +61,7 @@ type powerLimitMachine struct {
 	service     *operations.Service
 	pending     *operations.LimitWrite
 	owned       bool
+	managed     bool // a manager has written a limit through this output
 	inFlight    *operations.LimitWrite
 	interrupt   context.CancelFunc
 	current     *boundPowerLimit
@@ -207,11 +208,11 @@ func (limit *boundPowerLimit) handle(event eebusfacade.PowerLimitEvent) eebusfac
 		if limit.owner != nil {
 			if decision.Reply == operations.ReplyACK {
 				limit.peerVersion++
-				limit.pending, limit.owned = nil, event.Active
+				limit.pending, limit.owned, limit.managed = nil, event.Active, true
 			} else {
 				if event.Active && mayHaveApplied(outcome) {
 					limit.peerVersion++
-					limit.owned = true
+					limit.owned, limit.managed = true, true
 				}
 				limit.queueDecision(previous.State, decision)
 			}

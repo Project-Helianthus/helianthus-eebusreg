@@ -727,6 +727,14 @@ func TestOutputBindingPowerLimitUnpromptedFailsafeByOrigin(t *testing.T) {
 				t.Fatalf("origin = %s", origin)
 			}
 			direction.assertFailsafeSent(t, fixture, limit, 7000)
+
+			// A nominal maximum that replaces the operator's value is not written,
+			// although the output has written a failsafe limit of its own.
+			limit = direction.apply(t, fixture, direction.nominalFact, "9000")
+			if failsafe := limit.service.Failsafe(); failsafe.Watts != 9000 || failsafe.PowerOrigin != operations.OriginNominal {
+				t.Fatalf("failsafe = %+v", failsafe)
+			}
+			fixture.assertNothingSent(t, direction.resource)
 		})
 	}
 }
