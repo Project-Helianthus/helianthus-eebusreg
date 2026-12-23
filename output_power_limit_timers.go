@@ -27,10 +27,22 @@ func (limit *boundPowerLimit) startTimer() {
 	limit.armTimerLocked(limit.readyLocked())
 }
 
+// retire stops the handler and waits for an event it is already serving, so
+// that a manager limit in flight is recorded when retire returns.
 func (limit *boundPowerLimit) retire() {
 	if limit != nil && limit.cancel != nil {
 		limit.cancel()
+		limit.await()
 	}
+}
+
+// await returns once the event that holds the machine has been served.
+func (m *powerLimitMachine) await() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 }
 
 func (limit *boundPowerLimit) stopTimerLocked() {

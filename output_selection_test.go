@@ -510,3 +510,64 @@ func TestOutputBindingPowerLimitManagerLimitOutlivesTheSettingOwner(t *testing.T
 		expiryReceive(t, fixture.port.callBound)
 	})
 }
+
+// The setting owner is replaced, or the entity withdrawn, while the first
+// manager limit is still being written.
+func TestOutputBindingPowerLimitManagerLimitInFlightReachesTheReplacement(t *testing.T) {
+	replacements := map[string]func(*testing.T, *DevicePowerLimitFixture, limitDirection){
+		"owner changed": func(_ *testing.T, fixture *DevicePowerLimitFixture, _ limitDirection) {
+			fixture.Binding.RetainSession(replacedOwnerFeed{deadlineOwnerFeed{fixture.feed}}, nil)
+		},
+		"entity withdrawn": func(t *testing.T, fixture *DevicePowerLimitFixture, direction limitDirection) {
+			if err := fixture.Binding.Withdraw(direction.resource); err != nil {
+				t.Error(err)
+			}
+		},
+	}
+	for name, replace := range replacements {
+		for _, direction := range limitDirections {
+			t.Run(name+"/"+direction.name, func(t *testing.T) {
+				fixture := NewDevicePowerLimitFixture(t, t.TempDir())
+				before := direction.apply(t, fixture, direction.nominalFact, "9000")
+				fixture.port.status = operations.RouteResultProtocolAck
+				// The handler holds its machine until the outcome is received.
+				fixture.port.outcomes = make(chan operations.Outcome)
+				event := eebusfacade.PowerLimitEvent{Address: before.address, Kind: before.kind, Signal: eebusfacade.PowerLimitSignalHeartbeat}
+				before.handle(event)
+				event.Signal, event.Active, event.ActivePresent = eebusfacade.PowerLimitSignalLimit, true, true
+				event.WriteApprovalDeadline = time.Now().Add(10 * time.Second)
+				event.Watts = 6000
+				if before.kind == eebusfacade.PowerLimitKindProduction {
+					event.Watts = -event.Watts
+				}
+				answered := make(chan eebusfacade.PowerLimitAnswer, 1)
+				go func() { answered <- before.handle(event) }()
+				expiryReceive(t, fixture.port.calls)
+
+				replaced := make(chan struct{})
+				var limit *boundPowerLimit
+				go func() {
+					defer close(replaced)
+					replace(t, fixture, direction)
+					limit = direction.apply(t, fixture, direction.nominalFact, "9000")
+				}()
+				// Let the replacement get as far as it can before the limit ends.
+				select {
+				case <-replaced:
+				case <-time.After(500 * time.Millisecond):
+				}
+				expiryReceive(t, fixture.port.outcomes)
+				if answer := <-answered; !answer.Approve {
+					t.Fatalf("manager limit refused: %+v", answer)
+				}
+				<-replaced
+				if limit == nil || limit.powerLimitMachine == before.powerLimitMachine {
+					t.Fatal("the machine was not replaced")
+				}
+				direction.assertFailsafeSent(t, fixture, limit, 9000)
+				reconcileTimerTest(limit, time.Now().Add(121*time.Second))
+				expiryReceive(t, fixture.port.callBound)
+			})
+		}
+	}
+}
