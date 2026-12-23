@@ -274,10 +274,28 @@ func startVehicleOutput(t *testing.T, input *vehicleCutInput) (*eebusservicebrid
 
 func startOutputWithOperations(t *testing.T, input *vehicleCutInput, operations semdriver.ScopedOperations) (*eebusservicebridge.Service, *base.Output) {
 	t.Helper()
+	started := startVehicleInstance(t, input, operations, nil, nil)
+	return started.service, started.output
+}
+
+type vehicleStartedOutput struct {
+	service    *eebusservicebridge.Service
+	output     *base.Output
+	binding    *eebusruntime.OutputBinding
+	configured eebusruntime.Runtime
+	backend    eebusfacade.Backend
+}
+
+// startVehicleInstance starts the ordinary driver instance over an offline node.
+// With an observer the session also publishes the partners' diagnosis.
+func startVehicleInstance(t *testing.T, input *vehicleCutInput, operations semdriver.ScopedOperations,
+	peers []eebusruntime.OutputVehiclePeer, observer semdriver.ObservationSession,
+) vehicleStartedOutput {
+	t.Helper()
 	address := netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, 2, 1}), 4951)
 	raw, err := json.Marshal(eebusruntime.Config{
 		Enabled: true, StateRoot: t.TempDir(), Interface: "fixture-vehicle",
-		ListenAddress: address, PairingPolicy: eebusruntime.PairingPolicyClosed,
+		ListenAddress: address, PairingPolicy: eebusruntime.PairingPolicyClosed, OutputVehiclePeers: peers,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -304,12 +322,21 @@ func startOutputWithOperations(t *testing.T, input *vehicleCutInput, operations 
 	if err != nil {
 		t.Fatal(err)
 	}
+	configured := vehicleFixtureField(instance, "runtime").Interface().(eebusruntime.Runtime)
 	vehicleFixtureField(instance, "runtime").Set(reflect.ValueOf(&vehicleOfflineRuntime{node: node}))
+	var native semdriver.NativeRegistry = vehicleNative{}
+	if observer != nil {
+		native = vehicleObservedNative{root: observer.Native().Root()}
+	}
 	session := &vehicleSession{
-		PairingSessionSurface: eebusservicebridge.NewPairingSessionSurface(vehicleNative{}).WithInput(input),
+		PairingSessionSurface: eebusservicebridge.NewPairingSessionSurface(native).WithInput(input),
 		operations:            operations,
 	}
-	if err := instance.Start(context.Background(), session); err != nil {
+	var attached semdriver.Session = session
+	if observer != nil {
+		attached = &vehicleObservingSession{vehicleSession: session, observer: observer}
+	}
+	if err := instance.Start(context.Background(), attached); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = instance.Stop(context.Background()) })
@@ -317,7 +344,8 @@ func startOutputWithOperations(t *testing.T, input *vehicleCutInput, operations 
 	if output == nil {
 		t.Fatal("factory Start did not attach the output feed")
 	}
-	return service, output
+	binding, _ := vehicleFixtureField(instance, "binding").Interface().(*eebusruntime.OutputBinding)
+	return vehicleStartedOutput{service, output, binding, configured, backend}
 }
 
 func vehicleFixtureField(pointer any, name string) reflect.Value {
@@ -741,18 +769,26 @@ func (p *vehicleReader) discover(t *testing.T) map[string][][]uint {
 
 func (p *vehicleReader) evUseCases(t *testing.T, address []uint) map[string][]uint {
 	t.Helper()
-	var data struct {
-		UseCaseInformation []struct {
-			Actor   string              `json:"actor"`
-			Address *vehicleWireAddress `json:"address"`
-			Support []struct {
-				Name      string `json:"useCaseName"`
-				Available bool   `json:"useCaseAvailable"`
-				Scenarios []uint `json:"scenarioSupport"`
-			} `json:"useCaseSupport"`
-		} `json:"useCaseInformation"`
-	}
+	var data vehicleUseCaseList
 	p.read(t, vehicleNodeManagement(), "nodeManagementUseCaseData", &data)
+	return data.vehicle(t, address)
+}
+
+type vehicleUseCaseList struct {
+	UseCaseInformation []struct {
+		Actor   string              `json:"actor"`
+		Address *vehicleWireAddress `json:"address"`
+		Support []struct {
+			Name      string `json:"useCaseName"`
+			Available bool   `json:"useCaseAvailable"`
+			Scenarios []uint `json:"scenarioSupport"`
+		} `json:"useCaseSupport"`
+	} `json:"useCaseInformation"`
+}
+
+// vehicle returns the available use cases of the EV actor at address.
+func (data vehicleUseCaseList) vehicle(t *testing.T, address []uint) map[string][]uint {
+	t.Helper()
 	cases := map[string][]uint{}
 	for _, row := range data.UseCaseInformation {
 		if row.Actor != "EV" {
