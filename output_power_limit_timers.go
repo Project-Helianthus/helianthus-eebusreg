@@ -109,7 +109,8 @@ func (m *powerLimitMachine) queueFailsafe(obligation operations.Obligation, kind
 }
 
 func (m *powerLimitMachine) queueUnpromptedFailsafe(obligation operations.Obligation, kind eebusfacade.PowerLimitKind) {
-	untouched := !m.owned && m.pending == nil && m.inFlight == nil
+	untouched := !m.owned && !m.stale && m.pending == nil && m.inFlight == nil
+	m.supersedeLocked(obligation)
 	// A nominal maximum is written only once a manager has written a limit, even
 	// one deactivated since. owned does not show that: it is cleared by a
 	// deactivation and set by the output's own failsafe write.
@@ -120,11 +121,20 @@ func (m *powerLimitMachine) queueUnpromptedFailsafe(obligation operations.Obliga
 	m.queueFailsafe(obligation, kind)
 }
 
+// supersedeLocked takes a limit on the device for an earlier one where the
+// obligation in force is a nominal maximum that is not written. Such a limit is
+// still released, and nothing takes it for a sent obligation.
+func (m *powerLimitMachine) supersedeLocked(obligation operations.Obligation) {
+	if m.owned && !m.managed && obligation.PowerOrigin == operations.OriginNominal {
+		m.owned, m.stale = false, true
+	}
+}
+
 func (m *powerLimitMachine) queueRelease(decision operations.Decision) {
 	if decision.Release {
 		m.interruptDispatchLocked()
 		m.pending = nil
-		if m.owned || (m.inFlight != nil && m.inFlight.Active) {
+		if m.owned || m.stale || (m.inFlight != nil && m.inFlight.Active) {
 			m.pending = &operations.LimitWrite{}
 		}
 	}
@@ -165,11 +175,13 @@ func (limit *boundPowerLimit) reconcileLocked(at time.Time) {
 	if peerVersion == limit.peerVersion {
 		switch {
 		case err == nil && outcome.Reply == operations.ReplyACK:
-			limit.owned = attempt.Active
+			limit.owned, limit.stale = attempt.Active, false
 		case attempt.Active && mayHaveApplied(outcome):
 			limit.owned = true
 		}
 	}
+	// The source can have become a nominal maximum while the call ran.
+	limit.supersedeLocked(limit.service.Obligation())
 	if limit.pending == attempt {
 		switch {
 		case outcome.Delivery == operation.DeliverySent, outcome.Delivery == operation.DeliveryUnknown,
@@ -181,7 +193,7 @@ func (limit *boundPowerLimit) reconcileLocked(at time.Time) {
 			limit.attempted = nil
 		}
 	}
-	if !limit.owned && limit.pending != nil && !limit.pending.Active {
+	if !limit.owned && !limit.stale && limit.pending != nil && !limit.pending.Active {
 		limit.pending = nil
 	}
 	if current := limit.current; current != nil && current.readyLocked() {

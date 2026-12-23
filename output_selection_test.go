@@ -571,3 +571,120 @@ func TestOutputBindingPowerLimitManagerLimitInFlightReachesTheReplacement(t *tes
 		}
 	}
 }
+
+// ownsObligation reads what a later cut reads before it writes the obligation in
+// force again: whether the device holds a limit of the output for it.
+func ownsObligation(limit *boundPowerLimit) bool {
+	limit.mu.Lock()
+	defer limit.mu.Unlock()
+	return limit.owned
+}
+
+// A limit of the output that stays on the device while a nominal maximum is not
+// written is released as before, and is not owned for that maximum.
+func TestOutputBindingPowerLimitUnsentNominalIsNotOwned(t *testing.T) {
+	for _, direction := range limitDirections {
+		for _, refused := range []bool{false, true} {
+			name := direction.name + "/changed source"
+			if refused {
+				name = direction.name + "/lost heartbeat"
+			}
+			t.Run(name, func(t *testing.T) {
+				fixture := NewDevicePowerLimitFixture(t, t.TempDir())
+				fixture.Binding.RetainSession(deadlineOwnerFeed{fixture.feed}, []OutputPowerLimitFallback{{
+					Resource: semreg.ResourceID(direction.resource), Direction: PowerLimitDirection(direction.name),
+					Power: semreg.Quantity{Number: routerDecimal("7000"), Unit: "unit.watt"},
+				}})
+				limit := direction.apply(t, fixture, "", "")
+				direction.assertFailsafeSent(t, fixture, limit, 7000)
+				if !ownsObligation(limit) {
+					t.Fatal("the written failsafe limit is not owned")
+				}
+				if refused {
+					// The obligation is not in force while the manager is heard,
+					// so the maximum first stands when the heartbeat is lost.
+					direction.refuseLimit(t, fixture, limit)
+					limit = direction.apply(t, fixture, direction.nominalFact, "9000")
+					loseHeartbeat(t, limit)
+				} else {
+					limit = direction.apply(t, fixture, direction.nominalFact, "9000")
+				}
+				fixture.assertNothingSent(t, direction.resource)
+				if ownsObligation(limit) {
+					t.Fatal("the unsent nominal maximum is owned")
+				}
+				reconcileTimerTest(limit, time.Now().Add(3*time.Hour))
+				expiryReceive(t, fixture.port.callBound)
+			})
+		}
+	}
+	// The manager's limit taken over by a replaced setting owner is not owned for
+	// the configured power, which is not written on open.
+	t.Run("replaced setting owner", func(t *testing.T) {
+		fixture := NewDevicePowerLimitFixture(t, t.TempDir())
+		fixture.ApplyCharger(t, true, configuredSixteen)
+		direction := limitDirections[1]
+		before := fixture.limit(t, direction.resource)
+		direction.writeLimit(t, fixture, before, true)
+		fixture.Binding.RetainSession(replacedOwnerFeed{deadlineOwnerFeed{fixture.feed}}, nil)
+		fixture.ApplyCharger(t, true, configuredSixteen)
+		limit := fixture.limit(t, direction.resource)
+		fixture.assertNothingSent(t, direction.resource)
+		if ownsObligation(limit) {
+			t.Fatal("the unsent configured power is owned")
+		}
+		reconcileTimerTest(limit, time.Now().Add(3*time.Hour))
+		expiryReceive(t, fixture.port.callBound)
+	})
+}
+
+// The source becomes a nominal maximum while the failsafe write of the earlier
+// source is still with the setting owner.
+func TestPowerLimitOwnerNominalReplacesASourceInFlight(t *testing.T) {
+	for name, nominal := range map[string]int64{"another value": 9000, "the same value": 815} {
+		for _, inFlight := range []bool{false, true} {
+			stage := name + "/after the write"
+			if inFlight {
+				stage = name + "/during the write"
+			}
+			t.Run(stage, func(t *testing.T) {
+				start := time.Unix(1000, 0)
+				declared := int64(815)
+				var follow func(operations.Source) bool
+				service, err := operations.Open(t.TempDir(), "resource:fixture", operations.UseCaseProduction, operations.Source{
+					Declared: &declared, Follow: func(f func(operations.Source) bool) { follow = f },
+				}, start)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var limit *boundPowerLimit
+				replace := func() {
+					limit.mu.Lock()
+					limit.follow = follow
+					limit.mu.Unlock()
+					limit.refresh(operations.Source{Nominal: &nominal}, limit.kind, true)
+				}
+				var sent []operations.LimitWrite
+				limit = timerTestBinding(t, service, func(_ context.Context, write operations.LimitWrite) (operations.Outcome, error) {
+					sent = append(sent, write)
+					if inFlight && write.Active {
+						replace()
+					}
+					return operations.Outcome{Reply: operations.ReplyACK}, nil
+				})
+				limit.queueFailsafe(service.Obligation(), limit.kind)
+				reconcileTimerTest(limit, start)
+				if !inFlight {
+					replace()
+				}
+				if ownsObligation(limit) || limit.pending != nil || len(sent) != 1 {
+					t.Fatalf("owned %t, pending %+v, sent %+v", ownsObligation(limit), limit.pending, sent)
+				}
+				reconcileTimerTest(limit, start.Add(120*time.Second))
+				if len(sent) != 2 || sent[1].Active {
+					t.Fatalf("the earlier limit was not released: %+v", sent)
+				}
+			})
+		}
+	}
+}
