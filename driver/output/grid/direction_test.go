@@ -68,12 +68,15 @@ func TestPhaseCurrentTakesTheSignOfItsOwnActivePower(t *testing.T) {
 			for _, tc := range []struct {
 				name, current, power string
 				want                 float64
+				unknown              bool
 			}{
-				{"flowing out", "5", "-7", -5},
-				{"flowing in", "5", "7", 5},
-				{"no flow", "5", "0", 5},
-				{"signed current", "-5", "-7", -5},
-				{"no power", "5", "", 5},
+				{"flowing out", "5", "-7", -5, false},
+				{"flowing in", "5", "7", 5, false},
+				{"no flow", "5", "0", 5, false},
+				{"signed current", "-5", "-7", -5, false},
+				{"no power", "5", "", 0, true},
+				{"signed current without power", "-5", "", 0, true},
+				{"no current and no power", "0", "", 0, false},
 			} {
 				facts := []fact{
 					sample("infrastructure.ac.current", "a", "5", 0, "unit.ampere"),
@@ -82,16 +85,21 @@ func TestPhaseCurrentTakesTheSignOfItsOwnActivePower(t *testing.T) {
 					sample("infrastructure.power.pcc", "", "-9", 0, "unit.watt"),
 				}
 				facts[int(phase[0]-'a')] = sample("infrastructure.ac.current", phase, tc.current, 0, "unit.ampere")
+				for _, other := range []string{"a", "b", "c"} {
+					if other != phase {
+						facts = append(facts, sample("infrastructure.ac.active_power", other, "9", 0, "unit.watt"))
+					}
+				}
 				if tc.power != "" {
 					facts = append(facts, sample("infrastructure.ac.active_power", phase, tc.power, 0, "unit.watt"))
 				}
 				got := served(t, resource, facts)
 				for _, other := range []string{"a", "b", "c"} {
-					want := 5.0
+					want, unknown := 5.0, false
 					if other == phase {
-						want = tc.want
+						want, unknown = tc.want, tc.unknown
 					}
-					if row := got[string(model.ScopeTypeTypeACCurrent)+"/"+other]; row.value != want || row.unknown {
+					if row := got[string(model.ScopeTypeTypeACCurrent)+"/"+other]; row.value != want || row.unknown != unknown {
 						t.Fatalf("%s %s %s current %s: %+v", resource, tc.name, phase, other, row)
 					}
 				}

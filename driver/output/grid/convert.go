@@ -72,9 +72,17 @@ func directed(row measurementRow, item fact, facts []fact) semreg.Value {
 		}
 		return negated(value)
 	case row.follows != "":
+		if value.Quantity.Number.Coefficient == "0" {
+			return value
+		}
+		// A current is a magnitude. Without the active power of the same
+		// subject its direction is unknown, so no number is sent.
 		power, present := selected(facts, row.follows, item.Phase)
-		if !negative && present && power.Value.Quantity != nil && power.Value.Quantity.Number.Validate() == nil &&
-			power.Value.Quantity.Number.Coefficient != "0" && negativeQuantity(power.Value) != (row.positive != wireDirection) {
+		if !present || power.Value.Quantity == nil || power.Value.Quantity.Number.Validate() != nil {
+			return semreg.Value{}
+		}
+		if !negative && power.Value.Quantity.Number.Coefficient != "0" &&
+			negativeQuantity(power.Value) != (row.positive != wireDirection) {
 			return negated(value)
 		}
 	case row.positive != "" && row.positive != wireDirection:

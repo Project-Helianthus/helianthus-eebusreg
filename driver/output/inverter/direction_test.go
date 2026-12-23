@@ -89,12 +89,15 @@ func TestInverterCurrentTakesTheSignOfItsOwnActivePower(t *testing.T) {
 		for _, tc := range []struct {
 			current, power string
 			want           float64
+			unknown        bool
 		}{
-			{"5", "7", -5},
-			{"5", "-7", 5},
-			{"5", "0", 5},
-			{"-5", "7", -5},
-			{"5", "", 5},
+			{"5", "7", -5, false},
+			{"5", "-7", 5, false},
+			{"5", "0", 5, false},
+			{"-5", "7", -5, false},
+			{"5", "", 0, true},
+			{"-5", "", 0, true},
+			{"0", "", 0, false},
 		} {
 			otherPower := "pv.ac.active_power"
 			facts := []fact{
@@ -105,9 +108,26 @@ func TestInverterCurrentTakesTheSignOfItsOwnActivePower(t *testing.T) {
 				facts = append(facts, quantityFact(subject.power, subject.phase, tc.power, 0, "unit.watt"))
 			}
 			got := servedValue(t, facts, subject.current, subject.phase)
-			if got == nil || *got != tc.want {
+			if (got == nil) != tc.unknown || (got != nil && *got != tc.want) {
 				t.Fatalf("%s %q current %s power %q: %v", subject.current, subject.phase, tc.current, tc.power, got)
 			}
 		}
+	}
+}
+
+func TestInverterCurrentWithOnlyTotalPowerIsNotSent(t *testing.T) {
+	node, entity := preparedInverter(t, "PV")
+	losses, err := Serve(node, "b", []fact{
+		quantityFact("pv.ac.aggregate_active_power", "", "3000", 0, "unit.watt"),
+		quantityFact("pv.ac.current", "a", "5", 0, "unit.ampere"),
+	})
+	if err != nil || !slices.Contains(losses, "pv.ac.current") {
+		t.Fatalf("losses %v, error %v", losses, err)
+	}
+	row := slices.IndexFunc(measurements, func(row measurementRow) bool { return row.element == "pv.ac.current" })
+	current := measurementAt(t, peerMeasurementRead(t, serverFeature(entity, model.FeatureTypeTypeMeasurement)),
+		model.MeasurementIdType(row*len(phases)+2))
+	if current.Value != nil || current.ValueState == nil || *current.ValueState != model.MeasurementValueStateTypeError {
+		t.Fatalf("current without phase power %+v", current)
 	}
 }
