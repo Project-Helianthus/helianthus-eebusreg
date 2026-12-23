@@ -3,11 +3,16 @@ package eebusruntime
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/operation"
 )
 
@@ -376,5 +381,250 @@ func assertTimerTestPower(t *testing.T, dispatched <-chan operations.LimitWrite,
 		}
 	case <-time.After(time.Second):
 		t.Fatalf("failsafe dispatch of %d W was not received", watts)
+	}
+}
+
+const (
+	deviceChargerResource  = "resource:evse:01"
+	deviceInverterResource = "resource:inverter:plant"
+)
+
+type DeviceValue struct{ Fact, Value, Unit string }
+
+type DevicePowerLimitFixture struct {
+	Binding *OutputBinding
+	runtime *monitoringNodeRuntime
+	port    *expiryPort
+	feed    *expiryFeed
+}
+
+func NewDevicePowerLimitFixture(t *testing.T, directory string) *DevicePowerLimitFixture {
+	t.Helper()
+	service := newConfiguredOutputService(t, 4711, "0123456789abcdef0123456789abcdef")
+	backend := eebusfacade.NewOutputServiceBackend(service)
+	t.Cleanup(func() { _ = backend.Close() })
+	node, err := eebusfacade.OpenOutputNode(backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := &monitoringNodeRuntime{node: node}
+	binding, err := NewOutputBinding(runtime, directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	port := &expiryPort{callBound: make(chan expiryCall, 8), calls: make(chan expiryCall, 8)}
+	feed := &expiryFeed{ctx: parent, port: port, relay: operations.NewRelay(), captures: map[string]operations.Capture{}}
+	binding.RetainSession(deadlineOwnerFeed{feed}, nil)
+	return &DevicePowerLimitFixture{Binding: binding, runtime: runtime, port: port, feed: feed}
+}
+
+func deviceValueFacts(plant string, values []DeviceValue) []semreg.FactCandidate {
+	resource, binding, source, epoch := deviceChargerResource, "binding:driver:01", "source:driver:01", "source-epoch:driver:01"
+	if plant == deviceInverterResource {
+		resource, binding, source, epoch = deviceInverterResource, "binding:plant:01", "source:plant:01", "source-epoch:plant:01"
+	}
+	facts := make([]semreg.FactCandidate, 0, len(values))
+	for _, value := range values {
+		pack, dimension := "helianthus.pack.energy_management", "energy.dimension.subject"
+		switch {
+		case strings.HasPrefix(value.Fact, "evse."):
+			pack, dimension = "helianthus.pack.evse", "evse.dimension.evse"
+		case strings.HasPrefix(value.Fact, "pv."):
+			pack, dimension = "helianthus.pack.pv", "pv.dimension.inverter"
+		}
+		fact := routerMeasuredFact("candidate:device:"+value.Fact, value.Fact, dimension, resource, value.Value, value.Unit, binding, source, epoch, "1")
+		fact.Key.PackID = semreg.DefinitionID(pack)
+		facts = append(facts, fact)
+	}
+	return sortRouterFacts(facts)
+}
+
+func sortRouterFacts(facts []semreg.FactCandidate) []semreg.FactCandidate {
+	slices.SortFunc(facts, compareRouterFacts)
+	return facts
+}
+
+func compareRouterFacts(left, right semreg.FactCandidate) int {
+	return strings.Compare(string(left.CandidateID), string(right.CandidateID))
+}
+
+func (f *DevicePowerLimitFixture) ApplyCharger(t *testing.T, measured bool, values ...DeviceValue) []string {
+	t.Helper()
+	facts := deviceValueFacts(deviceChargerResource, values)
+	if measured {
+		for _, fact := range routerPhaseFacts("binding:driver:01", "source:driver:01", "source-epoch:driver:01", "1") {
+			if fact.Key.FactID == "evse.ac.voltage" {
+				number := routerDecimal("235")
+				fact.Value.Quantity.Number = number
+			}
+			facts = append(facts, fact)
+		}
+	}
+	f.feed.captures[deviceChargerResource] = routerMeasure(publishRouterEVSE(t, "1", sortRouterFacts(facts)).snapshot)
+	f.Binding.Apply(LensResult{Family: "charger", ResourceID: deviceChargerResource, LensAdmitted: true, RuntimeEnabled: true})
+	return f.Binding.MonitoringLoss(deviceChargerResource)
+}
+
+func (f *DevicePowerLimitFixture) ApplyInverter(t *testing.T, values ...DeviceValue) []string {
+	t.Helper()
+	plant := publishRouterPV(t, "asset:site:plant", "binding:plant:01", "source-epoch:plant:01", "1", deviceValueFacts(deviceInverterResource, values)...)
+	f.feed.captures[deviceInverterResource] = routerMeasure(plant.snapshot)
+	f.Binding.Apply(LensResult{Family: "inverter", ResourceID: deviceInverterResource, LensAdmitted: true, RuntimeEnabled: true,
+		Facts: []LensFact{{Element: "pv.ac.aggregate_active_power", Unit: "unit.watt", Value: LensValue{Kind: "quantity", Coefficient: "1", Exponent: 3}}}})
+	return f.Binding.MonitoringLoss(deviceInverterResource)
+}
+
+func (f *DevicePowerLimitFixture) limit(t *testing.T, resource string) *boundPowerLimit {
+	t.Helper()
+	limit, _ := f.Binding.byResource[resource].powerLimit.(*boundPowerLimit)
+	if limit == nil {
+		t.Fatalf("no power limit on %s: %v", resource, f.Binding.MonitoringLoss(resource))
+	}
+	t.Cleanup(limit.retire)
+	return limit
+}
+
+// ReapplyDuringFailsafeWrite records a heartbeat and re-applies the charger's
+// source after the service has stored a peer's failsafe value and before the
+// node commits it. The returned function reports the stored watts and the number
+// of overlaps.
+func (f *DevicePowerLimitFixture) ReapplyDuringFailsafeWrite(t *testing.T) func() (int64, int) {
+	t.Helper()
+	limit := f.limit(t, deviceChargerResource)
+	limit.handle(eebusfacade.PowerLimitEvent{Address: limit.address, Kind: limit.kind, Signal: eebusfacade.PowerLimitSignalHeartbeat})
+	source, _ := f.feed.captures[deviceChargerResource].PowerLimitSource(deviceChargerResource, operations.UseCaseConsumption, nil)
+	source.Surface, source.Address = f.runtime.node, limit.address
+	var overlaps atomic.Int32
+	held := limit.service.Failsafe()
+	err := f.runtime.node.ServeConfiguredPowerLimit(limit.address, limit.kind, func(event eebusfacade.PowerLimitEvent) eebusfacade.PowerLimitAnswer {
+		answer := limit.handle(event)
+		if event.Signal != eebusfacade.PowerLimitSignalHeartbeat {
+			limit.refresh(source, limit.kind, true)
+			overlaps.Add(1)
+		}
+		return answer
+	}, eebusfacade.PowerLimitConfiguration{Watts: float64(held.Watts), Duration: held.Duration})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return func() (int64, int) { return limit.service.Failsafe().Watts, int(overlaps.Load()) }
+}
+
+func (f *DevicePowerLimitFixture) assertNothingSent(t *testing.T, resource string) {
+	t.Helper()
+	limit := f.limit(t, resource)
+	limit.mu.Lock()
+	defer limit.mu.Unlock()
+	if limit.pending != nil || limit.inFlight != nil || limit.attempted != nil || len(f.port.callBound) != 0 || len(f.port.calls) != 0 {
+		t.Fatalf("a write was queued or sent before the peer wrote: pending %+v, attempted %+v", limit.pending, limit.attempted)
+	}
+}
+
+func (f *DevicePowerLimitFixture) assertSentAmperes(t *testing.T, amperes string) {
+	t.Helper()
+	call := expiryReceive(t, f.port.callBound)
+	if !routerAmperes(semdriver.Dispatch{Request: call.request}, amperes) {
+		t.Fatalf("sent %+v, want %s A", call.request.Arguments, amperes)
+	}
+}
+
+var configuredSixteen = DeviceValue{"evse.limit.configured_current", "16", "unit.ampere"}
+
+func TestOutputBindingPowerLimitFromConfiguredCurrentSendsNothing(t *testing.T) {
+	for name, measured := range map[string]bool{"configured current only": false, "measured 235 V": true} {
+		t.Run(name, func(t *testing.T) {
+			fixture := NewDevicePowerLimitFixture(t, t.TempDir())
+			for range 2 {
+				fixture.ApplyCharger(t, measured, configuredSixteen)
+				address := fixture.Binding.EntityAddress(deviceChargerResource)
+				if !powerLimitAnnounced(fixture.runtime.node, address, eebusfacade.PowerLimitKindConsumption) {
+					t.Fatalf("LPC missing: %v", fixture.Binding.MonitoringLoss(deviceChargerResource))
+				}
+				limit := fixture.limit(t, deviceChargerResource)
+				if failsafe := limit.service.Failsafe(); failsafe.Watts != 11040 || failsafe.Duration != 2*time.Hour {
+					t.Fatalf("failsafe = %+v", failsafe)
+				}
+				fixture.assertNothingSent(t, deviceChargerResource)
+				limit.handle(eebusfacade.PowerLimitEvent{Address: address, Kind: limit.kind, Signal: eebusfacade.PowerLimitSignalHeartbeat})
+				fixture.assertNothingSent(t, deviceChargerResource)
+			}
+		})
+	}
+}
+
+func TestOutputBindingPowerLimitNominalAboveConfiguredCurrentSendsNothing(t *testing.T) {
+	fixture := NewDevicePowerLimitFixture(t, t.TempDir())
+	fixture.ApplyCharger(t, true, configuredSixteen, DeviceValue{"energy.nameplate.consumption_nominal_maximum", "11040", "unit.watt"})
+	if failsafe := fixture.limit(t, deviceChargerResource).service.Failsafe(); failsafe.PowerOrigin != operations.OriginNominal {
+		t.Fatalf("failsafe = %+v", failsafe)
+	}
+	fixture.assertNothingSent(t, deviceChargerResource)
+}
+
+func TestOutputBindingPowerLimitPeerValueWinsAfterRestart(t *testing.T) {
+	directory := t.TempDir()
+	first := NewDevicePowerLimitFixture(t, directory)
+	first.ApplyCharger(t, true, configuredSixteen)
+	limit := first.limit(t, deviceChargerResource)
+	event := eebusfacade.PowerLimitEvent{Address: limit.address, Kind: limit.kind, Signal: eebusfacade.PowerLimitSignalHeartbeat}
+	limit.handle(event)
+	event.Signal, event.Watts, event.Changeable = eebusfacade.PowerLimitSignalFailsafeLimit, 7755, true
+	event.WriteApprovalDeadline = time.Now().Add(10 * time.Second)
+	if answer := limit.handle(event); !answer.Approve {
+		t.Fatalf("peer failsafe refused: %+v", answer)
+	}
+	first.assertSentAmperes(t, "11")
+	restarted := NewDevicePowerLimitFixture(t, directory)
+	restarted.ApplyCharger(t, true, configuredSixteen)
+	failsafe := restarted.limit(t, deviceChargerResource).service.Failsafe()
+	if failsafe.Watts != 7755 || failsafe.PowerOrigin != operations.OriginEnergyGuard {
+		t.Fatalf("failsafe after restart = %+v", failsafe)
+	}
+	restarted.assertSentAmperes(t, "11")
+}
+
+func TestOutputBindingPowerLimitStartsAndFollowsALateDeviceValue(t *testing.T) {
+	fixture := NewDevicePowerLimitFixture(t, t.TempDir())
+	loss := fixture.ApplyCharger(t, true)
+	reason := "power limit preconfiguration missing for EVSE resource:evse:01: no consumption failsafe limit, nominal maximum or configured current with connector phases; set -eebus-power-limit-fallbacks consumption:<watts>:resource:evse:01"
+	if !slices.Contains(loss, reason) {
+		t.Fatalf("loss = %v", loss)
+	}
+	address := fixture.Binding.EntityAddress(deviceChargerResource)
+	if address == "" || powerLimitAnnounced(fixture.runtime.node, address, eebusfacade.PowerLimitKindConsumption) {
+		t.Fatal("charger without a value must stay without a limit use case")
+	}
+	fixture.ApplyCharger(t, true, configuredSixteen)
+	machine := fixture.limit(t, deviceChargerResource).powerLimitMachine
+	fixture.assertNothingSent(t, deviceChargerResource)
+	fixture.ApplyCharger(t, true, configuredSixteen, DeviceValue{"energy.limit.consumption_failsafe_power", "7755", "unit.watt"},
+		DeviceValue{"energy.limit.consumption_failsafe_duration_minimum", "10800", "unit.second"})
+	limit := fixture.limit(t, deviceChargerResource)
+	failsafe := limit.service.Failsafe()
+	if limit.powerLimitMachine != machine || failsafe.Watts != 7755 || failsafe.Duration != 3*time.Hour || failsafe.PowerOrigin != operations.OriginDevice {
+		t.Fatalf("failsafe = %+v", failsafe)
+	}
+	if !powerLimitAnnounced(fixture.runtime.node, address, eebusfacade.PowerLimitKindConsumption) {
+		t.Fatal("republished charger lost its limit use case")
+	}
+	fixture.assertSentAmperes(t, "11")
+}
+
+func TestOutputBindingPowerLimitWithoutAnyValueKeepsMonitoring(t *testing.T) {
+	fixture := NewDevicePowerLimitFixture(t, t.TempDir())
+	loss := fixture.ApplyInverter(t)
+	reason := "power limit preconfiguration missing for inverter resource:inverter:plant: no production failsafe limit or nominal maximum; set -eebus-power-limit-fallbacks production:<watts>:resource:inverter:plant"
+	if !slices.Contains(loss, reason) {
+		t.Fatalf("loss = %v", loss)
+	}
+	address := fixture.Binding.EntityAddress(deviceInverterResource)
+	if powerLimitAnnounced(fixture.runtime.node, address, eebusfacade.PowerLimitKindProduction) {
+		t.Fatal("LPP announced without a value")
+	}
+	if !fixture.runtime.node.HasUseCaseSupport(address, "Inverter", "monitoringOfInverter") ||
+		!fixture.runtime.node.HasUseCaseSupport(address, "MonitoredUnit", "monitoringOfPowerConsumption") {
+		t.Fatal("monitoring use cases are not announced as before")
 	}
 }

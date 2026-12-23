@@ -5,6 +5,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 )
 
 func TestPowerLimitPowerSourceOrderAndDeclaredInit(t *testing.T) {
@@ -82,7 +84,7 @@ func TestPowerLimitMissingPreconfigurationDoesNotStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireEqual(t, "started", service.Started(), false)
-	requireEqual(t, "loss", service.Loss(), "power limit preconfiguration missing for synthetic-inverter")
+	requireEqual(t, "loss", service.Loss(), "power limit preconfiguration missing for synthetic-inverter resource.synthetic.unit: no consumption failsafe limit, nominal maximum or configured current with connector phases; set -eebus-power-limit-fallbacks consumption:<watts>:resource.synthetic.unit")
 	requireEqual(t, "state", service.State(), State(""))
 	sentinelUnchanged(t, addresses, "resource.synthetic.unit a\n")
 	sentinelUnchanged(t, announcements, "monitoring unchanged\n")
@@ -97,7 +99,7 @@ func TestPowerLimitMissingPreconfigurationDoesNotStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	requireEqual(t, "unknown loss", unknown.Loss(), "power limit preconfiguration missing for an unknown device family")
+	requireEqual(t, "unknown loss", unknown.Loss(), "power limit preconfiguration missing for an unknown device family resource.synthetic.other: no production failsafe limit or nominal maximum; set -eebus-power-limit-fallbacks production:<watts>:resource.synthetic.other")
 	started := openDeclared(t, directory, "resource.synthetic.unit", UseCaseConsumption, 815, "synthetic-inverter", baseTime())
 	requireEqual(t, "started loss", started.Loss(), "")
 	requireEqual(t, "started state", started.State(), StateInit)
@@ -116,7 +118,7 @@ func TestPowerLimitMissingSourceRecordsLossWhenAnotherRecordIsMalformed(t *testi
 		t.Fatal(err)
 	}
 	requireEqual(t, "started", service.Started(), false)
-	requireEqual(t, "loss", service.Loss(), "power limit preconfiguration missing for synthetic-evse")
+	requireEqual(t, "loss", service.Loss(), "power limit preconfiguration missing for synthetic-evse resource.synthetic.unit: no consumption failsafe limit, nominal maximum or configured current with connector phases; set -eebus-power-limit-fallbacks consumption:<watts>:resource.synthetic.unit")
 	requireEqual(t, "state", service.State(), State(""))
 	sentinelUnchanged(t, directory+"/power-limit-configuration", payload)
 	_, err = Open(directory, "resource.synthetic.kept", UseCaseProduction, Source{
@@ -463,5 +465,225 @@ func TestPowerLimitRejectsACorruptConfigurationAndABadClock(t *testing.T) {
 	}
 	if _, err := (*Service)(nil).Heartbeat(baseTime()); !errors.Is(err, errAbsent) {
 		t.Fatalf("nil err = %v", err)
+	}
+}
+
+func deviceFact(candidate, pack, fact, dimension, resource, value, unit, binding, source, epoch string) semreg.FactCandidate {
+	result := quantityFact("candidate:device:"+candidate, fact, dimension, resource, value, unit, "", "", "",
+		evseSpec{binding: binding, epoch: epoch, generation: "1"})
+	result.Key.PackID = semreg.DefinitionID(pack)
+	sourceID := semreg.SourceID(source)
+	result.Origin.SourceID = &sourceID
+	return result
+}
+
+func evseDeviceFact(fact, value, unit string) semreg.FactCandidate {
+	return deviceFact(fact, packEnergy, fact, dimensionSubject, plantEVSE, value, unit, plantBinding, plantDriverSrc, plantDriverEpoch)
+}
+
+func pvDeviceFact(pack, fact, dimension, value, unit string) semreg.FactCandidate {
+	return deviceFact(fact, pack, fact, dimension, plantInverter, value, unit,
+		"binding:inverter:01", "source:inverter:01", "source-epoch:inverter:01")
+}
+
+func declaredWatts(value string) *semreg.Quantity {
+	return &semreg.Quantity{Number: canonicalDecimal(value), Unit: unitWatt}
+}
+
+type sourceStep struct {
+	name     string
+	capture  Capture
+	declared *semreg.Quantity
+	watts    int64
+	origin   Origin
+}
+
+func checkSourceSteps(t *testing.T, resource string, use UseCase, steps []sourceStep) {
+	t.Helper()
+	for _, step := range steps {
+		t.Run(step.name, func(t *testing.T) {
+			source, admitted := step.capture.PowerLimitSource(resource, use, step.declared)
+			requireEqual(t, "admitted", admitted, true)
+			service, err := Open(t.TempDir(), resource, use, source, baseTime())
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireEqual(t, "started", service.Started(), step.origin != "")
+			requireEqual(t, "watts", service.Failsafe().Watts, step.watts)
+			requireEqual(t, "origin", service.Failsafe().PowerOrigin, step.origin)
+		})
+	}
+}
+
+func TestPowerLimitDeviceSourceOrderForACharger(t *testing.T) {
+	failsafe := evseDeviceFact("energy.limit.consumption_failsafe_power", "4000", unitWatt)
+	nominal := evseDeviceFact("energy.nameplate.consumption_nominal_maximum", "11500", unitWatt)
+	capture := func(configured string, phases []phaseInput, facts ...semreg.FactCandidate) Capture {
+		return measureCapture(publishEVSE(t, evseSpec{configured: configured, phases: phases, device: facts}), plantLateTicks)
+	}
+	three := threePhases("235", "235", "235")
+	declared := declaredWatts("3000")
+	checkSourceSteps(t, plantEVSE, UseCaseConsumption, []sourceStep{
+		{"device failsafe", capture("16", three, failsafe, nominal), declared, 4000, OriginDevice},
+		{"nominal maximum", capture("16", three, nominal), declared, 11500, OriginNominal},
+		{"configured current of three phases", capture("16", three), declared, 11040, originConfigured},
+		{"configured current of one phase", capture("16", threePhases("235")), declared, 3680, originConfigured},
+		{"configured current without phases", capture("16", nil), declared, 3000, OriginDeclared},
+		{"declared fallback", capture("", three), declared, 3000, OriginDeclared},
+		{"no value", capture("", three), nil, 0, ""},
+	})
+}
+
+func TestPowerLimitDeviceSourceOrderForAnInverter(t *testing.T) {
+	failsafe := pvDeviceFact(packEnergy, "energy.limit.production_failsafe_power", dimensionSubject, "4000", unitWatt)
+	own := pvDeviceFact(packPV, "pv.nameplate.production_nominal_maximum", dimensionInverter, "6000", unitWatt)
+	energy := pvDeviceFact(packEnergy, "energy.nameplate.production_nominal_maximum", dimensionSubject, "6500", unitWatt)
+	capture := func(facts ...semreg.FactCandidate) Capture {
+		return measureCapture(publishPV(t, pvSpec{device: facts}), plantLateTicks)
+	}
+	declared := declaredWatts("3000")
+	checkSourceSteps(t, plantInverter, UseCaseProduction, []sourceStep{
+		{"device failsafe", capture(failsafe, own, energy), declared, 4000, OriginDevice},
+		{"inverter nominal maximum", capture(own, energy), declared, 6000, OriginNominal},
+		{"energy nominal maximum", capture(energy), declared, 6500, OriginNominal},
+		{"declared fallback", capture(), declared, 3000, OriginDeclared},
+		{"no value", capture(), nil, 0, ""},
+	})
+}
+
+func TestPowerLimitDeviceValuesMatchTheWholeFactKey(t *testing.T) {
+	const failsafe = "energy.limit.consumption_failsafe_power"
+	published := evseDeviceFact(failsafe, "4000", unitWatt)
+	capture := measureCapture(publishEVSE(t, evseSpec{device: []semreg.FactCandidate{published}}), plantLateTicks)
+	view, err := evaluateCapture(capture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value := capture.wholeValue(view, packEnergy, failsafe, dimensionSubject, plantEVSE, unitWatt)
+	if value == nil || *value != 4000 {
+		t.Fatalf("published value = %v", value)
+	}
+	for name, lookup := range map[string][5]string{
+		"pack":      {packEVSE, failsafe, dimensionSubject, plantEVSE, unitWatt},
+		"fact":      {packEnergy, "energy.limit.production_failsafe_power", dimensionSubject, plantEVSE, unitWatt},
+		"dimension": {packEnergy, failsafe, dimensionEVSE, plantEVSE, unitWatt},
+		"resource":  {packEnergy, failsafe, dimensionSubject, plantConnector, unitWatt},
+		"unit":      {packEnergy, failsafe, dimensionSubject, plantEVSE, unitAmpere},
+	} {
+		if got := capture.wholeValue(view, lookup[0], lookup[1], lookup[2], lookup[3], lookup[4]); got != nil {
+			t.Errorf("another %s matched %d", name, *got)
+		}
+	}
+	other := capture
+	other.Snapshot.Facts = append([]semreg.FactEnvelope(nil), capture.Snapshot.Facts...)
+	for index := range other.Snapshot.Facts {
+		other.Snapshot.Facts[index].Key.PackVersion = "2.0.0"
+	}
+	if got := other.wholeValue(view, packEnergy, failsafe, dimensionSubject, plantEVSE, unitWatt); got != nil {
+		t.Errorf("another pack version matched %d", *got)
+	}
+	aged := capture
+	aged.Context.EvaluateMonotonic.Nanoseconds = "200000000000"
+	if source, _ := aged.PowerLimitSource(plantEVSE, UseCaseConsumption, nil); source.DeviceFailsafe != nil {
+		t.Errorf("a stale value was used: %d", *source.DeviceFailsafe)
+	}
+}
+
+func TestPowerLimitDeviceDurationRange(t *testing.T) {
+	for _, test := range []struct {
+		seconds string
+		want    time.Duration
+		origin  Origin
+	}{
+		{"3600", 2 * time.Hour, OriginRangeMinimum},
+		{"7200", 2 * time.Hour, OriginDevice},
+		{"10800", 3 * time.Hour, OriginDevice},
+		{"86400", 24 * time.Hour, OriginDevice},
+		{"90000", 2 * time.Hour, OriginRangeMinimum},
+	} {
+		for _, use := range []UseCase{UseCaseConsumption, UseCaseProduction} {
+			t.Run(string(use)+" "+test.seconds, func(t *testing.T) {
+				fact := "energy.limit." + string(use) + "_failsafe_duration_minimum"
+				resource := plantEVSE
+				var capture Capture
+				if use == UseCaseConsumption {
+					capture = measureCapture(publishEVSE(t, evseSpec{device: []semreg.FactCandidate{evseDeviceFact(fact, test.seconds, unitSecond)}}), plantLateTicks)
+				} else {
+					resource = plantInverter
+					capture = measureCapture(publishPV(t, pvSpec{device: []semreg.FactCandidate{pvDeviceFact(packEnergy, fact, dimensionSubject, test.seconds, unitSecond)}}), plantLateTicks)
+				}
+				source, _ := capture.PowerLimitSource(resource, use, declaredWatts("3000"))
+				service, err := Open(t.TempDir(), resource, use, source, baseTime())
+				if err != nil {
+					t.Fatal(err)
+				}
+				requireEqual(t, "duration", service.Failsafe().Duration, test.want)
+				requireEqual(t, "origin", service.Failsafe().DurationOrigin, test.origin)
+			})
+		}
+	}
+}
+
+func TestPowerLimitLaterSourceFollowsTheOrder(t *testing.T) {
+	at := baseTime()
+	var follow func(Source) bool
+	service, err := Open(t.TempDir(), "resource.synthetic.unit", UseCaseConsumption, Source{
+		Declared: pointer(3000), Follow: func(apply func(Source) bool) { follow = apply },
+	}, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hours := 4 * time.Hour
+	for _, step := range []struct {
+		name     string
+		source   Source
+		changed  bool
+		watts    int64
+		origin   Origin
+		duration time.Duration
+	}{
+		{"configured current", Source{Configured: pointer(11040), Declared: pointer(3000)}, true, 11040, originConfigured, 2 * time.Hour},
+		{"configured current changes", Source{Configured: pointer(6900)}, true, 6900, originConfigured, 2 * time.Hour},
+		{"nominal maximum", Source{Nominal: pointer(11500), Configured: pointer(6900)}, true, 11500, OriginNominal, 2 * time.Hour},
+		{"a later step is ignored", Source{Configured: pointer(6900), Declared: pointer(3000)}, false, 11500, OriginNominal, 2 * time.Hour},
+		{"device values", Source{DeviceFailsafe: pointer(4000), DeviceDuration: &hours}, true, 4000, OriginDevice, hours},
+		{"values that disappear are kept", Source{}, false, 4000, OriginDevice, hours},
+	} {
+		requireEqual(t, step.name+" changed", follow(step.source), step.changed)
+		requireEqual(t, step.name+" watts", service.Failsafe().Watts, step.watts)
+		requireEqual(t, step.name+" origin", service.Failsafe().PowerOrigin, step.origin)
+		requireEqual(t, step.name+" duration", service.Failsafe().Duration, step.duration)
+	}
+	enterLimited(t, service, at, 1000, 0)
+	requireEqual(t, "changed while limited", follow(Source{DeviceFailsafe: pointer(5000)}), false)
+	requireEqual(t, "watts while limited", service.Failsafe().Watts, int64(4000))
+}
+
+func TestPowerLimitPeerValueWinsAfterRestart(t *testing.T) {
+	for _, use := range []UseCase{UseCaseConsumption, UseCaseProduction} {
+		t.Run(string(use), func(t *testing.T) {
+			directory, at := t.TempDir(), baseTime()
+			hours := 5 * time.Hour
+			device := Source{DeviceFailsafe: pointer(4000), DeviceDuration: &hours, Nominal: pointer(11500)}
+			first, err := Open(directory, "resource.synthetic.unit", use, device, at)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sendHeartbeat(t, first, later(at, time.Second))
+			if _, err := first.WriteFailsafePair(later(at, 2*time.Second), 900, 3*time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			var follow func(Source) bool
+			device.Follow = func(apply func(Source) bool) { follow = apply }
+			restarted, err := Open(directory, "resource.synthetic.unit", use, device, later(at, time.Hour))
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireEqual(t, "later device values", follow(Source{DeviceFailsafe: pointer(5000), DeviceDuration: &hours}), false)
+			requireEqual(t, "watts", restarted.Failsafe().Watts, int64(900))
+			requireEqual(t, "power origin", restarted.Failsafe().PowerOrigin, OriginEnergyGuard)
+			requireEqual(t, "duration", restarted.Failsafe().Duration, 3*time.Hour)
+			requireEqual(t, "duration origin", restarted.Failsafe().DurationOrigin, OriginEnergyGuard)
+		})
 	}
 }
