@@ -1079,12 +1079,11 @@ class ClosureTest(BaselineCase):
 
     def test_wrong_donor_fails(self):
         self.peer_files()
-        moved = self.fixture.root.parent / "moved-donor"
-        git(self.fixture.root.parent, "clone", str(self.fixture.root), str(moved))
-        git(moved, "remote", "set-url", "origin", "https://github.com/Project-Helianthus/helianthus-gateway.git")
-        git(moved, "commit", "--allow-empty", "-m", "later")
-        self.assertNotEqual(git_out(moved, "rev-parse", "HEAD"), self.fixture.sha)
-        completed = run_preflight(self.fixture.manifest_path("peer-batch"), moved)
+        unrelated = self.fixture.root.parent / "unrelated-donor"
+        git(self.fixture.root.parent, "init", "-q", str(unrelated))
+        git(unrelated, "remote", "add", "origin", "https://github.com/Project-Helianthus/helianthus-gateway.git")
+        git(unrelated, "commit", "--allow-empty", "-m", "unrelated")
+        completed = run_preflight(self.fixture.manifest_path("peer-batch"), unrelated)
         self.assertNotEqual(completed.returncode, 0, detail(completed))
         self.assertIn("donor-sha", completed.stdout)
 
