@@ -108,10 +108,30 @@ func splitGridEntities(remote Remote) (Remote, Remote) {
 		case "GridConnectionPointOfPremises", "HeatPumpAppliance", "Inverter", "PVSystem", "Battery", "BatterySystem":
 			grid.Entities = append(grid.Entities, entity)
 		default:
-			heating.Entities = append(heating.Entities, entity)
+			if monitoredUnit(entity) {
+				grid.Entities = append(grid.Entities, entity)
+			} else {
+				heating.Entities = append(heating.Entities, entity)
+			}
 		}
 	}
 	return heating, grid
+}
+
+func monitoredUnit(entity Entity) bool {
+	entityType := electricalEntityType(entity)
+	if _, heating := resourceKind(entityType); heating || entityType == "TemperatureSensor" || len(entity.Readings) == 0 {
+		return false
+	}
+	if _, _, known := electricalKind(entityType); known {
+		return false
+	}
+	for _, reading := range entity.Readings {
+		if _, electrical := findElectricalRow(entityType, reading.Field); !electrical {
+			return false
+		}
+	}
+	return true
 }
 
 func (w *world) ingestHeating(remote Remote, updated map[string]struct{}) error {
@@ -235,7 +255,7 @@ func (w *world) dropPeerMembers(ski string, generation uint64) {
 		if node.ski != ski || (generation != 0 && node.generation != generation) {
 			continue
 		}
-		for _, local := range []string{"gateway_brand", "gateway_vendor", "zone_name", "mode_changeable"} {
+		for _, local := range []string{"gateway_brand", "gateway_vendor", "zone_name", "mode_changeable", "power_total", "frequency", "energy_produced", "energy_consumed"} {
 			delete(w.extras[slot], local)
 		}
 	}

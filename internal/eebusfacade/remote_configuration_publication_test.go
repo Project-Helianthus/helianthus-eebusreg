@@ -908,3 +908,143 @@ func TestManagedBatterySOCQualifiesPairedMeasurement(t *testing.T) {
 	sample(47, 6739, -2, normal)
 	absent("previous generation description")
 }
+
+type MonitoredPeerForTest struct {
+	t       *testing.T
+	rig     *useCaseRig
+	stamp   time.Time
+	feature uint
+}
+
+type MonitoredSupportForTest struct {
+	Entity    []uint
+	Actor     spinemodel.UseCaseActorType
+	UseCase   spinemodel.UseCaseNameType
+	Scenarios int
+}
+
+func NewMonitoredPeerForTest(t *testing.T, ski string, deliver func(RemoteSourceNotice)) *MonitoredPeerForTest {
+	t.Helper()
+	peer := &MonitoredPeerForTest{t: t, stamp: time.Now().Add(-time.Minute), feature: 20}
+	peer.rig = newUseCaseRig(t, "monitored", ski, 99, nil, func(useCases *remoteUseCases, _ string) {
+		deliver(useCases.qualifiedReadings(peer.rig.observation(true)))
+	})
+	return peer
+}
+
+func (peer *MonitoredPeerForTest) Reconnect(session uint64) {
+	peer.rig.sessions.set(session, true)
+}
+
+func monitoredAddressForTest(address []uint) []spinemodel.AddressEntityType {
+	out := make([]spinemodel.AddressEntityType, len(address))
+	for index, part := range address {
+		out[index] = spinemodel.AddressEntityType(part)
+	}
+	return out
+}
+
+func (peer *MonitoredPeerForTest) Add(kind spinemodel.EntityTypeType, address ...uint) {
+	peer.rig.peer.AddEntity(spine.NewEntityRemote(peer.rig.peer, kind, monitoredAddressForTest(address)))
+}
+
+func (peer *MonitoredPeerForTest) tick() {
+	peer.stamp = peer.stamp.Add(time.Millisecond)
+	peer.rig.clock.set(peer.stamp)
+}
+
+func (peer *MonitoredPeerForTest) Announce(supports ...MonitoredSupportForTest) {
+	peer.t.Helper()
+	peer.tick()
+	data := &spinemodel.NodeManagementUseCaseDataType{}
+	for _, support := range supports {
+		address := spinemodel.FeatureAddressType{
+			Device: util.Ptr(spinemodel.AddressDeviceType(peer.rig.address)), Entity: monitoredAddressForTest(support.Entity),
+		}
+		data.AddUseCaseSupport(address, support.Actor, support.UseCase, "1.0.0", "release", true, scenarioRange(support.Scenarios))
+	}
+	peer.rig.publishDirect(peer.t, peer.rig.useCaseEvent(data, spinemodel.CmdClassifierTypeReply))
+}
+
+// Send delivers each list in full, except a measurement value notification, which is a partial list.
+func (peer *MonitoredPeerForTest) Send(address []uint, classifier spinemodel.CmdClassifierType, data any) {
+	peer.t.Helper()
+	var partial *spinemodel.FilterType
+	if _, rows := data.(*spinemodel.MeasurementListDataType); rows && classifier == spinemodel.CmdClassifierTypeNotify {
+		partial = spinemodel.NewFilterTypePartial()
+	}
+	peer.send(address, classifier, data, partial, nil)
+}
+
+// Delete notifies a delete of one measurement row.
+func (peer *MonitoredPeerForTest) Delete(address []uint, id uint, data any) {
+	peer.t.Helper()
+	selected := spinemodel.MeasurementIdType(id)
+	filter := &spinemodel.FilterType{CmdControl: &spinemodel.CmdControlType{Delete: &spinemodel.ElementTagType{}}}
+	switch data.(type) {
+	case *spinemodel.MeasurementListDataType:
+		filter.MeasurementListDataSelectors = &spinemodel.MeasurementListDataSelectorsType{MeasurementId: &selected}
+	case *spinemodel.MeasurementDescriptionListDataType:
+		filter.MeasurementDescriptionListDataSelectors = &spinemodel.MeasurementDescriptionListDataSelectorsType{MeasurementId: &selected}
+	}
+	peer.send(address, spinemodel.CmdClassifierTypeNotify, data, nil, filter)
+}
+
+func (peer *MonitoredPeerForTest) send(
+	address []uint, classifier spinemodel.CmdClassifierType, data any, partial, deletion *spinemodel.FilterType,
+) {
+	peer.t.Helper()
+	peer.tick()
+	var function spinemodel.FunctionType
+	var kind spinemodel.FeatureTypeType
+	switch data.(type) {
+	case *spinemodel.MeasurementDescriptionListDataType:
+		function, kind = spinemodel.FunctionTypeMeasurementDescriptionListData, spinemodel.FeatureTypeTypeMeasurement
+	case *spinemodel.MeasurementListDataType:
+		function, kind = spinemodel.FunctionTypeMeasurementListData, spinemodel.FeatureTypeTypeMeasurement
+	case *spinemodel.ElectricalConnectionDescriptionListDataType:
+		function, kind = spinemodel.FunctionTypeElectricalConnectionDescriptionListData, spinemodel.FeatureTypeTypeElectricalConnection
+	case *spinemodel.ElectricalConnectionParameterDescriptionListDataType:
+		function, kind = spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData, spinemodel.FeatureTypeTypeElectricalConnection
+	case *spinemodel.ElectricalConnectionPermittedValueSetListDataType:
+		function, kind = spinemodel.FunctionTypeElectricalConnectionPermittedValueSetListData, spinemodel.FeatureTypeTypeElectricalConnection
+	case *spinemodel.ElectricalConnectionCharacteristicListDataType:
+		function, kind = spinemodel.FunctionTypeElectricalConnectionCharacteristicListData, spinemodel.FeatureTypeTypeElectricalConnection
+	case *spinemodel.DeviceConfigurationKeyValueDescriptionListDataType:
+		function, kind = spinemodel.FunctionTypeDeviceConfigurationKeyValueDescriptionListData, spinemodel.FeatureTypeTypeDeviceConfiguration
+	case *spinemodel.DeviceConfigurationKeyValueListDataType:
+		function, kind = spinemodel.FunctionTypeDeviceConfigurationKeyValueListData, spinemodel.FeatureTypeTypeDeviceConfiguration
+	case *spinemodel.DeviceClassificationManufacturerDataType:
+		function, kind = spinemodel.FunctionTypeDeviceClassificationManufacturerData, spinemodel.FeatureTypeTypeDeviceClassification
+	case *spinemodel.DeviceDiagnosisStateDataType:
+		function, kind = spinemodel.FunctionTypeDeviceDiagnosisStateData, spinemodel.FeatureTypeTypeDeviceDiagnosis
+	case *spinemodel.IdentificationListDataType:
+		function, kind = spinemodel.FunctionTypeIdentificationListData, spinemodel.FeatureTypeTypeIdentification
+	default:
+		peer.t.Fatalf("unsupported test data %T", data)
+	}
+	entity := peer.rig.peer.Entity(monitoredAddressForTest(address))
+	feature := entity.FeatureOfTypeAndRole(kind, spinemodel.RoleTypeServer)
+	if feature == nil {
+		peer.feature++
+		server := spine.NewFeatureRemote(peer.feature, entity, kind, spinemodel.RoleTypeServer)
+		entity.AddFeature(server)
+		feature = server
+	}
+	peer.rig.publishDirect(peer.t, spineapi.EventPayload{
+		Ski: peer.rig.ski, EventType: spineapi.EventTypeDataChange, ChangeType: spineapi.ElementChangeUpdate,
+		Device: peer.rig.peer, Entity: entity, Feature: feature, Function: function, CmdClassifier: &classifier, Data: data,
+		FilterPartial: partial, FilterDelete: deletion,
+	})
+}
+
+func (peer *MonitoredPeerForTest) Remove(address ...uint) {
+	peer.t.Helper()
+	peer.tick()
+	entity := peer.rig.peer.Entity(monitoredAddressForTest(address))
+	peer.rig.peer.RemoveEntityByAddress(monitoredAddressForTest(address))
+	peer.rig.publishDirect(peer.t, spineapi.EventPayload{
+		Ski: peer.rig.ski, EventType: spineapi.EventTypeEntityChange, ChangeType: spineapi.ElementChangeRemove,
+		Device: peer.rig.peer, Entity: entity,
+	})
+}

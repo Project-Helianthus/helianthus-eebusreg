@@ -107,6 +107,7 @@ func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice) e
 	appendBatterySOC(&remote, notice.BatterySOC)
 	appendRoomSetpoints(&remote, notice.RoomSetpoints)
 	appendHeating(&remote, notice)
+	appendMonitored(&remote, notice)
 	appendInboundCommandEntities(&remote, notice.Commands)
 	remote.Ready = len(remote.Entities) != 0 || len(remote.Readings) != 0
 	if !remote.Ready && !current.published && current.lineageRequired && notice.Generation == current.generation {

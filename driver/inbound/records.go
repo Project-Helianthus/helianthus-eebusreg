@@ -29,9 +29,9 @@ func resourceRecord(scope Scope, node placedNode, parent semreg.ResourceID) (sem
 		}
 		anchor.Parent = &parent
 	}
-	state := semreg.ResourceCurrent
+	state, revision := semreg.ResourceCurrent, semreg.Uint64("1")
 	if node.retired {
-		state = semreg.ResourceRetired
+		state, revision = semreg.ResourceRetired, "2"
 	}
 	return semreg.Resource{
 		ResourceID: scope.nodeID(node),
@@ -39,7 +39,7 @@ func resourceRecord(scope Scope, node placedNode, parent semreg.ResourceID) (sem
 		Anchor:     anchor,
 		State:      state,
 		Origin:     nativeOrigin(semreg.OriginID(opaqueID("origin.", node.slot)), source, epoch, binding, proof),
-		Revision:   "1",
+		Revision:   revision,
 	}, nil
 }
 
