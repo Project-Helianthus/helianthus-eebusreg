@@ -38,6 +38,12 @@ func stage(ctx context.Context, session driver.Session, publisher *Publisher, fu
 	if err != nil {
 		return fail(ctx, tx, err)
 	}
+	clock, err := session.Prepare(nil)
+	if err != nil {
+		return fail(ctx, tx, err)
+	}
+	full.settleObservationTimes(publisher.world, clock.ObservedAt)
+	current.publishedAt = full.publishedAt
 	attached, err := publicationRecords(scope, current)
 	if err != nil {
 		return fail(ctx, tx, err)
@@ -220,7 +226,7 @@ func (w *world) stageFacts(tx driver.PublicationTransaction, scope Scope) error 
 		if err := tx.DeclareSource(source); err != nil {
 			return err
 		}
-		sample, err := sampleOf(scope, fact, source, ids[fact.slot])
+		sample, err := sampleOf(scope, w.timed(fact), source, ids[fact.slot])
 		if err != nil {
 			return err
 		}

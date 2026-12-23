@@ -405,7 +405,7 @@ func (p *Publisher) linkCandidates(batch semreg.PublicationBatch, link entityLin
 ) ([]semreg.FactCandidate, error) {
 	var out []semreg.FactCandidate
 	for _, fact := range facts {
-		sample, err := sampleOf(p.scope, fact, driver.Source{}, link.resource)
+		sample, err := sampleOf(p.scope, p.world.timed(fact), driver.Source{}, link.resource)
 		if err != nil {
 			return nil, err
 		}

@@ -178,3 +178,30 @@ func TestLinkedUpsertThatFailedIsRetried(t *testing.T) {
 		run.requireLink(linkStateLinked, "")
 	})
 }
+
+// The host's clock can be set back while the driver runs. The host refuses a
+// changed record at the same revision, so a published observation keeps its time.
+func TestRemoteLinkObservationKeepsItsPublicationTimeWhenTheClockIsSetBack(t *testing.T) {
+	observed := func(at int64) *world {
+		next := freshWorld()
+		next.facts["kept"] = placedFact{observed: 100}
+		next.facts["late"] = placedFact{observed: at}
+		return next
+	}
+	first := observed(300)
+	first.settleObservationTimes(freshWorld(), timePoint(200))
+	// The clock is set back to before both times; one reading is new.
+	second := observed(400)
+	second.settleObservationTimes(first, timePoint(50))
+	for path, want := range map[string]int64{"kept": 100, "late": 50} {
+		if got := second.timed(second.facts[path]).observed; got != want {
+			t.Fatalf("%s is published at %d, want %d", path, got, want)
+		}
+	}
+	// A repeated reading keeps its replaced time after the clock advances.
+	third := observed(300)
+	third.settleObservationTimes(first, timePoint(500))
+	if got := third.timed(third.facts["late"]).observed; got != 200 {
+		t.Fatalf("the repeated reading is published at %d, want 200", got)
+	}
+}

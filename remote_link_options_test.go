@@ -87,6 +87,7 @@ func linkFixtureRemote(device, ski, current string) inbound.Remote {
 type linkFixtureInstance struct {
 	publisher *inbound.Publisher
 	session   semdriver.Session
+	err       error // why the instance did not start
 }
 
 type linkFixtureFactory struct {
@@ -118,6 +119,7 @@ func (f linkFixtureFactory) Start(ctx context.Context, session semdriver.Session
 	}
 	publisher, err := inbound.New(inbound.Scope{Installation: scope.Installation, Instance: string(scope.Instance), Bridge: string(scope.Bridge)})
 	if err != nil {
+		f.started <- linkFixtureInstance{err: err}
 		return err
 	}
 	publisher.SetLinks(f.links, nil, func(ctx context.Context, publication semdriver.ObservationPublication, root semdriver.NodeRef,
@@ -130,11 +132,14 @@ func (f linkFixtureFactory) Start(ctx context.Context, session semdriver.Session
 	}
 	f.initial.Lock()
 	defer f.initial.Unlock()
-	if _, err := publisher.Apply(ctx, session, []inbound.Remote{f.remote}); err != nil {
-		return err
+	_, err = publisher.Apply(ctx, session, []inbound.Remote{f.remote})
+	// Never blocks: a host can start a failed instance again after the test has
+	// stopped waiting.
+	select {
+	case f.started <- linkFixtureInstance{publisher: publisher, session: session, err: err}:
+	default:
 	}
-	f.started <- linkFixtureInstance{publisher, session}
-	return nil
+	return err
 }
 
 func (linkFixtureFactory) FenceWithdrawal() {}
@@ -187,6 +192,9 @@ func openLinkFixture(t *testing.T, stateDir string, links []inbound.Link, grants
 	}{{native.started, &fixture.native}, {unit.started, &fixture.unit}} {
 		select {
 		case *wait.to = <-wait.from:
+			if wait.to.err != nil {
+				t.Fatalf("a fixture instance did not start: %v", wait.to.err)
+			}
 		case <-ctx.Done():
 			t.Fatal("a fixture instance did not start")
 		}
@@ -310,10 +318,6 @@ func linkFixtureGrant(resource semreg.ResourceID, priority int32, keys []semreg.
 	}
 }
 
-func linkFixtureLink(resource semreg.ResourceID, phase string) inbound.Link {
-	return inbound.Link{SKI: linkFixtureSKI, Entity: []uint64{1}, Phase: phase, Resource: resource}
-}
-
 func linkStates(statuses []inbound.LinkStatus) map[string]string {
 	states := map[string]string{}
 	for _, status := range statuses {
@@ -345,7 +349,7 @@ func newLinkWorld(t *testing.T, priority int32) linkFixtureWorld {
 	world.connector = graph.resource(t, linkFixtureNative, "resource.connector")
 	world.phaseID = graph.resource(t, linkFixtureNative, "resource.phase")
 	for resource, phase := range map[semreg.ResourceID]string{world.evse: "", world.connector: "", world.phaseID: "a"} {
-		world.links = append(world.links, linkFixtureLink(resource, phase))
+		world.links = append(world.links, inbound.Link{SKI: linkFixtureSKI, Entity: []uint64{1}, Phase: phase, Resource: resource})
 		keys := graph.keys(resource)
 		if len(keys) == 0 {
 			t.Fatalf("the native fixture has no fact on %s", resource)
@@ -591,16 +595,18 @@ func TestRemoteLinkRemovedAfterRestartRestoresTheOwnResources(t *testing.T) {
 func TestRemoteLinkWithdrawsRetainedChildrenThatAreNotReportedAgain(t *testing.T) {
 	for _, reported := range []uint64{1, 2} {
 		world := newLinkWorld(t, 10)
+		// Two sessions, a second apart and both before the host's time.
+		first := time.Now().Add(-time.Minute).UnixNano()
 		remote := linkFixtureRemote(linkFixtureUnit, linkFixtureSKI, "11")
 		remote.Entities[0].Readings = append(remote.Entities[0].Readings, inbound.Reading{
-			Field: "connected", Text: "true", Rank: "producer", Carrier: "notify", Generation: 4, ObservedUnix: time.Now().UnixNano(),
+			Field: "connected", Text: "true", Rank: "producer", Carrier: "notify", Generation: 4, ObservedUnix: first,
 		})
 		fixture := openLinkFixture(t, world.stateDir, nil, nil, remote)
 		session := fixture.graph().resource(t, linkFixtureUnit, "resource.charging_session")
 		fixture.close()
 
 		remote.Entities[0].Address = []uint64{reported}
-		remote.Entities[0].Readings[len(remote.Entities[0].Readings)-1].ObservedUnix += int64(time.Second)
+		remote.Entities[0].Readings[len(remote.Entities[0].Readings)-1].ObservedUnix = first + int64(time.Second)
 		for range 2 {
 			fixture = openLinkFixture(t, world.stateDir, world.links, world.grants, remote)
 			graph := fixture.graph()
@@ -611,6 +617,41 @@ func TestRemoteLinkWithdrawsRetainedChildrenThatAreNotReportedAgain(t *testing.T
 				if slot := *graph.resources[id].Anchor.Slot; strings.HasSuffix(slot, "/entity/1") || strings.Contains(slot, "/entity/1/") {
 					t.Fatalf("entity %d reported: own resource of the linked entity is still current: %s", reported, slot)
 				}
+			}
+			fixture.close()
+		}
+	}
+}
+
+// The host's clock can be set back while the driver keeps observation times from
+// before, so a reading can be later than the host's time.
+func TestRemoteLinkObservationAheadOfTheHostClockIsPublished(t *testing.T) {
+	ahead := time.Now().Add(24 * time.Hour).UnixNano()
+	remote := linkFixtureRemote(linkFixtureUnit, linkFixtureSKI, "11")
+	for index := range remote.Entities[0].Readings {
+		remote.Entities[0].Readings[index].ObservedUnix = ahead
+	}
+	remote.Entities[0].Readings = append(remote.Entities[0].Readings, inbound.Reading{
+		Field: "connected", Text: "true", Rank: "producer", Carrier: "notify", Generation: 4, ObservedUnix: ahead,
+	})
+	for _, linked := range []bool{false, true} {
+		world := newLinkWorld(t, 10)
+		links, grants, want := world.links, world.grants, 2
+		if !linked {
+			links, grants, want = nil, nil, 1
+		}
+		for range 2 {
+			fixture := openLinkFixture(t, world.stateDir, links, grants, remote)
+			// A repeated publication of the same readings changes no record.
+			for range 2 {
+				if _, err := fixture.unit.publisher.Apply(fixture.ctx, fixture.unit.session, []inbound.Remote{remote}); err != nil {
+					t.Fatalf("linked %t: %v", linked, err)
+				}
+			}
+			graph := fixture.graph()
+			requireCandidates(t, graph.on([]semreg.ResourceID{graph.resource(t, linkFixtureNative, "resource.phase")}), want)
+			if own := graph.device(linkFixtureUnit); (len(own) == 0) != linked {
+				t.Fatalf("linked %t: own resources of the unit = %v", linked, own)
 			}
 			fixture.close()
 		}
@@ -661,6 +702,9 @@ func TestRemoteLinkSuppliesAgainAfterTheOwnerRestarts(t *testing.T) {
 		}
 		select {
 		case fixture.native = <-fixture.natives:
+			if fixture.native.err != nil {
+				t.Fatalf("the owner did not restart: %v", fixture.native.err)
+			}
 		case <-fixture.ctx.Done():
 			t.Fatal("the owner did not restart")
 		}
