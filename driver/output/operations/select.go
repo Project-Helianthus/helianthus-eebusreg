@@ -14,6 +14,7 @@ type phaseRecord struct {
 	voltage         *big.Rat
 	voltageChoices  int
 	currentPresent  bool
+	currentMeasured bool
 	carrying        bool
 	currentChoices  int
 	vehicleMinimums []*big.Rat
@@ -116,6 +117,7 @@ func phaseRecords(snapshot semreg.Snapshot, view map[semreg.CandidateID]semreg.E
 		case factCurrent:
 			phase.currentPresent = true
 			current, usable := oneQuantity(envelope, view, factCurrent, unitAmpere)
+			phase.currentMeasured = phase.currentMeasured || usable
 			if !usable || current.Sign() <= 0 {
 				break
 			}

@@ -45,7 +45,7 @@ func TestOutputBinding(t *testing.T) {
 		t.Fatalf("entity before a lens result %v", types)
 	}
 	for _, address := range binding.EntityAddresses() {
-		if outputBindingHasDigit(address) {
+		if strings.ContainsAny(address, "0123456789") {
 			t.Fatalf("identifier %q contains a digit", address)
 		}
 	}
@@ -253,7 +253,7 @@ func TestOutputBindingAddressIdentity(t *testing.T) {
 		t.Fatalf("addresses north=%q south=%q", north, south)
 	}
 	for _, address := range first.EntityAddresses() {
-		if outputBindingHasDigit(address) || address == "" {
+		if strings.ContainsAny(address, "0123456789") || address == "" {
 			t.Fatalf("identifier %q", address)
 		}
 	}
@@ -519,6 +519,17 @@ func openOutputBindingOnFakeNode(t *testing.T, directory string, node *outputBin
 	return NewOutputBinding(nil, directory)
 }
 
+// ConfigureVehiclePeerRuntimeForTest gives an offline binding the runtime the
+// driver built from its configuration, over the offline node's backend, so the
+// configured vehicle peers reach the output.
+func ConfigureVehiclePeerRuntimeForTest(binding *OutputBinding, configured Runtime, backend any) {
+	implementation := configured.(*runtimeImplementation)
+	implementation.backend = &facadeRuntimeBackend{backend: backend.(eebusfacade.Backend)}
+	outputBindingGate.Lock()
+	defer outputBindingGate.Unlock()
+	binding.runtime = implementation
+}
+
 // useOutputBindingNode makes open the running node until the test ends.
 func useOutputBindingNode(t *testing.T, open func() (shipNode, error)) {
 	t.Helper()
@@ -543,15 +554,6 @@ func outputBindingInverter(resourceID string) LensResult {
 func outputBindingHasType(values []string, want string) bool {
 	for _, value := range values {
 		if value == want {
-			return true
-		}
-	}
-	return false
-}
-
-func outputBindingHasDigit(value string) bool {
-	for _, r := range value {
-		if r >= '0' && r <= '9' {
 			return true
 		}
 	}
