@@ -9,10 +9,12 @@ import (
 	"net"
 	"net/netip"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 )
 
@@ -28,7 +30,7 @@ func TestBindFlagsRegistersHelpAndKeepsInvocationsIndependent(t *testing.T) {
 	}
 	want := []string{
 		"eebus-certificate-path", "eebus-discovery-enabled", "eebus-enabled", "eebus-interfaces",
-		"eebus-listen-port", "eebus-operator-socket-dir", "eebus-pairing-window-mode", "eebus-private-key-path",
+		"eebus-listen-port", "eebus-operator-socket-dir", "eebus-pairing-window-mode", "eebus-power-limit-fallbacks", "eebus-private-key-path",
 		"eebus-remote-ski-allowlist", "eebus-state-root", "eebus-subnets", "eebus-trust-store-path",
 	}
 	var names []string
@@ -315,6 +317,60 @@ func TestBindFlagsRejectsActiveInvalidConfigBeforeOpening(t *testing.T) {
 			}
 			if instance, err := factory.Construct(context.Background(), semdriver.InstancePlan{Driver: Kind, Instance: "invalid-fixture"}); err == nil || instance != nil {
 				t.Fatalf("invalid configuration constructed %v, error = %v", instance, err)
+			}
+		})
+	}
+}
+
+func TestBindFlagsPowerLimitFallbacksSetTheConfigValue(t *testing.T) {
+	fs := flag.NewFlagSet("fallback-fixture", flag.ContinueOnError)
+	read := NewFactory().BindFlags(fs)
+	if got := parsedPeerFlags(t, read).OutputPowerLimitFallbacks; got != nil {
+		t.Fatalf("default fallbacks = %+v", got)
+	}
+	if err := fs.Parse([]string{"-eebus-power-limit-fallbacks",
+		" consumption:11000:resource:evse:01 , production:0:resource:evse:01,production:6543:resource.inverter.b,"}); err != nil {
+		t.Fatal(err)
+	}
+	entry := func(resource semreg.ResourceID, direction eebusruntime.PowerLimitDirection, coefficient string, exponent int32) eebusruntime.OutputPowerLimitFallback {
+		return eebusruntime.OutputPowerLimitFallback{Resource: resource, Direction: direction,
+			Power: semreg.Quantity{Number: semreg.Decimal{Coefficient: coefficient, Exponent10: exponent}, Unit: "unit.watt"}}
+	}
+	want := []eebusruntime.OutputPowerLimitFallback{
+		entry("resource:evse:01", eebusruntime.PowerLimitDirectionConsumption, "11", 3),
+		entry("resource:evse:01", eebusruntime.PowerLimitDirectionProduction, "0", 0),
+		entry("resource.inverter.b", eebusruntime.PowerLimitDirectionProduction, "6543", 0),
+	}
+	if got := parsedPeerFlags(t, read).OutputPowerLimitFallbacks; !reflect.DeepEqual(got, want) {
+		t.Fatalf("fallbacks = %+v; want %+v", got, want)
+	}
+	config := runtimeConfig(t.TempDir(), "fixture0", "192.0.2.1:4712", want)
+	if _, err := eebusruntime.New(config); err != nil {
+		t.Fatalf("configuration refused the parsed entries: %v", err)
+	}
+}
+
+func TestBindFlagsRefusesAWrongPowerLimitFallback(t *testing.T) {
+	const good = "consumption:11000:resource:evse:01"
+	for _, test := range []struct{ value, entry, reason string }{
+		{"consumption:11000", "consumption:11000", "want direction:watts:resource"},
+		{":11000:resource:evse:01", ":11000:resource:evse:01", "direction is empty"},
+		{"export:11000:resource:evse:01", "export:11000:resource:evse:01", "direction is invalid"},
+		{"consumption::resource:evse:01", "consumption::resource:evse:01", "power is invalid"},
+		{"consumption:11.5:resource:evse:01", "consumption:11.5:resource:evse:01", "power is invalid"},
+		{"consumption:-1:resource:evse:01", "consumption:-1:resource:evse:01", "power is negative"},
+		{"consumption:11000:", "consumption:11000:", "resource is empty"},
+		{"consumption:11000: resource:evse:01", "consumption:11000: resource:evse:01", "resource is invalid"},
+		{good + ",consumption:12000:resource:evse:01", "consumption:12000:resource:evse:01", "duplicates resource and direction"},
+	} {
+		t.Run(test.reason+" "+test.value, func(t *testing.T) {
+			fs := flag.NewFlagSet("fallback-fixture", flag.ContinueOnError)
+			fs.SetOutput(io.Discard)
+			NewFactory().BindFlags(fs)
+			err := fs.Parse([]string{"-eebus-power-limit-fallbacks", test.value})
+			want := "invalid eebus-power-limit-fallbacks entry " + strconv.Quote(test.entry) + ": " + test.reason
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("error = %v; want %q", err, want)
 			}
 		})
 	}

@@ -20,6 +20,7 @@ import (
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/operation"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/packs/energymanagement"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/packs/evse"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/packs/pv"
 )
@@ -297,7 +298,7 @@ func routerRelease(dispatch semdriver.Dispatch, id string) bool {
 	return len(argument) == 1 && string(argument[0].ID) == id && argument[0].Value.Boolean != nil && !*argument[0].Value.Boolean && argument[0].Value.Quantity == nil
 }
 
-func publishRouterEVSE(t *testing.T, generation string) routerPlant {
+func publishRouterEVSE(t *testing.T, generation string, replacement ...[]semreg.FactCandidate) routerPlant {
 	t.Helper()
 	const (
 		asset        = "asset:site:01"
@@ -312,7 +313,7 @@ func publishRouterEVSE(t *testing.T, generation string) routerPlant {
 		capabilityID = "cap:connector:01"
 		packID       = "helianthus.pack.evse"
 	)
-	kernel, err := semreg.NewGraphPublicationKernel(asset, routerCatalog(t), evse.New())
+	kernel, err := semreg.NewGraphPublicationKernel(asset, routerCatalog(t), evse.New(), energymanagement.New())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -330,6 +331,9 @@ func publishRouterEVSE(t *testing.T, generation string) routerPlant {
 		Basis: []semreg.EvidenceRef{routerEvidence("link-" + binding)}, Revision: "1", Resource: &linked,
 	}}
 	driver.FactUpserts = routerPhaseFacts(binding, driverSource, driverEpoch, generation)
+	if len(replacement) != 0 {
+		driver.FactUpserts = replacement[0]
+	}
 	driver.RelationUpserts = routerPhaseRelations(connector, binding, driverSource, driverEpoch)
 	subject := semreg.ResourceID(connector)
 	driver.ServiceUpserts = []semreg.ServiceInstance{{
@@ -361,7 +365,7 @@ func publishRouterPV(t *testing.T, asset, binding, epoch, generation string, fac
 	serviceID := "service:inverter:" + slug
 	capabilityID := "cap:inverter:" + slug
 	const packID = "helianthus.pack.pv"
-	kernel, err := semreg.NewGraphPublicationKernel(semreg.AssetID(asset), routerCatalog(t), pv.New())
+	kernel, err := semreg.NewGraphPublicationKernel(semreg.AssetID(asset), routerCatalog(t), pv.New(), energymanagement.New())
 	if err != nil {
 		t.Fatal(err)
 	}

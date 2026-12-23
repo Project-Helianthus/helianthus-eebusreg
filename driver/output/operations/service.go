@@ -2,6 +2,7 @@ package operations
 
 import (
 	"errors"
+	"math/big"
 	"os"
 	"strings"
 	"sync"
@@ -64,8 +65,6 @@ type Service struct {
 }
 
 // Open opens the limit service for one resource and use case at the instant at.
-// The service starts only when the device failsafe, the nominal maximum, or the
-// declared fallback provides a power limit. A negative device value is not used.
 // Where no duration is held, the duration minimum starts at the low end of the
 // two-hour to twenty-four-hour range. Energy-guard values stored for this
 // resource and use case replace those sources. A stored value does not create
@@ -87,7 +86,7 @@ func Open(directory, resource string, use UseCase, source Source, at time.Time) 
 	if !ok {
 		// Stored configuration cannot supply the missing power source, so a
 		// malformed record for another resource must not hide this loss.
-		service.loss = missingPreconfiguration(source.Family)
+		service.loss = missingPreconfiguration(source.Family, resource, use)
 		return service, nil
 	}
 	persistGate.Lock()
@@ -113,7 +112,46 @@ func Open(directory, resource string, use UseCase, source Source, at time.Time) 
 	service.failsafeDuration = duration
 	service.powerOrigin = origin
 	service.durationOrigin = durationOrigin
+	if source.Follow != nil {
+		source.Follow(service.follow)
+	}
 	return service, nil
+}
+
+func (s *Service) follow(source Source) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	defer func() {
+		publishFailsafe(source.Surface, source.Address, s.use, s.failsafeWatts, s.failsafeDuration)
+	}()
+	if s.state == StateLimited {
+		return false
+	}
+	changed := false
+	watts, origin, ok := resolvePower(source)
+	if ok && s.powerOrigin != OriginEnergyGuard && originStep(origin) <= originStep(s.powerOrigin) {
+		changed = watts != s.failsafeWatts
+		s.failsafeWatts, s.powerOrigin = watts, origin
+	}
+	duration, durationOrigin := resolveDuration(source)
+	if durationOrigin == OriginDevice && s.durationOrigin != OriginEnergyGuard {
+		changed = changed || duration != s.failsafeDuration
+		s.failsafeDuration, s.durationOrigin = duration, durationOrigin
+	}
+	return changed
+}
+
+func originStep(origin Origin) int {
+	switch origin {
+	case OriginDevice:
+		return 1
+	case OriginNominal:
+		return 2
+	case originConfigured:
+		return 3
+	default:
+		return 4
+	}
 }
 
 func validateService(directory, resource string, use UseCase) error {
@@ -140,6 +178,9 @@ func resolvePower(source Source) (int64, Origin, bool) {
 	if source.Nominal != nil && *source.Nominal >= 0 {
 		return *source.Nominal, OriginNominal, true
 	}
+	if source.Configured != nil && *source.Configured >= 0 {
+		return *source.Configured, originConfigured, true
+	}
 	if source.Declared != nil && *source.Declared >= 0 {
 		return *source.Declared, OriginDeclared, true
 	}
@@ -162,11 +203,17 @@ func containsWhitespace(value string) bool {
 	return false
 }
 
-func missingPreconfiguration(family string) string {
+func missingPreconfiguration(family, resource string, use UseCase) string {
 	if strings.TrimSpace(family) == "" {
-		return "power limit preconfiguration missing for an unknown device family"
+		family = "an unknown device family"
 	}
-	return "power limit preconfiguration missing for " + family
+	values := "failsafe limit or nominal maximum"
+	if use == UseCaseConsumption {
+		values = "failsafe limit, nominal maximum or configured current with connector phases"
+	}
+	return "power limit preconfiguration missing for " + family + " " + resource +
+		": no " + string(use) + " " + values +
+		"; set -eebus-power-limit-fallbacks " + string(use) + ":<watts>:" + resource
 }
 
 // Started reports whether the limit service has a power source.
@@ -341,8 +388,8 @@ func (c Capture) PowerLimitSource(resource string, use UseCase, declared *semreg
 	}
 	_, admitted := admittedCapability(c.Snapshot, definition, target)
 	source := Source{Family: family}
-	if admitted && use == UseCaseProduction {
-		source.Nominal = c.productionNominal(resource)
+	if admitted {
+		c.deviceValues(&source, resource, target, use)
 	}
 	if declared != nil && declared.Number.Validate() == nil {
 		number, ok := quantityRat(semreg.Value{Kind: semreg.ValueQuantity, Quantity: declared}, unitWatt)
@@ -353,30 +400,62 @@ func (c Capture) PowerLimitSource(resource string, use UseCase, declared *semreg
 	return source, admitted
 }
 
-func (c Capture) productionNominal(resource string) *int64 {
-	const fact = "pv.nameplate.production_nominal_maximum"
+func (c Capture) deviceValues(source *Source, resource, target string, use UseCase) {
 	view, err := evaluateCapture(c)
 	if err != nil {
-		return nil
+		return
 	}
-	var nominal *int64
+	energy := func(fact, unit string) *int64 {
+		return c.wholeValue(view, packEnergy, fact, dimensionSubject, resource, unit)
+	}
+	direction := string(use)
+	source.DeviceFailsafe = energy("energy.limit."+direction+"_failsafe_power", unitWatt)
+	if seconds := energy("energy.limit."+direction+"_failsafe_duration_minimum", unitSecond); seconds != nil &&
+		*seconds <= int64(failsafeDurationMaximum/time.Second) {
+		duration := time.Duration(*seconds) * time.Second
+		source.DeviceDuration = &duration
+	}
+	if use == UseCaseProduction {
+		source.Nominal = c.wholeValue(view, packPV, "pv.nameplate.production_nominal_maximum", dimensionInverter, resource, unitWatt)
+	}
+	if source.Nominal == nil {
+		source.Nominal = energy("energy.nameplate."+direction+"_nominal_maximum", unitWatt)
+	}
+	if use == UseCaseConsumption {
+		source.Configured = configuredPower(c.Snapshot, view, resource, target)
+	}
+}
+
+func (c Capture) wholeValue(view map[semreg.CandidateID]semreg.EvaluatedFact, pack, fact, dimension, resource, unit string) *int64 {
+	var found *int64
 	for _, envelope := range c.Snapshot.Facts {
 		key := envelope.Key
-		if key.PackID != packPV || key.PackVersion != packVersion || key.FactID != fact {
+		if string(key.PackID) != pack || key.PackVersion != packVersion || string(key.FactID) != fact {
 			continue
 		}
-		if target, ok := dimensionText(key, "pv.dimension.inverter"); !ok || target != resource {
+		if target, ok := dimensionText(key, dimension); !ok || target != resource {
 			continue
 		}
-		number, ok := oneQuantity(envelope, view, fact, unitWatt)
-		watts, whole := ratInt(number)
-		if !ok || !whole || watts < 0 {
+		number, ok := oneQuantity(envelope, view, fact, unit)
+		whole, exact := ratInt(number)
+		if !ok || !exact || whole < 0 {
 			continue
 		}
-		if nominal != nil {
+		if found != nil {
 			return nil
 		}
-		nominal = &watts
+		found = &whole
 	}
-	return nominal
+	return found
+}
+
+func configuredPower(snapshot semreg.Snapshot, view map[semreg.CandidateID]semreg.EvaluatedFact, evse, connector string) *int64 {
+	current := configuredCurrent(snapshot, view, evse)
+	phases := len(connectorPhases(snapshot, connector))
+	if current == nil || current.Sign() < 0 || phases == 0 {
+		return nil
+	}
+	power := new(big.Rat).Mul(current, big.NewRat(nominalPhaseVoltage*int64(phases), 1))
+	watts := floorRat(power)
+	return &watts
 }

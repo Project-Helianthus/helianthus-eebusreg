@@ -6,12 +6,14 @@ import (
 	"net/netip"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 	"unsafe"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
 	eebusdriver "github.com/Project-Helianthus/helianthus-eebusreg/driver"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusservicebridge"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/offlinepeer"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/host"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/runtime/call"
@@ -83,6 +85,69 @@ func TestSecondHostPowerLimitRoutesAddressedWrites(t *testing.T) {
 		assertSecondHostPeerLimit(t, ctx, factory, startup.binding, owners, wire, evse)
 		assertSecondHostRetiredOwner(t, ctx, site, startup, owners, wire, evse)
 	})
+}
+
+func deviceFixtureService(fixture *eebusruntime.DevicePowerLimitFixture) *eebusservicebridge.Service {
+	runtime := vehicleFixtureField(fixture, "runtime").Interface()
+	node := vehicleFixtureField(runtime, "node").Interface()
+	return vehicleFixtureField(node, "service").Interface().(*eebusservicebridge.Service)
+}
+
+func TestPowerLimitLateDeviceValueKeepsThePeerFeatures(t *testing.T) {
+	configured := eebusruntime.DeviceValue{Fact: "evse.limit.configured_current", Value: "16", Unit: "unit.ampere"}
+	duration := eebusruntime.DeviceValue{Fact: "energy.limit.consumption_failsafe_duration_minimum", Value: "10800", Unit: "unit.second"}
+	fixture := eebusruntime.NewDevicePowerLimitFixture(t, t.TempDir())
+	fixture.ApplyCharger(t, false, configured)
+	service := deviceFixtureService(fixture)
+	peer := newVehicleReader(t, service)
+	entity := peer.discover(t)["EVSE"][0]
+	before := peer.discovery(t)
+	fixture.ApplyCharger(t, false, configured, duration,
+		eebusruntime.DeviceValue{Fact: "energy.limit.consumption_failsafe_power", Value: "4000", Unit: "unit.watt"})
+	if after := peer.discovery(t); !reflect.DeepEqual(after.FeatureInformation, before.FeatureInformation) {
+		t.Fatalf("features moved: %+v, before %+v", after.FeatureInformation, before.FeatureInformation)
+	}
+	server := before.server(t, entity, "DeviceConfiguration")
+	requireFamilyLimit(t, peer, server, "failsafeConsumptionActivePowerLimit", 4000)
+	var values json.RawMessage
+	peer.read(t, server, "deviceConfigurationKeyValueListData", &values)
+	if !strings.Contains(string(values), "PT3H") {
+		t.Fatalf("duration was not published: %s", values)
+	}
+}
+
+func TestPowerLimitPeerReadsTheDeviceFailsafe(t *testing.T) {
+	configured := eebusruntime.DeviceValue{Fact: "evse.limit.configured_current", Value: "16", Unit: "unit.ampere"}
+	for _, test := range []struct {
+		name, entity, key string
+		watts             float64
+		apply             func(*testing.T, *eebusruntime.DevicePowerLimitFixture)
+	}{
+		{"configured current", "EVSE", "failsafeConsumptionActivePowerLimit", 11040, func(t *testing.T, fixture *eebusruntime.DevicePowerLimitFixture) {
+			fixture.ApplyCharger(t, false, configured)
+		}},
+		{"late device failsafe", "EVSE", "failsafeConsumptionActivePowerLimit", 4000, func(t *testing.T, fixture *eebusruntime.DevicePowerLimitFixture) {
+			fixture.ApplyCharger(t, false, configured)
+			fixture.ApplyCharger(t, false, configured, eebusruntime.DeviceValue{Fact: "energy.limit.consumption_failsafe_power", Value: "4", Unit: "unit.watt"})
+			fixture.ApplyCharger(t, false, configured, eebusruntime.DeviceValue{Fact: "energy.limit.consumption_failsafe_power", Value: "4000", Unit: "unit.watt"})
+		}},
+		{"inverter nominal maximum", "Inverter", "failsafeProductionActivePowerLimit", 6500, func(t *testing.T, fixture *eebusruntime.DevicePowerLimitFixture) {
+			fixture.ApplyInverter(t, eebusruntime.DeviceValue{Fact: "pv.nameplate.production_nominal_maximum", Value: "6500", Unit: "unit.watt"})
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := eebusruntime.NewDevicePowerLimitFixture(t, t.TempDir())
+			test.apply(t, fixture)
+			service := deviceFixtureService(fixture)
+			peer := newVehicleReader(t, service)
+			entities := peer.discover(t)[test.entity]
+			if len(entities) != 1 {
+				t.Fatalf("%s entities = %v", test.entity, entities)
+			}
+			server := peer.discovery(t).server(t, entities[0], "DeviceConfiguration")
+			requireFamilyLimit(t, peer, server, test.key, test.watts)
+		})
+	}
 }
 
 type secondHostPowerCase struct {

@@ -65,6 +65,8 @@ type powerLimitMachine struct {
 	interrupt   context.CancelFunc
 	current     *boundPowerLimit
 	peerVersion uint64
+	follow      func(operations.Source) bool
+	configured  *int64
 }
 
 type boundPowerLimit struct {
@@ -106,23 +108,31 @@ func (b *OutputBinding) serveBoundPowerLimit(result LensResult, kind eebusfacade
 	if feed, ok := b.retainedSession().operations.(outputPowerLimitOwnerFeed); ok {
 		parent, ownerKey, owner = feed.PowerLimitOwnerFor(result.ResourceID, use)
 	}
+	source.Surface, source.Address = node, entity.address
 	var machine *powerLimitMachine
 	if previous != nil && previous.ownerKey == ownerKey {
 		machine = previous.powerLimitMachine
+		machine.refresh(source, kind, owner != nil)
 	} else {
+		machine = &powerLimitMachine{configured: source.Configured}
+		source.Follow = func(follow func(operations.Source) bool) { machine.follow = follow }
 		service, err := operations.Open(b.directory, result.ResourceID, use, source, time.Now())
 		if err != nil {
 			return false, err.Error(), true
 		}
 		if !service.Started() {
+			previous.retire()
 			if err := node.WithdrawPowerLimit(entity.address, kind); err != nil {
 				return false, err.Error(), true
 			}
+			entity.powerLimit = nil
+			b.byResource[result.ResourceID] = entity
 			return false, service.Loss(), true
 		}
-		machine = &powerLimitMachine{service: service}
+		machine.service = service
+		machine.follow(source)
 		if owner != nil {
-			machine.queueFailsafe(service.Obligation(), kind)
+			machine.queueUnpromptedFailsafe(service.Obligation(), kind)
 		}
 	}
 	limit := &boundPowerLimit{
@@ -143,6 +153,16 @@ func (b *OutputBinding) serveBoundPowerLimit(result LensResult, kind eebusfacade
 	entity.powerLimit = limit
 	b.byResource[result.ResourceID] = entity
 	return true, "", true
+}
+
+func (m *powerLimitMachine) refresh(source operations.Source, kind eebusfacade.PowerLimitKind, owned bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.configured = source.Configured
+	held := m.service.Failsafe().Watts
+	if m.follow != nil && m.follow(source) && owned && m.service.Failsafe().Watts != held {
+		m.queueUnpromptedFailsafe(m.service.Obligation(), kind)
+	}
 }
 
 func (b *OutputBinding) declaredPowerLimit(resource string, use operations.UseCase) *semreg.Quantity {
