@@ -48,6 +48,9 @@ type adminDirectory struct {
 	path     string
 	fd       int
 	identity adminFileIdentity
+	dial     func(string, string, time.Duration) (network.Conn, error)
+	stat     func(int, string, *unix.Stat_t, int) error
+	unlink   func(int, string, int) error
 }
 
 type adminTransport struct {
@@ -56,6 +59,7 @@ type adminTransport struct {
 	directory      *adminDirectory
 	socketPath     string
 	socketIdentity adminFileIdentity
+	socketHold     adminSocketHold
 	listener       *network.UnixListener
 	expectedUID    int
 	peerUID        adminPeerUID
@@ -106,15 +110,25 @@ func startAdminTransport(parent context.Context, runtimeDir string, expectedUID 
 		return nil, errAdminLifecycle
 	}
 	listener.SetUnlinkOnClose(false)
+	hold, err := holdAdminSocket(directory)
+	if err != nil {
+		_ = listener.Close()
+		return nil, errAdminLifecycle
+	}
+	defer func() {
+		if !keepDirectory {
+			_ = hold.release()
+		}
+	}()
 	if err := unix.Fchmodat(directory.fd, adminSocketName, 0o600, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		_ = listener.Close()
-		_ = removeUnclaimedAdminSocket(directory, expectedUID)
+		_ = removeUnclaimedAdminSocket(directory, expectedUID, hold)
 		return nil, errAdminLifecycle
 	}
 	identity, err := inspectAdminSocket(directory, expectedUID, 0o600)
-	if err != nil || verifyAdminDirectory(directory, expectedUID) != nil {
+	if err != nil || !hold.holds(identity) || verifyAdminDirectory(directory, expectedUID) != nil {
 		_ = listener.Close()
-		_ = removeUnclaimedAdminSocket(directory, expectedUID)
+		_ = removeUnclaimedAdminSocket(directory, expectedUID, hold)
 		return nil, errAdminLifecycle
 	}
 
@@ -123,6 +137,7 @@ func startAdminTransport(parent context.Context, runtimeDir string, expectedUID 
 		directory:      directory,
 		socketPath:     socketPath,
 		socketIdentity: identity,
+		socketHold:     hold,
 		listener:       listener,
 		expectedUID:    expectedUID,
 		peerUID:        peerUID,
@@ -174,9 +189,12 @@ func (transport *adminTransport) close() error {
 			identity, err := inspectAdminSocket(transport.directory, transport.expectedUID, 0o600)
 			if err != nil || !identity.equal(transport.socketIdentity) {
 				transport.closeErr = errAdminLifecycle
-			} else if err := unix.Unlinkat(transport.directory.fd, adminSocketName, 0); err != nil {
+			} else if err := transport.directory.unlink(transport.directory.fd, adminSocketName, 0); err != nil {
 				transport.closeErr = errAdminLifecycle
 			}
+		}
+		if err := transport.socketHold.release(); err != nil && transport.closeErr == nil {
+			transport.closeErr = errAdminLifecycle
 		}
 		if err := unix.Close(transport.directory.fd); err != nil && transport.closeErr == nil {
 			transport.closeErr = errAdminLifecycle
@@ -290,7 +308,7 @@ func openAdminDirectory(path string, expectedUID int) (*adminDirectory, error) {
 		}
 		current = next
 	}
-	directory := &adminDirectory{path: clean, fd: current}
+	directory := &adminDirectory{path: clean, fd: current, dial: network.DialTimeout, stat: unix.Fstatat, unlink: unix.Unlinkat}
 	var stat unix.Stat_t
 	if err := unix.Fstat(current, &stat); err != nil {
 		_ = unix.Close(current)
@@ -327,19 +345,19 @@ func verifyAdminDirectory(directory *adminDirectory, expectedUID int) error {
 }
 
 func prepareAdminSocket(directory *adminDirectory, path string, expectedUID int) error {
-	var initial unix.Stat_t
-	err := unix.Fstatat(directory.fd, adminSocketName, &initial, unix.AT_SYMLINK_NOFOLLOW)
+	hold, err := holdAdminSocket(directory)
 	if errors.Is(err, syscall.ENOENT) {
 		return nil
 	}
 	if err != nil {
 		return errAdminLifecycle
 	}
-	identity := adminIdentity(initial)
+	defer func() { _ = hold.release() }()
+	identity := adminIdentity(hold.first)
 	if identity.uid != uint32(expectedUID) || identity.mode&uint32(unix.S_IFMT) != uint32(unix.S_IFSOCK) {
 		return errAdminLifecycle
 	}
-	connection, dialErr := network.DialTimeout("unix", path, adminStaleProbeDeadline)
+	connection, dialErr := directory.dial("unix", path, adminStaleProbeDeadline)
 	if dialErr == nil {
 		_ = connection.Close()
 		return errAdminLifecycle
@@ -351,10 +369,10 @@ func prepareAdminSocket(directory *adminDirectory, path string, expectedUID int)
 		return err
 	}
 	var current unix.Stat_t
-	if err := unix.Fstatat(directory.fd, adminSocketName, &current, unix.AT_SYMLINK_NOFOLLOW); err != nil || !adminIdentity(current).equal(identity) {
+	if err := directory.stat(directory.fd, adminSocketName, &current, unix.AT_SYMLINK_NOFOLLOW); err != nil || !hold.unchanged(current) {
 		return errAdminLifecycle
 	}
-	if err := unix.Unlinkat(directory.fd, adminSocketName, 0); err != nil {
+	if err := directory.unlink(directory.fd, adminSocketName, 0); err != nil {
 		return errAdminLifecycle
 	}
 	return nil
@@ -372,14 +390,23 @@ func inspectAdminSocket(directory *adminDirectory, expectedUID int, permissions 
 	return identity, nil
 }
 
-func removeUnclaimedAdminSocket(directory *adminDirectory, expectedUID int) error {
+func removeUnclaimedAdminSocket(directory *adminDirectory, expectedUID int, hold adminSocketHold) error {
 	if verifyAdminDirectory(directory, expectedUID) != nil {
 		return errAdminLifecycle
 	}
-	if _, err := inspectAdminSocket(directory, expectedUID, 0o600); err != nil {
+	identity, err := inspectAdminSocket(directory, expectedUID, 0o600)
+	if err != nil {
 		return err
 	}
-	return unix.Unlinkat(directory.fd, adminSocketName, 0)
+	if !hold.holds(identity) {
+		return errAdminLifecycle
+	}
+	return directory.unlink(directory.fd, adminSocketName, 0)
+}
+
+func (hold adminSocketHold) holds(identity adminFileIdentity) bool {
+	first := adminIdentity(hold.first)
+	return identity.device == first.device && identity.inode == first.inode && identity.uid == first.uid
 }
 
 func adminIdentity(stat unix.Stat_t) adminFileIdentity {

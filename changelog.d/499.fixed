@@ -1,0 +1,1 @@
+The check for an old eeBUS operator socket holds the original socket until its name is removed, so a socket that another process has just made in its place cannot get the same inode number and stays (Linux; other systems keep their previous comparison).
