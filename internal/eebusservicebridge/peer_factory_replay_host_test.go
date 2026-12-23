@@ -739,36 +739,54 @@ func TestReplayReconnectFollowsLiveConnection(t *testing.T) {
 	}
 }
 
+// awaitReplayReconnect does not finish while the host has not found its partner.
+// A link that opens after the answer discovery_unavailable is held back until a
+// retry answers ok or candidate_busy: the hub gives these only for a partner it
+// has found.
 func awaitReplayReconnect(t *testing.T, ctx context.Context, peer *replayPeer, busyWait time.Duration, retryTrusted func() error, readBackoff func() time.Time) replayConnection {
 	t.Helper()
+	var held *replayConnection
+	missing := false
 	for {
-		select {
-		case connection := <-peer.connections:
-			return connection
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			t.Fatalf("waiting for trusted peer rediscovery: %v", ctx.Err())
-		default:
 		}
 		answer := replayPairingAnswer(retryTrusted())
 		t.Logf("trusted retry: %s", answer)
+		var delay time.Duration
 		switch answer {
 		case "ok":
-			return nextReplayConnection(t, ctx, peer)
+			missing = false
 		case "candidate_busy":
-			if connection, ready := waitReplayReconnect(t, ctx, peer, busyWait); ready {
-				return connection
-			}
+			delay, missing = busyWait, false
 		case "backoff_active":
-			deadline := readBackoff()
-			if connection, ready := waitReplayReconnect(t, ctx, peer, time.Until(deadline)); ready {
-				return connection
-			}
-		case "discovery_unavailable", "observation_stale", "state_conflict":
-			if connection, ready := waitReplayReconnect(t, ctx, peer, time.Second); ready {
-				return connection
-			}
+			delay = time.Until(readBackoff())
+		case "discovery_unavailable":
+			delay, missing = time.Second, true
+		case "observation_stale", "state_conflict":
+			delay = time.Second
 		default:
 			t.Fatalf("trusted retry: %s", answer)
+		}
+		switch {
+		case !missing && held != nil:
+			return *held
+		case answer == "ok":
+			return nextReplayConnection(t, ctx, peer)
+		case held != nil:
+			select {
+			case <-time.After(delay):
+			case <-ctx.Done():
+			}
+		default:
+			connection, ready := waitReplayReconnect(t, ctx, peer, delay)
+			if !ready {
+				continue
+			}
+			if !missing {
+				return connection
+			}
+			held = &connection
 		}
 	}
 }
