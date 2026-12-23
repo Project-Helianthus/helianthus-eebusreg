@@ -121,8 +121,19 @@ func Open(directory, resource string, use UseCase, source Source, at time.Time) 
 func (s *Service) follow(source Source) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// The node commits an energy-guard value with the write it approves, after
+	// this service has stored it. Publishing that value from here would change
+	// the list the node compares, and it would reject a write already stored.
 	defer func() {
-		publishFailsafe(source.Surface, source.Address, s.use, s.failsafeWatts, s.failsafeDuration)
+		var watts *int64
+		var duration *time.Duration
+		if s.powerOrigin != OriginEnergyGuard {
+			watts = &s.failsafeWatts
+		}
+		if s.durationOrigin != OriginEnergyGuard {
+			duration = &s.failsafeDuration
+		}
+		publishFailsafe(source.Surface, source.Address, s.use, watts, duration)
 	}()
 	if s.state == StateLimited {
 		return false

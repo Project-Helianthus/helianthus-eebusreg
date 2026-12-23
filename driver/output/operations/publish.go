@@ -15,7 +15,7 @@ type configurationSurface interface {
 	UpdateConfigurationValue(string, model.DeviceConfigurationKeyIdType, model.DeviceConfigurationKeyValueDataType, *model.DeviceConfigurationKeyValueDataElementsType) error
 }
 
-func publishFailsafe(surface any, address string, use UseCase, watts int64, duration time.Duration) {
+func publishFailsafe(surface any, address string, use UseCase, watts *int64, duration *time.Duration) {
 	writer, ok := surface.(configurationSurface)
 	if !ok {
 		return
@@ -42,18 +42,23 @@ func publishFailsafe(surface any, address string, use UseCase, watts int64, dura
 			Value: &value, IsValueChangeable: &changeable,
 		}, nil)
 	}
-	write(power, model.DeviceConfigurationKeyValueValueType{ScaledNumber: model.NewScaledNumberType(float64(watts))},
-		func(held model.DeviceConfigurationKeyValueValueType) bool {
-			return held.ScaledNumber != nil && held.ScaledNumber.GetValue() == float64(watts)
-		})
-	write(model.DeviceConfigurationKeyNameTypeFailsafeDurationMinimum, model.DeviceConfigurationKeyValueValueType{Duration: model.NewDurationType(duration)},
-		func(held model.DeviceConfigurationKeyValueValueType) bool {
-			if held.Duration == nil {
-				return false
-			}
-			current, err := held.Duration.GetTimeDuration()
-			return err == nil && current == duration
-		})
+	if watts != nil {
+		value := float64(*watts)
+		write(power, model.DeviceConfigurationKeyValueValueType{ScaledNumber: model.NewScaledNumberType(value)},
+			func(held model.DeviceConfigurationKeyValueValueType) bool {
+				return held.ScaledNumber != nil && held.ScaledNumber.GetValue() == value
+			})
+	}
+	if duration != nil {
+		write(model.DeviceConfigurationKeyNameTypeFailsafeDurationMinimum, model.DeviceConfigurationKeyValueValueType{Duration: model.NewDurationType(*duration)},
+			func(held model.DeviceConfigurationKeyValueValueType) bool {
+				if held.Duration == nil {
+					return false
+				}
+				current, err := held.Duration.GetTimeDuration()
+				return err == nil && current == *duration
+			})
+	}
 }
 
 func surfaceEntity(surface any, address string) spineapi.EntityLocalInterface {

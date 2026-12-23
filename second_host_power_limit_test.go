@@ -150,6 +150,27 @@ func TestPowerLimitPeerReadsTheDeviceFailsafe(t *testing.T) {
 	}
 }
 
+func TestPowerLimitPeerFailsafeWriteOverlappingAReapplyIsAccepted(t *testing.T) {
+	fixture := eebusruntime.NewDevicePowerLimitFixture(t, t.TempDir())
+	fixture.ApplyCharger(t, false, eebusruntime.DeviceValue{Fact: "evse.limit.configured_current", Value: "16", Unit: "unit.ampere"})
+	peer := newVehicleReader(t, deviceFixtureService(fixture))
+	entity := peer.discover(t)["EVSE"][0]
+	client := peer.installSettingClient(t, "CEM", []string{"DeviceConfiguration"})[0]
+	server := peer.discovery(t).server(t, entity, "DeviceConfiguration")
+	bindFamilyBatteryFeature(t, peer, client, server, "DeviceConfiguration")
+	id := requireFamilyLimit(t, peer, server, "failsafeConsumptionActivePowerLimit", 11040)
+	stored := fixture.ReapplyDuringFailsafeWrite(t)
+	peer.sendSetting(t, client, server, "write", "deviceConfigurationKeyValueListData", map[string]any{
+		"deviceConfigurationKeyValueData": []any{map[string]any{
+			"keyId": id, "value": map[string]any{"scaledNumber": map[string]int{"number": 7755, "scale": 0}},
+		}},
+	}, true, json.RawMessage(`[{"cmdControl":{"partial":{}}}]`))
+	if watts, overlaps := stored(); watts != 7755 || overlaps != 1 {
+		t.Fatalf("stored %d W after %d overlapping re-applies", watts, overlaps)
+	}
+	requireFamilyLimit(t, peer, server, "failsafeConsumptionActivePowerLimit", 7755)
+}
+
 type secondHostPowerCase struct {
 	instance                  semdriver.InstanceKey
 	resource, target          string

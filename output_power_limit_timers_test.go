@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -483,6 +484,32 @@ func (f *DevicePowerLimitFixture) limit(t *testing.T, resource string) *boundPow
 	}
 	t.Cleanup(limit.retire)
 	return limit
+}
+
+// ReapplyDuringFailsafeWrite records a heartbeat and re-applies the charger's
+// source after the service has stored a peer's failsafe value and before the
+// node commits it. The returned function reports the stored watts and the number
+// of overlaps.
+func (f *DevicePowerLimitFixture) ReapplyDuringFailsafeWrite(t *testing.T) func() (int64, int) {
+	t.Helper()
+	limit := f.limit(t, deviceChargerResource)
+	limit.handle(eebusfacade.PowerLimitEvent{Address: limit.address, Kind: limit.kind, Signal: eebusfacade.PowerLimitSignalHeartbeat})
+	source, _ := f.feed.captures[deviceChargerResource].PowerLimitSource(deviceChargerResource, operations.UseCaseConsumption, nil)
+	source.Surface, source.Address = f.runtime.node, limit.address
+	var overlaps atomic.Int32
+	held := limit.service.Failsafe()
+	err := f.runtime.node.ServeConfiguredPowerLimit(limit.address, limit.kind, func(event eebusfacade.PowerLimitEvent) eebusfacade.PowerLimitAnswer {
+		answer := limit.handle(event)
+		if event.Signal != eebusfacade.PowerLimitSignalHeartbeat {
+			limit.refresh(source, limit.kind, true)
+			overlaps.Add(1)
+		}
+		return answer
+	}, eebusfacade.PowerLimitConfiguration{Watts: float64(held.Watts), Duration: held.Duration})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return func() (int64, int) { return limit.service.Failsafe().Watts, int(overlaps.Load()) }
 }
 
 func (f *DevicePowerLimitFixture) assertNothingSent(t *testing.T, resource string) {
