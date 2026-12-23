@@ -309,17 +309,20 @@ func (r *Relay) missingConsumptionInput(capture Capture, evse string) string {
 		return reasonEvaluation
 	}
 	phases := phaseRecords(capture.Snapshot, view, connector)
+	connection := connectionState(capture.Snapshot, view, connector)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	key := string(capture.Snapshot.AssetID) + "\x00" + connector
+	// A disconnect or another session ends the remembered phases even when an
+	// input is missing in this cut.
+	memory := r.phases[key].follow(connectorSession(capture.Snapshot, connector), connection)
+	r.phases[key] = memory
 	for _, phase := range phases {
 		if (phase.voltagePresent || phase.currentPresent) && !phase.currentMeasured {
 			return factCurrent
 		}
 	}
-	connection := connectionState(capture.Snapshot, view, connector)
 	carrying := carryingPhases(phases)
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	key := string(capture.Snapshot.AssetID) + "\x00" + connector
-	memory := r.phases[key].follow(connectorSession(capture.Snapshot, connector), connection)
 	if connection != connectionDisconnected {
 		memory = memory.observe(carrying)
 	}

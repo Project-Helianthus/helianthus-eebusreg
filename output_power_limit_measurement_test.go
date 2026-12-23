@@ -284,6 +284,45 @@ func TestPowerLimitCurrentFollowsOnePhaseWithoutANewWrite(t *testing.T) {
 	fixture.requireFollowed(t, "30")
 }
 
+func TestPowerLimitDisconnectWithoutCurrentReadingsEndsTheRememberedPhases(t *testing.T) {
+	three := measuredCharger("230")
+	three.connection = "connected"
+	one := three
+	one.amperes = [3]string{"10", "0", "0"}
+	gone := three
+	gone.connection, gone.amperes = "disconnected", [3]string{}
+
+	t.Run("carried", func(t *testing.T) {
+		fixture := newFollowFixture(t)
+		fixture.measure(t, three)
+		fixture.managerWrite(t, deviceChargerResource, 6900, true, 0)
+		fixture.requireManagerSent(t, "10")
+		requireMissingInput(t, fixture.measure(t, gone), "evse.ac.current")
+		fixture.requireQuiet(t, deviceChargerResource)
+		fixture.measure(t, one)
+		fixture.requireFollowed(t, "30")
+	})
+	t.Run("paused", func(t *testing.T) {
+		fixture := newFollowFixture(t)
+		drawing := three
+		drawing.amperes = [3]string{"6", "0", "0"}
+		higher := drawing
+		higher.volts = [3]string{"240", "240", "240"}
+		resting := three
+		resting.amperes = [3]string{"0", "0", "0"}
+
+		fixture.measure(t, drawing)
+		fixture.managerWrite(t, deviceChargerResource, 1380, true, 0)
+		fixture.requireManagerSent(t, "6")
+		fixture.measure(t, higher)
+		fixture.requireFollowed(t, "0")
+		requireMissingInput(t, fixture.measure(t, gone), "evse.ac.current")
+		fixture.requireQuiet(t, deviceChargerResource)
+		requireMissingInput(t, fixture.measure(t, resting), "")
+		fixture.requireQuiet(t, deviceChargerResource)
+	})
+}
+
 func TestPowerLimitMeasurementSendsNothingWithoutAnEffectiveLimit(t *testing.T) {
 	t.Run("before and after release", func(t *testing.T) {
 		fixture := newFollowFixture(t)
