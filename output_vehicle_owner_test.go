@@ -3,6 +3,8 @@ package eebusruntime_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"math"
 	"os"
 	"reflect"
 	"slices"
@@ -11,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusservicebridge"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
@@ -495,7 +498,11 @@ func vehicleDefinition(id string) semreg.DefinitionRef {
 		ID: semreg.DefinitionID("evse." + id), Version: "1.0.0"}
 }
 
-func checkVehicleReads(t *testing.T, peer *vehicleReader, servers map[string]vehicleWireAddress, reads []vehicleTestRead) {
+type vehicleDataReader interface {
+	read(*testing.T, vehicleWireAddress, string, any)
+}
+
+func checkVehicleReads(t *testing.T, peer vehicleDataReader, servers map[string]vehicleWireAddress, reads []vehicleTestRead) {
 	t.Helper()
 	replies := map[string]map[string]any{}
 	for _, read := range reads {
@@ -606,4 +613,458 @@ func vehicleOwnerSnapshots() ([]semreg.Snapshot, []semreg.Snapshot) {
 		snapshots, readOnly = append(snapshots, snapshot), append(readOnly, onlyReads)
 	}
 	return snapshots, readOnly
+}
+
+const (
+	togetherOverload        = "overloadProtectionByEvChargingCurrentCurtailment"
+	togetherSelfConsumption = "optimizationOfSelfConsumptionDuringEvCharging"
+	togetherCoordinated     = "coordinatedEvCharging"
+
+	togetherGuard  = "energy_guard"
+	togetherBroker = "energy_broker"
+	togetherCEM    = "cem"
+
+	togetherHeartbeat = "deviceDiagnosisHeartbeatData"
+	togetherState     = "deviceDiagnosisStateData"
+)
+
+// One car with all its values and operations is shown to a guard, a broker and
+// an energy manager. Each charging control use case depends on its own
+// heartbeat, diagnosis and operation, and the loss of one of them withdraws
+// that use case only.
+func TestOutputVehicleChargingUseCasesAreAvailableTogether(t *testing.T) {
+	car := startTogetherCar(t)
+	guard, broker, manager := car.partners[togetherGuard], car.partners[togetherBroker], car.partners[togetherCEM]
+	car.commit(t, togetherInput{})
+	car.assertUseCases(t, "all inputs present")
+	car.assertValues(t)
+
+	for _, partner := range []*vehiclePartner{guard, broker, manager} {
+		for _, kind := range partner.writes {
+			partner.bind(t, car.servers[kind], kind)
+		}
+	}
+	for index, write := range car.fixture.Writes {
+		car.write(t, index, write.Accept)
+	}
+
+	// restore brings the partner back to what the cut had before the loss.
+	for _, test := range []struct {
+		name          string
+		lose, restore func(*testing.T)
+		input         togetherInput
+		lost          []string
+		refused       []int
+	}{
+		{name: "overload protection heartbeat slower than its limit",
+			lose:    func(t *testing.T) { guard.heartbeat(t, 30) },
+			restore: func(t *testing.T) { guard.heartbeat(t, 4) },
+			lost:    []string{togetherOverload}},
+		{name: "overload protection diagnosis no longer offered",
+			lose: func(t *testing.T) {
+				guard.announce(t, map[string][]uint{togetherOverload: {1, 2}, togetherCoordinated: {2, 5, 7}})
+				guard.heartbeat(t, 4)
+			},
+			restore: func(t *testing.T) { guard.announce(t, guard.support); guard.heartbeat(t, 4) },
+			lost:    []string{togetherOverload}},
+		{name: "overload protection operation",
+			input: togetherInput{without: []string{"set_allocated_current_phase"}},
+			lost:  []string{togetherOverload}, refused: []int{0, 1, 2}},
+		{name: "self-consumption heartbeat slower than its limit",
+			lose:    func(t *testing.T) { manager.heartbeat(t, 30) },
+			restore: func(t *testing.T) { manager.heartbeat(t, 4) },
+			lost:    []string{togetherSelfConsumption}},
+		{name: "self-consumption heartbeat expired",
+			input: togetherInput{expiredHeartbeat: togetherCEM},
+			lost:  []string{togetherSelfConsumption}},
+		{name: "self-consumption diagnosis without an operating state",
+			lose:    func(t *testing.T) { manager.state(t, "", "synthetic") },
+			restore: func(t *testing.T) { manager.state(t, "normalOperation", "synthetic") },
+			lost:    []string{togetherSelfConsumption}},
+		{name: "self-consumption operation",
+			input: togetherInput{without: []string{"set_recommended_current_phase"}},
+			lost:  []string{togetherSelfConsumption}, refused: []int{3}},
+		{name: "coordinated charging heartbeat slower than its limit",
+			lose:    func(t *testing.T) { broker.heartbeat(t, 120) },
+			restore: func(t *testing.T) { broker.heartbeat(t, 4) },
+			lost:    []string{togetherCoordinated}},
+		{name: "coordinated charging diagnosis without its error code",
+			lose:    func(t *testing.T) { broker.state(t, "normalOperation", "") },
+			restore: func(t *testing.T) { broker.state(t, "normalOperation", "synthetic") },
+			lost:    []string{togetherCoordinated}},
+		{name: "coordinated charging power curve operation",
+			input: togetherInput{without: []string{"change_vehicle_power_curve"}},
+			lost:  []string{togetherCoordinated}, refused: []int{6}},
+		{name: "coordinated charging tariff operation",
+			input: togetherInput{without: []string{"change_vehicle_tariff_description"}},
+			lost:  []string{togetherCoordinated}, refused: []int{7}},
+		{name: "coordinated charging incentive operation",
+			input: togetherInput{without: []string{"change_vehicle_incentives"}},
+			lost:  []string{togetherCoordinated}, refused: []int{8, 9}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if test.lose != nil {
+				test.lose(t)
+			}
+			car.commit(t, test.input)
+			car.assertUseCases(t, "lost", test.lost...)
+			for _, index := range test.refused {
+				car.write(t, index, false)
+			}
+			// The first accepted write of each use case that stays still reaches its owner.
+			for useCase, index := range map[string]int{togetherOverload: 0, togetherSelfConsumption: 3, togetherCoordinated: 6} {
+				if !slices.Contains(test.lost, useCase) {
+					car.write(t, index, true)
+				}
+			}
+			if test.restore != nil {
+				test.restore(t)
+			}
+			car.commit(t, togetherInput{})
+			car.assertUseCases(t, "restored")
+		})
+	}
+
+	for _, test := range []struct {
+		role string
+		lost []string
+	}{
+		{togetherBroker, []string{togetherCoordinated}},
+		{togetherCEM, []string{togetherSelfConsumption}},
+		// The guard gives the inputs of two use cases.
+		{togetherGuard, []string{togetherOverload, togetherCoordinated}},
+	} {
+		t.Run(test.role+" disconnects", func(t *testing.T) {
+			partner := car.partners[test.role]
+			car.service.LocalDevice().RemoveRemoteDeviceConnection(partner.name)
+			delete(car.partners, test.role)
+			car.commit(t, togetherInput{})
+			car.assertUseCases(t, "disconnected", test.lost...)
+			car.join(t, test.role)
+			car.commit(t, togetherInput{})
+			car.assertUseCases(t, "reconnected")
+		})
+	}
+}
+
+type togetherInput struct {
+	without          []string
+	expiredHeartbeat string
+}
+
+type togetherCar struct {
+	test     *testing.T
+	input    *vehicleCutInput
+	service  *eebusservicebridge.Service
+	owner    *vehicleOwnerRecorder
+	observed semdriver.ObservationSession
+	address  []uint
+	servers  map[string]vehicleWireAddress
+	partners map[string]*vehiclePartner
+	peers    []graph.LensFact
+	stated   map[string]map[string]string
+	page     graph.LensResult
+	energy   graph.LensResult
+	cuts     int
+	fixture  struct {
+		Facts        []vehicleTestFact
+		InitialReads []vehicleTestRead
+		Writes       []vehicleTestWrite
+	}
+}
+
+var togetherSKIs = map[string]string{
+	togetherGuard:  strings.Repeat("a", 40),
+	togetherBroker: strings.Repeat("b", 40),
+	togetherCEM:    strings.Repeat("c", 40),
+}
+
+func startTogetherCar(t *testing.T) *togetherCar {
+	t.Helper()
+	car := &togetherCar{test: t, input: newVehicleCutInput(), partners: map[string]*vehiclePartner{},
+		owner: &vehicleOwnerRecorder{requests: make(chan semdriver.OperationRequest, 16)}}
+	raw, err := os.ReadFile("driver/output/ev/testdata/ordinary_session.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &car.fixture); err != nil {
+		t.Fatal(err)
+	}
+	car.page, car.energy = car.input.pages["admitted"], car.input.energyPages["admitted"]
+	car.page.Facts = slices.DeleteFunc(slices.Clone(car.page.Facts), func(fact graph.LensFact) bool {
+		// The shared cut also carries an unpromoted state of health.
+		return fact.Key.FactID == "evse.vehicle.state_of_health"
+	})
+	car.page.Facts = append(car.page.Facts, togetherVehicleValues()...)
+	for _, row := range car.fixture.Facts {
+		if row.Subject == "vehicle" {
+			car.page.Facts = append(car.page.Facts, row.lensFact())
+		} else {
+			car.energy.Facts = append(slices.Clip(car.energy.Facts), row.lensFact())
+		}
+	}
+
+	car.observed = openTogetherObserver(t)
+	var peers []eebusruntime.OutputVehiclePeer
+	for _, role := range []string{togetherGuard, togetherBroker, togetherCEM} {
+		peers = append(peers, eebusruntime.OutputVehiclePeer{
+			Vehicle: "vehicle", Role: role, RemoteSKI: togetherSKIs[role], RemoteEntity: []uint{1},
+		})
+	}
+	car.input.snapshots = map[semreg.Digest][]semreg.Snapshot{}
+	started := startVehicleInstance(t, car.input, car.owner, peers, car.observed)
+	car.service = started.service
+	car.input.settled(t)
+	eebusruntime.ConfigureVehiclePeerRuntimeForTest(started.binding, started.configured, started.backend)
+
+	// The first cut creates the vehicle, so the partners have an entity to watch.
+	car.advance(t, togetherInput{}, nil)
+	discovery := newVehicleReader(t, car.service)
+	vehicles := discovery.discover(t)["EV"]
+	if len(vehicles) != 1 {
+		t.Fatalf("vehicle entities: %v", vehicles)
+	}
+	car.address, car.servers = vehicles[0], map[string]vehicleWireAddress{}
+	found := discovery.discovery(t)
+	for _, kind := range []string{"Measurement", "ElectricalConnection", "DeviceConfiguration", "Identification",
+		"DeviceClassification", "DeviceDiagnosis", "LoadControl", "TimeSeries", "IncentiveTable"} {
+		car.servers[kind] = found.server(t, car.address, kind)
+	}
+	for _, role := range []string{togetherGuard, togetherBroker, togetherCEM} {
+		car.join(t, role)
+	}
+	return car
+}
+
+func togetherVehicleValues() []graph.LensFact {
+	text := func(element, value string) graph.LensFact {
+		return vehicleFact(element, "", &semreg.Value{Kind: semreg.ValueText, Text: &value})
+	}
+	return []graph.LensFact{
+		vehicleQuantity("evse.vehicle.state_of_health", "", "9", -1, "unit.ratio"),
+		vehicleQuantity("evse.vehicle.travel_range", "", "35", 4, "unit.metre"),
+		vehicleQuantity("evse.vehicle.battery_capacity", "", "216", 6, "unit.joule"),
+		vehicleQuantity("evse.vehicle.minimum_power", "", "14", 2, "unit.watt"),
+		vehicleQuantity("evse.vehicle.maximum_power", "", "11", 3, "unit.watt"),
+		vehicleQuantity("evse.vehicle.standby_power", "", "1", 2, "unit.watt"),
+		text("evse.vehicle.identifier", "02-00-00-00-00-01"),
+		text("evse.evcc.device_name", "synthetic vehicle"),
+		vehicleFact("evse.vehicle.sleep", "", &semreg.Value{Kind: semreg.ValueSymbol,
+			Symbol: &semreg.Symbol{Namespace: "evse.vehicle.sleep", Token: "awake", Known: true}}),
+	}
+}
+
+// commit waits until the observer holds exactly what the connected partners
+// sent, then commits one complete cut with those facts and the owners' operations.
+func (car *togetherCar) commit(t *testing.T, change togetherInput) {
+	t.Helper()
+	want := map[string]map[string]string{}
+	for role, partner := range car.partners {
+		want[role] = partner.sent
+	}
+	deadline := time.Now().Add(familyPhaseTimeout)
+	// A SemReg capture takes seconds under the race detector, so the facts are
+	// read again only after the partners sent something else.
+	for !reflect.DeepEqual(car.stated, want) {
+		if time.Now().After(deadline) {
+			t.Fatalf("published partner diagnosis %v, want %v", car.stated, want)
+		}
+		time.Sleep(100 * time.Millisecond)
+		car.peers, car.stated = togetherPeerFacts(t, car.observed)
+	}
+	car.advance(t, change, car.peers)
+}
+
+func (car *togetherCar) advance(t *testing.T, change togetherInput, peers []graph.LensFact) {
+	t.Helper()
+	car.cuts++
+	id := semreg.Digest(fmt.Sprintf("together-%d", car.cuts))
+	page, energy := car.page, car.energy
+	page.Cut = graph.CutRef{CutID: id, Completeness: graph.CutComplete}
+	energy.Cut = page.Cut
+	page.Facts = slices.Clone(page.Facts)
+	for _, fact := range peers {
+		field := strings.TrimPrefix(string(fact.Key.FactID), "evse.coordination.peer.")
+		if fact.Key.Dimensions[0].Value.Symbol.Token == change.expiredHeartbeat &&
+			slices.Contains([]string{"timestamp", "counter", "timeout"}, field) {
+			fact.Evaluation = slices.Clone(fact.Evaluation)
+			for index := range fact.Evaluation {
+				fact.Evaluation[index].Freshness = semreg.FreshnessExpired
+			}
+		}
+		page.Facts = append(page.Facts, fact)
+	}
+	snapshots, _ := vehicleOwnerSnapshots()
+	for index := range snapshots {
+		snapshots[index].Capabilities = slices.DeleteFunc(slices.Clone(snapshots[index].Capabilities), func(capability semreg.CapabilityInstance) bool {
+			return slices.ContainsFunc(change.without, func(name string) bool {
+				return capability.Definition == vehicleDefinition("capability."+name)
+			})
+		})
+	}
+	car.input.pages[id], car.input.energyPages[id], car.input.snapshots[id] = page, energy, snapshots
+	car.input.advance(t, id)
+}
+
+// assertUseCases reads the list as each connected partner and compares it with
+// all six use cases of the vehicle, less the lost ones.
+func (car *togetherCar) assertUseCases(t *testing.T, step string, lost ...string) {
+	t.Helper()
+	want := map[string][]uint{
+		"evCommissioningAndConfiguration":          {1, 2, 3, 4, 5, 6, 7, 8},
+		"measurementOfElectricityDuringEvCharging": {1, 2, 3},
+		"evStateOfCharge":                          {1, 2, 3, 4},
+		togetherOverload:                           {1, 2, 3},
+		togetherSelfConsumption:                    {1, 2, 3},
+		togetherCoordinated:                        {1, 2, 3, 4, 5, 6, 7, 8},
+	}
+	for _, name := range lost {
+		delete(want, name)
+	}
+	if len(car.partners) == 0 {
+		t.Fatal("no partner reads the use cases")
+	}
+	for role, partner := range car.partners {
+		if got := partner.useCases(t, car.address); !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: %s reads use cases %v, want %v", step, role, got, want)
+		}
+	}
+}
+
+func (car *togetherCar) assertValues(t *testing.T) {
+	t.Helper()
+	reader := car.partners[togetherCEM]
+	type number struct {
+		Number float64 `json:"number"`
+		Scale  int     `json:"scale"`
+	}
+	scaled := func(n number) float64 { return math.Round(n.Number * math.Pow10(n.Scale)) }
+
+	var descriptions struct {
+		Rows []struct {
+			ID    uint   `json:"measurementId"`
+			Scope string `json:"scopeType"`
+		} `json:"measurementDescriptionData"`
+	}
+	var measurements struct {
+		Rows []struct {
+			ID    uint    `json:"measurementId"`
+			Value *number `json:"value"`
+		} `json:"measurementData"`
+	}
+	reader.read(t, car.servers["Measurement"], "measurementDescriptionListData", &descriptions)
+	reader.read(t, car.servers["Measurement"], "measurementListData", &measurements)
+	got := map[string][]float64{}
+	for _, row := range measurements.Rows {
+		for _, description := range descriptions.Rows {
+			if description.ID == row.ID && row.Value != nil {
+				got[description.Scope] = append(got[description.Scope], scaled(*row.Value))
+			}
+		}
+	}
+	want := map[string][]float64{"stateOfCharge": {50}, "stateOfHealth": {90}, "travelRange": {350000},
+		"acCurrent": {7, 8}, "acPower": {1500}, "charge": {2000}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("measurements %v, want %v", got, want)
+	}
+
+	var power struct {
+		Rows []struct {
+			Sets []struct {
+				Value []number `json:"value"`
+				Range []struct {
+					Min number `json:"min"`
+					Max number `json:"max"`
+				} `json:"range"`
+			} `json:"permittedValueSet"`
+		} `json:"electricalConnectionPermittedValueSetData"`
+	}
+	reader.read(t, car.servers["ElectricalConnection"], "electricalConnectionPermittedValueSetListData", &power)
+	if len(power.Rows) != 1 || len(power.Rows[0].Sets) != 1 || len(power.Rows[0].Sets[0].Range) != 1 || len(power.Rows[0].Sets[0].Value) != 1 ||
+		scaled(power.Rows[0].Sets[0].Range[0].Min) != 1400 || scaled(power.Rows[0].Sets[0].Range[0].Max) != 11000 ||
+		scaled(power.Rows[0].Sets[0].Value[0]) != 100 {
+		t.Errorf("charging power limits %+v", power)
+	}
+	var capacity struct {
+		Rows []struct {
+			Value number `json:"value"`
+		} `json:"electricalConnectionCharacteristicData"`
+	}
+	reader.read(t, car.servers["ElectricalConnection"], "electricalConnectionCharacteristicListData", &capacity)
+	if len(capacity.Rows) != 1 || scaled(capacity.Rows[0].Value) != 60000 {
+		t.Errorf("battery capacity %+v", capacity)
+	}
+	for _, row := range []struct{ server, function, want string }{
+		{"DeviceConfiguration", "deviceConfigurationKeyValueListData",
+			`{"deviceConfigurationKeyValueData":[{"keyId":1,"value":{"string":"iec61851"}},{"keyId":2,"value":{"boolean":false}}]}`},
+		{"Identification", "identificationListData",
+			`{"identificationData":[{"identificationId":1,"identificationType":"eui48","identificationValue":"02-00-00-00-00-01"}]}`},
+		{"DeviceClassification", "deviceClassificationManufacturerData", `{"deviceName":"synthetic vehicle"}`},
+		{"DeviceDiagnosis", "deviceDiagnosisStateData", `{"operatingState":"normalOperation"}`},
+	} {
+		var data json.RawMessage
+		reader.read(t, car.servers[row.server], row.function, &data)
+		assertSeriesJSON(t, row.function, data, row.want)
+	}
+	checkVehicleReads(t, reader, car.servers, car.fixture.InitialReads)
+}
+
+// write sends one fixture write as the partner whose use case it belongs to.
+func (car *togetherCar) write(t *testing.T, index int, accept bool) {
+	t.Helper()
+	write := car.fixture.Writes[index]
+	role := map[string]string{
+		"set_allocated_current_phase": togetherGuard, "change_vehicle_power_curve": togetherGuard,
+		"set_recommended_current_phase":     togetherCEM,
+		"change_vehicle_tariff_description": togetherBroker, "change_vehicle_incentives": togetherBroker,
+	}[write.Operation]
+	kind := vehicleFunctionFeature[write.Function]
+	car.partners[role].write(t, car.servers[kind], kind, write, accept)
+	select {
+	case request := <-car.owner.requests:
+		if !accept || request.Operation != vehicleDefinition("operation."+write.Operation) ||
+			request.AssetID != semreg.AssetID("asset-"+write.Resource) || request.BindingID != semreg.NativeBindingID("binding-"+write.Resource) ||
+			request.CapabilityInstanceID != semreg.CapabilityInstanceID(write.Resource+"-"+write.Operation) ||
+			!reflect.DeepEqual(request.Arguments, write.Arguments) {
+			t.Fatalf("write %d (accept %t) reached the owner as %+v, want %+v", index, accept, request, write)
+		}
+	default:
+		if accept {
+			t.Fatalf("write %d was accepted without an owner request", index)
+		}
+	}
+}
+
+func (car *togetherCar) join(t *testing.T, role string) {
+	t.Helper()
+	p := &vehiclePartner{wire: &vehicleSeriesWire{}, role: role, asked: map[string]vehicleSeriesHeader{}, sent: map[string]string{}}
+	switch role {
+	case togetherGuard:
+		p.writes = []string{"LoadControl", "TimeSeries"}
+		p.support = map[string][]uint{togetherOverload: {1, 2, 3}, togetherCoordinated: {2, 5, 7}}
+	case togetherBroker:
+		p.writes = []string{"IncentiveTable"}
+		p.support = map[string][]uint{togetherCoordinated: {3, 6, 8}}
+	default:
+		p.writes = []string{"LoadControl"}
+		p.support = map[string][]uint{togetherSelfConsumption: {1, 2, 3}}
+	}
+	name, device := togetherSKIs[role], car.service.LocalDevice()
+	p.vehicleReader = &vehicleReader{name: name, receiver: device.SetupRemoteDevice(name, p.wire), remote: device.RemoteDeviceForSki(name)}
+	// A partner that joins again in a subtest stays connected after it.
+	car.test.Cleanup(func() { device.RemoveRemoteDeviceConnection(name) })
+	p.install(t)
+	p.announce(t, p.support)
+	car.partners[role] = p
+
+	deadline := time.Now().Add(familyPhaseTimeout)
+	for len(p.asked) != 2 {
+		p.pump(t)
+		if time.Now().After(deadline) {
+			t.Fatalf("%s was asked for %v, want its heartbeat and state", role, p.asked)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	p.send(t, "reply", togetherHeartbeat, p.nextHeartbeat(4))
+	p.send(t, "reply", togetherState, p.nextState("normalOperation", "synthetic"))
 }
