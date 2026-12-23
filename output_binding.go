@@ -427,8 +427,8 @@ func (b *OutputBinding) RetainSession(operations interface{}, fallbacks []Output
 		}
 	}
 	retained.operations = operations
-	if retained.managed == nil {
-		retained.managed = &managedPowerLimits{}
+	if retained.limits == nil {
+		retained.limits = &keptPowerLimits{}
 	}
 	b.operations = retained
 	b.fallbacks = append([]OutputPowerLimitFallback(nil), fallbacks...)

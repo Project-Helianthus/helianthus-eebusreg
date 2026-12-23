@@ -59,7 +59,7 @@ func (b *OutputBinding) settingFeed() outputSettingFeed {
 type retainedBindingSession struct {
 	operations interface{}
 	diagnosis  vehiclePeerObservations
-	managed    *managedPowerLimits // kept when the operation port is replaced
+	limits     *keptPowerLimits // kept when the operation port is replaced
 }
 
 func (b *OutputBinding) retainedSession() retainedBindingSession {
@@ -69,22 +69,23 @@ func (b *OutputBinding) retainedSession() retainedBindingSession {
 	return retainedBindingSession{operations: b.operations}
 }
 
-// managedPowerLimits keeps, for each limit, the latest machine that a manager wrote through.
-type managedPowerLimits struct {
+// keptPowerLimits keeps the latest machine of each limit, so that a limit the
+// device may still hold is released after the machine has been replaced.
+type keptPowerLimits struct {
 	mu       sync.Mutex
-	machines map[managedPowerLimitID]*powerLimitMachine
+	machines map[powerLimitID]*powerLimitMachine
 }
 
-func (m *managedPowerLimits) store(id managedPowerLimitID, machine *powerLimitMachine) {
+func (m *keptPowerLimits) store(id powerLimitID, machine *powerLimitMachine) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.machines == nil {
-		m.machines = make(map[managedPowerLimitID]*powerLimitMachine)
+		m.machines = make(map[powerLimitID]*powerLimitMachine)
 	}
 	m.machines[id] = machine
 }
 
-func (m *managedPowerLimits) load(id managedPowerLimitID) (*powerLimitMachine, bool) {
+func (m *keptPowerLimits) load(id powerLimitID) (*powerLimitMachine, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	machine, ok := m.machines[id]
@@ -98,7 +99,6 @@ type powerLimitMachine struct {
 	owned       bool // the device holds a limit of this output for the obligation in force
 	stale       bool // the device holds an earlier limit of this output, not yet released
 	managed     bool // a manager has written a limit through this output
-	remember    func()
 	inFlight    *operations.LimitWrite
 	interrupt   context.CancelFunc
 	current     *boundPowerLimit
@@ -173,16 +173,14 @@ func (b *OutputBinding) serveBoundPowerLimit(result LensResult, kind eebusfacade
 		machine.follow(source)
 		// The replaced handler takes no more events before its history is read.
 		previous.retire()
-		id := managedPowerLimitID{result.ResourceID, use}
-		limits := b.retainedSession().managed
-		machine.remember = func() { limits.store(id, machine) }
+		id := powerLimitID{result.ResourceID, use}
+		limits := b.retainedSession().limits
 		var held bool
 		var release *operations.LimitWrite
 		if prior, ok := limits.load(id); ok {
-			held, release = prior.history()
-			machine.managed = true
-			machine.remember()
+			held, machine.managed, release = prior.history()
 		}
+		limits.store(id, machine)
 		if owner != nil {
 			machine.queueUnpromptedFailsafe(service.Obligation(), kind)
 		}
@@ -250,36 +248,35 @@ func (limit *boundPowerLimit) followMeasurement(now time.Time) string {
 	return ""
 }
 
-type managedPowerLimitID struct {
+type powerLimitID struct {
 	resource string
 	use      operations.UseCase
 }
 
-// history reports whether the device still holds a limit of the output, and a
-// release that no owner has taken yet.
-func (m *powerLimitMachine) history() (bool, *operations.LimitWrite) {
+// history reports whether the device may still hold a limit of the output,
+// whether a manager has written one, and a release that no owner has taken yet.
+func (m *powerLimitMachine) history() (held, managed bool, release *operations.LimitWrite) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var release *operations.LimitWrite
 	if m.pending != nil && !m.pending.Active {
 		release = &operations.LimitWrite{}
 	}
-	return m.owned || m.stale || m.inFlight != nil && m.inFlight.Active, release
-}
-
-func (m *powerLimitMachine) markManagedLocked() {
-	m.managed = true
-	if m.remember != nil {
-		m.remember()
-	}
+	return m.owned || m.stale || m.inFlight != nil && m.inFlight.Active, m.managed, release
 }
 
 func (m *powerLimitMachine) refresh(source operations.Source, kind eebusfacade.PowerLimitKind, owned bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.configured = source.Configured
-	held := m.service.Failsafe().Watts
-	if m.follow != nil && m.follow(source) && owned && m.service.Failsafe().Watts != held {
+	before := m.service.Failsafe()
+	if m.follow != nil {
+		m.follow(source)
+	}
+	after := m.service.Failsafe()
+	// A nominal maximum that no manager has made due was not written, so an equal
+	// limit that the device states now still has to be.
+	unsent := !m.managed && before.PowerOrigin == operations.OriginNominal && after.PowerOrigin != operations.OriginNominal
+	if owned && (after.Watts != before.Watts || unsent) {
 		m.queueUnpromptedFailsafe(m.service.Obligation(), kind)
 	}
 	// A source can become a nominal maximum and keep its value.
@@ -329,12 +326,12 @@ func (limit *boundPowerLimit) handle(event eebusfacade.PowerLimitEvent) eebusfac
 			if decision.Reply == operations.ReplyACK {
 				limit.peerVersion++
 				limit.pending, limit.owned, limit.stale = nil, event.Active, false
-				limit.markManagedLocked()
+				limit.managed = true
 			} else {
 				if event.Active && mayHaveApplied(outcome) {
 					limit.peerVersion++
 					limit.owned = true
-					limit.markManagedLocked()
+					limit.managed = true
 				}
 				limit.queueDecision(previous.State, decision)
 			}
