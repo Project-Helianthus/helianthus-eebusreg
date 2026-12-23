@@ -433,6 +433,29 @@ func TestPowerLimitMissingConfiguredCurrentNeverRaisesTheCurrent(t *testing.T) {
 	}
 }
 
+func TestPowerLimitFollowsAChargerWithoutAConfiguredCurrent(t *testing.T) {
+	fixture := newFollowFixture(t)
+	fixture.binding.RetainSession(followFeed{fixture.feed, fixture.port}, []OutputPowerLimitFallback{
+		{Resource: deviceChargerResource, Direction: PowerLimitDirectionConsumption, Power: semreg.Quantity{Number: routerDecimal("4200"), Unit: "unit.watt"}},
+	})
+	measured := func(volts string) chargerMeasurement {
+		charger := measuredCharger(volts)
+		charger.configured = noConfiguredCurrent
+		return charger
+	}
+	fixture.measure(t, measured("230"))
+	fixture.settle(t, deviceChargerResource)
+	for len(fixture.port.callBound) != 0 {
+		<-fixture.port.callBound
+	}
+	fixture.managerWrite(t, deviceChargerResource, 11000, true, 0)
+	fixture.requireManagerSent(t, "15")
+	for _, step := range []struct{ volts, sent string }{{"220", "16"}, {"245", "14"}} {
+		requireMissingInput(t, fixture.measure(t, measured(step.volts)), "")
+		fixture.requireFollowed(t, step.sent)
+	}
+}
+
 func TestPowerLimitOfAnInverterDoesNotFollowMeasurements(t *testing.T) {
 	fixture := newFollowFixture(t)
 	const resource = deviceInverterResource

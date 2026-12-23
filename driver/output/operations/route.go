@@ -101,6 +101,9 @@ type Relay struct {
 	last     map[string]string
 	inflight map[string]*relayFlight
 	phases   map[string]phaseMemory
+	// capped holds the connectors whose station has published a configured
+	// current. For them its absence is a missing input.
+	capped map[string]bool
 }
 
 type relayFlight struct {
@@ -114,6 +117,7 @@ func NewRelay() *Relay {
 		last:     map[string]string{},
 		inflight: map[string]*relayFlight{},
 		phases:   map[string]phaseMemory{},
+		capped:   map[string]bool{},
 	}
 }
 
@@ -130,6 +134,7 @@ type relayCall struct {
 	peerLimit   bool
 	callBound   bool
 	onChange    bool
+	capped      bool
 	inputsOnly  bool
 	arguments   []semreg.TypedField
 	budget      Budget
@@ -290,7 +295,12 @@ func (r *Relay) prepare(capture Capture, call *relayCall, timeout time.Duration)
 			if call.release {
 				call.memory = call.memory.released(capture, connector)
 			}
-			defer func() { r.phases[key] = call.memory }()
+			defer func() {
+				r.phases[key] = call.memory
+				if call.capped {
+					r.capped[key] = true
+				}
+			}()
 		}
 	}
 	if outcome, stop := prepareCall(capture, call); stop {
@@ -317,6 +327,11 @@ func (r *Relay) missingConsumptionInput(capture Capture, evse string) string {
 	// input is missing in this cut.
 	memory := r.phases[key].follow(connectorSession(capture.Snapshot, connector), connection)
 	r.phases[key] = memory
+	configured := configuredCurrent(capture.Snapshot, view, evse)
+	bounded := configured != nil && configured.Sign() >= 0
+	if bounded {
+		r.capped[key] = true
+	}
 	for _, phase := range phases {
 		if (phase.voltagePresent || phase.currentPresent) && !phase.currentMeasured {
 			return factCurrent
@@ -341,8 +356,9 @@ func (r *Relay) missingConsumptionInput(capture Capture, evse string) string {
 	case !counted:
 		return reasonPhases
 	}
-	// Without the station's configured current the result has no upper bound.
-	if configured := configuredCurrent(capture.Snapshot, view, evse); configured == nil || configured.Sign() < 0 {
+	// A station that published its configured current and lost it would lose the
+	// upper bound of the result. A station that publishes none never had one.
+	if !bounded && r.capped[key] {
 		return factConfiguredCurrent
 	}
 	return ""
@@ -471,6 +487,7 @@ func prepareConsumption(capture Capture, call *relayCall) (Outcome, bool) {
 	}
 	call.target = connector
 	call.declared = converted.declared
+	call.capped = converted.capped
 	call.inputs = converted.inputs
 	call.arguments = []semreg.TypedField{quantityArgument(argumentAllocatedCurrent, converted.amperes, unitAmpere)}
 	return Outcome{}, false
