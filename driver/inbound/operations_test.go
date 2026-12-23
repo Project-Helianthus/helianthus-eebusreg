@@ -526,8 +526,8 @@ func TestRouteIdentityChangesOneField(t *testing.T) {
 	otherFeature := writableRoom(6, "feature.room.other", 4)
 	otherGeneration := writableRoom(6, "feature.room.setpoint", 5)
 	cases := []identityCase{
-		{name: "installation", scope: otherScope, remote: writableRoom(6, "feature.room.setpoint", 4), binding: true, subject: true, generation: "4", bridge: "bridge.heating", catches: "scope.nodeID and featureBinding hash installation"},
-		{name: "instance", scope: otherInstance, remote: writableRoom(6, "feature.room.setpoint", 4), binding: true, subject: true, generation: "4", bridge: "bridge.heating", catches: "scope.nodeID and featureBinding hash instance"},
+		{name: "installation", scope: otherScope, remote: writableRoom(6, "feature.room.setpoint", 4), binding: true, subject: true, generation: "4", bridge: "bridge.heating", catches: "the Allocate key and featureBinding hash installation"},
+		{name: "instance", scope: otherInstance, remote: writableRoom(6, "feature.room.setpoint", 4), binding: true, subject: true, generation: "4", bridge: "bridge.heating", catches: "the Allocate key and featureBinding hash instance"},
 		{name: "bridge", scope: otherBridge, remote: writableRoom(6, "feature.room.setpoint", 4), generation: "4", bridge: "bridge.other", catches: "scope.ref copies bridge onto the subject and featureBinding omits it"},
 		{name: "device", scope: baseScope, remote: otherDevice, binding: true, subject: true, generation: "4", bridge: "bridge.heating", path: "/device/device.other/", catches: "entity slot and featureBinding include the device"},
 		{name: "address", scope: baseScope, remote: otherAddress, binding: true, subject: true, generation: "4", bridge: "bridge.heating", path: "/entity/9/", catches: "entity address is the slot segment hashed by featureBinding and written into sourcePath"},

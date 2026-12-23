@@ -30,7 +30,7 @@ func stage(ctx context.Context, session driver.Session, publisher *Publisher, cu
 	if err != nil {
 		return fail(ctx, tx, err)
 	}
-	withdrawals, err := current.relationWithdrawals(scope)
+	withdrawals, err := current.relationWithdrawals()
 	if err != nil {
 		return fail(ctx, tx, err)
 	}
@@ -104,13 +104,13 @@ func fail(ctx context.Context, tx driver.PublicationTransaction, err error) erro
 }
 
 func (w *world) resources(scope Scope) ([]semreg.Resource, error) {
-	ids := slotIDs(scope, w.nodes)
+	ids := w.ids
 	var records []semreg.Resource
 	for _, node := range w.nodes {
 		if node.incomplete || node.kind == "" {
 			continue
 		}
-		record, err := resourceRecord(scope, node, ids[node.parentSlot])
+		record, err := resourceRecord(scope, node, ids[node.slot], ids[node.parentSlot])
 		if err != nil {
 			return nil, err
 		}
@@ -121,7 +121,7 @@ func (w *world) resources(scope Scope) ([]semreg.Resource, error) {
 }
 
 func (w *world) relations(scope Scope) ([]semreg.RelationInstance, error) {
-	ids := slotIDs(scope, w.nodes)
+	ids := w.ids
 	var records []semreg.RelationInstance
 	for _, link := range w.links() {
 		if _, ok := relationClass(link); !ok {
@@ -148,11 +148,11 @@ func (w *world) relations(scope Scope) ([]semreg.RelationInstance, error) {
 	return records, nil
 }
 
-func (w *world) relationWithdrawals(scope Scope) ([]semreg.RelationKey, error) {
+func (w *world) relationWithdrawals() ([]semreg.RelationKey, error) {
 	if len(w.withdrawn) == 0 {
 		return nil, nil
 	}
-	ids := slotIDs(scope, w.nodes)
+	ids := w.ids
 	var keys []semreg.RelationKey
 	for _, link := range w.withdrawn {
 		if _, ok := relationClass(link); !ok {
@@ -173,17 +173,6 @@ func (w *world) relationWithdrawals(scope Scope) ([]semreg.RelationKey, error) {
 		return keys[i].To < keys[j].To
 	})
 	return keys, nil
-}
-
-func slotIDs(scope Scope, nodes map[string]placedNode) map[string]semreg.ResourceID {
-	ids := make(map[string]semreg.ResourceID, len(nodes))
-	for slot, node := range nodes {
-		if node.incomplete || node.kind == "" {
-			continue
-		}
-		ids[slot] = scope.nodeID(node)
-	}
-	return ids
 }
 
 // A withdrawal targets a fact from the previous successful publication.
@@ -207,7 +196,7 @@ func (w *world) factWithdrawals(scope Scope, previous *world) []semreg.Candidate
 }
 
 func (w *world) stageFacts(tx driver.PublicationTransaction, scope Scope) error {
-	ids := slotIDs(scope, w.nodes)
+	ids := w.ids
 	paths := make([]string, 0, len(w.facts))
 	for path := range w.facts {
 		paths = append(paths, path)
@@ -242,7 +231,7 @@ func (w *world) stageFacts(tx driver.PublicationTransaction, scope Scope) error 
 }
 
 func (w *world) stageLinks(tx driver.PublicationTransaction, scope Scope) error {
-	ids := slotIDs(scope, w.nodes)
+	ids := w.ids
 	for _, link := range w.links() {
 		proof, err := proofFor(link.from+"\n"+link.to, link.relation)
 		if err != nil {
@@ -260,7 +249,7 @@ func (w *world) stageLinks(tx driver.PublicationTransaction, scope Scope) error 
 }
 
 func (p *Publisher) stageMembers(native driver.NativeRegistry, current *world, result *Result) error {
-	ids := slotIDs(p.scope, current.nodes)
+	ids := current.ids
 	slots := make([]string, 0, len(current.extras))
 	for slot := range current.extras {
 		slots = append(slots, slot)

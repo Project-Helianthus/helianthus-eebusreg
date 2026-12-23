@@ -9,6 +9,7 @@ import (
 
 type world struct {
 	nodes            map[string]placedNode
+	ids              map[string]semreg.ResourceID
 	facts            map[string]placedFact
 	extras           map[string]map[string]string
 	notes            []note

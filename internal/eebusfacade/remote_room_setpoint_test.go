@@ -365,7 +365,7 @@ func assertRoomSetpointInitialReads(t *testing.T, rig *useCaseRig, features ...s
 	}
 }
 
-const roomRouteDriverKind = "synthetic-room-setpoint"
+const roomRouteDriverKind = "eebusreg"
 const roomRouteCapability = "thermal.room.capability_set_temperature"
 
 type roomRouteFactory struct {

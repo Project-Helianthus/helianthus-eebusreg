@@ -90,6 +90,8 @@ type RemoteSourceNotice struct {
 	Commands        []QualifiedInboundCommand
 	Heating         []heatingValue
 	Monitored       monitoredDevice
+	Manufacturer    string
+	Serial          string
 }
 
 // RemoteSourceFunc receives qualified observations and stopped generations for one instance.

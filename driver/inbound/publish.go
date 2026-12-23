@@ -182,6 +182,10 @@ func (p *Publisher) Revoke(ctx context.Context, session driver.Session, ski stri
 }
 
 func (p *Publisher) publish(ctx context.Context, session driver.Session, mutate func(*world) error) (Result, error) {
+	identity, err := resourceIdentity(session)
+	if err != nil {
+		return Result{}, err
+	}
 	previous := p.world.links()
 	next := p.world.clone()
 	if err := mutate(next); err != nil {
@@ -198,6 +202,9 @@ func (p *Publisher) publish(ctx context.Context, session driver.Session, mutate 
 	}
 	slices.Sort(next.curveWithdrawals)
 	next.keepWithdrawals(previous)
+	if err := next.allocate(identity, p.scope); err != nil {
+		return Result{}, err
+	}
 	result, err := next.view(p.scope)
 	if err != nil {
 		return Result{}, err

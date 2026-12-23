@@ -82,6 +82,7 @@ func logOperatorAudit(event operatorAuditEvent) {
 func (instance *peerInstance) readiness() operatorReadiness {
 	instance.mu.Lock()
 	enabled, started, degraded, endpoint := instance.config.Enabled, instance.started, instance.degraded, instance.endpoint
+	monitoring := instance.monitoring
 	instance.mu.Unlock()
 	result := operatorReadiness{Process: processReady, EEBus: readinessReady}
 	switch {
@@ -89,6 +90,8 @@ func (instance *peerInstance) readiness() operatorReadiness {
 		result.EEBus = readinessDisabled
 	case degraded != "":
 		result.EEBus, result.Degraded = readinessDegraded, degraded
+	case monitoring.identityUnavailable():
+		result.EEBus, result.Degraded = readinessDegraded, degradedResourceIdentityUnavailable
 	case !started:
 		result.EEBus = readinessStarting
 	case endpoint.unavailable():

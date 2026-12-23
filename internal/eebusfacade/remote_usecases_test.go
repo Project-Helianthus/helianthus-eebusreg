@@ -1066,7 +1066,7 @@ func TestManagedGridFeedInRequiresCurrentAddressedDirection(t *testing.T) {
 	assertGridFeedInSession(t, site, semreg.AvailabilityUnavailable)
 }
 
-const gridFeedInDriverKind = "synthetic-grid-feed-in"
+const gridFeedInDriverKind = "eebusreg"
 
 type gridFeedInFactory struct{ instance *gridFeedInInstance }
 

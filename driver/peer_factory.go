@@ -260,6 +260,9 @@ func (instance *peerInstance) Start(ctx context.Context, session semdriver.Sessi
 		return startFailure{instance.abortStart(err)}
 	}
 	if instance.config.Enabled {
+		if err := checkResourceScope(session, instance.key); err != nil {
+			return startFailure{instance.abortStart(err)}
+		}
 		if err := monitoring.start(session); err != nil {
 			return startFailure{instance.abortStart(err)}
 		}
