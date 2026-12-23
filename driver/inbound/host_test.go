@@ -2,6 +2,9 @@ package inbound
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusservicebridge"
@@ -28,12 +31,15 @@ type host struct {
 	methodKeys map[string]struct{}
 	methods    []driver.MethodSpec
 	methodFns  map[string]driver.NativeMethod
+	allocated  map[driver.NodeKey]semreg.ResourceID
+	refuse     func(driver.NodeKey) error
 }
 
 func newHost() *host {
 	session := &host{
 		root: driver.NodeRef{Bridge: "bridge.heating", ID: "resource.host"}, readers: map[string]driver.NativeReader{},
 		nodeLocals: map[string]struct{}{}, memberKeys: map[string]struct{}{},
+		allocated: map[driver.NodeKey]semreg.ResourceID{},
 	}
 	session.PairingSessionSurface = eebusservicebridge.NewPairingSessionSurface(session)
 	return session
@@ -46,7 +52,38 @@ var (
 	_ driver.PublicationTransaction = (*host)(nil)
 	_ driver.ScopedOperations       = (*host)(nil)
 	_ driver.Calendar               = (*host)(nil)
+
+	_ driver.ResourceIdentitySession = (*host)(nil)
 )
+
+func (h *host) ResourceIdentity() driver.ResourceIdentity { return h }
+
+func (h *host) Scope() driver.ResourceScope {
+	return driver.ResourceScope{Installation: "installation.synthetic", Driver: driverKind, Instance: "instance.synthetic", Bridge: h.root.Bridge}
+}
+
+// Allocate is a small in-memory ledger. Its ids are not computable by the publisher.
+func (h *host) Allocate(key driver.NodeKey) (semreg.ResourceID, error) {
+	if err := key.Validate(); err != nil {
+		return "", err
+	}
+	if h.refuse != nil {
+		if err := h.refuse(key); err != nil {
+			return "", err
+		}
+	}
+	if id, ok := h.allocated[key]; ok {
+		return id, nil
+	}
+	encoded, err := json.Marshal(key)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(append([]byte("ledger\n"), encoded...))
+	id := semreg.ResourceID("resource.ledger-" + hex.EncodeToString(sum[:]))
+	h.allocated[key] = id
+	return id, nil
+}
 
 func (h *host) ScopedOperations() driver.ScopedOperations { return h }
 func (h *host) Calendar() driver.Calendar                 { return h }

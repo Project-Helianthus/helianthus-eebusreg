@@ -399,7 +399,7 @@ func (a attachedBatch) apply(batch *semreg.PublicationBatch) {
 }
 
 func publicationRecords(scope Scope, current *world) (attachedBatch, error) {
-	ids := slotIDs(scope, current.nodes)
+	ids := current.ids
 	facts, bindings, links, err := factRecords(scope, current, ids)
 	if err != nil {
 		return attachedBatch{}, err
@@ -730,7 +730,7 @@ func (p *Publisher) stageWrites(native driver.NativeRegistry, current *world) er
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
-	ids := slotIDs(p.scope, current.nodes)
+	ids := current.ids
 	for _, key := range keys {
 		call := current.writes[key]
 		if call.limits != nil {

@@ -81,15 +81,14 @@ func heatingFunctions(entityType model.EntityTypeType, featureType model.Feature
 	return nil
 }
 
-func heatingReadFunctions(device spineapi.DeviceRemoteInterface, feature spineapi.FeatureRemoteInterface) []model.FunctionType {
+func heatingReadFunctions(feature spineapi.FeatureRemoteInterface) []model.FunctionType {
 	if feature.Role() != model.RoleTypeServer || isNilRawRuntimeValue(feature.Entity()) {
 		return nil
 	}
-	entityType := feature.Entity().EntityType()
-	if entityType == model.EntityTypeTypeDeviceInformation && feature.Type() == model.FeatureTypeTypeDeviceClassification && heatingDevice(device) {
+	if deviceInformation(feature.Entity()) && feature.Type() == model.FeatureTypeTypeDeviceClassification {
 		return []model.FunctionType{model.FunctionTypeDeviceClassificationManufacturerData}
 	}
-	return heatingFunctions(entityType, feature.Type())
+	return heatingFunctions(feature.Entity().EntityType(), feature.Type())
 }
 
 func (entity *remoteRetainedEntity) recordHeating(payload spineapi.EventPayload, observed remoteRetainedValue) {

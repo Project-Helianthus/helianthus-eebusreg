@@ -49,17 +49,13 @@ func (scope Scope) ref(id semreg.ResourceID) driver.NodeRef {
 	return driver.NodeRef{Bridge: driver.BridgeID(scope.Bridge), ID: id}
 }
 
-func (scope Scope) nodeID(node placedNode) semreg.ResourceID {
-	return semreg.ResourceID(opaqueID("resource.", scope.Installation, scope.Instance, driverKind, node.kind, node.slot))
-}
-
-func (scope Scope) nodeKey(node placedNode) driver.NodeKey {
+func (scope Scope) nodeKey(node placedNode, parent semreg.ResourceID) driver.NodeKey {
 	return driver.NodeKey{
 		Installation: scope.Installation,
 		Driver:       driverKind,
 		Instance:     driver.InstanceKey(scope.Instance),
 		Kind:         semreg.DefinitionID(node.kind),
-		Anchor:       driver.AnchorKey{Slot: node.slot},
+		Anchor:       driver.AnchorKey{Slot: node.slot, Parent: parent},
 	}
 }
 
@@ -217,18 +213,17 @@ func dedupeLinks(links []builtLink) []builtLink {
 
 func (w *world) view(scope Scope) (Result, error) {
 	result := Result{}
-	ids := map[string]semreg.ResourceID{}
+	ids := w.ids
 	for _, node := range w.nodes {
 		if node.incomplete || node.kind == "" {
 			continue
 		}
-		id := scope.nodeID(node)
-		ids[node.slot] = id
+		id := ids[node.slot]
 		state := string(semreg.ResourceCurrent)
 		if node.retired {
 			state = string(semreg.ResourceRetired)
 		}
-		result.Nodes = append(result.Nodes, NodeView{Key: scope.nodeKey(node), ID: id, State: state})
+		result.Nodes = append(result.Nodes, NodeView{Key: scope.nodeKey(node, ids[node.parentSlot]), ID: id, State: state})
 	}
 	sort.Slice(result.Nodes, func(i, j int) bool {
 		if result.Nodes[i].Key.Kind != result.Nodes[j].Key.Kind {

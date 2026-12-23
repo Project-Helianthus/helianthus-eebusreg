@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/inbound"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
@@ -18,6 +19,8 @@ type peerMonitoring struct {
 	active    map[string]peerMonitoringGeneration
 	pending   []eebusfacade.RemoteSourceNotice
 	closed    bool
+
+	identityFailed atomic.Bool
 }
 
 type peerMonitoringGeneration struct {
@@ -95,7 +98,7 @@ func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice) e
 	}
 	if notice.Kind == eebusfacade.RemoteSourceGenerationStopped {
 		if current.published || current.lineageRequired {
-			if _, err := monitoring.publisher.StopGeneration(context.Background(), monitoring.session, notice.SKI, current.generation); err != nil {
+			if err := monitoring.recordIdentity(monitoring.publisher.StopGeneration(context.Background(), monitoring.session, notice.SKI, current.generation)); err != nil {
 				return err
 			}
 		}
@@ -103,6 +106,7 @@ func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice) e
 		return nil
 	}
 	remote := configurationRemote(notice.SKI, notice.Generation, notice.Configuration)
+	remote.Manufacturer, remote.Serial = notice.Manufacturer, notice.Serial
 	appendAggregateEnergy(&remote, notice.AggregateEnergy)
 	appendBatterySOC(&remote, notice.BatterySOC)
 	appendRoomSetpoints(&remote, notice.RoomSetpoints)
@@ -116,7 +120,7 @@ func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice) e
 	if notice.PairingLineage != ([32]byte{}) {
 		pairing := eebusfacade.InboundPairing{SKI: notice.SKI, Generation: notice.Generation, Lineage: notice.PairingLineage}
 		ctx := pairing.Context(context.Background(), notice.Commands)
-		if _, err := monitoring.publisher.Apply(ctx, monitoring.session, []inbound.Remote{remote}); err != nil {
+		if err := monitoring.recordIdentity(monitoring.publisher.Apply(ctx, monitoring.session, []inbound.Remote{remote})); err != nil {
 			return err
 		}
 		if pairing.Admitted {
@@ -132,7 +136,7 @@ func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice) e
 		return nil
 	}
 	if current.published && current.generation < notice.Generation {
-		if _, err := monitoring.publisher.StopGeneration(ctx, monitoring.session, notice.SKI, current.generation); err != nil {
+		if err := monitoring.recordIdentity(monitoring.publisher.StopGeneration(ctx, monitoring.session, notice.SKI, current.generation)); err != nil {
 			return err
 		}
 		current = peerMonitoringGeneration{generation: notice.Generation}
@@ -145,7 +149,7 @@ func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice) e
 			return nil
 		}
 	}
-	if _, err := monitoring.publisher.Apply(ctx, monitoring.session, []inbound.Remote{remote}); err != nil {
+	if err := monitoring.recordIdentity(monitoring.publisher.Apply(ctx, monitoring.session, []inbound.Remote{remote})); err != nil {
 		return err
 	}
 	monitoring.active[notice.SKI] = peerMonitoringGeneration{generation: notice.Generation, published: true, lineageRequired: current.lineageRequired}
@@ -161,7 +165,7 @@ func (monitoring *peerMonitoring) revoke(ctx context.Context, ski string) error 
 	if monitoring.session == nil {
 		return nil
 	}
-	_, err := monitoring.publisher.Revoke(ctx, monitoring.session, ski)
+	err := monitoring.recordIdentity(monitoring.publisher.Revoke(ctx, monitoring.session, ski))
 	if err == nil {
 		current := monitoring.active[ski]
 		monitoring.active[ski] = peerMonitoringGeneration{generation: current.generation, retired: true, lineageRequired: true}
