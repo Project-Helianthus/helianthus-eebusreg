@@ -1,0 +1,1 @@
+A power limit that paused a one-phase car on a three-phase charger resumes it with the current the limit allows on that phase. The phases that carried current are remembered for the same charging session and dropped with a new session, a disconnected vehicle or a car that draws on more phases.
