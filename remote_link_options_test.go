@@ -148,6 +148,7 @@ type linkFixtureSite struct {
 	ctx          context.Context
 	site         *host.Site
 	native, unit linkFixtureInstance
+	natives      <-chan linkFixtureInstance
 	recorder     *linkRecorder
 }
 
@@ -166,7 +167,7 @@ func openLinkFixture(t *testing.T, stateDir string, links []inbound.Link, grants
 	if err != nil {
 		t.Fatal(err)
 	}
-	fixture := &linkFixtureSite{t: t, ctx: ctx, site: site, recorder: recorder}
+	fixture := &linkFixtureSite{t: t, ctx: ctx, site: site, recorder: recorder, natives: native.started}
 	t.Cleanup(fixture.close)
 	if err := site.Start(ctx); err != nil {
 		t.Fatal(err)
@@ -604,6 +605,41 @@ func TestRemoteLinkDisconnectWithdrawsTheContributionOnly(t *testing.T) {
 	requireCandidates(t, graph.candidates(), 2)
 	if got := graph.values(world.phaseID, "evse.ac.current"); !slices.Equal(got, []string{"12e0", "1e1"}) {
 		t.Fatalf("phase current after reconnect = %v", got)
+	}
+}
+
+func TestRemoteLinkSuppliesAgainAfterTheOwnerRestarts(t *testing.T) {
+	world := newLinkWorld(t, 10)
+	fixture := openLinkFixture(t, world.stateDir, world.links, world.grants)
+	requireCandidates(t, fixture.graph().candidates(), 2)
+	owner := life.Ref{Driver: "fixture.charger", Instance: "wallbox"}
+	for restart := range 2 {
+		status, err := fixture.site.Snapshot(owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fixture.site.SetDesired(fixture.ctx, owner, life.MethodRestart, status.DesiredRevision); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case fixture.native = <-fixture.natives:
+		case <-fixture.ctx.Done():
+			t.Fatal("the owner did not restart")
+		}
+		fixture.unit.publisher.SyncLinks(fixture.ctx, fixture.unit.session)
+		graph := fixture.graph()
+		requireCandidates(t, graph.candidates(), 2)
+		if got := graph.observed(); !slices.Equal(got, world.native) {
+			t.Fatalf("restart %d: resources = %v, want %v", restart, got, world.native)
+		}
+		if got := graph.values(world.phaseID, "evse.ac.current"); !slices.Equal(got, []string{"11e0", "1e1"}) {
+			t.Fatalf("restart %d: phase current = %v", restart, got)
+		}
+		for _, status := range fixture.unit.publisher.LinkStatus() {
+			if status.Level != "resource.charging_station" && (status.State != "linked" || status.Reason != "") {
+				t.Fatalf("restart %d: status = %+v", restart, status)
+			}
+		}
 	}
 }
 

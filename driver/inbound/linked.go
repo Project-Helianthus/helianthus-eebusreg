@@ -443,8 +443,10 @@ func (p *Publisher) publishLink(ctx context.Context, session driver.Session, pub
 		}
 		plan.published[link.resource] = state
 	}
+	// A restarted owner opens a new observation source, and a binding stays with
+	// the source that declared it.
 	binding := semreg.NativeBindingID(opaqueID("binding.", p.scope.Installation, p.scope.Instance, "link",
-		link.ski, link.entity, link.phase, string(link.resource)))
+		link.ski, link.entity, link.phase, string(link.resource), string(owner.source)))
 	proof, err := proofFor(link.ski+"\n"+link.entity+"\n"+link.phase+"\n"+string(link.resource), "operator.remote_link")
 	if err != nil {
 		return false, err
