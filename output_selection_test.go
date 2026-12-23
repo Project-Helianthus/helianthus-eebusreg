@@ -1,6 +1,7 @@
 package eebusruntime
 
 import (
+	"context"
 	"encoding/json"
 	"go/parser"
 	"go/token"
@@ -9,7 +10,9 @@ import (
 	"slices"
 	"strconv"
 	"testing"
+	"time"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 )
@@ -439,4 +442,71 @@ func TestLensFactValueKeepsOnlyAnEmptySetEmpty(t *testing.T) {
 			}
 		})
 	}
+}
+
+// replacedOwnerFeed names another setting owner for the same operations.
+type replacedOwnerFeed struct{ deadlineOwnerFeed }
+
+func (f replacedOwnerFeed) PowerLimitOwnerFor(resource string, use operations.UseCase) (context.Context, string, powerLimitOwnerWrite) {
+	ctx, key, write := f.deadlineOwnerFeed.PowerLimitOwnerFor(resource, use)
+	return ctx, key + ":replaced", write
+}
+
+func TestOutputBindingPowerLimitManagerLimitOutlivesTheSettingOwner(t *testing.T) {
+	replacements := map[string]func(*testing.T, *DevicePowerLimitFixture, limitDirection){
+		"owner changed": func(_ *testing.T, fixture *DevicePowerLimitFixture, _ limitDirection) {
+			fixture.Binding.RetainSession(replacedOwnerFeed{deadlineOwnerFeed{fixture.feed}}, nil)
+		},
+		"capability unavailable": func(_ *testing.T, fixture *DevicePowerLimitFixture, direction limitDirection) {
+			capture := fixture.feed.captures[direction.resource]
+			delete(fixture.feed.captures, direction.resource)
+			result := LensResult{Family: "charger", ResourceID: direction.resource, LensAdmitted: true, RuntimeEnabled: true}
+			if direction.resource == deviceInverterResource {
+				result.Family = "inverter"
+			}
+			fixture.Binding.Apply(result)
+			fixture.feed.captures[direction.resource] = capture
+		},
+		"entity withdrawn": func(t *testing.T, fixture *DevicePowerLimitFixture, direction limitDirection) {
+			if err := fixture.Binding.Withdraw(direction.resource); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for name, replace := range replacements {
+		for _, direction := range limitDirections {
+			// The node does not serve a withdrawn production limit again on
+			// the same entity, so that case has no handler to observe.
+			if name == "capability unavailable" && direction.resource == deviceInverterResource {
+				continue
+			}
+			t.Run(name+"/"+direction.name, func(t *testing.T) {
+				fixture := NewDevicePowerLimitFixture(t, t.TempDir())
+				before := direction.apply(t, fixture, direction.nominalFact, "9000")
+				direction.writeLimit(t, fixture, before, true)
+				replace(t, fixture, direction)
+				limit := direction.apply(t, fixture, direction.nominalFact, "9000")
+				if limit.powerLimitMachine == before.powerLimitMachine {
+					t.Fatal("the machine was not replaced")
+				}
+				direction.assertFailsafeSent(t, fixture, limit, 9000)
+				reconcileTimerTest(limit, time.Now().Add(121*time.Second))
+				expiryReceive(t, fixture.port.callBound)
+			})
+		}
+	}
+	// The manager's limit is still owned where nothing is written on open.
+	t.Run("release without a write on open", func(t *testing.T) {
+		fixture := NewDevicePowerLimitFixture(t, t.TempDir())
+		fixture.ApplyCharger(t, true, configuredSixteen)
+		direction := limitDirections[1]
+		before := fixture.limit(t, direction.resource)
+		direction.writeLimit(t, fixture, before, true)
+		fixture.Binding.RetainSession(replacedOwnerFeed{deadlineOwnerFeed{fixture.feed}}, nil)
+		fixture.ApplyCharger(t, true, configuredSixteen)
+		limit := fixture.limit(t, direction.resource)
+		fixture.assertNothingSent(t, direction.resource)
+		reconcileTimerTest(limit, time.Now().Add(121*time.Second))
+		expiryReceive(t, fixture.port.callBound)
+	})
 }
