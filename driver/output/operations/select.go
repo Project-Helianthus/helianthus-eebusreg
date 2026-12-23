@@ -3,6 +3,7 @@ package operations
 import (
 	"math/big"
 	"sort"
+	"strings"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 )
@@ -45,6 +46,41 @@ func oneConnector(snapshot semreg.Snapshot, evse string) (string, Outcome, bool)
 		return "", refusedOutcome(reasonConnectors), true
 	}
 	return connectors[0], Outcome{}, false
+}
+
+func connectorSession(snapshot semreg.Snapshot, connector string) string {
+	var sessions []string
+	for _, relation := range snapshot.Relations {
+		if relation.State != semreg.LinkQualified || relation.Definition != semreg.PackElement(definitionRef(packEVSE, relationConnectorSession)) ||
+			string(relation.From) != connector {
+			continue
+		}
+		sessions = append(sessions, string(relation.To))
+	}
+	sort.Strings(sessions)
+	return strings.Join(uniqueStrings(sessions), "\x00")
+}
+
+func connectionState(snapshot semreg.Snapshot, view map[semreg.CandidateID]semreg.EvaluatedFact, connector string) string {
+	found := ""
+	count := 0
+	for _, envelope := range snapshot.Facts {
+		if !factOn(envelope.Key, factConnection, dimensionConnector, connector) {
+			continue
+		}
+		for _, candidate := range envelope.Candidates {
+			value, ok := usableValue(candidate, view, factConnection)
+			if !ok || value.Kind != semreg.ValueSymbol || value.Symbol == nil || !value.Symbol.Known {
+				continue
+			}
+			count++
+			found = value.Symbol.Token
+		}
+	}
+	if count != 1 {
+		return ""
+	}
+	return found
 }
 
 func phaseRecords(snapshot semreg.Snapshot, view map[semreg.CandidateID]semreg.EvaluatedFact, connector string) []phaseRecord {
@@ -123,18 +159,26 @@ func measuredQuality(quality semreg.Quality) bool {
 		quality.Promotion == semreg.PromotionPromoted
 }
 
+func usableValue(candidate semreg.FactCandidate, view map[semreg.CandidateID]semreg.EvaluatedFact, fact string) (semreg.Value, bool) {
+	if string(candidate.Key.FactID) != fact || candidate.Value == nil || !measuredQuality(candidate.Quality) {
+		return semreg.Value{}, false
+	}
+	evaluated, ok := view[candidate.CandidateID]
+	if !ok || evaluated.Freshness != semreg.FreshnessFresh || evaluated.EffectiveAvailability != semreg.AvailabilityAvailable {
+		return semreg.Value{}, false
+	}
+	return *candidate.Value, true
+}
+
 func oneQuantity(envelope semreg.FactEnvelope, view map[semreg.CandidateID]semreg.EvaluatedFact, fact, unit string) (*big.Rat, bool) {
 	var found *big.Rat
 	count := 0
 	for _, candidate := range envelope.Candidates {
-		if string(candidate.Key.FactID) != fact || candidate.Value == nil || !measuredQuality(candidate.Quality) {
+		value, ok := usableValue(candidate, view, fact)
+		if !ok {
 			continue
 		}
-		evaluated, ok := view[candidate.CandidateID]
-		if !ok || evaluated.Freshness != semreg.FreshnessFresh || evaluated.EffectiveAvailability != semreg.AvailabilityAvailable {
-			continue
-		}
-		number, ok := quantityRat(*candidate.Value, unit)
+		number, ok := quantityRat(value, unit)
 		if !ok {
 			continue
 		}

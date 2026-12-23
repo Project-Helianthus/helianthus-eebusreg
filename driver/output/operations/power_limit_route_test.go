@@ -570,6 +570,229 @@ func TestPowerLimitTimeoutOnlyBoundsTheWrite(t *testing.T) {
 	}
 }
 
+func chargerCapture(t *testing.T, spec evseSpec, amperes ...string) Capture {
+	t.Helper()
+	spec.phases = threePhases("230", "230", "230")
+	for index := range spec.phases {
+		spec.phases[index].current = amperes[index]
+	}
+	return measureCapture(publishEVSE(t, spec), "1000")
+}
+
+func requireLimit(t *testing.T, relay *Relay, capture Capture, watts int64, coefficient string) Outcome {
+	t.Helper()
+	ops := &recordingOps{}
+	outcome, err := relay.PeerLimit(context.Background(), ops, capture, plantEVSE, UseCaseConsumption, LimitWrite{Active: true, WireWatts: watts}, time.Now().Add(5*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireAmpere(t, outcome, ops, coefficient)
+	return outcome
+}
+
+func releaseLimit(t *testing.T, relay *Relay, capture Capture) {
+	t.Helper()
+	ops := &recordingOps{}
+	outcome, err := relay.PeerLimit(context.Background(), ops, capture, plantEVSE, UseCaseConsumption, LimitWrite{}, time.Now().Add(5*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireEqual(t, "release reply", outcome.Reply, ReplyACK)
+	requireRelease(t, ops.last(), argumentAllocatedCurrent)
+}
+
+func pausedOnOnePhase(t *testing.T, spec evseSpec) *Relay {
+	t.Helper()
+	relay := NewRelay()
+	requireLimit(t, relay, chargerCapture(t, spec, "8", "0", "0"), 1000, "0")
+	return relay
+}
+
+func TestPowerLimitPausedSessionResumesOnItsPhases(t *testing.T) {
+	for name, spec := range map[string]evseSpec{
+		"session and connection": {sessions: []string{"resource:session:01"}, connection: "connected"},
+		"session only":           {sessions: []string{"resource:session:01"}},
+		"connection only":        {connection: "connected"},
+		"neither":                {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			relay := pausedOnOnePhase(t, spec)
+			resting := chargerCapture(t, spec, "0", "0", "0")
+			requireInputs(t, requireLimit(t, relay, resting, 3000, "13"), []int64{230})
+			requireLimit(t, relay, resting, 3500, "15")
+			requireLimit(t, relay, resting, 1000, "0")
+			requireLimit(t, relay, resting, 3000, "13")
+		})
+	}
+
+	relay := NewRelay()
+	ops := &recordingOps{}
+	budget := Budget{Timeout: 5 * time.Second}
+	if _, err := relay.Consumption(context.Background(), ops, chargerCapture(t, evseSpec{}, "8", "0", "0"), plantEVSE, 1000, false, budget); err != nil {
+		t.Fatal(err)
+	}
+	outcome, err := relay.Consumption(context.Background(), ops, chargerCapture(t, evseSpec{}, "0", "0", "0"), plantEVSE, 3000, false, budget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireAmpere(t, outcome, ops, "13")
+}
+
+func TestPowerLimitPauseWithoutCurrentRemembersNothing(t *testing.T) {
+	relay := NewRelay()
+	resting := chargerCapture(t, evseSpec{}, "0", "0", "0")
+	requireLimit(t, relay, resting, 1000, "0")
+	requireInputs(t, requireLimit(t, relay, resting, 3000, "0"), []int64{230, 230, 230})
+
+	relay = NewRelay()
+	requireLimit(t, relay, chargerCapture(t, evseSpec{}, "8", "0", "0"), 3000, "13")
+	requireLimit(t, relay, resting, 1000, "0")
+	requireLimit(t, relay, resting, 3000, "0")
+}
+
+func TestPowerLimitPhaseMemoryKey(t *testing.T) {
+	base := evseSpec{sessions: []string{"resource:session:01"}, connection: "connected"}
+	otherAsset, otherConnector, otherSession, ended, silent := base, base, base, base, base
+	otherAsset.asset = "asset:site:02"
+	otherConnector.connectors = []string{"resource:connector:02"}
+	otherSession.sessions = []string{"resource:session:02"}
+	ended.sessions = nil
+	silent.connection = ""
+	for name, test := range map[string]struct {
+		next evseSpec
+		want string
+	}{
+		"same":            {base, "13"},
+		"asset":           {otherAsset, "0"},
+		"connector":       {otherConnector, "0"},
+		"session":         {otherSession, "0"},
+		"session ended":   {ended, "0"},
+		"connection lost": {silent, "13"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			relay := pausedOnOnePhase(t, base)
+			requireLimit(t, relay, chargerCapture(t, test.next, "0", "0", "0"), 3000, test.want)
+		})
+	}
+
+	relay := pausedOnOnePhase(t, base)
+	requireLimit(t, relay, chargerCapture(t, otherAsset, "0", "0", "0"), 3000, "0")
+	requireLimit(t, relay, chargerCapture(t, otherConnector, "0", "0", "0"), 3000, "0")
+	requireLimit(t, relay, chargerCapture(t, base, "0", "0", "0"), 3000, "13")
+	requireLimit(t, relay, chargerCapture(t, otherSession, "0", "0", "0"), 3000, "0")
+	requireLimit(t, relay, chargerCapture(t, base, "0", "0", "0"), 3000, "0")
+}
+
+func TestPowerLimitDisconnectedVehicleDropsThePhases(t *testing.T) {
+	connected := evseSpec{sessions: []string{"resource:session:01"}, connection: "connected"}
+	disconnected := connected
+	disconnected.connection = "disconnected"
+	relay := pausedOnOnePhase(t, connected)
+	requireLimit(t, relay, chargerCapture(t, disconnected, "0", "0", "0"), 3000, "0")
+	requireLimit(t, relay, chargerCapture(t, connected, "0", "0", "0"), 3000, "0")
+
+	relay = NewRelay()
+	requireLimit(t, relay, chargerCapture(t, connected, "8", "0", "0"), 3000, "13")
+	releaseLimit(t, relay, chargerCapture(t, disconnected, "0", "0", "0"))
+	requireLimit(t, relay, chargerCapture(t, connected, "0", "8", "0"), 3000, "13")
+
+	relay = NewRelay()
+	requireLimit(t, relay, chargerCapture(t, disconnected, "8", "0", "0"), 1000, "0")
+	requireLimit(t, relay, chargerCapture(t, connected, "0", "0", "0"), 3000, "0")
+	requireLimit(t, relay, chargerCapture(t, disconnected, "8", "0", "0"), 3000, "13")
+	requireLimit(t, relay, chargerCapture(t, connected, "0", "8", "0"), 3000, "13")
+}
+
+func TestPowerLimitEarlierPhasesCountWhileCurrentFlows(t *testing.T) {
+	spec := evseSpec{sessions: []string{"resource:session:01"}, connection: "connected"}
+	relay := NewRelay()
+	requireLimit(t, relay, chargerCapture(t, spec, "8", "0", "0"), 3000, "13")
+	requireInputs(t, requireLimit(t, relay, chargerCapture(t, spec, "0", "8", "0"), 3000, "6"), []int64{230, 230})
+	requireLimit(t, relay, chargerCapture(t, spec, "0", "0", "0"), 3000, "0")
+
+	next := spec
+	next.sessions = []string{"resource:session:02"}
+	relay = NewRelay()
+	requireLimit(t, relay, chargerCapture(t, spec, "8", "0", "0"), 3000, "13")
+	requireLimit(t, relay, chargerCapture(t, next, "0", "8", "0"), 3000, "13")
+}
+
+func TestPowerLimitMorePhasesDropThePause(t *testing.T) {
+	for name, drawing := range map[string][]string{
+		"one more": {"8", "8", "0"},
+		"another":  {"0", "8", "0"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			relay := pausedOnOnePhase(t, evseSpec{})
+			requireLimit(t, relay, chargerCapture(t, evseSpec{}, drawing...), 3000, "6")
+			requireLimit(t, relay, chargerCapture(t, evseSpec{}, "0", "0", "0"), 3000, "0")
+		})
+	}
+
+	relay := pausedOnOnePhase(t, evseSpec{})
+	requireLimit(t, relay, chargerCapture(t, evseSpec{}, "8", "8", "0"), 1000, "0")
+	requireInputs(t, requireLimit(t, relay, chargerCapture(t, evseSpec{}, "0", "0", "0"), 3000, "6"), []int64{230, 230})
+}
+
+func TestPowerLimitRememberedPhaseWithoutAReading(t *testing.T) {
+	relay := NewRelay()
+	requireLimit(t, relay, chargerCapture(t, evseSpec{}, "8", "8", "0"), 1000, "0")
+	one := measureCapture(publishEVSE(t, evseSpec{phases: []phaseInput{{slot: "a", voltage: "230", current: "0"}}}), "1000")
+	outcome := requireLimit(t, relay, one, 3000, "6")
+	requireInputs(t, outcome, []int64{230, 230})
+	requireEqual(t, "declared", outcome.Declared, true)
+}
+
+func TestPowerLimitReleaseAndThePhaseMemory(t *testing.T) {
+	session := []string{"resource:session:01"}
+	for name, test := range map[string]struct {
+		spec    evseSpec
+		resting string
+		drawing string
+	}{
+		"connection": {evseSpec{connection: "connected"}, "13", "6"},
+		"session":    {evseSpec{sessions: session}, "13", "13"},
+		"neither":    {evseSpec{}, "0", "13"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resting := chargerCapture(t, test.spec, "0", "0", "0")
+			relay := pausedOnOnePhase(t, test.spec)
+			releaseLimit(t, relay, resting)
+			requireLimit(t, relay, resting, 3000, test.resting)
+
+			relay = pausedOnOnePhase(t, test.spec)
+			releaseLimit(t, relay, resting)
+			requireLimit(t, relay, chargerCapture(t, test.spec, "0", "8", "0"), 3000, test.drawing)
+		})
+	}
+
+	spec := evseSpec{connection: "connected"}
+	relay := NewRelay()
+	releaseLimit(t, relay, chargerCapture(t, spec, "8", "0", "0"))
+	requireLimit(t, relay, chargerCapture(t, spec, "0", "8", "0"), 3000, "6")
+}
+
+func TestPowerLimitPreparedCallsKeepThePhaseMemory(t *testing.T) {
+	base := evseSpec{sessions: []string{"resource:session:01"}}
+	other := evseSpec{sessions: []string{"resource:session:02"}}
+	relay := pausedOnOnePhase(t, base)
+	next := chargerCapture(t, other, "8", "8", "8")
+	if _, ok := next.PowerLimitOwnerKey(plantEVSE, UseCaseConsumption); !ok {
+		t.Fatal("owner key")
+	}
+	ops := &recordingOps{}
+	if _, err := relay.PeerWrite(context.Background(), ops, next, definitionRef(packEVSE, operationAllocatedCurrent), []semreg.TypedField{quantityArgument(argumentAllocatedCurrent, 10, unitAmpere)}, plantConnector, Budget{Timeout: time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	requireEqual(t, "peer write", ops.count(), 1)
+	held, err := relay.Consumption(context.Background(), ops, next, plantEVSE, 3000, false, Budget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireEqual(t, "held", held.Held, true)
+	requireLimit(t, relay, chargerCapture(t, base, "0", "0", "0"), 3000, "13")
+}
+
 type gatingOps struct {
 	recordingOps
 	entered chan struct{}
