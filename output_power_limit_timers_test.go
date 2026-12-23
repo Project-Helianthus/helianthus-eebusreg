@@ -674,6 +674,26 @@ func (d limitDirection) writeLimit(t *testing.T, fixture *DevicePowerLimitFixtur
 	expiryReceive(t, fixture.port.calls)
 }
 
+// refuseLimit writes a manager limit that the device refuses, so that no limit
+// has been written through the output although the manager controls it.
+func (d limitDirection) refuseLimit(t *testing.T, fixture *DevicePowerLimitFixture, limit *boundPowerLimit) {
+	t.Helper()
+	fixture.port.status = operations.RouteResultRefused
+	fixture.port.outcomes = make(chan operations.Outcome, 1)
+	event := eebusfacade.PowerLimitEvent{Address: limit.address, Kind: limit.kind, Signal: eebusfacade.PowerLimitSignalHeartbeat}
+	limit.handle(event)
+	event.Signal, event.Active, event.ActivePresent = eebusfacade.PowerLimitSignalLimit, true, true
+	event.WriteApprovalDeadline = time.Now().Add(10 * time.Second)
+	event.Watts = 6000
+	if limit.kind == eebusfacade.PowerLimitKindProduction {
+		event.Watts = -event.Watts
+	}
+	if answer := limit.handle(event); answer.Approve {
+		t.Fatalf("refused limit approved: %+v", answer)
+	}
+	expiryReceive(t, fixture.port.calls)
+}
+
 // loseHeartbeat observes the limit after the heartbeat has lapsed and requires
 // the failsafe state.
 func loseHeartbeat(t *testing.T, limit *boundPowerLimit) {
@@ -688,7 +708,7 @@ func TestOutputBindingPowerLimitUnpromptedFailsafeByOrigin(t *testing.T) {
 	for _, direction := range limitDirections {
 		t.Run(direction.name, func(t *testing.T) {
 			// A nominal maximum alone: opening, a changed source and a lost
-			// heartbeat after a deactivated limit send nothing.
+			// heartbeat after a refused limit send nothing.
 			fixture := NewDevicePowerLimitFixture(t, t.TempDir())
 			var limit *boundPowerLimit
 			for _, watts := range []int64{9000, 8000} {
@@ -698,16 +718,22 @@ func TestOutputBindingPowerLimitUnpromptedFailsafeByOrigin(t *testing.T) {
 				}
 				fixture.assertNothingSent(t, direction.resource)
 			}
-			direction.writeLimit(t, fixture, limit, false)
+			direction.refuseLimit(t, fixture, limit)
 			loseHeartbeat(t, limit)
 			fixture.assertNothingSent(t, direction.resource)
 
-			// After a manager's limit the lost heartbeat writes the maximum.
-			fixture = NewDevicePowerLimitFixture(t, t.TempDir())
-			limit = direction.apply(t, fixture, direction.nominalFact, "9000")
-			direction.writeLimit(t, fixture, limit, true)
-			loseHeartbeat(t, limit)
-			direction.assertFailsafeSent(t, fixture, limit, 9000)
+			// After a manager's limit the lost heartbeat writes the maximum,
+			// also when the manager has deactivated that limit again.
+			for _, deactivated := range []bool{false, true} {
+				fixture = NewDevicePowerLimitFixture(t, t.TempDir())
+				limit = direction.apply(t, fixture, direction.nominalFact, "9000")
+				direction.writeLimit(t, fixture, limit, true)
+				if deactivated {
+					direction.writeLimit(t, fixture, limit, false)
+				}
+				loseHeartbeat(t, limit)
+				direction.assertFailsafeSent(t, fixture, limit, 9000)
+			}
 
 			// The device's failsafe limit is written on open and on change.
 			fixture = NewDevicePowerLimitFixture(t, t.TempDir())
