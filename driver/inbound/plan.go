@@ -95,9 +95,6 @@ func (w *world) ingestRemote(remote Remote) error {
 		}
 	}
 	w.noteConfigurationGaps(grid)
-	if err := w.deriveChargingState(grid, updated); err != nil {
-		return err
-	}
 	w.omitAbsent(remote.SKI, updated)
 	w.admitCommands(remote)
 	return nil

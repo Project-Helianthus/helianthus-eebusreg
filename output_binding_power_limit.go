@@ -78,8 +78,6 @@ type boundPowerLimit struct {
 	owner     powerLimitOwnerWrite
 	ctx       context.Context
 	cancel    context.CancelFunc
-	life      context.Context
-	end       context.CancelFunc
 	timer     *time.Timer
 	attempted *operations.LimitWrite
 }
@@ -142,55 +140,19 @@ func (b *OutputBinding) serveBoundPowerLimit(result LensResult, kind eebusfacade
 		write: write, ownerKey: ownerKey, owner: owner,
 	}
 	if owner != nil {
-		lifetime := powerLimitOwnerLifetime{parent}
-		limit.ctx, limit.cancel = context.WithCancel(lifetime)
-		if previous != nil && previous.powerLimitMachine == machine && previous.life != nil && previous.life.Err() == nil {
-			limit.life, limit.end = previous.life, previous.end
-		} else {
-			limit.life, limit.end = context.WithCancel(lifetime)
-		}
+		limit.ctx, limit.cancel = context.WithCancel(powerLimitOwnerLifetime{parent})
 	}
 	failsafe := machine.service.Failsafe()
 	config := eebusfacade.PowerLimitConfiguration{Watts: float64(failsafe.Watts), Duration: failsafe.Duration}
 	if err := node.ServeConfiguredPowerLimit(entity.address, kind, limit.handle, config); err != nil {
-		limit.retireKeeping(previous)
+		limit.retire()
 		return false, err.Error(), true
 	}
-	previous.retireKeeping(limit)
-	missing := limit.followMeasurement(time.Now())
+	previous.retire()
 	go limit.startTimer()
 	entity.powerLimit = limit
 	b.byResource[result.ResourceID] = entity
-	return true, missing, true
-}
-
-func (limit *boundPowerLimit) followMeasurement(now time.Time) string {
-	if limit.owner == nil || limit.kind != eebusfacade.PowerLimitKindConsumption {
-		return ""
-	}
-	limit.mu.Lock()
-	defer limit.mu.Unlock()
-	limit.observeLocked(now)
-	if limit.pending != nil && limit.pending.OnChange {
-		limit.pending = nil
-	}
-	obligation := limit.service.Obligation()
-	if !limit.owned || limit.pending != nil || !obligation.InForce {
-		return ""
-	}
-	write := operations.LimitWrite{Active: true, WireWatts: obligation.WireWatts}
-	check := write
-	check.InputsOnly = true
-	outcome, err := limit.owner(limit.ctx, check)
-	switch {
-	case err != nil || outcome.Held:
-		return ""
-	case outcome.Reason != "":
-		return "power limit input missing: " + outcome.Reason
-	}
-	write.OnChange = true
-	limit.pending = &write
-	return ""
+	return true, "", true
 }
 
 func (m *powerLimitMachine) refresh(source operations.Source, kind eebusfacade.PowerLimitKind, owned bool) {

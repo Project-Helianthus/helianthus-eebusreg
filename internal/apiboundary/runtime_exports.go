@@ -103,6 +103,7 @@ var allowedRuntimeExports = map[manifestExport]struct{}{
 	{Kind: "type", Name: "RedactedEntityV1"}:                           {},
 	{Kind: "type", Name: "RedactedFeatureV1"}:                          {},
 	{Kind: "type", Name: "RedactedServiceV1"}:                          {},
+	{Kind: "type", Name: "RemoteLink"}:                                 {},
 	{Kind: "type", Name: "RedactedSessionV1"}:                          {},
 	{Kind: "type", Name: "RedactedSnapshotMetaV1"}:                     {},
 	{Kind: "type", Name: "RedactedSnapshotV1"}:                         {},

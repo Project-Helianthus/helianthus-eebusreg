@@ -20,6 +20,9 @@ type Publisher struct {
 	methods  map[string]struct{}
 	commands map[string]func(kind, operation, feature, entity, value string) error
 	cancels  []func()
+	shown    *world
+	linking  *linkPlan
+	kept     continuity
 }
 
 // New returns a publisher for one instance. Installation, instance and bridge are required.
@@ -27,7 +30,7 @@ func New(scope Scope) (*Publisher, error) {
 	if scope.Installation == "" || scope.Instance == "" || scope.Bridge == "" {
 		return nil, errors.New("inbound: installation, instance and bridge are required")
 	}
-	return &Publisher{scope: scope, pass: make(chan struct{}, 1), world: freshWorld()}, nil
+	return &Publisher{scope: scope, pass: make(chan struct{}, 1), world: freshWorld(), shown: freshWorld()}, nil
 }
 
 // Apply publishes the remotes. A remote that is not ready keeps its last accepted
@@ -182,29 +185,39 @@ func (p *Publisher) Revoke(ctx context.Context, session driver.Session, ski stri
 }
 
 func (p *Publisher) publish(ctx context.Context, session driver.Session, mutate func(*world) error) (Result, error) {
-	previous := p.world.links()
+	previous := p.shown.links()
 	next := p.world.clone()
 	if err := mutate(next); err != nil {
 		return Result{}, err
 	}
 	next.settleFactRevisions(p.world)
-	next.curveWithdrawals = nil
-	for _, prior := range p.world.commands {
-		if prior.operation == withdrawCurveSlot && !slices.ContainsFunc(next.commands, func(command commandRoute) bool {
+	shown := next
+	if omitted := next.omittedSlots(p.linking.linkedUnits(session)); len(omitted) > 0 {
+		shown = next.without(omitted)
+	}
+	shown.curveWithdrawals = nil
+	for _, prior := range p.shown.commands {
+		if prior.operation == withdrawCurveSlot && !slices.ContainsFunc(shown.commands, func(command commandRoute) bool {
 			return command.path == prior.path
 		}) {
-			next.curveWithdrawals = append(next.curveWithdrawals, factCandidateID(p.scope, prior.path))
+			shown.curveWithdrawals = append(shown.curveWithdrawals, factCandidateID(p.scope, prior.path))
 		}
 	}
-	slices.Sort(next.curveWithdrawals)
-	next.keepWithdrawals(previous)
-	result, err := next.view(p.scope)
+	slices.Sort(shown.curveWithdrawals)
+	shown.keepWithdrawals(previous)
+	result, err := shown.view(p.scope)
 	if err != nil {
 		return Result{}, err
 	}
-	if err := stage(ctx, session, p, next, &result); err != nil {
+	p.kept.load(ctx, session)
+	if err := stage(ctx, session, p, next, shown, &result); err != nil {
 		return Result{}, err
 	}
-	p.world = next
+	p.kept.commit()
+	if shown != next {
+		next.indexTargets()
+	}
+	p.world, p.shown = next, shown
+	p.syncLinks(ctx, session)
 	return result, nil
 }

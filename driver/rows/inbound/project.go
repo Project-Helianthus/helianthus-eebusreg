@@ -129,9 +129,9 @@ func Project(in Observation) ReadResult {
 		}
 		if fact, ok := row.project(in); ok {
 			out.Facts = append(out.Facts, fact)
-		}
-		if row.read.Fact.ID == "evse.status.charging" && in.Phase == "" && equalPointer(in.Text, "paused") {
-			out.ChargingReduced = true
+			if fact.Element == "evse.status.charging" && equalPointer(in.Text, "paused") {
+				out.ChargingReduced = true
+			}
 		}
 	}
 	out.EndSession = in.UseCase == model.UseCaseNameTypeEVCommissioningAndConfiguration &&

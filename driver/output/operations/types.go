@@ -123,9 +123,6 @@ type LimitWrite struct {
 	WireWatts int64
 	Duration  time.Duration
 	Route     Route
-
-	OnChange   bool
-	InputsOnly bool
 }
 
 // Route returns the setting-owner result of one evaluated limit write.
