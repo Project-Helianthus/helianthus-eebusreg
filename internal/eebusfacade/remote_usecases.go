@@ -117,6 +117,7 @@ type remoteRetainedValue struct {
 	at      time.Time
 	source  string
 	session uint64
+	decimal string
 
 	measurementFeature *spinemodel.AddressFeatureType
 }
@@ -126,6 +127,7 @@ type remoteRetainedDescription struct {
 	commodity   spinemodel.CommodityTypeType
 	scope       spinemodel.ScopeTypeType
 	unit        string
+	session     uint64
 }
 
 type remoteRetainedAnnouncement struct {
@@ -150,12 +152,16 @@ type remoteRetainedEntity struct {
 	limits        map[uint]map[string]remoteRetainedValue
 	requested     uint64
 	aggregate     aggregateEvidence
+
+	descriptionRows map[uint]remoteListRow[spinemodel.MeasurementDescriptionDataType]
+	measurementRows map[uint]remoteListRow[spinemodel.MeasurementDataType]
 }
 
 type remoteRetainedRemote struct {
 	deviceAddress string
 	deviceType    string
 	entities      map[string]*remoteRetainedEntity
+	vehicleLeft   remoteRetainedValue
 }
 
 type remoteUseCases struct {
@@ -282,6 +288,11 @@ func (useCases *remoteUseCases) entityRemoved(payload spineapi.EventPayload) {
 	}
 	remote := useCases.remotes[ski]
 	if remote != nil {
+		if session, connected := useCases.session(ski); connected {
+			remote.noteVehicleDeparture(key, remoteRetainedValue{
+				at: useCases.now(), session: session, source: RemoteMonitoringSourceNotify,
+			})
+		}
 		remote.removeEntity(key)
 	}
 	if useCases.deferred.ski == ski {
@@ -306,6 +317,12 @@ func (value remoteRetainedValue) asNumber(number float64) remoteRetainedValue {
 	return value
 }
 
+func (value remoteRetainedValue) asScaled(number *spinemodel.ScaledNumberType) remoteRetainedValue {
+	value = value.asNumber(number.GetValue())
+	value.decimal = fmt.Sprintf("%de%d", *number.Number, remoteDeref(number.Scale))
+	return value
+}
+
 func (value remoteRetainedValue) asText(text string) remoteRetainedValue {
 	value.kind, value.text = RemoteMonitoringKindText, text
 	return value
@@ -319,22 +336,15 @@ func (entity *remoteRetainedEntity) record(payload spineapi.EventPayload, value 
 		entity.recordBatteryMeasurement(payload, value)
 	}
 	entity.recordHeating(payload, value)
+	entity.recordConnectionEvidence(payload, value.session)
 	switch data := payload.Data.(type) {
 	case *spinemodel.SetpointDescriptionListDataType, *spinemodel.SetpointConstraintsListDataType,
 		*spinemodel.SetpointListDataType, *spinemodel.HvacSystemFunctionSetpointRelationListDataType:
 		entity.recordRoomSetpoint(payload, value)
 	case *spinemodel.MeasurementDescriptionListDataType:
-		entity.recordMeasurementDescriptions(data)
+		entity.recordMeasurementDescriptions(payload, data, value.session)
 	case *spinemodel.MeasurementListDataType:
-		for _, item := range data.MeasurementData {
-			if item.MeasurementId == nil || item.Value == nil || item.Value.Number == nil {
-				continue
-			}
-			if item.ValueType != nil && *item.ValueType != spinemodel.MeasurementValueTypeTypeValue {
-				continue
-			}
-			entity.measurements[uint(*item.MeasurementId)] = value.asNumber(item.Value.GetValue())
-		}
+		entity.recordMeasurements(payload, data, value)
 	case *spinemodel.DeviceConfigurationKeyValueDescriptionListDataType, *spinemodel.DeviceConfigurationKeyValueListDataType:
 		entity.recordConfiguration(payload, value)
 	default:
@@ -382,17 +392,6 @@ func remoteDeref[T any](item *T) (zero T) {
 	return *item
 }
 
-func (entity *remoteRetainedEntity) recordMeasurementDescriptions(data *spinemodel.MeasurementDescriptionListDataType) {
-	for _, item := range data.MeasurementDescriptionData {
-		if item.MeasurementId != nil {
-			entity.descriptions[uint(*item.MeasurementId)] = remoteRetainedDescription{
-				measurement: remoteDeref(item.MeasurementType), commodity: remoteDeref(item.CommodityType),
-				scope: remoteDeref(item.ScopeType), unit: string(remoteDeref(item.Unit)),
-			}
-		}
-	}
-}
-
 func (entity *remoteRetainedEntity) recordElectricalAndText(data any, value remoteRetainedValue) {
 	switch data := data.(type) {
 	case *spinemodel.ElectricalConnectionParameterDescriptionListDataType:
@@ -419,7 +418,7 @@ func (entity *remoteRetainedEntity) recordElectricalAndText(data any, value remo
 				item.Value == nil || item.Value.Number == nil || (item.Unit != nil && *item.Unit != spinemodel.UnitOfMeasurementTypeWh) {
 				continue
 			}
-			entity.named["nominalCapacity"] = value.asNumber(item.Value.GetValue())
+			entity.named["nominalCapacity"] = value.asScaled(item.Value)
 		}
 	case *spinemodel.DeviceClassificationManufacturerDataType:
 		entity.recordManufacturer(data, value)
@@ -455,7 +454,7 @@ func (entity *remoteRetainedEntity) recordPermittedValues(
 		}
 		for name, number := range limits {
 			if number != nil && number.Number != nil {
-				entity.limits[uint(*item.ParameterId)][name] = value.asNumber(number.GetValue())
+				entity.limits[uint(*item.ParameterId)][name] = value.asScaled(number)
 			}
 		}
 	}

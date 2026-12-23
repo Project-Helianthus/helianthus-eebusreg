@@ -112,7 +112,7 @@ func configurationValue(data *spinemodel.DeviceConfigurationKeyValueValueType, v
 	switch {
 	case data.ScaledNumber != nil && data.ScaledNumber.Number != nil:
 		return remoteConfigurationValue{
-			retained: value.asNumber(data.ScaledNumber.GetValue()), coefficient: int64(*data.ScaledNumber.Number),
+			retained: value.asScaled(data.ScaledNumber), coefficient: int64(*data.ScaledNumber.Number),
 			scale: int8(remoteDeref(data.ScaledNumber.Scale)),
 		}
 	case data.String != nil:

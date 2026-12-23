@@ -192,7 +192,7 @@ func (w *world) placeElectricalEntity(remote Remote, entity Entity) (string, boo
 	}
 	node := placedNode{
 		kind: kind, slot: entitySlot(remote.Device, text), device: remote.Device, entity: text,
-		entityType: entity.Type, ski: remote.SKI, name: entity.Name, anchor: class,
+		entityType: entity.Type, ski: remote.SKI, name: entity.Name, anchor: class, generation: remote.Generation,
 	}
 	if entity.Type == "EVSE" {
 		node.parentSlot = deviceSlot(remote.Device)
