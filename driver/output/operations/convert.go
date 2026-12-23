@@ -21,6 +21,8 @@ type convertedCurrent struct {
 	amperes  int64
 	declared bool
 	inputs   []int64
+	// capped reports that the station's configured current bounded the result.
+	capped bool
 }
 
 func productionWatts(watts int64, activeWire bool) (int64, bool) {
@@ -129,14 +131,16 @@ func convertConsumption(capture Capture, evse, connector string, watts int64, me
 	if !ok {
 		return convertedCurrent{}, refusedOutcome(reasonVoltage), true
 	}
-	amperes = capAmperes(amperes, configuredCurrent(capture.Snapshot, view, evse))
+	configured := configuredCurrent(capture.Snapshot, view, evse)
+	amperes = capAmperes(amperes, configured)
 	if belowFloor(amperes, publishedFloor(capture.Snapshot, view, connector, phases, counted)) {
 		amperes = 0
 	}
 	if amperes == 0 && len(carrying) > 0 && connection != connectionDisconnected {
 		memory.paused = counted
 	}
-	return convertedCurrent{amperes: amperes, declared: declared, inputs: inputs}, Outcome{}, false
+	capped := configured != nil && configured.Sign() >= 0
+	return convertedCurrent{amperes: amperes, declared: declared, inputs: inputs, capped: capped}, Outcome{}, false
 }
 
 func activeVoltages(phases []phaseRecord, counted phaseSet) ([]*big.Rat, bool, []int64, bool) {

@@ -31,6 +31,17 @@ func (limit *boundPowerLimit) retire() {
 	if limit != nil && limit.cancel != nil {
 		limit.cancel()
 	}
+	if limit != nil && limit.end != nil {
+		limit.end()
+	}
+}
+
+func (limit *boundPowerLimit) retireKeeping(other *boundPowerLimit) {
+	if limit != nil && other != nil && other.life != nil && limit.life == other.life {
+		limit.cancel()
+		return
+	}
+	limit.retire()
 }
 
 func (limit *boundPowerLimit) stopTimerLocked() {
@@ -131,9 +142,19 @@ func (limit *boundPowerLimit) reconcileLocked(at time.Time) {
 		return
 	}
 	attempt := limit.pending
+	parent := limit.ctx
+	if attempt.OnChange {
+		if obligation := limit.service.Obligation(); !obligation.InForce || obligation.WireWatts != attempt.WireWatts {
+			limit.pending = nil
+			return
+		}
+		if limit.life != nil {
+			parent = limit.life
+		}
+	}
 	limit.attempted, limit.inFlight = attempt, attempt
 	peerVersion := limit.peerVersion
-	ctx, cancel := context.WithCancel(limit.ctx)
+	ctx, cancel := context.WithCancel(parent)
 	limit.interrupt = cancel
 	if limit.timer != nil {
 		limit.armTimerLocked(false)
@@ -163,6 +184,8 @@ func (limit *boundPowerLimit) reconcileLocked(at time.Time) {
 			// A peer event interrupted this attempt. Resume the transition
 			// only if the peer write did not settle it and nothing was sent.
 			limit.attempted = nil
+		case attempt.OnChange:
+			limit.pending = nil
 		}
 	}
 	if !limit.owned && limit.pending != nil && !limit.pending.Active {
