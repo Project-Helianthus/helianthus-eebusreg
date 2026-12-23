@@ -113,6 +113,7 @@ type OutputBinding struct {
 	runtime    Runtime
 	operations interface{}
 	fallbacks  []OutputPowerLimitFallback
+	managed    sync.Map // managedPowerLimitID -> the latest *powerLimitMachine a manager wrote through
 }
 
 type retainedBindingSession struct {

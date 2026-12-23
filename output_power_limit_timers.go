@@ -105,6 +105,7 @@ func (limit *boundPowerLimit) queueDecision(previous operations.State, decision 
 		limit.queueUnpromptedFailsafe(decision.Obligation, limit.kind)
 	}
 	limit.queueRelease(decision)
+	limit.supersedeLocked()
 }
 
 func (m *powerLimitMachine) queueFailsafe(obligation operations.Obligation, kind eebusfacade.PowerLimitKind) {
@@ -121,7 +122,7 @@ func (m *powerLimitMachine) queueFailsafe(obligation operations.Obligation, kind
 
 func (m *powerLimitMachine) queueUnpromptedFailsafe(obligation operations.Obligation, kind eebusfacade.PowerLimitKind) {
 	untouched := !m.owned && !m.stale && m.pending == nil && m.inFlight == nil
-	m.supersedeLocked(obligation)
+	m.supersedeLocked()
 	// A nominal maximum is written only once a manager has written a limit, even
 	// one deactivated since. owned does not show that: it is cleared by a
 	// deactivation and set by the output's own failsafe write.
@@ -132,12 +133,24 @@ func (m *powerLimitMachine) queueUnpromptedFailsafe(obligation operations.Obliga
 	m.queueFailsafe(obligation, kind)
 }
 
-// supersedeLocked takes a limit on the device for an earlier one where the
-// obligation in force is a nominal maximum that is not written. Such a limit is
-// still released, and nothing takes it for a sent obligation.
-func (m *powerLimitMachine) supersedeLocked(obligation operations.Obligation) {
-	if m.owned && !m.managed && obligation.PowerOrigin == operations.OriginNominal {
+// supersedeLocked applies the rule for a failsafe limit that is a nominal
+// maximum while no manager has written a limit: the output writes no limit by
+// itself. A write that waits is dropped, a write with the setting owner is
+// interrupted, and what the device may still hold is taken for an earlier limit.
+// A release stays due. The rule follows the failsafe limit of the service, so it
+// also holds while that limit is not the obligation in force.
+func (m *powerLimitMachine) supersedeLocked() {
+	if m.managed || m.service.Failsafe().PowerOrigin != operations.OriginNominal {
+		return
+	}
+	if m.owned {
 		m.owned, m.stale = false, true
+	}
+	if m.pending != nil && m.pending.Active {
+		m.pending = nil
+	}
+	if m.inFlight != nil && m.inFlight.Active {
+		m.interruptDispatchLocked()
 	}
 }
 
@@ -202,7 +215,7 @@ func (limit *boundPowerLimit) reconcileLocked(at time.Time) {
 		}
 	}
 	// The source can have become a nominal maximum while the call ran.
-	limit.supersedeLocked(limit.service.Obligation())
+	limit.supersedeLocked()
 	if limit.pending == attempt {
 		switch {
 		case outcome.Delivery == operation.DeliverySent, outcome.Delivery == operation.DeliveryUnknown,

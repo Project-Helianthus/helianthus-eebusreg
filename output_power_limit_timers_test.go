@@ -765,6 +765,11 @@ func TestOutputBindingPowerLimitUnpromptedFailsafeByOrigin(t *testing.T) {
 	}
 }
 
+func isRelease(request semdriver.OperationRequest) bool {
+	args := request.Arguments
+	return len(args) == 1 && args[0].Value.Kind == semreg.ValueBoolean
+}
+
 // assertFailsafeSent reads the unprompted write the owner received. A charger
 // takes a current, so only its operation is compared there.
 func (d limitDirection) assertFailsafeSent(t *testing.T, fixture *DevicePowerLimitFixture, limit *boundPowerLimit, watts int64) {

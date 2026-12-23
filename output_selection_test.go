@@ -9,12 +9,15 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/operation"
 )
 
 const outputSelectionTrustedSKI = "1111111111111111111111111111111111111111"
@@ -665,10 +668,13 @@ func TestPowerLimitOwnerNominalReplacesASourceInFlight(t *testing.T) {
 					limit.refresh(operations.Source{Nominal: &nominal}, limit.kind, true)
 				}
 				var sent []operations.LimitWrite
-				limit = timerTestBinding(t, service, func(_ context.Context, write operations.LimitWrite) (operations.Outcome, error) {
+				limit = timerTestBinding(t, service, func(ctx context.Context, write operations.LimitWrite) (operations.Outcome, error) {
 					sent = append(sent, write)
 					if inFlight && write.Active {
 						replace()
+						if ctx.Err() == nil {
+							t.Error("the write of the earlier source was not interrupted")
+						}
 					}
 					return operations.Outcome{Reply: operations.ReplyACK}, nil
 				})
@@ -686,5 +692,208 @@ func TestPowerLimitOwnerNominalReplacesASourceInFlight(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// scriptedPort answers each owner call from its script and ACKs every later one.
+// It does not return on cancellation, so a call stays with the owner until its
+// result is given.
+type scriptedPort struct {
+	semdriver.ScopedOperations
+	mu      sync.Mutex
+	script  []chan semdriver.OperationResult
+	calls   []semdriver.OperationRequest
+	entered chan struct{}
+}
+
+func (p *scriptedPort) InvokeCallBound(_ context.Context, request semdriver.OperationRequest) (semdriver.OperationResult, error) {
+	p.mu.Lock()
+	index := len(p.calls)
+	p.calls = append(p.calls, request)
+	p.mu.Unlock()
+	p.entered <- struct{}{}
+	if index < len(p.script) {
+		return <-p.script[index], nil
+	}
+	return ownerResult(operations.RouteResultProtocolAck, operation.DeliverySent), nil
+}
+
+func (p *scriptedPort) sent() []semdriver.OperationRequest {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.calls)
+}
+
+func ownerResult(status operations.RouteResult, delivery operation.DeliveryState) semdriver.OperationResult {
+	return semdriver.OperationResult{Status: semdriver.OperationStatus(status), Delivery: delivery}
+}
+
+// scriptedOwnerFeed sends the output's own writes to a scripted port. Its relay
+// is not the one of the manager's writes, which therefore do not wait for them.
+type scriptedOwnerFeed struct {
+	deadlineOwnerFeed
+	owner *scriptedPort
+	calls *operations.Relay
+}
+
+func (f scriptedOwnerFeed) PowerLimitOwnerFor(resource string, use operations.UseCase) (context.Context, string, powerLimitOwnerWrite) {
+	capture := f.captures[resource]
+	key, ok := capture.PowerLimitOwnerKey(resource, use)
+	if !ok {
+		return nil, "", nil
+	}
+	return f.ctx, key, func(ctx context.Context, write operations.LimitWrite) (operations.Outcome, error) {
+		return f.calls.CallBoundLimit(ctx, f.owner, capture, resource, use, write)
+	}
+}
+
+// newScriptedFixture has an operator's fallback of 7000 W and one scripted
+// result channel for each of the first scripted owner calls.
+func newScriptedFixture(t *testing.T, direction limitDirection, scripted int) (*DevicePowerLimitFixture, *scriptedPort) {
+	t.Helper()
+	fixture := NewDevicePowerLimitFixture(t, t.TempDir())
+	owner := &scriptedPort{entered: make(chan struct{}, 16)}
+	for range scripted {
+		owner.script = append(owner.script, make(chan semdriver.OperationResult, 1))
+	}
+	fixture.Binding.RetainSession(scriptedOwnerFeed{deadlineOwnerFeed{fixture.feed}, owner, operations.NewRelay()},
+		[]OutputPowerLimitFallback{{
+			Resource: semreg.ResourceID(direction.resource), Direction: PowerLimitDirection(direction.name),
+			Power: semreg.Quantity{Number: routerDecimal("7000"), Unit: "unit.watt"},
+		}})
+	return fixture, owner
+}
+
+// settle sends what is ready and waits until the owner holds no call.
+func settle(t *testing.T, limit *boundPowerLimit) {
+	t.Helper()
+	for until := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+		reconcileTimerTest(limit, time.Now())
+		limit.mu.Lock()
+		settled := limit.inFlight == nil && !limit.readyLocked()
+		limit.mu.Unlock()
+		if settled {
+			return
+		}
+		if time.Now().After(until) {
+			t.Fatal("the owner call did not settle")
+		}
+	}
+}
+
+func activeWrites(requests []semdriver.OperationRequest) []semdriver.OperationRequest {
+	return slices.DeleteFunc(slices.Clone(requests), isRelease)
+}
+
+// A nominal maximum that replaces the operator's value ends every write of that
+// value, whatever has happened to it, until a manager has written a limit.
+func TestOutputBindingPowerLimitNominalEndsTheEarlierWrite(t *testing.T) {
+	stages := []struct {
+		name     string
+		inFlight bool
+		result   semdriver.OperationResult
+		mayHold  bool
+	}{
+		{"not sent", false, ownerResult(operations.RouteResultRefused, operation.DeliveryNotSent), false},
+		{"in flight, then not sent", true, ownerResult(operations.RouteResultRefused, operation.DeliveryNotSent), false},
+		{"in flight, then sent with unknown result", true, ownerResult(operations.RouteResultUnknown, operation.DeliverySent), true},
+		{"in flight, then ACK", true, ownerResult(operations.RouteResultProtocolAck, operation.DeliverySent), true},
+		{"ACK", false, ownerResult(operations.RouteResultProtocolAck, operation.DeliverySent), true},
+	}
+	for _, direction := range limitDirections {
+		for _, stage := range stages {
+			for _, manager := range []string{"none", "refused", "written and deactivated"} {
+				t.Run(direction.name+"/"+stage.name+"/manager "+manager, func(t *testing.T) {
+					fixture, owner := newScriptedFixture(t, direction, 1)
+					if !stage.inFlight {
+						owner.script[0] <- stage.result
+					}
+					limit := direction.apply(t, fixture, "", "")
+					expiryReceive(t, owner.entered)
+					if !stage.inFlight {
+						settle(t, limit)
+					}
+					switch manager {
+					case "refused":
+						direction.refuseLimit(t, fixture, limit)
+					case "written and deactivated":
+						direction.writeLimit(t, fixture, limit, true)
+						direction.writeLimit(t, fixture, limit, false)
+					}
+					before := len(owner.sent())
+					limit = direction.apply(t, fixture, direction.nominalFact, "9000")
+					if stage.inFlight {
+						owner.script[0] <- stage.result
+					}
+					settle(t, limit)
+					limit = direction.apply(t, fixture, direction.nominalFact, "9000")
+					settle(t, limit)
+					managed := manager == "written and deactivated"
+					if active := activeWrites(owner.sent()[before:]); len(active) != 0 {
+						t.Fatalf("written on the change: %+v", active)
+					}
+					if ownsObligation(limit) {
+						t.Fatal("the unsent nominal maximum is owned")
+					}
+
+					// The heartbeat is lost, and later the release is due.
+					reconcileTimerTest(limit, time.Now().Add(121*time.Second))
+					settle(t, limit)
+					active := activeWrites(owner.sent()[before:])
+					if !managed {
+						if len(active) != 0 {
+							t.Fatalf("written without a manager: %+v", active)
+						}
+						if ownsObligation(limit) {
+							t.Fatal("the unsent nominal maximum is owned")
+						}
+					} else {
+						if len(active) != 1 {
+							t.Fatalf("active writes %+v, want the nominal maximum once", active)
+						}
+						sent := active[0].Arguments[0].Value.Quantity.Number
+						if direction.resource == deviceInverterResource && sent != routerDecimal("9000") && sent != (semreg.Decimal{Coefficient: "9", Exponent10: 3}) {
+							t.Fatalf("sent %+v, want 9000 W", sent)
+						}
+						if sent == owner.sent()[0].Arguments[0].Value.Quantity.Number {
+							t.Fatalf("sent the earlier value again: %+v", sent)
+						}
+					}
+					reconcileTimerTest(limit, time.Now().Add(3*time.Hour))
+					settle(t, limit)
+					releases := len(owner.sent()) - len(activeWrites(owner.sent()))
+					if (stage.mayHold || managed) && releases == 0 {
+						t.Fatal("what the device may hold was not released")
+					}
+				})
+			}
+		}
+	}
+}
+
+// A release that did not reach the device is still sent after the source has
+// become a nominal maximum.
+func TestOutputBindingPowerLimitNominalKeepsAnUndeliveredRelease(t *testing.T) {
+	for _, direction := range limitDirections {
+		t.Run(direction.name, func(t *testing.T) {
+			fixture, owner := newScriptedFixture(t, direction, 2)
+			owner.script[0] <- ownerResult(operations.RouteResultProtocolAck, operation.DeliverySent)
+			owner.script[1] <- ownerResult(operations.RouteResultRefused, operation.DeliveryNotSent)
+			limit := direction.apply(t, fixture, "", "")
+			expiryReceive(t, owner.entered)
+			settle(t, limit)
+			reconcileTimerTest(limit, time.Now().Add(121*time.Second))
+			settle(t, limit)
+			before := owner.sent()
+			if len(before) != 2 || !isRelease(before[1]) {
+				t.Fatalf("no release was tried: %+v", before)
+			}
+			limit = direction.apply(t, fixture, direction.nominalFact, "9000")
+			settle(t, limit)
+			after := owner.sent()[len(before):]
+			if len(after) != 1 || !isRelease(after[0]) {
+				t.Fatalf("sent %+v after the change, want the release", after)
+			}
+		})
 	}
 }

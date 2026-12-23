@@ -138,11 +138,11 @@ func (b *OutputBinding) serveBoundPowerLimit(result LensResult, kind eebusfacade
 		machine.follow(source)
 		// The replaced handler takes no more events before its history is read.
 		previous.retire()
-		id := managedPowerLimitID{b, result.ResourceID, use}
-		machine.remember = func() { managedPowerLimits.Store(id, machine) }
+		id := managedPowerLimitID{result.ResourceID, use}
+		machine.remember = func() { b.managed.Store(id, machine) }
 		var held bool
 		var release *operations.LimitWrite
-		if prior, ok := managedPowerLimits.Load(id); ok {
+		if prior, ok := b.managed.Load(id); ok {
 			held, release = prior.(*powerLimitMachine).history()
 			machine.managed = true
 			machine.remember()
@@ -215,15 +215,9 @@ func (limit *boundPowerLimit) followMeasurement(now time.Time) string {
 }
 
 type managedPowerLimitID struct {
-	output   *OutputBinding
 	resource string
 	use      operations.UseCase
 }
-
-// managedPowerLimits holds, for each running output, the latest machine through
-// which a manager has written a limit. It outlives a replaced setting owner, a
-// withdrawn entity and a replaced node.
-var managedPowerLimits sync.Map // managedPowerLimitID -> *powerLimitMachine
 
 // history reports whether the device still holds a limit of the output, and a
 // release that no owner has taken yet.
@@ -253,7 +247,7 @@ func (m *powerLimitMachine) refresh(source operations.Source, kind eebusfacade.P
 		m.queueUnpromptedFailsafe(m.service.Obligation(), kind)
 	}
 	// A source can become a nominal maximum and keep its value.
-	m.supersedeLocked(m.service.Obligation())
+	m.supersedeLocked()
 }
 
 func (b *OutputBinding) declaredPowerLimit(resource string, use operations.UseCase) *semreg.Quantity {
