@@ -56,6 +56,28 @@ func (b *OutputBinding) settingFeed() outputSettingFeed {
 	}
 }
 
+// managedPowerLimits keeps, for each limit, the latest machine that a manager wrote through.
+type managedPowerLimits struct {
+	mu       sync.Mutex
+	machines map[managedPowerLimitID]*powerLimitMachine
+}
+
+func (m *managedPowerLimits) store(id managedPowerLimitID, machine *powerLimitMachine) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.machines == nil {
+		m.machines = make(map[managedPowerLimitID]*powerLimitMachine)
+	}
+	m.machines[id] = machine
+}
+
+func (m *managedPowerLimits) load(id managedPowerLimitID) (*powerLimitMachine, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	machine, ok := m.machines[id]
+	return machine, ok
+}
+
 type powerLimitMachine struct {
 	mu          sync.Mutex
 	service     *operations.Service
@@ -139,11 +161,12 @@ func (b *OutputBinding) serveBoundPowerLimit(result LensResult, kind eebusfacade
 		// The replaced handler takes no more events before its history is read.
 		previous.retire()
 		id := managedPowerLimitID{result.ResourceID, use}
-		machine.remember = func() { b.managed.Store(id, machine) }
+		limits := b.retainedSession().managed
+		machine.remember = func() { limits.store(id, machine) }
 		var held bool
 		var release *operations.LimitWrite
-		if prior, ok := b.managed.Load(id); ok {
-			held, release = prior.(*powerLimitMachine).history()
+		if prior, ok := limits.load(id); ok {
+			held, release = prior.history()
 			machine.managed = true
 			machine.remember()
 		}

@@ -113,12 +113,12 @@ type OutputBinding struct {
 	runtime    Runtime
 	operations interface{}
 	fallbacks  []OutputPowerLimitFallback
-	managed    sync.Map // managedPowerLimitID -> the latest *powerLimitMachine a manager wrote through
 }
 
 type retainedBindingSession struct {
 	operations interface{}
 	diagnosis  vehiclePeerObservations
+	managed    *managedPowerLimits // kept when the operation port is replaced
 }
 
 func (b *OutputBinding) retainedSession() retainedBindingSession {
@@ -440,6 +440,9 @@ func (b *OutputBinding) RetainSession(operations interface{}, fallbacks []Output
 		}
 	}
 	retained.operations = operations
+	if retained.managed == nil {
+		retained.managed = &managedPowerLimits{}
+	}
 	b.operations = retained
 	b.fallbacks = append([]OutputPowerLimitFallback(nil), fallbacks...)
 }
