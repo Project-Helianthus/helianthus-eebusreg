@@ -11,10 +11,15 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  validate:
+  validate-part:
     # stays GitHub-hosted: the protected store's filesystem preflight fails on the Synology container (val 3, eebusreg issue)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # The parts of scripts/ci_local.sh; scripts/check_ci_parts.py compares the two.
+        part: [static, race-root, race-rest, race-tag]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,16 +34,40 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 scripts/preflight/routing.py read-result --head "${{ github.event.pull_request.head.sha }}" --base "${{ github.event.pull_request.base.sha }}"
+      # The static part downloads the modules in the toolchain boundary proof.
+      # A race part has no proof before its tests, and some of them run Go with
+      # GOPROXY=off.
+      - name: Download modules
+        if: matrix.part != 'static' && (github.event_name != 'pull_request' || steps.route.outputs.suppress != 'true')
+        run: GOWORK=off GOTOOLCHAIN=local go mod download
       - if: github.event_name != 'pull_request' || steps.route.outputs.suppress != 'true'
-        run: HELIANTHUS_EEBUSREG_MAX_GO_VERSION=1.22 GOTOOLCHAIN=local ./scripts/ci_local.sh
+        run: HELIANTHUS_EEBUSREG_MAX_GO_VERSION=1.22 GOTOOLCHAIN=local ./scripts/ci_local.sh ${{ matrix.part }}
       - name: Generate API boundary manifest
         run: GOWORK=off GOTOOLCHAIN=local go run ./internal/apiboundary -manifest "$RUNNER_TEMP/helianthus-eebusreg-api-boundary.json"
+        if: matrix.part == 'static'
       - name: Upload API boundary manifest
         uses: actions/upload-artifact@v4
+        if: matrix.part == 'static'
         with:
           name: helianthus-eebusreg-api-boundary
           path: ${{ runner.temp }}/helianthus-eebusreg-api-boundary.json
           if-no-files-found: error
+
+  # The result of all parts under the name of the check. always() keeps the job
+  # from being skipped, which GitHub would count as passed, when a part fails or
+  # is cancelled; any result other than success of every part makes it red.
+  validate:
+    needs: validate-part
+    if: ${{ always() }}
+    # stays GitHub-hosted with its parts
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          PARTS_RESULT: ${{ needs.validate-part.result }}
+        run: |
+          echo "parts: $PARTS_RESULT"
+          test "$PARTS_RESULT" = success
 
   preflight-self-test:
     runs-on: ubuntu-latest

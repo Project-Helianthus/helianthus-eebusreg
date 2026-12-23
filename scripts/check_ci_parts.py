@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Check the parts of scripts/ci_local.sh and of the job that runs them.
+
+Every step belongs to exactly one part: all work is in functions, every step_*
+function has exactly one "step <part> <function>" line, and nothing else runs
+at the top level of the script. The workflow runs exactly the script's parts,
+so no part is left out on GitHub.
+"""
+import re
+import sys
+from collections import Counter
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = "scripts/ci_local.sh"
+WORKFLOW = ".github/workflows/ci.yml"
+# The only commands that run whatever part is selected.
+PRELUDE = frozenset({
+    "set -euo pipefail",
+    'repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"',
+    'cd "$repo_root"',
+    "export GOWORK=off",
+    "export GOTOOLCHAIN=local",
+    'selected="${1:-}"',
+    'require_known_part "$@"',
+})
+PARTS = re.compile(r'parts="([a-z -]+)"')
+FUNCTION = re.compile(r"(\w+)\(\) \{")
+STEP = re.compile(r"step (\S+) (step_\w+)")
+MATRIX = re.compile(r"^ +part: \[([^\]\n]*)\]$", re.MULTILINE)
+
+
+def check(script, workflow):
+    """Return one finding per problem, and none for a correct pair."""
+    findings, parts, defined, steps = [], [], [], []
+    inside = False
+    for number, line in enumerate(script.splitlines(), 1):
+        if inside:
+            inside = line != "}"
+        elif FUNCTION.fullmatch(line):
+            inside = True
+            defined.append(FUNCTION.fullmatch(line)[1])
+        elif PARTS.fullmatch(line):
+            parts.extend(PARTS.fullmatch(line)[1].split())
+        elif STEP.fullmatch(line):
+            steps.append(STEP.fullmatch(line).groups())
+        elif line and not line.startswith("#") and line not in PRELUDE:
+            findings.append(f"{SCRIPT}:{number}: command outside a step: {line.strip()}")
+
+    used = Counter(name for _part, name in steps)
+    functions = [name for name in defined if name.startswith("step_")]
+    for name in sorted(set(functions) | set(used)):
+        if functions.count(name) != 1:
+            findings.append(f"{name}: defined {functions.count(name)} times")
+        if used[name] == 0:
+            findings.append(f"{name}: belongs to no part")
+        if used[name] > 1:
+            findings.append(f"{name}: belongs to {used[name]} parts")
+    for part, name in steps:
+        if part not in parts:
+            findings.append(f"{name}: belongs to no part, {part!r} is not one")
+    for part in parts:
+        if part not in {used_part for used_part, _name in steps}:
+            findings.append(f"part {part}: has no step")
+
+    matrix = MATRIX.findall(workflow)
+    run = [part.strip() for part in matrix[0].split(",")] if len(matrix) == 1 else []
+    if not parts or sorted(run) != sorted(parts):
+        findings.append(f"{WORKFLOW}: the matrix runs {run}, {SCRIPT} has {parts}")
+    return findings
+
+
+def main():
+    findings = check(
+        (ROOT / SCRIPT).read_text(encoding="utf-8"),
+        (ROOT / WORKFLOW).read_text(encoding="utf-8"),
+    )
+    for finding in findings:
+        print(finding)
+    print(f"CI parts: {len(findings)} findings")
+    return 1 if findings else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
