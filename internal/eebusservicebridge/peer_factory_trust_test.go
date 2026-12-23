@@ -236,12 +236,22 @@ func TestRegisteredPeerKeepsTrustFromExistingStateRoot(t *testing.T) {
 }
 
 func TestDriverNamespaceHasSurfaceNames(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	network := replayNetworkForTest(t)
 	peer := &replayPeer{ski: strings.Repeat("a", 40)}
 	instance := replayInstance(t, filepath.Join(replayRoot(t), "node"), network, string(eebusdriver.PrimaryInstance), peer)
 	site := openReplayHost(t, ctx, newReplayOwner(50), instance)
+	// Partners the test does not configure, announced as another test run on this computer announces its own.
+	others := []string{
+		startReplayPeer(t, twoHostRecording{}, network, "namespace-east", false, false).ski,
+		startReplayPeer(t, twoHostRecording{}, network, "namespace-west", false, false).ski,
+	}
+	waitReplay(t, ctx, "the driver lists the announced partners", func() bool {
+		body, err := readReplayNative(ctx, site, instance.Instance, "remotes")
+		requireReplay(t, err)
+		return strings.Contains(string(body), others[0]) && strings.Contains(string(body), others[1])
+	})
 	cut, err := site.Cut(ctx)
 	requireReplay(t, err)
 	defer func() { requireReplay(t, cut.Close()) }()
@@ -253,6 +263,8 @@ func TestDriverNamespaceHasSurfaceNames(t *testing.T) {
 		tree.EntryView:      {tree.VerbDescribe},
 	}
 	found := map[tree.EntryKind][]string{}
+	remoteNode := regexp.MustCompile(`^[0-9a-f]{40}$`)
+	left := map[string]bool{}
 	_, err = cut.Walk(ctx, host.WalkFilter{PageSize: 100}, func(entry host.WalkEntry) error {
 		descriptor := entry.Descriptor
 		if descriptor.Domain != tree.KeywordNative || descriptor.Instance.Driver != eebusdriver.Kind || descriptor.Kind == tree.EntryNode {
@@ -270,10 +282,24 @@ func TestDriverNamespaceHasSurfaceNames(t *testing.T) {
 				return fmt.Errorf("%s %s has names %+v", verb, descriptor.Ref, name)
 			}
 		}
+		if descriptor.Kind != tree.EntryView {
+			key, err := tree.ParseKey(string(descriptor.Ref))
+			if err != nil {
+				return errors.Join(fmt.Errorf("node of %s", descriptor.Ref), err)
+			}
+			// The driver names the node of a remote by its SKI. Only the entries of the other nodes are fixed.
+			if node := string(key.Node.Transport); remoteNode.MatchString(node) && node != peer.ski {
+				left[node] = true
+				return nil
+			}
+		}
 		found[descriptor.Kind] = append(found[descriptor.Kind], descriptor.Local)
 		return nil
 	})
 	requireReplay(t, err)
+	if !left[others[0]] || !left[others[1]] {
+		t.Fatalf("the walk met no node for an announced partner: left out %v, announced %q", left, others)
+	}
 	for kind, want := range map[tree.EntryKind][]string{
 		tree.EntryAttribute: {"pairing_status", "remotes", "sources"},
 		tree.EntryMethod: {
