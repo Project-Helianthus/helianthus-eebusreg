@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -228,5 +229,190 @@ func TestOperatorSocketStaleProof(t *testing.T) {
 	}
 	if _, err := parent.statChild(); !errors.Is(err, unix.ENOENT) {
 		t.Fatalf("stale socket after its proof: %v", err)
+	}
+}
+
+func openDescriptorsOf(t *testing.T, identity socketIdentity) int {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, entry := range entries {
+		descriptor, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stat unix.Stat_t
+		if unix.Fstat(descriptor, &stat) == nil && uint64(stat.Dev) == identity.device && stat.Ino == identity.inode {
+			count++
+		}
+	}
+	return count
+}
+
+func staleOwnerSocket(t *testing.T, path string) {
+	t.Helper()
+	staleSocket(t, path)
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func staleParent(t *testing.T) (*pinnedParent, string, unix.Stat_t) {
+	t.Helper()
+	path := filepath.Join(shortTempDir(t), "operator", "socket")
+	parent, err := openPinnedParent(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Close(parent.fd) })
+	staleOwnerSocket(t, path)
+	var original unix.Stat_t
+	if err := unix.Lstat(path, &original); err != nil {
+		t.Fatal(err)
+	}
+	return parent, path, original
+}
+
+func TestOperatorSocketStaleProofHoldsTheSocketUntilItsRemoval(t *testing.T) {
+	parent, _, stat := staleParent(t)
+	original := identityOfSocket(stat)
+	var atDial, atRemoval, afterRemoval int
+	parent.unlink = func(directory int, name string, flags int) error {
+		atRemoval = openDescriptorsOf(t, original)
+		err := unix.Unlinkat(directory, name, flags)
+		afterRemoval = openDescriptorsOf(t, original)
+		return err
+	}
+	if err := parent.removeStale(func(string, time.Duration) (net.Conn, error) {
+		atDial = openDescriptorsOf(t, original)
+		return nil, syscall.ECONNREFUSED
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if atDial != 1 || atRemoval != 1 || afterRemoval != 1 {
+		t.Fatalf("held descriptors at the dial %d, before the removal %d, after it %d", atDial, atRemoval, afterRemoval)
+	}
+	if left := openDescriptorsOf(t, original); left != 0 {
+		t.Fatalf("descriptors left open = %d", left)
+	}
+	if _, err := parent.statChild(); !errors.Is(err, unix.ENOENT) {
+		t.Fatalf("stale socket after its proof: %v", err)
+	}
+}
+
+func TestOperatorSocketReplacementCannotTakeTheInodeNumber(t *testing.T) {
+	parent, path, stat := staleParent(t)
+	original := identityOfSocket(stat)
+	var replacement socketIdentity
+	err := parent.removeStale(func(string, time.Duration) (net.Conn, error) {
+		for range 16 {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			staleOwnerSocket(t, path)
+			current, err := parent.statChild()
+			if err != nil {
+				t.Fatal(err)
+			}
+			replacement = current
+			if replacement.device == original.device && replacement.inode == original.inode {
+				t.Fatal("a new socket took the inode number of the checked one")
+			}
+		}
+		return nil, syscall.ECONNREFUSED
+	})
+	if err == nil {
+		t.Fatal("a replaced socket was removed")
+	}
+	if replacement.mode != original.mode || replacement.uid != original.uid {
+		t.Fatalf("replacement = %+v, original %+v", replacement, original)
+	}
+	if current, err := parent.statChild(); err != nil || current != replacement {
+		t.Fatalf("replacement socket = %+v, %v", current, err)
+	}
+}
+
+func TestOperatorSocketStaleProofComparesEveryField(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		removed bool
+		report  func(original, replacement unix.Stat_t) unix.Stat_t
+	}{
+		{"nothing", true, func(original, _ unix.Stat_t) unix.Stat_t { return original }},
+		{"device", false, func(original, _ unix.Stat_t) unix.Stat_t { original.Dev++; return original }},
+		{"inode", false, func(original, _ unix.Stat_t) unix.Stat_t { original.Ino++; return original }},
+		{"mode", false, func(original, _ unix.Stat_t) unix.Stat_t { original.Mode ^= 0o040; return original }},
+		{"owner", false, func(original, _ unix.Stat_t) unix.Stat_t { original.Uid++; return original }},
+		{"change time seconds", false, func(original, _ unix.Stat_t) unix.Stat_t { original.Ctim.Sec++; return original }},
+		{"change time nanoseconds", false, func(original, _ unix.Stat_t) unix.Stat_t { original.Ctim.Nsec++; return original }},
+		{"replacement with the same inode number, mode and owner", false, func(original, replacement unix.Stat_t) unix.Stat_t {
+			replacement.Ino = original.Ino
+			return replacement
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			parent, path, original := staleParent(t)
+			var replacement unix.Stat_t
+			parent.stat = func(_ int, _ string, stat *unix.Stat_t, _ int) error {
+				*stat = test.report(original, replacement)
+				return nil
+			}
+			err := parent.removeStale(func(string, time.Duration) (net.Conn, error) {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				staleOwnerSocket(t, path)
+				for attempt := 0; attempt < 1000; attempt++ {
+					if err := unix.Lstat(path, &replacement); err != nil {
+						t.Fatal(err)
+					}
+					if replacement.Ctim != original.Ctim {
+						return nil, syscall.ECONNREFUSED
+					}
+					time.Sleep(time.Millisecond)
+					if err := os.Chmod(path, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				t.Fatal("the change time of the replacement did not move")
+				return nil, nil
+			})
+			if (err == nil) != test.removed {
+				t.Fatalf("stale proof = %v", err)
+			}
+			if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) != test.removed {
+				t.Fatalf("replacement socket: %v", err)
+			}
+		})
+	}
+}
+
+func TestOperatorSocketListenerHoldsItsSocketUntilItsRemoval(t *testing.T) {
+	path := filepath.Join(shortTempDir(t), "operator", "socket")
+	listener, err := listenOperatorSocket(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchored := listener.(*anchoredListener)
+	identity := anchored.identity
+	var atRemoval int
+	anchored.parent.unlink = func(directory int, name string, flags int) error {
+		atRemoval = openDescriptorsOf(t, identity)
+		return unix.Unlinkat(directory, name, flags)
+	}
+	if held := openDescriptorsOf(t, identity); held != 1 {
+		t.Fatalf("held descriptors while serving = %d", held)
+	}
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if atRemoval != 1 || openDescriptorsOf(t, identity) != 0 {
+		t.Fatalf("held descriptors at the removal %d, after the close %d", atRemoval, openDescriptorsOf(t, identity))
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("socket after the close: %v", err)
 	}
 }
