@@ -195,13 +195,14 @@ func (w *world) admitCommands(remote Remote) {
 			}
 		case "coordinated_charging":
 			nodes := w.kindNodes(remote.Device, "resource.charging_session")
-			if len(nodes) == 0 {
-				node, ok := w.oneKind(remote.Device, "resource.connector")
-				if !ok {
-					w.note(remote.Device, "command_subject_missing:"+token)
-					continue
+			for _, connector := range w.kindNodes(remote.Device, "resource.connector") {
+				if !slices.ContainsFunc(nodes, func(node placedNode) bool { return node.parentSlot == connector.slot }) {
+					nodes = append(nodes, connector)
 				}
-				nodes = []placedNode{node}
+			}
+			if len(nodes) == 0 {
+				w.note(remote.Device, "command_subject_missing:"+token)
+				continue
 			}
 			w.note(remote.Device, "command_implementation_pending:energy.operation.modify_series_slot:TimeSeries")
 			for _, node := range nodes {

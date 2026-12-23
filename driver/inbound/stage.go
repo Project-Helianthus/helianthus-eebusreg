@@ -3,6 +3,7 @@ package inbound
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
@@ -269,7 +270,7 @@ func (p *Publisher) stageMembers(native driver.NativeRegistry, current, shown *w
 	for slot := range current.extras {
 		slots = append(slots, slot)
 	}
-	sort.Strings(slots)
+	slices.SortFunc(slots, current.compareSlots)
 	for _, slot := range slots {
 		node, ok := current.nodes[slot]
 		if !ok {
@@ -306,8 +307,12 @@ func (p *Publisher) nodeRef(native driver.NativeRegistry, node placedNode, id se
 	if kind == "" || node.incomplete {
 		kind = "native.incomplete"
 	}
+	local := node.publishedSlot()
+	if _, taken := p.locals[local]; taken {
+		local += "/" + kind
+	}
 	spec := driver.NodeSpec{
-		Parent: &root, Kind: semreg.DefinitionID(kind), Local: driver.NodeID(node.slot), Contract: "eebus.inbound/v1",
+		Parent: &root, Kind: semreg.DefinitionID(kind), Local: driver.NodeID(local), Contract: "eebus.inbound/v1",
 	}
 	if !node.incomplete && id != "" {
 		subject := p.scope.ref(id)
@@ -318,9 +323,9 @@ func (p *Publisher) nodeRef(native driver.NativeRegistry, node placedNode, id se
 		return driver.NodeRef{}, err
 	}
 	if p.nodes == nil {
-		p.nodes = map[string]driver.NodeRef{}
+		p.nodes, p.locals = map[string]driver.NodeRef{}, map[string]struct{}{}
 	}
-	p.nodes[node.slot] = ref
+	p.nodes[node.slot], p.locals[local] = ref, struct{}{}
 	return ref, nil
 }
 
@@ -373,6 +378,9 @@ func (w *world) sourceOf(scope Scope, fact placedFact, ids map[string]semreg.Res
 		if w.nodes[grid].kind == "resource.grid_connection" {
 			producer = ids[grid]
 		}
+	}
+	if station := ids[stationSlot(fact.device)]; station != "" && w.nodes[fact.slot].anchor != "" {
+		producer = station
 	}
 	if producer == "" {
 		producer = ids[w.identitySlot(fact.device)]

@@ -1,0 +1,240 @@
+package driver
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusservicebridge/hostsession"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
+)
+
+const compositionDevice = "synthetic-composite"
+
+type composedReading struct {
+	address                  []uint64
+	entityType, actor        string
+	field, phase, text, unit string
+}
+
+func composedElectrical() []composedReading {
+	grid, station, vehicle := []uint64{3}, []uint64{4}, []uint64{4, 1}
+	inverter, battery := []uint64{5}, []uint64{6}
+	gridType, gridActor := "GridConnectionPointOfPremises", "GridConnectionPoint"
+	return []composedReading{
+		{grid, gridType, gridActor, "power", "", "15e2", "W"},
+		{grid, gridType, gridActor, "energyConsumed", "", "90e0", "Wh"},
+		{grid, gridType, gridActor, "currentPerPhase", "a", "6e0", "A"},
+		{station, "EVSE", "EVSE", "power", "", "37e2", "W"},
+		{station, "EVSE", "EVSE", "operatingState", "", "normalOperation", ""},
+		{vehicle, "EV", "EV", "connected", "", "true", ""},
+		{vehicle, "EV", "EV", "chargeState", "", "normalOperation", ""},
+		{vehicle, "EV", "EV", "currentPerPhase", "a", "16e0", "A"},
+		{vehicle, "EV", "EV", "energyCharged", "", "2e3", "Wh"},
+		{vehicle, "EV", "EV", "stateOfCharge", "", "55e0", "%"},
+		{vehicle, "EV", "EV", "phasesConnected", "", "3e0", ""},
+		{inverter, "Inverter", "MonitoredUnit", "frequency", "", "50e0", "Hz"},
+		{inverter, "Inverter", "MonitoredUnit", "currentPerPhase", "c", "4e0", "A"},
+		{battery, "Battery", "Battery", "power", "", "24e2", "W"},
+		{battery, "Battery", "Battery", "powerPerPhase", "b", "23e2", "W"},
+		{battery, "Battery", "Battery", "currentPerPhase", "b", "10e0", "A"},
+		{battery, "Battery", "Battery", "voltagePerPhase", "b", "231e0", "V"},
+		{battery, "Battery", "Battery", "energyConsumed", "", "11e0", "Wh"},
+		{battery, "Battery", "Battery", "energyProduced", "", "12e0", "Wh"},
+		{battery, "Battery", "Battery", "frequency", "", "49e0", "Hz"},
+	}
+}
+
+func compositionNotice(ski string, heating, electrical bool) eebusfacade.RemoteSourceNotice {
+	notice := eebusfacade.RemoteSourceNotice{Kind: eebusfacade.RemoteSourceQualifiedReadings, SKI: ski, Generation: 4}
+	if heating {
+		values := []composedReading{
+			{address: []uint64{1}, entityType: "HeatingZone", field: "air_temperature", text: "20", unit: "degC"},
+			{address: []uint64{2}, entityType: "DHWCircuit", field: "dhw_temperature", text: "48", unit: "degC"},
+		}
+		notice.Heating = slices.Grow(notice.Heating, len(values))[:len(values)]
+		for index, value := range values {
+			got := &notice.Heating[index]
+			got.Device, got.Entity, got.EntityType = compositionDevice, value.address, value.entityType
+			got.Field, got.Text, got.Unit, got.Carrier = value.field, value.text, value.unit, "notify"
+			got.Feature, got.Generation, got.ObservedAt = 1, 4, time.Unix(4, 0)
+		}
+	}
+	if !electrical {
+		return notice
+	}
+	notice.Monitored.Device, notice.Monitored.Generation = compositionDevice, 4
+	entities := make(map[string]int)
+	for _, value := range composedElectrical() {
+		key := fmt.Sprint(value.address)
+		index, exists := entities[key]
+		if !exists {
+			index = len(entities)
+			entities[key] = index
+			notice.Monitored.Entities = slices.Grow(notice.Monitored.Entities, 1)[:index+1]
+			entity := &notice.Monitored.Entities[index]
+			entity.Entity, entity.EntityType, entity.Actor = value.address, value.entityType, value.actor
+		}
+		entity := &notice.Monitored.Entities[index]
+		at := len(entity.Readings)
+		entity.Readings = slices.Grow(entity.Readings, 1)[:at+1]
+		reading := &entity.Readings[at]
+		reading.Field, reading.Phase, reading.Text, reading.Unit = value.field, value.phase, value.text, value.unit
+		reading.Selector, reading.Carrier, reading.ObservedAt = "value/"+value.field+"/"+value.phase, "notify", time.Unix(4, 0)
+	}
+	notice.BatterySOC = []eebusfacade.QualifiedBatterySOC{{
+		Device: compositionDevice, Entity: []uint64{6}, Feature: 7, Measurement: 9, Generation: 4,
+		ObservedAt: time.Unix(4, 0), Carrier: "notify", Coefficient: 67,
+	}}
+	return notice
+}
+
+type composed struct {
+	facts     map[string][]string
+	resources []string
+}
+
+func readComposed(t *testing.T, session semdriver.Session) composed {
+	t.Helper()
+	cut, err := session.SemanticInput().Capture(context.Background(), semdriver.Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := composed{facts: map[string][]string{}}
+	for _, snapshot := range cut.Snapshots {
+		kinds := map[string]string{}
+		for _, resource := range snapshot.Resources {
+			kinds[string(resource.ResourceID)] = strings.TrimPrefix(string(resource.Kind), "resource.")
+			if resource.State == semreg.ResourceCurrent {
+				out.resources = append(out.resources, string(resource.Kind)+" "+string(resource.ResourceID))
+			}
+		}
+		for _, fact := range snapshot.Facts {
+			subject := ""
+			for _, dimension := range fact.Key.Dimensions {
+				if dimension.Value.Text != nil && kinds[*dimension.Value.Text] != "" {
+					subject = kinds[*dimension.Value.Text]
+				}
+			}
+			key := subject + " " + string(fact.Key.FactID)
+			for _, candidate := range fact.Candidates {
+				value := "no-value"
+				switch got := candidate.Value; {
+				case got == nil:
+				case got.Quantity != nil:
+					value = fmt.Sprintf("%se%d", got.Quantity.Number.Coefficient, got.Quantity.Number.Exponent10)
+				case got.Symbol != nil:
+					value = got.Symbol.Token
+				}
+				out.facts[key] = append(out.facts[key], value)
+			}
+		}
+	}
+	for key := range out.facts {
+		slices.Sort(out.facts[key])
+	}
+	slices.Sort(out.resources)
+	return out
+}
+
+func composedMonitoring(t *testing.T) (semdriver.Session, *peerMonitoring) {
+	t.Helper()
+	session := hostsession.Open(t, Kind, "composition", NewFactory().Descriptor())
+	monitoring := new(peerMonitoring)
+	if err := monitoring.start(session); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(monitoring.close)
+	return session, monitoring
+}
+
+func TestManagedHeatingAndElectricalValuesStandSideBySide(t *testing.T) {
+	ski := strings.Repeat("a", 40)
+	want := map[string][]string{
+		"zone thermal.measurement.air_temperature":               {"29315e-2"},
+		"domestic_hot_water thermal.measurement.dhw_temperature": {"32115e-2"},
+		"grid_connection infrastructure.power.pcc":               {"15e2"},
+		"meter infrastructure.energy.import":                     {"396e2", "324e3"},
+		"meter infrastructure.energy.export":                     {"432e2"},
+		"evse evse.ac.total_active_power":                        {"37e2"},
+		"evse evse.status.fault":                                 {"clear"},
+		"evse evse.status.readiness":                             {"ready"},
+		"connector evse.status.connection":                       {"connected"},
+		"connector evse.status.charging":                         {"charging"},
+		"connector evse.status.state":                            {"plugged_in_charging"},
+		"connector evse.ac.connected_phases":                     {"3e0"},
+		"charging_session evse.energy.session":                   {"72e5"},
+		"vehicle evse.vehicle.state_of_charge":                   {"55e-2"},
+		"phase evse.ac.current":                                  {"16e0"},
+		"inverter pv.ac.frequency":                               {"5e1"},
+		"phase pv.ac.current":                                    {"4e0"},
+		"battery_pack storage.state.soc":                         {"67e-2"},
+		"phase infrastructure.ac.active_power":                   {"23e2"},
+		"phase infrastructure.ac.current":                        {"1e1", "6e0"},
+		"phase infrastructure.ac.voltage":                        {"231e0"},
+	}
+	_, alone := composedMonitoring(t)
+	if err := alone.source(compositionNotice(ski, false, true)); err != nil {
+		t.Fatal(err)
+	}
+	electricalResources := readComposed(t, alone.session).resources
+
+	var resources []string
+	for _, order := range []struct {
+		name  string
+		first *eebusfacade.RemoteSourceNotice
+	}{
+		{name: "together"},
+		{name: "heating first", first: ptr(compositionNotice(ski, true, false))},
+		{name: "electrical first", first: ptr(compositionNotice(ski, false, true))},
+	} {
+		t.Run(order.name, func(t *testing.T) {
+			session, monitoring := composedMonitoring(t)
+			if order.first != nil {
+				if err := monitoring.source(*order.first); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := monitoring.source(compositionNotice(ski, true, true)); err != nil {
+				t.Fatal(err)
+			}
+			got := readComposed(t, session)
+			for key := range want {
+				slices.Sort(want[key])
+			}
+			if !maps.EqualFunc(got.facts, want, slices.Equal[[]string]) {
+				t.Errorf("semantic read = %q", got.facts)
+				for key, values := range want {
+					if !slices.Equal(got.facts[key], values) {
+						t.Errorf("%s = %q, want %q", key, got.facts[key], values)
+					}
+				}
+			}
+			for _, resource := range electricalResources {
+				if !slices.Contains(got.resources, resource) {
+					t.Errorf("electrical resource changed beside heating: %s of %q", resource, got.resources)
+				}
+			}
+			if resources == nil {
+				resources = got.resources
+			} else if !slices.Equal(got.resources, resources) {
+				t.Errorf("resources depend on the order of arrival: %q, want %q", got.resources, resources)
+			}
+			stopped := eebusfacade.RemoteSourceNotice{Kind: eebusfacade.RemoteSourceGenerationStopped, SKI: ski, Generation: 4}
+			if err := monitoring.source(stopped); err != nil {
+				t.Fatal(err)
+			}
+			if after := readComposed(t, session); len(after.facts) != 0 {
+				t.Errorf("values survived the disconnect: %q", after.facts)
+			}
+		})
+	}
+}
+
+func ptr[T any](value T) *T { return &value }

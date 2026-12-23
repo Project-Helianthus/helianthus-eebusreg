@@ -783,8 +783,11 @@ func TestPairedBatteryKeepsOnePackWithItsStateOfCharge(t *testing.T) {
 	), current(2)))
 	got.peer.Send(entity, reply, wired(model.ElectricalConnectionPhaseNameTypeA, 2))
 	got.peer.Send(entity, reply, values(1, 55, 2, 4))
-	facts := got.read()
-	if len(facts) != 1 || len(facts["battery_pack storage.state.soc"]) != 1 {
-		t.Fatalf("semantic read = %q, want the state of charge of one pack only", facts)
+	got.require(map[string][]string{
+		"battery_pack storage.state.soc":  {"55e-2 ratio"},
+		"phase infrastructure.ac.current": {"4 ampere"},
+	})
+	if facts := got.read(); len(facts) != 2 {
+		t.Fatalf("semantic read = %q, want one pack and the current of its unit", facts)
 	}
 }

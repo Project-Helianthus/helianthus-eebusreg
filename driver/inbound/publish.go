@@ -16,6 +16,7 @@ type Publisher struct {
 	pass     chan struct{} // holds one token: one publication pass runs at a time
 	world    *world
 	nodes    map[string]driver.NodeRef
+	locals   map[string]struct{}
 	members  map[string]struct{}
 	methods  map[string]struct{}
 	commands map[string]func(kind, operation, feature, entity, value string) error

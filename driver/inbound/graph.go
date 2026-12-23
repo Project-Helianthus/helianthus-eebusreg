@@ -55,7 +55,7 @@ func (scope Scope) nodeKey(node placedNode, parent semreg.ResourceID) driver.Nod
 		Driver:       driverKind,
 		Instance:     driver.InstanceKey(scope.Instance),
 		Kind:         semreg.DefinitionID(node.kind),
-		Anchor:       driver.AnchorKey{Slot: node.slot, Parent: parent},
+		Anchor:       driver.AnchorKey{Slot: node.publishedSlot(), Parent: parent},
 	}
 }
 
@@ -321,7 +321,7 @@ func (w *world) memberViews(scope Scope) []MemberView {
 	}
 	sort.Slice(views, func(i, j int) bool {
 		if views[i].Member.Key.Node != views[j].Member.Key.Node {
-			return views[i].Member.Key.Node < views[j].Member.Key.Node
+			return w.compareSlots(string(views[i].Member.Key.Node), string(views[j].Member.Key.Node)) < 0
 		}
 		return views[i].Member.Key.Local < views[j].Member.Key.Local
 	})
@@ -484,7 +484,11 @@ func settingInstances(operationID, slot, selector string) (semreg.ServiceInstanc
 func settingRoute(scope Scope, ids map[string]semreg.ResourceID, device, slot, elementFact, operationID, feature, path string, generation uint64) driver.SettingRoute {
 	sourceID, epoch, _ := deviceBinding(scope, device)
 	element := driver.Element{Subject: scope.ref(ids[slot]), Key: factKey(elementFact, ids[slot])}
-	producer := scope.ref(ids[deviceSlot(device)])
+	owner := ids[deviceSlot(device)]
+	if owner == "" {
+		owner = ids[stationSlot(device)]
+	}
+	producer := scope.ref(owner)
 	source := driver.SourceRef{For: element, Producer: producer, PathKey: path}
 	return driver.SettingRoute{
 		For: element, Operation: thermalRef(operationID), Owner: source,

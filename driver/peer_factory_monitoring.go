@@ -247,6 +247,7 @@ func appendBatterySOC(remote *inbound.Remote, values []eebusfacade.QualifiedBatt
 		entity.Readings = append(entity.Readings, inbound.Reading{
 			Field: "stateOfCharge", Text: fmt.Sprintf("%de%d", value.Coefficient, value.Scale), Unit: "pct",
 			Carrier: value.Carrier, Generation: value.Generation, ObservedUnix: value.ObservedAt.UnixNano(),
+			WithdrawOnStop: true, WithdrawOnAbsence: true,
 			Feature: fmt.Sprintf("ski/%s/measurement/%d/value/%d", remote.SKI, value.Feature, value.Measurement),
 		})
 	}

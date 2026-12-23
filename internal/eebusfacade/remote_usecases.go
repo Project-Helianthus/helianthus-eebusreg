@@ -163,7 +163,7 @@ type remoteRetainedRemote struct {
 	deviceAddress string
 	deviceType    string
 	entities      map[string]*remoteRetainedEntity
-	vehicleLeft   remoteRetainedValue
+	vehiclesLeft  map[string]remoteRetainedValue
 }
 
 type remoteUseCases struct {
@@ -410,7 +410,9 @@ func (entity *remoteRetainedEntity) recordElectricalAndText(data any, value remo
 	case *spinemodel.ElectricalConnectionDescriptionListDataType:
 		for _, item := range data.ElectricalConnectionDescriptionData {
 			if item.AcConnectedPhases != nil {
-				entity.named["phasesConnected"] = value.asNumber(float64(*item.AcConnectedPhases))
+				connectedPhases := value.asNumber(float64(*item.AcConnectedPhases))
+				connectedPhases.decimal = fmt.Sprintf("%de0", *item.AcConnectedPhases)
+				entity.named["phasesConnected"] = connectedPhases
 			}
 		}
 	case *spinemodel.ElectricalConnectionCharacteristicListDataType:

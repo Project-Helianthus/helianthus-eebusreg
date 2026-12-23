@@ -9,12 +9,12 @@ import (
 )
 
 func resourceRecord(scope Scope, node placedNode, id, parent semreg.ResourceID) (semreg.Resource, error) {
-	proof, err := proofFor(node.slot, node.kind)
+	proof, err := proofFor(node.publishedSlot(), node.kind)
 	if err != nil {
 		return semreg.Resource{}, err
 	}
 	source, epoch, binding := deviceBinding(scope, node.device)
-	slot := node.slot
+	slot := node.publishedSlot()
 	class := node.anchor
 	if class == "" {
 		class = semreg.AnchorFunction
@@ -34,7 +34,7 @@ func resourceRecord(scope Scope, node placedNode, id, parent semreg.ResourceID) 
 		Kind:       semreg.DefinitionID(node.kind),
 		Anchor:     anchor,
 		State:      state,
-		Origin:     nativeOrigin(semreg.OriginID(opaqueID("origin.", node.slot)), source, epoch, binding, proof),
+		Origin:     nativeOrigin(semreg.OriginID(opaqueID("origin.", slot)), source, epoch, binding, proof),
 		Revision:   revision,
 	}, nil
 }

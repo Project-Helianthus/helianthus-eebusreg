@@ -104,20 +104,22 @@ func (remote *remoteRetainedRemote) qualifiedMonitored(session uint64) monitored
 		}
 		out.Entities = append(out.Entities, entity)
 	}
-	rankChargerPhases(out.Entities)
+	rankChargerPhases(out.Entities, remote.chargerOf)
 	return out
 }
 
 func (remote *remoteRetainedRemote) completeChargingStation(qualified map[string]monitoredEntity, session uint64) {
-	vehicle := false
+	occupied := make(map[string]bool)
 	for _, slot := range remoteSortedKeys(qualified) {
 		entity := qualified[slot]
 		if entity.EntityType != string(spinemodel.EntityTypeTypeEV) {
 			continue
 		}
-		vehicle = vehicle || slices.ContainsFunc(entity.Readings, func(reading monitoredReading) bool {
+		if slices.ContainsFunc(entity.Readings, func(reading monitoredReading) bool {
 			return reading.Field == monitoredConnectedField
-		})
+		}) {
+			occupied[remote.chargerOf(entity.Entity)] = true
+		}
 		for key, parent := range remote.entities {
 			if _, known := qualified[key]; !known && parent.entityType == string(spinemodel.EntityTypeTypeEVSE) &&
 				slices.Equal(parent.address, entity.Parent) {
@@ -125,13 +127,10 @@ func (remote *remoteRetainedRemote) completeChargingStation(qualified map[string
 			}
 		}
 	}
-	left := remote.vehicleLeft
-	if vehicle || left.session != session || left.at.IsZero() {
-		return
-	}
 	for _, slot := range remoteSortedKeys(remote.entities) {
-		station := remote.entities[slot]
-		if station.entityType != string(spinemodel.EntityTypeTypeEVSE) {
+		station, left := remote.entities[slot], remote.vehiclesLeft[slot]
+		if station.entityType != string(spinemodel.EntityTypeTypeEVSE) || occupied[slot] ||
+			left.session != session || left.at.IsZero() {
 			continue
 		}
 		entity, known := qualified[slot]
@@ -143,11 +142,29 @@ func (remote *remoteRetainedRemote) completeChargingStation(qualified map[string
 			Selector: monitoredConnectedSource, ObservedAt: left.at,
 		})
 		qualified[slot] = entity
-		return
 	}
 }
 
-func rankChargerPhases(entities []monitoredEntity) {
+func (remote *remoteRetainedRemote) chargerOf(address []uint64) string {
+	charger, depth, only, chargers := "", 0, "", 0
+	for _, slot := range remoteSortedKeys(remote.entities) {
+		station := remote.entities[slot]
+		if station.entityType != string(spinemodel.EntityTypeTypeEVSE) {
+			continue
+		}
+		only, chargers = slot, chargers+1
+		if length := len(station.address); length > depth && length <= len(address) &&
+			slices.Equal(station.address, address[:length]) {
+			charger, depth = slot, length
+		}
+	}
+	if charger == "" && chargers == 1 {
+		return only
+	}
+	return charger
+}
+
+func rankChargerPhases(entities []monitoredEntity, chargerOf func([]uint64) string) {
 	claimed := make(map[string]bool)
 	for _, kind := range []spinemodel.EntityTypeType{spinemodel.EntityTypeTypeEV, spinemodel.EntityTypeTypeEVSE} {
 		taken := make(map[string]bool)
@@ -160,14 +177,14 @@ func rankChargerPhases(entities []monitoredEntity) {
 				if reading.Phase == "" {
 					return false
 				}
-				key := reading.Field + "/" + reading.Phase
+				key := chargerOf(entity.Entity) + "/" + reading.Field + "/" + reading.Phase
 				duplicate := taken[key]
 				taken[key] = true
 				return duplicate
 			})
 			for position := range entity.Readings {
 				reading := &entity.Readings[position]
-				if reading.Phase != "" && claimed[reading.Field+"/"+reading.Phase] {
+				if reading.Phase != "" && claimed[chargerOf(entity.Entity)+"/"+reading.Field+"/"+reading.Phase] {
 					reading.Rank = monitoredRankSecondary
 				}
 			}
@@ -367,7 +384,10 @@ func (remote *remoteRetainedRemote) noteVehicleDeparture(key string, left remote
 		}
 		announcement, ok := entity.announcements[spinemodel.UseCaseNameTypeEVCommissioningAndConfiguration]
 		if ok && announcement.announced.session == left.session && slices.Contains(announcement.scenarios, 1) {
-			remote.vehicleLeft = left
+			if remote.vehiclesLeft == nil {
+				remote.vehiclesLeft = make(map[string]remoteRetainedValue)
+			}
+			remote.vehiclesLeft[remote.chargerOf(entity.address)] = left
 		}
 	}
 }
