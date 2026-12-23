@@ -3,6 +3,7 @@ package eebusfacade_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -267,8 +268,9 @@ func values(pairs ...int64) *model.MeasurementListDataType {
 	out := &model.MeasurementListDataType{}
 	for index := 0; index < len(pairs); index += 2 {
 		id, number := model.MeasurementIdType(pairs[index]), model.NumberType(pairs[index+1])
+		kind := model.MeasurementValueTypeTypeValue
 		out.MeasurementData = append(out.MeasurementData, model.MeasurementDataType{
-			MeasurementId: &id, Value: &model.ScaledNumberType{Number: &number},
+			MeasurementId: &id, ValueType: &kind, Value: &model.ScaledNumberType{Number: &number},
 		})
 	}
 	return out
@@ -656,6 +658,113 @@ func TestPairedReadingsThatAreNotUsableStayOut(t *testing.T) {
 	got.peer.Send(entity, notify, values(1, 1700))
 	if facts := got.read(); len(facts["grid_connection infrastructure.power.pcc"]) != 0 {
 		t.Fatalf("a value without the use case of this session was published: %q", facts)
+	}
+}
+
+func TestPairedReadingsThatThePeerFailsOrRemovesAreWithdrawn(t *testing.T) {
+	const (
+		powerKey     = "grid_connection infrastructure.power.pcc"
+		frequencyKey = "grid_connection infrastructure.ac.frequency"
+		currentKey   = "phase infrastructure.ac.current"
+	)
+	entity := []uint{1}
+	rows := descriptions(power(1, model.ScopeTypeTypeACPowerTotal), frequency(2), current(3))
+	failed := func(state model.MeasurementValueStateType) *model.MeasurementListDataType {
+		out := values(1, 0, 3, 0)
+		for index := range out.MeasurementData {
+			out.MeasurementData[index].Value, out.MeasurementData[index].ValueState = nil, &state
+		}
+		return out
+	}
+	withdrawn := map[string][]string{powerKey: nil, currentKey: {"6 ampere"}, frequencyKey: {"49 hertz"}}
+	for name, test := range map[string]struct {
+		withdraw func(*monitoredSite)
+		want     map[string][]string
+	}{
+		"error without a value": {
+			withdraw: func(got *monitoredSite) {
+				got.peer.Send(entity, notify, failed(model.MeasurementValueStateTypeError))
+			},
+			want: map[string][]string{powerKey: nil, currentKey: nil, frequencyKey: {"5e1 hertz"}},
+		},
+		"out of range without a value": {
+			withdraw: func(got *monitoredSite) {
+				got.peer.Send(entity, notify, failed(model.MeasurementValueStateTypeOutofrange))
+			},
+			want: map[string][]string{powerKey: nil, currentKey: nil, frequencyKey: {"5e1 hertz"}},
+		},
+		"full value list without the row": {
+			withdraw: func(got *monitoredSite) { got.peer.Send(entity, reply, values(2, 49, 3, 6)) },
+			want:     withdrawn,
+		},
+		"full description list without the row": {
+			withdraw: func(got *monitoredSite) {
+				got.peer.Send(entity, reply, descriptions(frequency(2), current(3)))
+				got.peer.Send(entity, notify, values(2, 49))
+			},
+			want: withdrawn,
+		},
+		"deleted value": {
+			withdraw: func(got *monitoredSite) {
+				got.peer.Delete(entity, 1, values())
+				got.peer.Send(entity, notify, values(2, 49))
+			},
+			want: withdrawn,
+		},
+		"deleted description": {
+			withdraw: func(got *monitoredSite) {
+				got.peer.Delete(entity, 1, descriptions())
+				got.peer.Send(entity, notify, values(2, 49))
+			},
+			want: withdrawn,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := openMonitoredSite(t)
+			got.peer.Add(model.EntityTypeTypeGridConnectionPointOfPremises, entity...)
+			got.peer.Announce(eebusfacade.MonitoredSupportForTest{
+				Entity: entity, Actor: model.UseCaseActorTypeGridConnectionPoint,
+				UseCase: model.UseCaseNameTypeMonitoringOfGridConnectionPoint, Scenarios: 7,
+			})
+			got.peer.Send(entity, reply, rows)
+			got.peer.Send(entity, reply, wired(model.ElectricalConnectionPhaseNameTypeA, 3))
+			got.peer.Send(entity, reply, values(1, 1500, 2, 50, 3, 6))
+			got.require(map[string][]string{powerKey: {"15e2 watt"}, currentKey: {"6 ampere"}, frequencyKey: {"5e1 hertz"}})
+			test.withdraw(got)
+			got.require(test.want)
+		})
+	}
+}
+
+func TestPairedReadingsRenumberedAfterAReconnectArePublished(t *testing.T) {
+	var last eebusfacade.RemoteSourceNotice
+	peer := eebusfacade.NewMonitoredPeerForTest(t, strings.Repeat("a", 40), func(notice eebusfacade.RemoteSourceNotice) {
+		last = notice
+	})
+	entity, vehicle := []uint{1}, []uint{2}
+	peer.Add(model.EntityTypeTypeGridConnectionPointOfPremises, entity...)
+	peer.Add(model.EntityTypeTypeEV, vehicle...)
+	session := func(id uint, identifierType model.IdentificationTypeType, watt int64) {
+		peer.Announce(eebusfacade.MonitoredSupportForTest{
+			Entity: entity, Actor: model.UseCaseActorTypeGridConnectionPoint,
+			UseCase: model.UseCaseNameTypeMonitoringOfGridConnectionPoint, Scenarios: 7,
+		}, eebusfacade.MonitoredSupportForTest{
+			Entity: vehicle, Actor: model.UseCaseActorTypeEV,
+			UseCase: model.UseCaseNameTypeEVCommissioningAndConfiguration, Scenarios: 8,
+		})
+		row, name := model.IdentificationIdType(1), model.IdentificationValueType("synthetic-"+string(identifierType))
+		peer.Send(vehicle, reply, &model.IdentificationListDataType{IdentificationData: []model.IdentificationDataType{
+			{IdentificationId: &row, IdentificationType: &identifierType, IdentificationValue: &name},
+		}})
+		peer.Send(entity, reply, descriptions(power(id, model.ScopeTypeTypeACPowerTotal)))
+		peer.Send(entity, reply, values(int64(id), watt))
+	}
+	session(1, model.IdentificationTypeTypeEui48, 1500)
+	peer.Reconnect(2)
+	session(5, model.IdentificationTypeTypeEui64, 1700)
+	if got := fmt.Sprintf("%v", last.Monitored); !strings.Contains(got, "power") || !strings.Contains(got, "1700e0") ||
+		!strings.Contains(got, "measurement/5") || !strings.Contains(got, "synthetic-"+string(model.IdentificationTypeTypeEui64)) {
+		t.Fatalf("monitored values = %s", got)
 	}
 }
 

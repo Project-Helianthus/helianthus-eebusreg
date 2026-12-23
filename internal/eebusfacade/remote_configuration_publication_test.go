@@ -966,7 +966,33 @@ func (peer *MonitoredPeerForTest) Announce(supports ...MonitoredSupportForTest) 
 	peer.rig.publishDirect(peer.t, peer.rig.useCaseEvent(data, spinemodel.CmdClassifierTypeReply))
 }
 
+// Send delivers each list in full, except a measurement value notification, which is a partial list.
 func (peer *MonitoredPeerForTest) Send(address []uint, classifier spinemodel.CmdClassifierType, data any) {
+	peer.t.Helper()
+	var partial *spinemodel.FilterType
+	if _, rows := data.(*spinemodel.MeasurementListDataType); rows && classifier == spinemodel.CmdClassifierTypeNotify {
+		partial = spinemodel.NewFilterTypePartial()
+	}
+	peer.send(address, classifier, data, partial, nil)
+}
+
+// Delete notifies a delete of one measurement row.
+func (peer *MonitoredPeerForTest) Delete(address []uint, id uint, data any) {
+	peer.t.Helper()
+	selected := spinemodel.MeasurementIdType(id)
+	filter := &spinemodel.FilterType{CmdControl: &spinemodel.CmdControlType{Delete: &spinemodel.ElementTagType{}}}
+	switch data.(type) {
+	case *spinemodel.MeasurementListDataType:
+		filter.MeasurementListDataSelectors = &spinemodel.MeasurementListDataSelectorsType{MeasurementId: &selected}
+	case *spinemodel.MeasurementDescriptionListDataType:
+		filter.MeasurementDescriptionListDataSelectors = &spinemodel.MeasurementDescriptionListDataSelectorsType{MeasurementId: &selected}
+	}
+	peer.send(address, spinemodel.CmdClassifierTypeNotify, data, nil, filter)
+}
+
+func (peer *MonitoredPeerForTest) send(
+	address []uint, classifier spinemodel.CmdClassifierType, data any, partial, deletion *spinemodel.FilterType,
+) {
 	peer.t.Helper()
 	peer.tick()
 	var function spinemodel.FunctionType
@@ -1008,6 +1034,7 @@ func (peer *MonitoredPeerForTest) Send(address []uint, classifier spinemodel.Cmd
 	peer.rig.publishDirect(peer.t, spineapi.EventPayload{
 		Ski: peer.rig.ski, EventType: spineapi.EventTypeDataChange, ChangeType: spineapi.ElementChangeUpdate,
 		Device: peer.rig.peer, Entity: entity, Feature: feature, Function: function, CmdClassifier: &classifier, Data: data,
+		FilterPartial: partial, FilterDelete: deletion,
 	})
 }
 

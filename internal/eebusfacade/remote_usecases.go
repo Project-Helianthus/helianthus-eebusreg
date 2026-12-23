@@ -152,6 +152,9 @@ type remoteRetainedEntity struct {
 	limits        map[uint]map[string]remoteRetainedValue
 	requested     uint64
 	aggregate     aggregateEvidence
+
+	descriptionRows map[uint]remoteListRow[spinemodel.MeasurementDescriptionDataType]
+	measurementRows map[uint]remoteListRow[spinemodel.MeasurementDataType]
 }
 
 type remoteRetainedRemote struct {
@@ -339,21 +342,9 @@ func (entity *remoteRetainedEntity) record(payload spineapi.EventPayload, value 
 		*spinemodel.SetpointListDataType, *spinemodel.HvacSystemFunctionSetpointRelationListDataType:
 		entity.recordRoomSetpoint(payload, value)
 	case *spinemodel.MeasurementDescriptionListDataType:
-		entity.recordMeasurementDescriptions(data, value.session)
+		entity.recordMeasurementDescriptions(payload, data, value.session)
 	case *spinemodel.MeasurementListDataType:
-		for _, item := range data.MeasurementData {
-			if item.MeasurementId == nil || item.Value == nil || item.Value.Number == nil {
-				continue
-			}
-			if item.ValueType != nil && *item.ValueType != spinemodel.MeasurementValueTypeTypeValue {
-				continue
-			}
-			observed := value.asNumber(item.Value.GetValue())
-			if item.ValueState == nil || *item.ValueState == spinemodel.MeasurementValueStateTypeNormal {
-				observed = value.asScaled(item.Value)
-			}
-			entity.measurements[uint(*item.MeasurementId)] = observed
-		}
+		entity.recordMeasurements(payload, data, value)
 	case *spinemodel.DeviceConfigurationKeyValueDescriptionListDataType, *spinemodel.DeviceConfigurationKeyValueListDataType:
 		entity.recordConfiguration(payload, value)
 	default:
@@ -399,19 +390,6 @@ func remoteDeref[T any](item *T) (zero T) {
 		return zero
 	}
 	return *item
-}
-
-func (entity *remoteRetainedEntity) recordMeasurementDescriptions(
-	data *spinemodel.MeasurementDescriptionListDataType, session uint64,
-) {
-	for _, item := range data.MeasurementDescriptionData {
-		if item.MeasurementId != nil {
-			entity.descriptions[uint(*item.MeasurementId)] = remoteRetainedDescription{
-				measurement: remoteDeref(item.MeasurementType), commodity: remoteDeref(item.CommodityType),
-				scope: remoteDeref(item.ScopeType), unit: string(remoteDeref(item.Unit)), session: session,
-			}
-		}
-	}
 }
 
 func (entity *remoteRetainedEntity) recordElectricalAndText(data any, value remoteRetainedValue) {

@@ -2,6 +2,7 @@ package eebusfacade
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -183,7 +184,26 @@ func (entity *remoteRetainedEntity) monitoredEntity(actor string) monitoredEntit
 	}
 }
 
+// ofSession is a view of the entity without the entries an earlier session left, so they cannot win a selection.
+func (entity *remoteRetainedEntity) ofSession(session uint64) *remoteRetainedEntity {
+	out := *entity
+	out.descriptions = maps.Clone(entity.descriptions)
+	maps.DeleteFunc(out.descriptions, func(_ uint, row remoteRetainedDescription) bool { return row.session != session })
+	earlier := func(value remoteRetainedValue) bool { return value.session != session }
+	out.measurements = maps.Clone(entity.measurements)
+	maps.DeleteFunc(out.measurements, func(_ uint, value remoteRetainedValue) bool { return earlier(value) })
+	out.named = maps.Clone(entity.named)
+	maps.DeleteFunc(out.named, func(_ string, value remoteRetainedValue) bool { return earlier(value) })
+	out.limits = make(map[uint]map[string]remoteRetainedValue, len(entity.limits))
+	for id, limits := range entity.limits {
+		out.limits[id] = maps.Clone(limits)
+		maps.DeleteFunc(out.limits[id], func(_ string, value remoteRetainedValue) bool { return earlier(value) })
+	}
+	return &out
+}
+
 func (entity *remoteRetainedEntity) qualifiedMonitored(session uint64) (monitoredEntity, bool) {
+	entity = entity.ofSession(session)
 	actor := ""
 	var readings []monitoredReading
 	seen := make(map[string]bool)
