@@ -16,7 +16,17 @@ type elecRow struct {
 	ratio       bool
 	symbols     map[string]string
 	member      string
+	sign        signRule
+	witnessed   bool
 }
+
+type signRule uint8
+
+const (
+	unsigned signRule = iota
+	consumeUnchanged
+	consumeNegated
+)
 
 var communicationSymbols = map[string]string{
 	"iec61851":      "iec_61851",
@@ -71,13 +81,13 @@ func findElectricalRow(entityType, field string) (elecRow, bool) {
 func gridElectricalRows() []elecRow {
 	return []elecRow{
 		{entity: "GridConnectionPointOfPremises", field: "powerLimitationFactor", target: "self", fact: "infrastructure.limit.pv_curtailment_factor", mode: "percent", unit: "unit.ratio", native: "%", ratio: true},
-		{entity: "GridConnectionPointOfPremises", field: "power", target: "self", fact: "infrastructure.power.pcc", mode: "number", unit: "unit.watt", native: "W"},
+		{entity: "GridConnectionPointOfPremises", field: "power", target: "self", fact: "infrastructure.power.pcc", mode: "number", unit: "unit.watt", native: "W", sign: consumeUnchanged},
 		{entity: "GridConnectionPointOfPremises", field: "energyFeedIn", target: "meter", fact: "infrastructure.energy.export", mode: "watt_hour", unit: "unit.joule", native: "Wh", nonnegative: true},
 		{entity: "GridConnectionPointOfPremises", field: "energyConsumed", target: "meter", fact: "infrastructure.energy.import", mode: "watt_hour", unit: "unit.joule", native: "Wh", nonnegative: true},
 		{entity: "GridConnectionPointOfPremises", field: "currentPerPhase", target: "phase", fact: "infrastructure.ac.current", mode: "number", unit: "unit.ampere", native: "A", nonnegative: true, phase: true},
 		{entity: "GridConnectionPointOfPremises", field: "voltagePerPhase", target: "phase", fact: "infrastructure.ac.voltage", mode: "number", unit: "unit.volt", native: "V", nonnegative: true, phase: true},
 		{entity: "GridConnectionPointOfPremises", field: "frequency", target: "self", fact: "infrastructure.ac.frequency", mode: "number", unit: "unit.hertz", native: "Hz", nonnegative: true},
-		{entity: "GridConnectionPointOfPremises", field: "powerPerPhase", target: "phase", fact: "infrastructure.ac.active_power", mode: "number", unit: "unit.watt", native: "W", phase: true},
+		{entity: "GridConnectionPointOfPremises", field: "powerPerPhase", target: "phase", fact: "infrastructure.ac.active_power", mode: "number", unit: "unit.watt", native: "W", phase: true, sign: consumeUnchanged},
 	}
 }
 
@@ -87,7 +97,7 @@ func monitoredElectricalRows() []elecRow {
 	return []elecRow{
 		{entity: pump, field: "power", target: "self", mode: "member", member: "power_total"},
 		{entity: pump, field: "frequency", target: "self", mode: "member", member: "frequency"},
-		{entity: pump, field: "powerPerPhase", target: "phase", fact: "infrastructure.ac.active_power", mode: "number", unit: "unit.watt", native: "W", phase: true},
+		{entity: pump, field: "powerPerPhase", target: "phase", fact: "infrastructure.ac.active_power", mode: "number", unit: "unit.watt", native: "W", phase: true, sign: consumeUnchanged},
 		{entity: pump, field: "currentPerPhase", target: "phase", fact: "infrastructure.ac.current", mode: "number", unit: "unit.ampere", native: "A", nonnegative: true, phase: true},
 		{entity: pump, field: "voltagePerPhase", target: "phase", fact: "infrastructure.ac.voltage", mode: "number", unit: "unit.volt", native: "V", nonnegative: true, phase: true},
 		{entity: pump, field: "energyConsumed", target: "self", fact: "infrastructure.energy.import", mode: "watt_hour", unit: "unit.joule", native: "Wh", nonnegative: true},
@@ -96,7 +106,7 @@ func monitoredElectricalRows() []elecRow {
 		{entity: inverter, field: "energyProduced", target: "self", mode: "member", member: "energy_produced"},
 		{entity: inverter, field: "energyConsumed", target: "self", mode: "member", member: "energy_consumed"},
 		{entity: inverter, field: "frequency", target: "self", fact: "pv.ac.frequency", mode: "number", unit: "unit.hertz", native: "Hz", nonnegative: true},
-		{entity: inverter, field: "powerPerPhase", target: "phase", fact: "pv.ac.active_power", mode: "number", unit: "unit.watt", native: "W", phase: true},
+		{entity: inverter, field: "powerPerPhase", target: "phase", fact: "pv.ac.active_power", mode: "number", unit: "unit.watt", native: "W", phase: true, sign: consumeNegated},
 		{entity: inverter, field: "currentPerPhase", target: "phase", fact: "pv.ac.current", mode: "number", unit: "unit.ampere", native: "A", nonnegative: true, phase: true},
 		{entity: inverter, field: "voltagePerPhase", target: "phase", fact: "pv.ac.voltage", mode: "number", unit: "unit.volt", native: "V", nonnegative: true, phase: true},
 	}
@@ -105,13 +115,13 @@ func monitoredElectricalRows() []elecRow {
 func chargerElectricalRows() []elecRow {
 	evse, ev := "EVSE", "EV"
 	return []elecRow{
-		{entity: evse, field: "power", target: "self", fact: "evse.ac.total_active_power", mode: "number", unit: "unit.watt", native: "W"},
+		{entity: evse, field: "power", target: "self", fact: "evse.ac.total_active_power", mode: "number", unit: "unit.watt", native: "W", sign: consumeUnchanged},
 		{entity: evse, field: "frequency", target: "self", fact: "evse.ac.frequency", mode: "number", unit: "unit.hertz", native: "Hz", nonnegative: true},
-		{entity: evse, field: "powerPerPhase", target: "phase", fact: "evse.ac.active_power", mode: "number", unit: "unit.watt", native: "W", phase: true},
+		{entity: evse, field: "powerPerPhase", target: "phase", fact: "evse.ac.active_power", mode: "number", unit: "unit.watt", native: "W", phase: true, sign: consumeUnchanged},
 		{entity: evse, field: "currentPerPhase", target: "phase", fact: "evse.ac.current", mode: "number", unit: "unit.ampere", native: "A", nonnegative: true, phase: true},
 		{entity: evse, field: "voltagePerPhase", target: "phase", fact: "evse.ac.voltage", mode: "number", unit: "unit.volt", native: "V", nonnegative: true, phase: true},
 		{entity: evse, field: "energyCharged", target: "session", fact: "evse.energy.session", mode: "watt_hour", unit: "unit.joule", native: "Wh", nonnegative: true},
-		{entity: ev, field: "powerPerPhase", target: "phase", fact: "evse.ac.active_power", mode: "number", unit: "unit.watt", native: "W", phase: true},
+		{entity: ev, field: "powerPerPhase", target: "phase", fact: "evse.ac.active_power", mode: "number", unit: "unit.watt", native: "W", phase: true, sign: consumeUnchanged},
 		{entity: ev, field: "currentPerPhase", target: "phase", fact: "evse.ac.current", mode: "number", unit: "unit.ampere", native: "A", nonnegative: true, phase: true},
 		{entity: ev, field: "voltagePerPhase", target: "phase", fact: "evse.ac.voltage", mode: "number", unit: "unit.volt", native: "V", nonnegative: true, phase: true},
 		{entity: ev, field: "energyCharged", target: "session", fact: "evse.energy.session", mode: "watt_hour", unit: "unit.joule", native: "Wh", nonnegative: true},
@@ -132,9 +142,9 @@ func aggregateElectricalRows() []elecRow {
 	pv, battery := "PVSystem", "BatterySystem"
 	return []elecRow{
 		{entity: pv, field: "nominalPeakPower", target: "self", fact: "pv.nameplate.peak_power", mode: "number", unit: "unit.watt", native: "W", nonnegative: true},
-		{entity: pv, field: "power", target: "self", fact: "pv.vapd.ac_power_total", mode: "number", unit: "unit.watt", native: "W"},
-		{entity: pv, field: "yieldTotal", target: "self", fact: "pv.vapd.ac_yield_total", mode: "watt_hour", unit: "unit.joule", native: "Wh"},
-		{entity: battery, field: "power", target: "self", fact: "storage.system.ac_power", mode: "number", unit: "unit.watt", native: "W"},
+		{entity: pv, field: "power", target: "self", fact: "pv.vapd.ac_power_total", mode: "number", unit: "unit.watt", native: "W", sign: consumeNegated, witnessed: true},
+		{entity: pv, field: "yieldTotal", target: "self", fact: "pv.vapd.ac_yield_total", mode: "watt_hour", unit: "unit.joule", native: "Wh", sign: consumeNegated, witnessed: true},
+		{entity: battery, field: "power", target: "self", fact: "storage.system.ac_power", mode: "number", unit: "unit.watt", native: "W", sign: consumeUnchanged, witnessed: true},
 		{entity: battery, field: "energyCharged", target: "self", fact: "storage.system.energy_charged", mode: "watt_hour", unit: "unit.joule", native: "Wh", nonnegative: true},
 		{entity: battery, field: "energyDischarged", target: "self", fact: "storage.system.energy_discharged", mode: "watt_hour", unit: "unit.joule", native: "Wh", nonnegative: true},
 		{entity: battery, field: "stateOfCharge", target: "self", fact: "storage.system.state_of_charge", mode: "percent", unit: "unit.ratio", native: "%", ratio: true},

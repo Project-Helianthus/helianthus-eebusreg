@@ -24,7 +24,8 @@ type fact = struct {
 // Serve publishes admitted facts on the grid connection or meter already
 // added to the opaque output node. The caller resolves facts to that resource
 // before serving and supplies an empty Phase for totals, a/b/c for phases and
-// ab/bc/ca for line pairs. PassiveSign affirms a consumption-positive value.
+// ab/bc/ca for line pairs. Values are in the direction of their catalog element;
+// PassiveSign is not read.
 // Omitted facts retain their previous values. An explicit unavailable value
 // clears the reading at its supplied scope and reports the element as a loss.
 func Serve(surface any, address, resourceKind string, facts []fact) ([]string, error) {

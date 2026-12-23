@@ -133,6 +133,7 @@ func sameObservation(previous, next placedFact) bool {
 		previous.generation == next.generation && previous.observed == next.observed &&
 		previous.availability == next.availability && previous.freshness == next.freshness &&
 		previous.withdrawn == next.withdrawn && previous.operation == next.operation && previous.feature == next.feature &&
+		previous.directionUnstated == next.directionUnstated &&
 		sameQuantity(previous.quantity, next.quantity) && sameSymbol(previous.symbol, next.symbol) &&
 		sameBool(previous.boolean, next.boolean) && sameText(previous.text, next.text)
 }

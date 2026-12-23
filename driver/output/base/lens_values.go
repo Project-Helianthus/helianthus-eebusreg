@@ -3,6 +3,7 @@ package base
 import (
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
 )
 
 func lensValue(element string, value semreg.Value) eebusruntime.LensValue {
@@ -26,6 +27,20 @@ func lensValue(element string, value semreg.Value) eebusruntime.LensValue {
 		}
 	}
 	return out
+}
+
+func statedValue(candidate semreg.FactCandidate) semreg.Value {
+	if candidate.Quality.DirectionUnstated() {
+		return semreg.Value{}
+	}
+	return *candidate.Value
+}
+
+func statedSum(sum graph.MemberSum) graph.MemberSum {
+	if sum.DirectionUnstated {
+		return graph.MemberSum{Withheld: true, Reason: graph.SumDirectionUnstated}
+	}
+	return sum
 }
 
 func lensQuality(quality semreg.Quality) eebusruntime.LensQuality {

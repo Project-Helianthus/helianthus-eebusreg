@@ -3,7 +3,7 @@ package inbound
 import semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 
 var mgcpRows = []readRow{
-	quantityRow(2, "power", "W", "resource.grid_connection", "infrastructure.power.pcc", "unit.watt"),
+	consumedPower(quantityRow(2, "power", "W", "resource.grid_connection", "infrastructure.power.pcc", "unit.watt")),
 	productionCounter(3, "energyFeedIn", "resource.meter", "infrastructure.energy.export"),
 	quantityRow(4, "energyConsumed", "Wh", "resource.meter", "infrastructure.energy.import", "unit.joule"),
 	quantityRow(5, "currentPerPhase", "A", "resource.phase", "infrastructure.ac.current", "unit.ampere"),

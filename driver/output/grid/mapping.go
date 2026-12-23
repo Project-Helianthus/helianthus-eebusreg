@@ -33,13 +33,14 @@ type quantityRow struct {
 
 type measurementRow struct {
 	quantityRow
-	scope         model.ScopeTypeType
-	typ           model.MeasurementTypeType
-	wireUnit      model.UnitOfMeasurementType
-	phase         phaseScope
-	acType        model.ElectricalConnectionAcMeasurementTypeType
-	passiveSign   bool
-	exportCounter bool
+	scope    model.ScopeTypeType
+	typ      model.MeasurementTypeType
+	wireUnit model.UnitOfMeasurementType
+	phase    phaseScope
+	acType   model.ElectricalConnectionAcMeasurementTypeType
+	positive model.EnergyDirectionType
+	follows  string
+	produced bool
 }
 
 type phaseScope uint8
@@ -52,29 +53,33 @@ const (
 )
 
 const (
-	importEnergy = "infrastructure.energy.import"
-	exportEnergy = "infrastructure.energy.export"
+	importEnergy     = "infrastructure.energy.import"
+	exportEnergy     = "infrastructure.energy.export"
+	phaseActivePower = "infrastructure.ac.active_power"
+
+	wireDirection = model.EnergyDirectionTypeConsume
+	consumption   = model.EnergyDirectionTypeConsume
 )
 
 var gridMeasurements = []measurementRow{
-	{quantityRow{"infrastructure.power.pcc", "unit.watt", identity}, "acPowerTotal", "power", "W", aggregate, "real", true, false},
-	{quantityRow{exportEnergy, "unit.joule", wattHours}, "gridFeedIn", "energy", "Wh", aggregate, "real", false, true},
-	{quantityRow{importEnergy, "unit.joule", wattHours}, "gridConsumption", "energy", "Wh", aggregate, "real", false, false},
-	{quantityRow{"infrastructure.ac.current", "unit.ampere", identity}, "acCurrent", "current", "A", phaseOnly, "real", true, false},
-	{quantityRow{"infrastructure.ac.voltage", "unit.volt", identity}, "acVoltage", "voltage", "V", phaseToNeutral, "apparent", false, false},
-	{quantityRow{"infrastructure.ac.voltage_line_line", "unit.volt", identity}, "acVoltage", "voltage", "V", lineToLine, "apparent", false, false},
-	{quantityRow{"infrastructure.ac.frequency", "unit.hertz", identity}, "acFrequency", "frequency", "Hz", aggregate, "", false, false},
+	{quantityRow{"infrastructure.power.pcc", "unit.watt", identity}, "acPowerTotal", "power", "W", aggregate, "real", consumption, "", false},
+	{quantityRow{exportEnergy, "unit.joule", wattHours}, "gridFeedIn", "energy", "Wh", aggregate, "real", "", "", true},
+	{quantityRow{importEnergy, "unit.joule", wattHours}, "gridConsumption", "energy", "Wh", aggregate, "real", "", "", false},
+	{quantityRow{"infrastructure.ac.current", "unit.ampere", identity}, "acCurrent", "current", "A", phaseOnly, "real", consumption, phaseActivePower, false},
+	{quantityRow{"infrastructure.ac.voltage", "unit.volt", identity}, "acVoltage", "voltage", "V", phaseToNeutral, "apparent", "", "", false},
+	{quantityRow{"infrastructure.ac.voltage_line_line", "unit.volt", identity}, "acVoltage", "voltage", "V", lineToLine, "apparent", "", "", false},
+	{quantityRow{"infrastructure.ac.frequency", "unit.hertz", identity}, "acFrequency", "frequency", "Hz", aggregate, "", "", "", false},
 }
 
 var meterMeasurements = []measurementRow{
-	{quantityRow{"infrastructure.mpc.ac_power", "unit.watt", identity}, "acPowerTotal", "power", "W", aggregate, "real", true, false},
-	{quantityRow{"infrastructure.ac.active_power", "unit.watt", identity}, "acPower", "power", "W", phaseOnly, "real", true, false},
-	{quantityRow{exportEnergy, "unit.joule", wattHours}, "acEnergyProduced", "energy", "Wh", aggregate, "real", false, true},
-	{quantityRow{importEnergy, "unit.joule", wattHours}, "acEnergyConsumed", "energy", "Wh", aggregate, "real", false, false},
-	{quantityRow{"infrastructure.ac.current", "unit.ampere", identity}, "acCurrent", "current", "A", phaseOnly, "real", true, false},
-	{quantityRow{"infrastructure.ac.voltage", "unit.volt", identity}, "acVoltage", "voltage", "V", phaseToNeutral, "apparent", false, false},
-	{quantityRow{"infrastructure.ac.voltage_line_line", "unit.volt", identity}, "acVoltage", "voltage", "V", lineToLine, "apparent", false, false},
-	{quantityRow{"infrastructure.ac.frequency", "unit.hertz", identity}, "acFrequency", "frequency", "Hz", aggregate, "", false, false},
+	{quantityRow{"infrastructure.mpc.ac_power", "unit.watt", identity}, "acPowerTotal", "power", "W", aggregate, "real", consumption, "", false},
+	{quantityRow{phaseActivePower, "unit.watt", identity}, "acPower", "power", "W", phaseOnly, "real", consumption, "", false},
+	{quantityRow{exportEnergy, "unit.joule", wattHours}, "acEnergyProduced", "energy", "Wh", aggregate, "real", "", "", true},
+	{quantityRow{importEnergy, "unit.joule", wattHours}, "acEnergyConsumed", "energy", "Wh", aggregate, "real", "", "", false},
+	{quantityRow{"infrastructure.ac.current", "unit.ampere", identity}, "acCurrent", "current", "A", phaseOnly, "real", consumption, phaseActivePower, false},
+	{quantityRow{"infrastructure.ac.voltage", "unit.volt", identity}, "acVoltage", "voltage", "V", phaseToNeutral, "apparent", "", "", false},
+	{quantityRow{"infrastructure.ac.voltage_line_line", "unit.volt", identity}, "acVoltage", "voltage", "V", lineToLine, "apparent", "", "", false},
+	{quantityRow{"infrastructure.ac.frequency", "unit.hertz", identity}, "acFrequency", "frequency", "Hz", aggregate, "", "", "", false},
 }
 
 var curtailmentFactor = quantityRow{"infrastructure.limit.pv_curtailment_factor", "unit.ratio", percent}

@@ -12,6 +12,8 @@ type observationValue struct {
 	symbol   *semreg.Symbol
 	boolean  *bool
 	text     *string
+
+	directionUnstated bool
 }
 
 func (w *world) ingestElectricalEntity(remote Remote, entity Entity, updated map[string]struct{}) error {
@@ -47,8 +49,9 @@ func (w *world) applyElectrical(remote Remote, entity Entity, reading Reading, u
 	}
 	row, managed := directionalEnergyRow(entity, reading.Field)
 	ok := managed && currentEnergyDirection(reading, remote.Generation)
-	if !managed && reading.EnergyDirection == "" {
+	if !managed {
 		row, ok = findElectricalRow(electricalEntityType(entity), reading.Field)
+		ok = ok && (reading.EnergyDirection == "" || row.sign != unsigned)
 	}
 	if !ok {
 		if reading.Field != "" {
@@ -99,6 +102,9 @@ func (w *world) applyRow(remote Remote, entity Entity, row elecRow, reading Read
 	value, ok := w.observationOf(remote, row, reading)
 	if !ok {
 		return nil
+	}
+	if row.sign != unsigned {
+		value = directed(row, reading.EnergyDirection, value)
 	}
 	pathEntity := entityText(entity.Address)
 	if row.target == "session" {
@@ -271,6 +277,34 @@ func (w *world) rejectSigned(remote Remote, row elecRow, reading Reading) bool {
 	return true
 }
 
+func directed(row elecRow, direction string, value observationValue) observationValue {
+	if direction == "" && !row.witnessed {
+		direction = "consume"
+	}
+	negate := false
+	switch direction {
+	case "consume":
+		negate = row.sign == consumeNegated
+	case "produce":
+		negate = row.sign == consumeUnchanged
+	default:
+		value.directionUnstated = true
+	}
+	if negate {
+		value.quantity = &semreg.Quantity{Number: negated(value.quantity.Number), Unit: value.quantity.Unit}
+	}
+	return value
+}
+
+func negated(number semreg.Decimal) semreg.Decimal {
+	if magnitude, negative := strings.CutPrefix(number.Coefficient, "-"); negative {
+		number.Coefficient = magnitude
+	} else if number.Coefficient != "0" {
+		number.Coefficient = "-" + number.Coefficient
+	}
+	return number
+}
+
 func negativeDecimal(text string) (bool, bool) {
 	number, err := parseDecimal(text)
 	if err != nil {
@@ -305,6 +339,7 @@ func (w *world) storeObservation(remote Remote, reading Reading, node placedNode
 		carrier: reading.Carrier, native: reading.Text, unit: reading.Unit, availability: semreg.AvailabilityAvailable,
 		freshness: semreg.FreshnessFresh, observed: reading.ObservedUnix, revision: 1, policy: "policy.electrical",
 		quantity: value.quantity, symbol: value.symbol, boolean: value.boolean, text: value.text,
+		directionUnstated: value.directionUnstated,
 	}
 	if previous, exists := w.facts[fact.path]; exists {
 		fact.revision = previous.revision

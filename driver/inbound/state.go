@@ -87,6 +87,7 @@ type placedFact struct {
 	text         *string
 	policy       string
 
+	directionUnstated bool
 	withdrawOnStop    bool
 	withdrawOnAbsence bool
 }

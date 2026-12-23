@@ -56,6 +56,7 @@ type readRow struct {
 	resource   semreg.DefinitionID
 	read       roweval.ReadRow
 	direction  bool
+	sign       int8
 }
 
 var inboundReads = map[model.UseCaseNameType][]readRow{
@@ -88,6 +89,16 @@ func directional(row readRow, production bool) readRow {
 	if production {
 		row.read.ToRegistry.Numeric.Num = -3600
 	}
+	return row
+}
+
+func consumedPower(row readRow) readRow {
+	row.sign = 1
+	return row
+}
+
+func generatedPower(row readRow) readRow {
+	row.sign = -1
 	return row
 }
 
@@ -156,6 +167,9 @@ func (row readRow) project(in Observation) (Fact, bool) {
 	}
 	if row.read.Unit != "" {
 		value, ok := row.quantity(in.Number)
+		if ok && row.reversed(in.Direction) {
+			value.Number = negated(value.Number)
+		}
 		fact.Value = semreg.Value{Kind: semreg.ValueQuantity, Quantity: value}
 		return fact, ok
 	}
@@ -219,6 +233,22 @@ func (row readRow) quantity(number *semreg.Decimal) (*semreg.Quantity, bool) {
 		}
 	}
 	return &semreg.Quantity{Number: value, Unit: row.read.Unit}, value.Validate() == nil
+}
+
+func (row readRow) reversed(direction model.EnergyDirectionType) bool {
+	if direction == model.EnergyDirectionTypeProduce {
+		return row.sign > 0
+	}
+	return row.sign < 0
+}
+
+func negated(number semreg.Decimal) semreg.Decimal {
+	if magnitude, negative := strings.CutPrefix(number.Coefficient, "-"); negative {
+		number.Coefficient = magnitude
+	} else if number.Coefficient != "0" {
+		number.Coefficient = "-" + number.Coefficient
+	}
+	return number
 }
 
 func phaseMembers(phase model.ElectricalConnectionPhaseNameType) []model.ElectricalConnectionPhaseNameType {

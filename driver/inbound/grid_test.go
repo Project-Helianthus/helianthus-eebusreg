@@ -238,7 +238,7 @@ func TestInverterPhases(t *testing.T) {
 	result, session := publish(t, electricalScope("instance.inverter"), remote)
 	assertNoAccuracy(t, result)
 	power := requireFact(t, result, "resource.phase", "pv.ac.active_power", "1000")
-	requireQuantity(t, power, "1", 3, "unit.watt")
+	requireQuantity(t, power, "-1", 3, "unit.watt")
 	current := requireFact(t, result, "resource.phase", "pv.ac.current", "10")
 	requireQuantity(t, current, "1", 1, "unit.ampere")
 	frequency := requireFact(t, result, "resource.inverter", "pv.ac.frequency", "50")

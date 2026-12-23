@@ -62,10 +62,7 @@ func publishMeasurements(entity spineapi.EntityLocalInterface, facts []fact, los
 				parameters.ElectricalConnectionParameterDescriptionData = append(parameters.ElectricalConnectionParameterDescriptionData, parameter)
 			}
 			descriptions.MeasurementDescriptionData = append(descriptions.MeasurementDescriptionData, description)
-			value := quantity(fact.Value, row.unit, row.wireUnit)
-			if (row.passiveSign && !fact.PassiveSign) || (row.produced && value != nil && *value.Number > 0) {
-				value = nil
-			}
+			value := quantity(directed(row, fact, facts), row.unit, row.wireUnit)
 			state := model.MeasurementValueStateTypeNormal
 			if value == nil {
 				state = model.MeasurementValueStateTypeError

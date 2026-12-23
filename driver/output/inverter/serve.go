@@ -28,9 +28,8 @@ type fact = struct {
 // on an Inverter already added at address on the facade's opaque OutputNode.
 // The fact slice uses anonymous structs with Element and Phase strings, Value
 // (semreg.Value), Assertion (semreg.AssertionKind), and PassiveSign (bool).
-// Use an empty Phase for aggregate and unscoped facts. Set PassiveSign for
-// signed AC power, current, and power factor only when their values follow the
-// passive sign convention (consumption is positive).
+// Use an empty Phase for aggregate and unscoped facts. Values are in the
+// direction of their catalog element; PassiveSign is not read.
 //
 // Each call updates the supplied facts and retains prior values for omitted
 // facts. Loss strings identify an unknown hierarchy parent and elements

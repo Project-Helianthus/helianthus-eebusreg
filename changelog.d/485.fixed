@@ -1,0 +1,1 @@
+Publish eeBUS power in the direction of its catalog element and send each eeBUS output with the sign of its use case; a signed value with no stated direction stays published, is marked as such and is not sent, and the facts passed to the grid and inverter outputs no longer take `PassiveSign`.

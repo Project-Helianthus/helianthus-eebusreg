@@ -348,7 +348,7 @@ func convertDraft(item draft, parent string, cited, enabled bool, phases map[str
 		var value semreg.Value
 		var quality semreg.Quality
 		if candidate != nil {
-			value, quality = *candidate.Value, candidate.Quality
+			value, quality = statedValue(*candidate), candidate.Quality
 			switch element {
 			case "thermal.room.mode_zone", "thermal.room.mode_zone_supported",
 				"thermal.room.mode_zone_cooling", "thermal.room.mode_zone_cooling_supported",
@@ -632,9 +632,9 @@ func lensSum(item draft) *eebusruntime.LensMemberSum {
 		sum.Withheld = true
 		return sum
 	}
-	if item.sum.Withheld || item.sum.Value == nil {
+	if total := statedSum(*item.sum); total.Withheld || total.Value == nil {
 		sum.Withheld = true
-		sum.Reason = string(item.sum.Reason)
+		sum.Reason = string(total.Reason)
 		return sum
 	}
 	sum.Coefficient = item.sum.Value.Number.Coefficient

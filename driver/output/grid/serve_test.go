@@ -32,8 +32,7 @@ func TestGridAndMeterPeerRead(t *testing.T) {
 		sample("infrastructure.ac.voltage_line_line", "bc", "402", 0, "unit.volt"),
 		sample("infrastructure.ac.voltage_line_line", "ca", "403", 0, "unit.volt"),
 	}
-	if losses, err := Serve(node, "a", "resource.grid_connection", gridFacts); err != nil ||
-		!slices.Equal(losses, []string{"infrastructure.energy.export"}) {
+	if losses, err := Serve(node, "a", "resource.grid_connection", gridFacts); err != nil || len(losses) != 0 {
 		t.Fatalf("grid serve losses %v, error %v", losses, err)
 	}
 
@@ -57,7 +56,7 @@ func TestGridAndMeterPeerRead(t *testing.T) {
 	checkUseCase(t, meter, "MonitoredUnit", "monitoringOfPowerConsumption", []model.UseCaseScenarioSupportType{1, 2, 3, 4, 5})
 	checkReadings(t, grid, []reading{
 		{"acPowerTotal", "", "", "W", -2500, false},
-		{"gridFeedIn", "", "", "Wh", 0, true},
+		{"gridFeedIn", "", "", "Wh", -1000, false},
 		{"gridConsumption", "", "", "Wh", 1000, false},
 		{"acCurrent", "a", "", "A", 1, false}, {"acCurrent", "b", "", "A", 2, false}, {"acCurrent", "c", "", "A", 3, false},
 		{"acVoltage", "a", "neutral", "V", 231, false}, {"acVoltage", "b", "neutral", "V", 232, false}, {"acVoltage", "c", "neutral", "V", 233, false},
@@ -82,7 +81,7 @@ func TestGridAndMeterPeerRead(t *testing.T) {
 	ambiguous := sample("infrastructure.ac.current", "a", "5", 0, "unit.ampere")
 	updates := []fact{
 		ambiguous, ambiguous,
-		{Element: "infrastructure.power.pcc", Value: gridFacts[0].Value, Assertion: semreg.AssertionObserved},
+		{Element: "infrastructure.power.pcc", Value: semreg.Value{Kind: semreg.ValueQuantity}, Assertion: semreg.AssertionObserved},
 		sample("infrastructure.ac.frequency", "", "5", 1, "unit.watt"),
 		sample("infrastructure.ac.voltage_line_line", "bad", "401", 0, "unit.volt"),
 		{Element: "infrastructure.limit.pv_curtailment_factor"},

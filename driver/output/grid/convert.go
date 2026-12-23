@@ -59,6 +59,45 @@ func scaled(value semreg.Value, row quantityRow) *model.ScaledNumberType {
 	return nil
 }
 
+func directed(row measurementRow, item fact, facts []fact) semreg.Value {
+	value := item.Value
+	if value.Quantity == nil {
+		return value
+	}
+	negative := negativeQuantity(value)
+	switch {
+	case row.produced:
+		if negative {
+			return semreg.Value{}
+		}
+		return negated(value)
+	case row.follows != "":
+		power, present := selected(facts, row.follows, item.Phase)
+		if !negative && present && power.Value.Quantity != nil && power.Value.Quantity.Number.Validate() == nil &&
+			power.Value.Quantity.Number.Coefficient != "0" && negativeQuantity(power.Value) != (row.positive != wireDirection) {
+			return negated(value)
+		}
+	case row.positive != "" && row.positive != wireDirection:
+		return negated(value)
+	}
+	return value
+}
+
+func negativeQuantity(value semreg.Value) bool {
+	return strings.HasPrefix(value.Quantity.Number.Coefficient, "-")
+}
+
+func negated(value semreg.Value) semreg.Value {
+	quantity := *value.Quantity
+	if magnitude, negative := strings.CutPrefix(quantity.Number.Coefficient, "-"); negative {
+		quantity.Number.Coefficient = magnitude
+	} else if quantity.Number.Coefficient != "0" {
+		quantity.Number.Coefficient = "-" + quantity.Number.Coefficient
+	}
+	value.Quantity = &quantity
+	return value
+}
+
 func scaledNumber(number int64, scale int) *model.ScaledNumberType {
 	return &model.ScaledNumberType{Number: ptr(model.NumberType(number)), Scale: ptr(model.ScaleType(scale))}
 }
