@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 )
 
@@ -100,10 +101,20 @@ func (f *Factory) BindFlags(fs *flag.FlagSet) func() (enabled bool, options semd
 		socketDir = dir
 		return nil
 	})
+	var fallbacks []eebusruntime.OutputPowerLimitFallback
+	fs.Func("eebus-power-limit-fallbacks", "comma-separated direction:watts:resource power-limit fallbacks (direction consumption or production)", func(value string) error {
+		parsed, err := parseEEBusPowerLimitFallbacks(value)
+		if err != nil {
+			return err
+		}
+		fallbacks = parsed
+		return nil
+	})
 	return func() (bool, semdriver.Config) {
 		options := peerRuntimeOptions{
 			Config: eebusruntime.Config{
 				Enabled: cfg.Enabled, StateRoot: cfg.StateRoot, DiscoveryEnabled: cfg.DiscoveryEnabled, PairingPolicy: cfg.PairingWindowMode,
+				OutputPowerLimitFallbacks: fallbacks,
 			},
 			Interfaces: &cfg.Interfaces, Subnets: &cfg.Subnets, ListenPort: &cfg.ListenPort, CertificatePath: cfg.CertificatePath,
 			PrivateKeyPath: cfg.PrivateKeyPath, TrustStorePath: cfg.TrustStorePath, RemoteSKIAllowlist: &cfg.RemoteSKIAllowlist,
@@ -112,6 +123,62 @@ func (f *Factory) BindFlags(fs *flag.FlagSet) func() (enabled bool, options semd
 		raw, _ := json.Marshal(options)
 		return cfg.Enabled, semdriver.Config{Enabled: cfg.Enabled, Options: raw}
 	}
+}
+
+func parseEEBusPowerLimitFallbacks(value string) ([]eebusruntime.OutputPowerLimitFallback, error) {
+	var fallbacks []eebusruntime.OutputPowerLimitFallback
+	seen := map[string]struct{}{}
+	for _, part := range strings.Split(value, ",") {
+		item := strings.TrimSpace(part)
+		if item == "" {
+			continue
+		}
+		refused := func(reason string) error {
+			return fmt.Errorf("invalid eebus-power-limit-fallbacks entry %q: %s", item, reason)
+		}
+		fields := strings.SplitN(item, ":", 3)
+		if len(fields) != 3 {
+			return nil, refused("want direction:watts:resource")
+		}
+		direction := eebusruntime.PowerLimitDirection(fields[0])
+		resource := semreg.ResourceID(fields[2])
+		switch {
+		case resource == "":
+			return nil, refused("resource is empty")
+		case resource.Validate() != nil:
+			return nil, refused("resource is invalid")
+		case direction == "":
+			return nil, refused("direction is empty")
+		case direction != eebusruntime.PowerLimitDirectionConsumption && direction != eebusruntime.PowerLimitDirectionProduction:
+			return nil, refused("direction is invalid")
+		}
+		watts, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil {
+			return nil, refused("power is invalid")
+		}
+		if watts < 0 {
+			return nil, refused("power is negative")
+		}
+		key := string(resource) + "\x00" + string(direction)
+		if _, exists := seen[key]; exists {
+			return nil, refused("duplicates resource and direction")
+		}
+		seen[key] = struct{}{}
+		fallbacks = append(fallbacks, eebusruntime.OutputPowerLimitFallback{
+			Resource: resource, Direction: direction,
+			Power: semreg.Quantity{Number: wholeDecimal(watts), Unit: "unit.watt"},
+		})
+	}
+	return fallbacks, nil
+}
+
+func wholeDecimal(value int64) semreg.Decimal {
+	text := strconv.FormatInt(value, 10)
+	if value == 0 {
+		return semreg.Decimal{Coefficient: text}
+	}
+	coefficient := strings.TrimRight(text, "0")
+	return semreg.Decimal{Coefficient: coefficient, Exponent10: int32(len(text) - len(coefficient))}
 }
 
 func normalizeEEBusInterfaces(value string) []string {

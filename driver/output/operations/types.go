@@ -106,8 +106,12 @@ type Source struct {
 	Family         string
 	DeviceFailsafe *int64
 	Nominal        *int64
+	Configured     *int64
 	Declared       *int64
 	DeviceDuration *time.Duration
+	Follow         func(apply func(Source) bool)
+	Surface        any
+	Address        string
 }
 
 // LimitWrite is one active-power limit write. WireWatts uses the use-case sign:
@@ -178,11 +182,17 @@ const (
 	failsafeDurationMinimum = 2 * time.Hour
 	failsafeDurationMaximum = 24 * time.Hour
 
+	dimensionSubject  = "energy.dimension.subject"
+	dimensionInverter = "pv.dimension.inverter"
+	unitSecond        = "unit.second"
+
 	reasonNotEvaluated = "not-evaluated"
 	reasonWireSign     = "wire-sign"
 	reasonDuration     = "duration-range"
 	reasonRoute        = "route"
 )
+
+const originConfigured Origin = "configured-current"
 
 func knownUse(use UseCase) bool {
 	return use == UseCaseConsumption || use == UseCaseProduction

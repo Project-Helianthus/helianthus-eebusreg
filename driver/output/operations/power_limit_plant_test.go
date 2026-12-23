@@ -70,6 +70,7 @@ type evseSpec struct {
 	foreignConnector   string
 	foreignBinding     string
 	foreignPhases      []phaseInput
+	device             []semreg.FactCandidate
 	sessions           []string
 	connection         string
 }
@@ -83,6 +84,7 @@ type pvSpec struct {
 	capabilityID       string
 	capabilityRevision string
 	constraintWatts    int64
+	device             []semreg.FactCandidate
 }
 
 type recordingOps struct {
@@ -201,7 +203,7 @@ func (s pvSpec) fill() pvSpec {
 func publishEVSE(t *testing.T, spec evseSpec) semreg.Snapshot {
 	t.Helper()
 	spec = spec.fill()
-	kernel := testKernel(t, spec.asset, packEVSE)
+	kernel := testKernel(t, spec.asset, packEVSE, packEnergy)
 	config := emptyBatch(spec.asset, plantConfigSrc, plantConfigEpoch, "1", "1", "0")
 	config.SourceUpserts = []semreg.SourceDescriptor{sourceDescriptor(plantConfigSrc, plantConfigEpoch)}
 	config.ResourceUpserts = evseResources(spec)
@@ -216,7 +218,8 @@ func publishEVSE(t *testing.T, spec evseSpec) semreg.Snapshot {
 	driver.SourceUpserts = []semreg.SourceDescriptor{sourceDescriptor(plantDriverSrc, spec.epoch)}
 	driver.BindingUpserts = evseBindings(spec)
 	driver.IdentityLinkUpserts = evseIdentityLinks(spec)
-	driver.FactUpserts = evseFacts(spec)
+	driver.FactUpserts = append(evseFacts(spec), spec.device...)
+	sortFacts(driver.FactUpserts)
 	if driver.FactUpserts == nil {
 		driver.FactUpserts = []semreg.FactCandidate{}
 	}
@@ -247,7 +250,7 @@ func publishEVSE(t *testing.T, spec evseSpec) semreg.Snapshot {
 func publishPV(t *testing.T, spec pvSpec) semreg.Snapshot {
 	t.Helper()
 	spec = spec.fill()
-	kernel := testKernel(t, spec.asset, packPV)
+	kernel := testKernel(t, spec.asset, packPV, packEnergy)
 	config := emptyBatch(spec.asset, plantConfigSrc, plantConfigEpoch, "1", "1", "0")
 	config.SourceUpserts = []semreg.SourceDescriptor{sourceDescriptor(plantConfigSrc, plantConfigEpoch)}
 	config.ResourceUpserts = []semreg.Resource{equipmentResource(spec.inverter, "resource.inverter", "inverter-"+spec.inverter)}
@@ -261,6 +264,8 @@ func publishPV(t *testing.T, spec pvSpec) semreg.Snapshot {
 		Basis: []semreg.EvidenceRef{evidence("link-" + spec.binding)}, Revision: "1", Resource: &inverterID,
 	}}
 	resource := semreg.ResourceID(spec.inverter)
+	driver.FactUpserts = append(driver.FactUpserts, spec.device...)
+	sortFacts(driver.FactUpserts)
 	driver.ServiceUpserts = []semreg.ServiceInstance{{
 		InstanceID: plantPVService, AssetID: semreg.AssetID(spec.asset), Definition: definitionRef(packPV, "pv.service.inverter"),
 		BindingID: semreg.NativeBindingID(spec.binding), SourceEpochID: semreg.SourceEpochID(spec.epoch), DriverGeneration: semreg.Uint64(spec.generation),
@@ -279,6 +284,10 @@ func publishPV(t *testing.T, spec pvSpec) semreg.Snapshot {
 		Revision: semreg.Uint64(spec.capabilityRevision),
 	}}
 	return applyBatch(t, kernel, driver)
+}
+
+func sortFacts(facts []semreg.FactCandidate) {
+	sort.Slice(facts, func(i, j int) bool { return facts[i].CandidateID < facts[j].CandidateID })
 }
 
 func evseResources(spec evseSpec) []semreg.Resource {

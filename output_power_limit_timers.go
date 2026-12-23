@@ -96,6 +96,14 @@ func (m *powerLimitMachine) queueFailsafe(obligation operations.Obligation, kind
 	m.pending = &operations.LimitWrite{Active: true, WireWatts: watts}
 }
 
+func (m *powerLimitMachine) queueUnpromptedFailsafe(obligation operations.Obligation, kind eebusfacade.PowerLimitKind) {
+	untouched := !m.owned && m.pending == nil && m.inFlight == nil
+	if untouched && obligation.State == operations.StateInit && m.configured != nil && obligation.Watts >= *m.configured {
+		return
+	}
+	m.queueFailsafe(obligation, kind)
+}
+
 func (m *powerLimitMachine) queueRelease(decision operations.Decision) {
 	if decision.Release {
 		m.interruptDispatchLocked()
