@@ -1,0 +1,1 @@
+The eeBUS inverter output reads an empty functional or failure state set as known, with every state of that category inactive. The eeBUS output no longer writes a nominal maximum to a charger or an inverter on its own: with no manager limit standing, opening, a changed source and a lost heartbeat send nothing.

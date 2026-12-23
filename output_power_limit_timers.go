@@ -79,7 +79,7 @@ func (limit *boundPowerLimit) observeLocked(at time.Time) {
 
 func (limit *boundPowerLimit) queueDecision(previous operations.State, decision operations.Decision) {
 	if previous != decision.State && decision.State == operations.StateFailsafe {
-		limit.queueFailsafe(decision.Obligation, limit.kind)
+		limit.queueUnpromptedFailsafe(decision.Obligation, limit.kind)
 	}
 	limit.queueRelease(decision)
 }
@@ -98,7 +98,8 @@ func (m *powerLimitMachine) queueFailsafe(obligation operations.Obligation, kind
 
 func (m *powerLimitMachine) queueUnpromptedFailsafe(obligation operations.Obligation, kind eebusfacade.PowerLimitKind) {
 	untouched := !m.owned && m.pending == nil && m.inFlight == nil
-	if untouched && obligation.State == operations.StateInit && m.configured != nil && obligation.Watts >= *m.configured {
+	if untouched && (obligation.PowerOrigin == operations.OriginNominal ||
+		obligation.State == operations.StateInit && m.configured != nil && obligation.Watts >= *m.configured) {
 		return
 	}
 	m.queueFailsafe(obligation, kind)

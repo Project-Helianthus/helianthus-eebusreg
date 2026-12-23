@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -626,5 +627,141 @@ func TestOutputBindingPowerLimitWithoutAnyValueKeepsMonitoring(t *testing.T) {
 	if !fixture.runtime.node.HasUseCaseSupport(address, "Inverter", "monitoringOfInverter") ||
 		!fixture.runtime.node.HasUseCaseSupport(address, "MonitoredUnit", "monitoringOfPowerConsumption") {
 		t.Fatal("monitoring use cases are not announced as before")
+	}
+}
+
+type limitDirection struct {
+	name, resource, nominalFact, failsafeFact string
+}
+
+var limitDirections = []limitDirection{
+	{"production", deviceInverterResource, "energy.nameplate.production_nominal_maximum", "energy.limit.production_failsafe_power"},
+	{"consumption", deviceChargerResource, "energy.nameplate.consumption_nominal_maximum", "energy.limit.consumption_failsafe_power"},
+}
+
+// apply publishes one watt value of the resource, or none where fact is empty.
+func (d limitDirection) apply(t *testing.T, fixture *DevicePowerLimitFixture, fact, watts string) *boundPowerLimit {
+	t.Helper()
+	var values []DeviceValue
+	if fact != "" {
+		values = []DeviceValue{{fact, watts, "unit.watt"}}
+	}
+	if d.resource == deviceChargerResource {
+		fixture.ApplyCharger(t, true, values...)
+	} else {
+		fixture.ApplyInverter(t, values...)
+	}
+	return fixture.limit(t, d.resource)
+}
+
+func (d limitDirection) writeLimit(t *testing.T, fixture *DevicePowerLimitFixture, limit *boundPowerLimit, active bool) {
+	t.Helper()
+	fixture.port.status = operations.RouteResultProtocolAck
+	fixture.port.outcomes = make(chan operations.Outcome, 1)
+	event := eebusfacade.PowerLimitEvent{Address: limit.address, Kind: limit.kind, Signal: eebusfacade.PowerLimitSignalHeartbeat}
+	limit.handle(event)
+	event.Signal, event.Active, event.ActivePresent = eebusfacade.PowerLimitSignalLimit, active, true
+	event.WriteApprovalDeadline = time.Now().Add(10 * time.Second)
+	if active {
+		event.Watts = 6000
+		if limit.kind == eebusfacade.PowerLimitKindProduction {
+			event.Watts = -event.Watts
+		}
+	}
+	if answer := limit.handle(event); !answer.Approve {
+		t.Fatalf("manager limit refused: %+v", answer)
+	}
+	expiryReceive(t, fixture.port.calls)
+}
+
+// loseHeartbeat observes the limit after the heartbeat has lapsed and requires
+// the failsafe state.
+func loseHeartbeat(t *testing.T, limit *boundPowerLimit) {
+	t.Helper()
+	reconcileTimerTest(limit, time.Now().Add(121*time.Second))
+	if state := limit.service.State(); state != operations.StateFailsafe {
+		t.Fatalf("state %s, want failsafe", state)
+	}
+}
+
+func TestOutputBindingPowerLimitUnpromptedFailsafeByOrigin(t *testing.T) {
+	for _, direction := range limitDirections {
+		t.Run(direction.name, func(t *testing.T) {
+			// A nominal maximum alone: opening, a changed source and a lost
+			// heartbeat after a deactivated limit send nothing.
+			fixture := NewDevicePowerLimitFixture(t, t.TempDir())
+			var limit *boundPowerLimit
+			for _, watts := range []int64{9000, 8000} {
+				limit = direction.apply(t, fixture, direction.nominalFact, strconv.FormatInt(watts, 10))
+				if failsafe := limit.service.Failsafe(); failsafe.Watts != watts || failsafe.PowerOrigin != operations.OriginNominal {
+					t.Fatalf("failsafe = %+v", failsafe)
+				}
+				fixture.assertNothingSent(t, direction.resource)
+			}
+			direction.writeLimit(t, fixture, limit, false)
+			loseHeartbeat(t, limit)
+			fixture.assertNothingSent(t, direction.resource)
+
+			// After a manager's limit the lost heartbeat writes the maximum.
+			fixture = NewDevicePowerLimitFixture(t, t.TempDir())
+			limit = direction.apply(t, fixture, direction.nominalFact, "9000")
+			direction.writeLimit(t, fixture, limit, true)
+			loseHeartbeat(t, limit)
+			direction.assertFailsafeSent(t, fixture, limit, 9000)
+
+			// The device's failsafe limit is written on open and on change.
+			fixture = NewDevicePowerLimitFixture(t, t.TempDir())
+			for _, watts := range []int64{7000, 6500} {
+				limit = direction.apply(t, fixture, direction.failsafeFact, strconv.FormatInt(watts, 10))
+				direction.assertFailsafeSent(t, fixture, limit, watts)
+			}
+
+			// So is the operator's.
+			fixture = NewDevicePowerLimitFixture(t, t.TempDir())
+			fixture.Binding.RetainSession(deadlineOwnerFeed{fixture.feed}, []OutputPowerLimitFallback{{
+				Resource: semreg.ResourceID(direction.resource), Direction: PowerLimitDirection(direction.name),
+				Power: semreg.Quantity{Number: routerDecimal("7000"), Unit: "unit.watt"},
+			}})
+			limit = direction.apply(t, fixture, "", "")
+			if origin := limit.service.Failsafe().PowerOrigin; origin != operations.OriginDeclared {
+				t.Fatalf("origin = %s", origin)
+			}
+			direction.assertFailsafeSent(t, fixture, limit, 7000)
+		})
+	}
+}
+
+// assertFailsafeSent reads the unprompted write the owner received. A charger
+// takes a current, so only its operation is compared there.
+func (d limitDirection) assertFailsafeSent(t *testing.T, fixture *DevicePowerLimitFixture, limit *boundPowerLimit, watts int64) {
+	t.Helper()
+	call := expiryReceive(t, fixture.port.callBound)
+	want := operationProductionLimit
+	if d.resource == deviceChargerResource {
+		want = operationAllocatedCurrent
+	}
+	if string(call.request.Operation.ID) != want {
+		t.Fatalf("operation %s, want %s", call.request.Operation.ID, want)
+	}
+	if d.resource == deviceInverterResource {
+		args := call.request.Arguments
+		if len(args) != 1 || args[0].Value.Quantity == nil {
+			t.Fatalf("sent %+v, want %d W", args, watts)
+		}
+		number := args[0].Value.Quantity.Number
+		if got := number.Coefficient + strings.Repeat("0", int(max(number.Exponent10, 0))); number.Exponent10 < 0 || got != strconv.FormatInt(watts, 10) {
+			t.Fatalf("sent %+v, want %d W", args, watts)
+		}
+	}
+	for until := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+		limit.mu.Lock()
+		settled := limit.inFlight == nil && limit.pending == nil
+		limit.mu.Unlock()
+		if settled {
+			return
+		}
+		if time.Now().After(until) {
+			t.Fatal("the failsafe write did not settle")
+		}
 	}
 }

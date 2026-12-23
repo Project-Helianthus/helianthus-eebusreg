@@ -413,3 +413,30 @@ func TestOutputSelectionHeldVehicleSlots(t *testing.T) {
 		}
 	}
 }
+
+func TestLensFactValueKeepsOnlyAnEmptySetEmpty(t *testing.T) {
+	const element = "pv.status.failure_states"
+	symbol := semreg.Symbol{Namespace: element, Token: "failure_4", Known: true}
+	for _, tc := range []struct {
+		name          string
+		symbols       []string
+		want          []semreg.Symbol
+		element, kind string
+	}{
+		{"no set", nil, nil, element, string(semreg.ValueSymbols)},
+		{"empty set", []string{}, []semreg.Symbol{}, element, string(semreg.ValueSymbols)},
+		{"token", []string{"failure_4"}, []semreg.Symbol{symbol}, element, string(semreg.ValueSymbols)},
+		{"qualified token", []string{element + ".failure_4"}, []semreg.Symbol{symbol}, element, string(semreg.ValueSymbols)},
+		{"empty token only", []string{""}, nil, element, string(semreg.ValueSymbols)},
+		{"empty set of another kind", []string{}, nil, element, string(semreg.ValueText)},
+		{"token of another element", []string{"failure_4"}, []semreg.Symbol{{Namespace: "pv.status.functional_states", Token: "failure_4", Known: true}},
+			"pv.status.functional_states", string(semreg.ValueSymbols)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := lensFactValue(LensFact{Element: tc.element, Value: LensValue{Kind: tc.kind, Symbols: tc.symbols}}).Symbols
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("symbols %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+}
