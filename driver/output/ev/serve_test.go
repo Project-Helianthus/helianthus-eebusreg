@@ -269,7 +269,7 @@ func TestVehicleMeasurementsAndRetainedValues(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertSupport(t, entity, model.UseCaseNameTypeEVStateOfCharge, "1.0.0", []model.UseCaseScenarioSupportType{1, 2, 3, 4})
-	assertSupport(t, entity, model.UseCaseNameTypeMeasurementOfElectricityDuringEVCharging, "1.0.1", []model.UseCaseScenarioSupportType{1, 2})
+	assertSupport(t, entity, model.UseCaseNameTypeMeasurementOfElectricityDuringEVCharging, "1.0.1", []model.UseCaseScenarioSupportType{1, 2, 3})
 
 	data := readFeature(t, entity, model.FeatureTypeTypeMeasurement, model.CmdType{MeasurementListData: &model.MeasurementListDataType{}}).MeasurementListData
 	numbers := []float64{50, 87, 270000, 7, 8, 9, 1500, 1600, 1700, 2000}
@@ -692,4 +692,346 @@ func symbolFact(element, namespace, token string, known bool) fact {
 		Value: semreg.Value{Kind: semreg.ValueSymbol, Symbol: &semreg.Symbol{
 			Namespace: semreg.DefinitionID(namespace), Token: token, Known: known,
 		}}}
+}
+
+func TestEVCCCommunicationStandards(t *testing.T) {
+	for symbol, wire := range map[string]string{
+		"iec_61851": "iec61851", "iso_15118_2": "iso15118-2ed1", "iso_15118_20": "iso15118-2ed2",
+	} {
+		t.Run(symbol, func(t *testing.T) {
+			node, entity := preparedVehicle(t)
+			if _, err := Serve(node, "b", "a", commissioningFacts(symbol)); err != nil {
+				t.Fatal(err)
+			}
+			assertSupport(t, entity, evcc, "1.0.1", []model.UseCaseScenarioSupportType{1, 2, 3, 8})
+			values := readFeature(t, entity, model.FeatureTypeTypeDeviceConfiguration,
+				model.CmdType{DeviceConfigurationKeyValueListData: &model.DeviceConfigurationKeyValueListDataType{}}).
+				DeviceConfigurationKeyValueListData.DeviceConfigurationKeyValueData
+			if len(values) != 2 || values[0].Value == nil || values[0].Value.String == nil || string(*values[0].Value.String) != wire {
+				t.Fatalf("communication standard for %s: %+v", symbol, values)
+			}
+		})
+	}
+}
+
+func TestEVCCIdentificationFollowsItsValue(t *testing.T) {
+	const element = "evse.vehicle.identifier"
+	const sixPairs = "02-00-5E-10-00-AF"
+	const eightPairs = "02-00-5E-10-00-00-00-AF"
+	node, entity := preparedVehicle(t)
+	read := func(kind model.IdentificationTypeType, value string) {
+		t.Helper()
+		assertSupport(t, entity, evcc, "1.0.1", []model.UseCaseScenarioSupportType{1, 2, 3, 4, 8})
+		got := readFeature(t, entity, model.FeatureTypeTypeIdentification,
+			model.CmdType{IdentificationListData: &model.IdentificationListDataType{}}).IdentificationListData.IdentificationData
+		want := []model.IdentificationDataType{{IdentificationId: ptr(model.IdentificationIdType(1)),
+			IdentificationType: &kind, IdentificationValue: ptr(model.IdentificationValueType(value))}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("identification = %+v, want %s %s", got, kind, value)
+		}
+	}
+	absent := func(input fact) {
+		t.Helper()
+		losses, err := Serve(node, "b", "a", []fact{input})
+		if err != nil || !slices.Contains(losses, element) {
+			t.Fatalf("%+v returned %v, %v", input.Value, losses, err)
+		}
+		assertSupport(t, entity, evcc, "1.0.1", []model.UseCaseScenarioSupportType{1, 2, 3, 8})
+		if entity.FeatureOfTypeAndRole(model.FeatureTypeTypeIdentification, model.RoleTypeServer) != nil {
+			t.Fatal("identification server remains without an identification")
+		}
+	}
+
+	if _, err := Serve(node, "b", "a", append(commissioningFacts("iec_61851"), textFact(element, sixPairs))); err != nil {
+		t.Fatal(err)
+	}
+	read(model.IdentificationTypeTypeEui48, sixPairs)
+	if _, err := Serve(node, "b", "a", nil); err != nil {
+		t.Fatal(err)
+	}
+	read(model.IdentificationTypeTypeEui48, sixPairs)
+	if _, err := Serve(node, "b", "a", []fact{textFact(element, eightPairs)}); err != nil {
+		t.Fatal(err)
+	}
+	read(model.IdentificationTypeTypeEui64, eightPairs)
+
+	unobserved := textFact(element, sixPairs)
+	unobserved.Assertion = semreg.AssertionInferred
+	for _, input := range []fact{
+		{Element: element}, unobserved, textFact(element, ""), textFact(element, "02005E1000AF"),
+		textFact(element, "02-00-5e-10-00-af"), textFact(element, "02-00-5E-10-00-00-AF"),
+		textFact(element, "02:00:5E:10:00:AF"), textFact(element, "synthetic-tag"),
+	} {
+		absent(input)
+		if _, err := Serve(node, "b", "a", []fact{textFact(element, sixPairs)}); err != nil {
+			t.Fatal(err)
+		}
+		read(model.IdentificationTypeTypeEui48, sixPairs)
+	}
+}
+
+func TestEVCCChargingPowerFollowsItsValues(t *testing.T) {
+	const minimum, maximum, standby = "evse.vehicle.minimum_power", "evse.vehicle.maximum_power", "evse.vehicle.standby_power"
+	power := func(element, coefficient string) fact {
+		exponent := int32(2)
+		if element == maximum {
+			exponent = 3
+		}
+		return quantity(element, "", coefficient, exponent, "unit.watt")
+	}
+	connected := func(count string) fact { return quantity(connectedPhasesElement, "", count, 0, "unit.one") }
+	node, entity := preparedVehicle(t)
+	serve := func(facts ...fact) []string {
+		t.Helper()
+		losses, err := Serve(node, "b", "a", facts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return losses
+	}
+	read := func(phases model.ElectricalConnectionPhaseNameType, set model.ScaledNumberSetType) {
+		t.Helper()
+		assertSupport(t, entity, evcc, "1.0.1", []model.UseCaseScenarioSupportType{1, 2, 3, 6, 8})
+		parameters := readParameters(t, entity)
+		want := model.ElectricalConnectionParameterDescriptionDataType{
+			ElectricalConnectionId: ptr(connectionID), ParameterId: ptr(chargingPowerParameterID),
+			AcMeasuredPhases: &phases, ScopeType: ptr(model.ScopeTypeTypeACPowerTotal),
+		}
+		if len(parameters) != 1 || !reflect.DeepEqual(parameters[0], want) {
+			t.Fatalf("charging power parameter = %+v", parameters)
+		}
+		got := readPermittedValues(t, entity)
+		wantSets := []model.ElectricalConnectionPermittedValueSetDataType{{
+			ElectricalConnectionId: ptr(connectionID), ParameterId: ptr(chargingPowerParameterID),
+			PermittedValueSet: []model.ScaledNumberSetType{set},
+		}}
+		if !reflect.DeepEqual(got, wantSets) {
+			t.Fatalf("permitted values = %+v, want %+v", got, wantSets)
+		}
+	}
+	set := func(min, max, value *model.ScaledNumberType) model.ScaledNumberSetType {
+		result := model.ScaledNumberSetType{Range: []model.ScaledNumberRangeType{{Min: min, Max: max}}}
+		if value != nil {
+			result.Value = []model.ScaledNumberType{*value}
+		}
+		return result
+	}
+	absent := func() {
+		t.Helper()
+		assertSupport(t, entity, evcc, "1.0.1", []model.UseCaseScenarioSupportType{1, 2, 3, 8})
+		if entity.FeatureOfTypeAndRole(model.FeatureTypeTypeElectricalConnection, model.RoleTypeServer) != nil {
+			t.Fatal("electrical connection server remains without a minimum power")
+		}
+	}
+
+	serve(append(commissioningFacts("iec_61851"), power(maximum, "11"), power(standby, "1"))...)
+	absent()
+	serve(power(minimum, "14"), power(maximum, "11"), power(standby, "1"))
+	read("none", set(scaledNumber(14, 2), scaledNumber(11, 3), scaledNumber(1, 2)))
+	serve(connected("3"))
+	read("abc", set(scaledNumber(14, 2), scaledNumber(11, 3), scaledNumber(1, 2)))
+	serve(connected("1"))
+	read("none", set(scaledNumber(14, 2), scaledNumber(11, 3), scaledNumber(1, 2)))
+	if losses := serve(fact{Element: maximum}); !slices.Contains(losses, maximum) {
+		t.Fatalf("unknown maximum losses = %v", losses)
+	}
+	read("none", set(scaledNumber(14, 2), nil, scaledNumber(1, 2)))
+	serve(fact{Element: standby})
+	read("none", set(scaledNumber(14, 2), nil, nil))
+	if losses := serve(fact{Element: minimum}); !slices.Contains(losses, minimum) {
+		t.Fatalf("unknown minimum losses = %v", losses)
+	}
+	absent()
+	serve(power(minimum, "15"))
+	read("none", set(scaledNumber(15, 2), nil, nil))
+	serve(quantity(minimum, "", "15", 2, "unit.volt"))
+	absent()
+}
+
+func TestEVCEMSessionEnergy(t *testing.T) {
+	const element = "evse.energy.session"
+	session := quantity(element, "", "72", 5, "unit.joule")
+	connected := func(count string) fact { return quantity(connectedPhasesElement, "", count, 0, "unit.one") }
+	node, entity := preparedVehicle(t)
+	serve := func(facts ...fact) {
+		t.Helper()
+		if _, err := Serve(node, "b", "a", facts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(phases model.ElectricalConnectionPhaseNameType, wattHours float64) {
+		t.Helper()
+		descriptions := readFeature(t, entity, model.FeatureTypeTypeMeasurement,
+			model.CmdType{MeasurementDescriptionListData: &model.MeasurementDescriptionListDataType{}}).
+			MeasurementDescriptionListData.MeasurementDescriptionData
+		index := slices.IndexFunc(descriptions, func(entry model.MeasurementDescriptionDataType) bool {
+			return entry.ScopeType != nil && *entry.ScopeType == model.ScopeTypeTypeCharge
+		})
+		if index < 0 {
+			t.Fatalf("no session energy description: %+v", descriptions)
+		}
+		id := descriptions[index].MeasurementId
+		want := model.MeasurementDescriptionDataType{MeasurementId: id,
+			MeasurementType: ptr(model.MeasurementTypeTypeEnergy), CommodityType: ptr(model.CommodityTypeTypeElectricity),
+			Unit: ptr(model.UnitOfMeasurementTypeWh), ScopeType: ptr(model.ScopeTypeTypeCharge)}
+		if !reflect.DeepEqual(descriptions[index], want) {
+			t.Fatalf("session energy description = %+v", descriptions[index])
+		}
+		values := readFeature(t, entity, model.FeatureTypeTypeMeasurement,
+			model.CmdType{MeasurementListData: &model.MeasurementListDataType{}}).MeasurementListData.MeasurementData
+		if !slices.ContainsFunc(values, func(entry model.MeasurementDataType) bool {
+			return reflect.DeepEqual(entry.MeasurementId, id) && number(entry.Value) == wattHours
+		}) {
+			t.Fatalf("session energy values = %+v, want %v Wh", values, wattHours)
+		}
+		parameters := readParameters(t, entity)
+		wantParameter := model.ElectricalConnectionParameterDescriptionDataType{
+			ElectricalConnectionId: ptr(connectionID), ParameterId: ptr(sessionEnergyParameterID), MeasurementId: id,
+			VoltageType: ptr(model.ElectricalConnectionVoltageTypeTypeAc), AcMeasuredPhases: &phases,
+			AcMeasurementType: ptr(model.ElectricalConnectionAcMeasurementTypeTypeReal),
+		}
+		if !slices.ContainsFunc(parameters, func(entry model.ElectricalConnectionParameterDescriptionDataType) bool {
+			return reflect.DeepEqual(entry, wantParameter)
+		}) {
+			t.Fatalf("session energy parameter = %+v", parameters)
+		}
+	}
+	scenarios := func(want ...model.UseCaseScenarioSupportType) {
+		t.Helper()
+		if len(want) == 0 {
+			if node.HasUseCaseSupport("b", model.UseCaseActorTypeEV, evcem) {
+				t.Fatal("EVCEM is announced without any value")
+			}
+			return
+		}
+		assertSupport(t, entity, evcem, "1.0.1", want)
+	}
+
+	serve(session)
+	scenarios(3)
+	read("none", 2000)
+	serve(connected("3"))
+	scenarios(3)
+	read("abc", 2000)
+	serve(connected("2"))
+	read("none", 2000)
+	serve(fact{Element: element})
+	scenarios()
+	serve(session)
+	scenarios(3)
+	read("none", 2000)
+
+	serve(quantity("evse.vehicle.state_of_charge", "", "5", -1, "unit.ratio"), quantity("evse.ac.active_power", "a", "15", 2, "unit.watt"))
+	scenarios(2, 3)
+	serve(fact{Element: element})
+	scenarios(2)
+	serve(session)
+	scenarios(2, 3)
+	read("none", 2000)
+}
+
+func TestSessionEnergyAndChargingPowerShareTheElectricalConnection(t *testing.T) {
+	const minimum, session = "evse.vehicle.minimum_power", "evse.energy.session"
+	power := quantity(minimum, "", "14", 2, "unit.watt")
+	energy := quantity(session, "", "72", 5, "unit.joule")
+	node, entity := preparedVehicle(t)
+	for _, step := range []struct {
+		name   string
+		facts  []fact
+		power  bool
+		energy bool
+	}{
+		{"power", append(commissioningFacts("iec_61851"), power), true, false},
+		{"energy replaces power", []fact{{Element: minimum}, energy}, false, true},
+		{"power replaces energy", []fact{power, {Element: session}}, true, false},
+		{"both", []fact{energy}, true, true},
+		{"energy goes", []fact{{Element: session}}, true, false},
+		{"energy returns", []fact{energy}, true, true},
+		{"power goes", []fact{{Element: minimum}}, false, true},
+	} {
+		if _, err := Serve(node, "b", "a", step.facts); err != nil {
+			t.Fatal(err)
+		}
+		commissioned := []model.UseCaseScenarioSupportType{1, 2, 3, 8}
+		if step.power {
+			commissioned = []model.UseCaseScenarioSupportType{1, 2, 3, 6, 8}
+		}
+		assertSupport(t, entity, evcc, "1.0.1", commissioned)
+		if got := node.HasUseCaseSupport("b", model.UseCaseActorTypeEV, evcem); got != step.energy {
+			t.Fatalf("%s: EVCEM announced = %t", step.name, got)
+		}
+		var ids []model.ElectricalConnectionParameterIdType
+		for _, parameter := range readParameters(t, entity) {
+			ids = append(ids, *parameter.ParameterId)
+		}
+		if slices.Contains(ids, chargingPowerParameterID) != step.power || step.energy && !slices.Contains(ids, sessionEnergyParameterID) {
+			t.Fatalf("%s: parameters %v", step.name, ids)
+		}
+		if got := len(readPermittedValues(t, entity)); got > 1 || (got == 1) != step.power {
+			t.Fatalf("%s: %d permitted value sets", step.name, got)
+		}
+	}
+}
+
+func TestVehicleParametersHaveTheirOwnIdentifiers(t *testing.T) {
+	node, entity := preparedVehicle(t)
+	if _, err := Serve(node, "b", "a", []fact{
+		quantity("evse.vehicle.state_of_charge", "", "5", -1, "unit.ratio"),
+		quantity(capacityElement, "", "36", 5, "unit.joule"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readFeature(t, entity, model.FeatureTypeTypeElectricalConnection,
+		model.CmdType{ElectricalConnectionDescriptionListData: &model.ElectricalConnectionDescriptionListDataType{}}).
+		ElectricalConnectionDescriptionListData; got != nil && len(got.ElectricalConnectionDescriptionData) != 0 {
+		t.Fatalf("capacity alone published a connection description: %+v", got)
+	}
+	facts := append(commissioningFacts("iec_61851"),
+		quantity(connectedPhasesElement, "", "3", 0, "unit.one"),
+		quantity("evse.energy.session", "", "72", 5, "unit.joule"),
+		quantity("evse.vehicle.minimum_power", "", "14", 2, "unit.watt"))
+	for _, phase := range []string{"a", "b", "c"} {
+		facts = append(facts, quantity("evse.ac.current", phase, "7", 0, "unit.ampere"),
+			quantity("evse.ac.active_power", phase, "15", 2, "unit.watt"))
+	}
+	if _, err := Serve(node, "b", "a", facts); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[model.ElectricalConnectionParameterIdType]bool{}
+	for _, parameter := range readParameters(t, entity) {
+		if seen[*parameter.ParameterId] {
+			t.Fatalf("parameter %d is used twice", *parameter.ParameterId)
+		}
+		seen[*parameter.ParameterId] = true
+	}
+	if len(seen) != 8 || !seen[sessionEnergyParameterID] || !seen[chargingPowerParameterID] {
+		t.Fatalf("parameters = %v", seen)
+	}
+}
+
+func commissioningFacts(standard string) []fact {
+	return []fact{symbolFact(standardElement, standardElement, standard, true),
+		{Element: asymmetryElement, Assertion: semreg.AssertionObserved,
+			Value: semreg.Value{Kind: semreg.ValueBoolean, Boolean: ptr(false)}}}
+}
+
+func textFact(element, text string) fact {
+	return fact{Element: element, Assertion: semreg.AssertionObserved, Value: semreg.Value{Kind: semreg.ValueText, Text: &text}}
+}
+
+func readParameters(t *testing.T, entity spineapi.EntityLocalInterface) []model.ElectricalConnectionParameterDescriptionDataType {
+	t.Helper()
+	return readFeature(t, entity, model.FeatureTypeTypeElectricalConnection,
+		model.CmdType{ElectricalConnectionParameterDescriptionListData: &model.ElectricalConnectionParameterDescriptionListDataType{}}).
+		ElectricalConnectionParameterDescriptionListData.ElectricalConnectionParameterDescriptionData
+}
+
+func readPermittedValues(t *testing.T, entity spineapi.EntityLocalInterface) []model.ElectricalConnectionPermittedValueSetDataType {
+	t.Helper()
+	reply := readFeature(t, entity, model.FeatureTypeTypeElectricalConnection,
+		model.CmdType{ElectricalConnectionPermittedValueSetListData: &model.ElectricalConnectionPermittedValueSetListDataType{}})
+	if reply.ElectricalConnectionPermittedValueSetListData == nil {
+		return nil
+	}
+	return reply.ElectricalConnectionPermittedValueSetListData.ElectricalConnectionPermittedValueSetData
 }

@@ -654,7 +654,7 @@ func attachServerFeature(entity spineapi.EntityLocalInterface, featureType spine
 			return errOutputNode
 		}
 		return nil
-	case spinemodel.FeatureTypeTypeDeviceClassification:
+	case spinemodel.FeatureTypeTypeDeviceClassification, spinemodel.FeatureTypeTypeIdentification:
 		if entity.FeatureOfTypeAndRole(featureType, spinemodel.RoleTypeServer) == nil {
 			return errOutputNode
 		}
@@ -744,6 +744,8 @@ func publicFeatureName(featureType spinemodel.FeatureTypeType) string {
 		return "device classification"
 	case spinemodel.FeatureTypeTypeDeviceConfiguration:
 		return "device configuration"
+	case spinemodel.FeatureTypeTypeIdentification:
+		return "identification"
 	default:
 		return ""
 	}
@@ -763,6 +765,8 @@ func serverFeatureType(name string) (spinemodel.FeatureTypeType, bool) {
 		return spinemodel.FeatureTypeTypeDeviceClassification, true
 	case "device configuration":
 		return spinemodel.FeatureTypeTypeDeviceConfiguration, true
+	case "identification":
+		return spinemodel.FeatureTypeTypeIdentification, true
 	case "hvac":
 		return spinemodel.FeatureTypeTypeHvac, true
 	case "setpoint":

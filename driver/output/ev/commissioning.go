@@ -33,6 +33,12 @@ func publishCommissioning(entity spineapi.EntityLocalInterface, selected map[fac
 		return losses, err
 	}
 
+	identificationLosses, err := publishIdentification(entity, selected, ready)
+	losses = append(losses, identificationLosses...)
+	if err != nil {
+		return losses, err
+	}
+
 	function := model.FunctionTypeDeviceDiagnosisStateData
 	diagnosis := entity.FeatureOfTypeAndRole(model.FeatureTypeTypeDeviceDiagnosis, model.RoleTypeServer)
 	prior := localData[*model.DeviceDiagnosisStateDataType](diagnosis, function)
@@ -118,8 +124,8 @@ func configurationValue(row configRow, input fact) *model.DeviceConfigurationKey
 	}
 	switch row.element {
 	case standardElement:
-		if symbol(input, standardElement) == "iec_61851" {
-			return &model.DeviceConfigurationKeyValueValueType{String: ptr(model.DeviceConfigurationKeyValueStringType("iec61851"))}
+		if standard, known := communicationStandards[symbol(input, standardElement)]; known {
+			return &model.DeviceConfigurationKeyValueValueType{String: &standard}
 		}
 	case asymmetryElement:
 		if input.Value.Kind == semreg.ValueBoolean && input.Value.Boolean != nil {
@@ -127,6 +133,48 @@ func configurationValue(row configRow, input fact) *model.DeviceConfigurationKey
 		}
 	}
 	return nil
+}
+
+func publishIdentification(entity spineapi.EntityLocalInterface, selected map[factKey]fact, ready map[scenarioKey]bool) ([]string, error) {
+	function := model.FunctionTypeIdentificationListData
+	feature := entity.FeatureOfTypeAndRole(model.FeatureTypeTypeIdentification, model.RoleTypeServer)
+	prior := localData[*model.IdentificationListDataType](feature, function)
+	key := scenarioKey{evcc, 4}
+	ready[key] = prior != nil && len(prior.IdentificationData) != 0
+	input, present := selected[factKey{element: identifierElement}]
+	if !present {
+		return nil, nil
+	}
+	data := &model.IdentificationListDataType{}
+	var losses []string
+	entry, known := identification(input)
+	if known {
+		data.IdentificationData = []model.IdentificationDataType{entry}
+	} else {
+		losses = append(losses, identifierElement)
+		if !ready[key] {
+			return losses, nil
+		}
+	}
+	ready[key] = known
+	feature = serverFeature(entity, model.FeatureTypeTypeIdentification, function)
+	return losses, writeData(feature, function, data)
+}
+
+func identification(input fact) (model.IdentificationDataType, bool) {
+	text := input.Value.Text
+	if input.Assertion != semreg.AssertionObserved || input.Value.Kind != semreg.ValueText || text == nil {
+		return model.IdentificationDataType{}, false
+	}
+	for _, row := range identificationForms {
+		if row.form.MatchString(*text) {
+			return model.IdentificationDataType{
+				IdentificationId: ptr(model.IdentificationIdType(1)), IdentificationType: ptr(row.kind),
+				IdentificationValue: ptr(model.IdentificationValueType(*text)),
+			}, true
+		}
+	}
+	return model.IdentificationDataType{}, false
 }
 
 func symbol(input fact, namespace string) string {

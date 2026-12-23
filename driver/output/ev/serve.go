@@ -212,6 +212,12 @@ func useCaseFeatures(name model.UseCaseNameType, ready map[scenarioKey]bool) []s
 	switch name {
 	case evcc:
 		features := []string{"device configuration"}
+		if ready[scenarioKey{evcc, 4}] {
+			features = append(features, "identification")
+		}
+		if ready[scenarioKey{evcc, 6}] {
+			features = append(features, electricalConnectionFeature)
+		}
 		if ready[scenarioKey{evcc, 5}] {
 			features = append(features, "device classification")
 		}

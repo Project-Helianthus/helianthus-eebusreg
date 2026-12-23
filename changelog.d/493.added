@@ -1,0 +1,1 @@
+A vehicle that communicates by ISO 15118-2 or ISO 15118-20 stays announced over eeBUS, and a paired charger that reports either one gives the same standard; the eeBUS output also publishes the identification of the vehicle, its minimum, maximum and standby charging power, and the energy of the charging session.

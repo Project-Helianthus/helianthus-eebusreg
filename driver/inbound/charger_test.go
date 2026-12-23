@@ -151,17 +151,23 @@ func TestChargerVehicle(t *testing.T) {
 	denyFact(t, result, "storage.system.state_of_charge", "25")
 	requireSymbol(t, result, "resource.vehicle", "evse.vehicle.sleep", "sleeping")
 	requireSymbol(t, result, "resource.charging_session", "evse.session.communication_standard", "iec_61851")
+	for wire, symbol := range map[string]string{"iso15118-2ed1": "iso_15118_2", "iso15118-2ed2": "iso_15118_20"} {
+		newer := chargerRemote(true, "", "")
+		newer.Entities[1].Readings = append(newer.Entities[1].Readings, measure("communicationStandard", wire, "", ""))
+		published, _ := publish(t, electricalScope("instance.charger"), newer)
+		requireSymbol(t, published, "resource.charging_session", "evse.session.communication_standard", symbol)
+	}
 	lost := chargerRemote(true, "", "")
-	lost.Entities[1].Readings = append(lost.Entities[1].Readings, measure("communicationStandard", "iso15118-2ed2", "", ""))
+	lost.Entities[1].Readings = append(lost.Entities[1].Readings, measure("communicationStandard", "synthetic-standard", "", ""))
 	rejected, _ := publish(t, electricalScope("instance.charger"), lost)
 	denySymbol(t, rejected, "evse.session.communication_standard")
-	if !gapSet(rejected)["device.charger:projection_loss:evse.session.communication_standard:iso15118-2ed2"] {
+	if !gapSet(rejected)["device.charger:projection_loss:evse.session.communication_standard:synthetic-standard"] {
 		t.Fatalf("gaps = %+v", rejected.Gaps)
 	}
 	if os.Getenv("MANIFEST_CASE") == "evcc" {
 		logChargerVehicleInput(t, lost, "unmapped_symbol")
 		t.Logf("MANIFEST_FIELD field=unmapped_symbol.evse.session.communication_standard.present expected=%s observed=%v", "false", manifestHasFact(rejected, "evse.session.communication_standard"))
-		t.Logf("MANIFEST_FIELD field=unmapped_symbol.gap.projection_loss:evse.session.communication_standard:iso15118-2ed2 expected=%s observed=%v", "true", gapSet(rejected)["device.charger:projection_loss:evse.session.communication_standard:iso15118-2ed2"])
+		t.Logf("MANIFEST_FIELD field=unmapped_symbol.gap.projection_loss:evse.session.communication_standard:synthetic-standard expected=%s observed=%v", "true", gapSet(rejected)["device.charger:projection_loss:evse.session.communication_standard:synthetic-standard"])
 	}
 
 	if os.Getenv("MANIFEST_CASE") == "evsoc" {
@@ -173,6 +179,29 @@ func TestChargerVehicle(t *testing.T) {
 		t.Logf("MANIFEST_FIELD field=vehicle_soc.storage.system.state_of_charge.present expected=%s observed=%v", "false", manifestHasFact(result, "storage.system.state_of_charge"))
 	}
 
+}
+
+func TestChargerVehicleIdentificationAndPower(t *testing.T) {
+	const identifier = "02-00-5E-10-00-AF"
+	remote := chargerRemote(true, "", "")
+	remote.Entities[1].Readings = append(remote.Entities[1].Readings,
+		measure("identification", identifier, "", ""), measure("minimumChargingPower", "1400", "W", ""),
+		measure("maximumChargingPower", "11000", "W", ""), measure("standbyChargingPower", "100", "W", ""),
+	)
+	result, _ := publish(t, electricalScope("instance.charger"), remote)
+	if got := requireFact(t, result, "resource.vehicle", "evse.vehicle.identifier", identifier); got.Text != identifier {
+		t.Fatalf("identifier = %+v", got)
+	}
+	for _, power := range []struct {
+		fact, native, coefficient string
+		exponent                  int32
+	}{
+		{"evse.vehicle.minimum_power", "1400", "14", 2},
+		{"evse.vehicle.maximum_power", "11000", "11", 3},
+		{"evse.vehicle.standby_power", "100", "1", 2},
+	} {
+		requireQuantity(t, requireFact(t, result, "resource.vehicle", power.fact, power.native), power.coefficient, power.exponent, "unit.watt")
+	}
 }
 
 func logChargerVehicleInput(t *testing.T, remote Remote, scenario string) {
