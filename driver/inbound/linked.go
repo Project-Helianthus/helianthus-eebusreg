@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
@@ -81,9 +82,12 @@ type linkedPublication struct {
 	owner     linkOwner
 	bound     bool
 	described bool
+	started   semreg.TimePoint
 	revisions map[semreg.CandidateID]uint64
-	live      map[semreg.CandidateID]string
-	refused   map[semreg.CandidateID]bool
+	// live holds the signature of each published candidate. It is empty when a
+	// commit failed and the host may or may not hold the candidate.
+	live    map[semreg.CandidateID]string
+	refused map[semreg.CandidateID]bool
 }
 
 // SetLinks sets the links before the first publication. The excluded resources
@@ -498,7 +502,10 @@ func (p *Publisher) publishLink(ctx context.Context, session driver.Session, pub
 				if err != nil {
 					return err
 				}
-				source.StartedAt = batch.ObservedAt
+				if state.started == (semreg.TimePoint{}) {
+					state.started = batch.ObservedAt
+				}
+				source.StartedAt = state.started
 				batch.SourceUpserts = []semreg.SourceDescriptor{source}
 			}
 		}
@@ -511,21 +518,20 @@ func (p *Publisher) publishLink(ctx context.Context, session driver.Session, pub
 		}
 		return nil
 	}
-	accept := func(candidate semreg.FactCandidate) {
-		state.revisions[candidate.CandidateID]++
-		state.live[candidate.CandidateID] = signatures[candidate.CandidateID]
-	}
-	var ownership *semreg.Error
-	if len(withdrawals) > 0 {
-		if err := commit(nil, withdrawals); errors.As(err, &ownership) {
-			return refused, err
-		}
-		for _, id := range withdrawals {
-			delete(state.live, id)
-		}
+	if err := withdrawLinked(state, withdrawals, commit); err != nil {
+		return refused, err
 	}
 	if len(upserts) == 0 {
 		return refused, nil
+	}
+	accept := func(candidate semreg.FactCandidate) {
+		state.revisions[candidate.CandidateID] = revisionOf(candidate)
+		state.live[candidate.CandidateID] = signatures[candidate.CandidateID]
+	}
+	pending := func(candidates []semreg.FactCandidate) {
+		for _, candidate := range candidates {
+			state.live[candidate.CandidateID] = ""
+		}
 	}
 	err = commit(upserts, nil)
 	if err == nil {
@@ -534,22 +540,74 @@ func (p *Publisher) publishLink(ctx context.Context, session driver.Session, pub
 		}
 		return refused, nil
 	}
-	if errors.As(err, &ownership) {
+	if !outsideGrant(err) && !revisionConflict(err) {
+		pending(upserts)
 		return refused, err
 	}
-	for _, candidate := range upserts {
+	for index, candidate := range upserts {
 		err := commit([]semreg.FactCandidate{candidate}, nil)
+		// A failed commit can have been applied, which leaves the host one
+		// revision ahead.
+		if signature, held := state.live[candidate.CandidateID]; held && signature == "" && revisionConflict(err) {
+			candidate.Revision = semreg.Uint64(strconv.FormatUint(revisionOf(candidate)+1, 10))
+			err = commit([]semreg.FactCandidate{candidate}, nil)
+		}
 		switch {
 		case err == nil:
 			accept(candidate)
-		case errors.As(err, &ownership):
-			return refused, err
-		default:
+		case outsideGrant(err):
 			state.refused[candidate.CandidateID] = true
 			refused = true
+		default:
+			pending(upserts[index:])
+			return refused, err
 		}
 	}
 	return refused, nil
+}
+
+// withdrawLinked withdraws the candidates. A candidate stays in the state until
+// the host has withdrawn it or says that it does not hold it.
+func withdrawLinked(state *linkedPublication, ids []semreg.CandidateID,
+	commit func([]semreg.FactCandidate, []semreg.CandidateID) error,
+) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	err := commit(nil, ids)
+	if err == nil {
+		for _, id := range ids {
+			delete(state.live, id)
+		}
+		return nil
+	}
+	if !outsideGrant(err) {
+		return err
+	}
+	for _, id := range ids {
+		if err := commit(nil, []semreg.CandidateID{id}); err != nil && !outsideGrant(err) {
+			return err
+		}
+		delete(state.live, id)
+	}
+	return nil
+}
+
+// outsideGrant reports the host's refusal of a record that the grant does not
+// cover. It has no error type. Every other failure can pass on a later attempt.
+func outsideGrant(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "outside the grant")
+}
+
+func revisionConflict(err error) bool {
+	var refusal *semreg.Error
+	return errors.As(err, &refusal) && refusal.ID == semreg.RevisionConflict
+}
+
+// revisionOf reads a revision that this publisher formatted.
+func revisionOf(candidate semreg.FactCandidate) uint64 {
+	revision, _ := strconv.ParseUint(string(candidate.Revision), 10, 64)
+	return revision
 }
 
 func sortedKeys[K cmp.Ordered, V any](values map[K]V) []K {
