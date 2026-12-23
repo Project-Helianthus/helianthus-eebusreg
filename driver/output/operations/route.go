@@ -32,6 +32,10 @@ const (
 	dimensionConnector         = "evse.dimension.connector"
 	relationEVSEConnector      = "evse.relation.evse_connector"
 	relationConnectorPhase     = "evse.relation.connector_phase"
+	relationConnectorSession   = "evse.relation.connector_session"
+	factConnection             = "evse.status.connection"
+	connectionConnected        = "connected"
+	connectionDisconnected     = "disconnected"
 	unitAmpere                 = "unit.ampere"
 	unitVolt                   = "unit.volt"
 	unitWatt                   = "unit.watt"
@@ -96,6 +100,7 @@ type Relay struct {
 	mu       serviceLock
 	last     map[string]string
 	inflight map[string]*relayFlight
+	phases   map[string]phaseMemory
 }
 
 type relayFlight struct {
@@ -108,6 +113,7 @@ func NewRelay() *Relay {
 		mu:       new(sync.Mutex),
 		last:     map[string]string{},
 		inflight: map[string]*relayFlight{},
+		phases:   map[string]phaseMemory{},
 	}
 }
 
@@ -127,6 +133,7 @@ type relayCall struct {
 	budget      Budget
 	declared    bool
 	inputs      []int64
+	memory      phaseMemory
 }
 
 // Consumption converts one consumption limit in watts into
@@ -255,10 +262,7 @@ func (r *Relay) relay(ctx context.Context, ops semdriver.ScopedOperations, captu
 	if !ok {
 		return heldOutcome(), nil
 	}
-	if outcome, stop := prepareCall(capture, &call); stop {
-		return outcome, nil
-	}
-	request, outcome, stop := requestFor(capture, call, timeout)
+	request, outcome, stop := r.prepare(capture, &call, timeout)
 	if stop {
 		return outcome, nil
 	}
@@ -266,6 +270,25 @@ func (r *Relay) relay(ctx context.Context, ops semdriver.ScopedOperations, captu
 		return r.sendPeer(bound, ops, call, request)
 	}
 	return r.sendOwned(bound, ops, call, request)
+}
+
+func (r *Relay) prepare(capture Capture, call *relayCall, timeout time.Duration) (semdriver.OperationRequest, Outcome, bool) {
+	if call.consumption {
+		if connector, _, stop := oneConnector(capture.Snapshot, call.resource); !stop {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			key := string(capture.Snapshot.AssetID) + "\x00" + connector
+			call.memory = r.phases[key]
+			if call.release {
+				call.memory = call.memory.released(capture, connector)
+			}
+			defer func() { r.phases[key] = call.memory }()
+		}
+	}
+	if outcome, stop := prepareCall(capture, call); stop {
+		return semdriver.OperationRequest{}, outcome, true
+	}
+	return requestFor(capture, *call, timeout)
 }
 
 func (r *Relay) sendPeer(ctx context.Context, ops semdriver.ScopedOperations, call relayCall, request semdriver.OperationRequest) (Outcome, error) {
@@ -385,7 +408,7 @@ func prepareConsumption(capture Capture, call *relayCall) (Outcome, bool) {
 	if stop {
 		return outcome, true
 	}
-	converted, outcome, stop := convertConsumption(capture, call.resource, connector, call.watts)
+	converted, outcome, stop := convertConsumption(capture, call.resource, connector, call.watts, &call.memory)
 	if stop {
 		return outcome, true
 	}

@@ -3,10 +3,19 @@ package operations
 import (
 	"math"
 	"math/big"
+	"sort"
 	"strings"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 )
+
+type phaseSet map[string]struct{}
+
+type phaseMemory struct {
+	session string
+	carried phaseSet
+	paused  phaseSet
+}
 
 type convertedCurrent struct {
 	amperes  int64
@@ -24,13 +33,95 @@ func productionWatts(watts int64, activeWire bool) (int64, bool) {
 	return -watts, true
 }
 
-func convertConsumption(capture Capture, evse, connector string, watts int64) (convertedCurrent, Outcome, bool) {
+func (m phaseMemory) follow(session, connection string) phaseMemory {
+	if session != m.session || connection == connectionDisconnected {
+		return phaseMemory{session: session}
+	}
+	return m
+}
+
+func (m phaseMemory) observe(carrying phaseSet) phaseMemory {
+	carried := phaseSet{}
+	for id := range m.carried {
+		carried[id] = struct{}{}
+	}
+	paused := m.paused
+	for id := range carrying {
+		carried[id] = struct{}{}
+		if _, known := m.paused[id]; !known {
+			paused = nil
+		}
+	}
+	m.carried, m.paused = carried, paused
+	return m
+}
+
+func (m phaseMemory) released(capture Capture, connector string) phaseMemory {
+	view, err := evaluateCapture(capture)
+	if err != nil {
+		return phaseMemory{}
+	}
+	session := connectorSession(capture.Snapshot, connector)
+	connection := connectionState(capture.Snapshot, view, connector)
+	m = m.follow(session, connection)
+	switch connection {
+	case connectionConnected:
+		return m.observe(carryingPhases(phaseRecords(capture.Snapshot, view, connector)))
+	case "":
+		m.carried = nil
+		if session == "" {
+			m.paused = nil
+		}
+	}
+	return m
+}
+
+func (m phaseMemory) counted(phases []phaseRecord, carrying phaseSet) phaseSet {
+	if len(carrying) > 0 {
+		drawn := phaseSet{}
+		for _, set := range []phaseSet{m.carried, carrying} {
+			for id := range set {
+				drawn[id] = struct{}{}
+			}
+		}
+		return drawn
+	}
+	if len(m.paused) > 0 {
+		return m.paused
+	}
+	resting := phaseSet{}
+	for _, phase := range phases {
+		if phase.voltagePresent {
+			resting[phase.id] = struct{}{}
+		}
+	}
+	return resting
+}
+
+func carryingPhases(phases []phaseRecord) phaseSet {
+	carrying := phaseSet{}
+	for _, phase := range phases {
+		if phase.carrying {
+			carrying[phase.id] = struct{}{}
+		}
+	}
+	return carrying
+}
+
+func convertConsumption(capture Capture, evse, connector string, watts int64, memory *phaseMemory) (convertedCurrent, Outcome, bool) {
 	view, err := evaluateCapture(capture)
 	if err != nil {
 		return convertedCurrent{}, unknownOutcome(reasonEvaluation), true
 	}
 	phases := phaseRecords(capture.Snapshot, view, connector)
-	active, declared, inputs, ok := activeVoltages(phases)
+	connection := connectionState(capture.Snapshot, view, connector)
+	*memory = memory.follow(connectorSession(capture.Snapshot, connector), connection)
+	carrying := carryingPhases(phases)
+	if connection != connectionDisconnected {
+		*memory = memory.observe(carrying)
+	}
+	counted := memory.counted(phases, carrying)
+	active, declared, inputs, ok := activeVoltages(phases, counted)
 	if !ok {
 		return convertedCurrent{}, refusedOutcome(reasonPhases), true
 	}
@@ -39,32 +130,30 @@ func convertConsumption(capture Capture, evse, connector string, watts int64) (c
 		return convertedCurrent{}, refusedOutcome(reasonVoltage), true
 	}
 	amperes = capAmperes(amperes, configuredCurrent(capture.Snapshot, view, evse))
-	if belowFloor(amperes, publishedFloor(capture.Snapshot, view, connector, phases, activePhaseIDs(phases))) {
+	if belowFloor(amperes, publishedFloor(capture.Snapshot, view, connector, phases, counted)) {
 		amperes = 0
+	}
+	if amperes == 0 && len(carrying) > 0 && connection != connectionDisconnected {
+		memory.paused = counted
 	}
 	return convertedCurrent{amperes: amperes, declared: declared, inputs: inputs}, Outcome{}, false
 }
 
-func activeVoltages(phases []phaseRecord) ([]*big.Rat, bool, []int64, bool) {
-	carrying := false
+func activeVoltages(phases []phaseRecord, counted phaseSet) ([]*big.Rat, bool, []int64, bool) {
+	measured := map[string]*big.Rat{}
 	for _, phase := range phases {
-		if phase.carrying {
-			carrying = true
-			break
-		}
+		measured[phase.id] = phase.voltage
 	}
+	ids := make([]string, 0, len(counted))
+	for id := range counted {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
 	var voltages []*big.Rat
 	var inputs []int64
 	declared := false
-	for _, phase := range phases {
-		use := phase.carrying
-		if !carrying {
-			use = phase.voltagePresent
-		}
-		if !use {
-			continue
-		}
-		voltage := phase.voltage
+	for _, id := range ids {
+		voltage := measured[id]
 		if voltage == nil {
 			voltage = big.NewRat(nominalPhaseVoltage, 1)
 			declared = true
@@ -76,23 +165,6 @@ func activeVoltages(phases []phaseRecord) ([]*big.Rat, bool, []int64, bool) {
 		voltages = append(voltages, voltage)
 	}
 	return voltages, declared, inputs, len(voltages) > 0
-}
-
-func activePhaseIDs(phases []phaseRecord) map[string]struct{} {
-	carrying := false
-	for _, phase := range phases {
-		if phase.carrying {
-			carrying = true
-			break
-		}
-	}
-	ids := map[string]struct{}{}
-	for _, phase := range phases {
-		if phase.carrying || (!carrying && phase.voltagePresent) {
-			ids[phase.id] = struct{}{}
-		}
-	}
-	return ids
 }
 
 func floorAmperes(watts int64, voltages []*big.Rat) (int64, bool) {

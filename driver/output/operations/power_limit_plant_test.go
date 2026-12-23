@@ -71,6 +71,8 @@ type evseSpec struct {
 	foreignBinding     string
 	foreignPhases      []phaseInput
 	device             []semreg.FactCandidate
+	sessions           []string
+	connection         string
 }
 
 type pvSpec struct {
@@ -296,6 +298,11 @@ func evseResources(spec evseSpec) []semreg.Resource {
 	for _, phase := range spec.phases {
 		resources = append(resources, componentResource("resource:phase:"+phase.slot, "resource.phase", "phase-"+phase.slot, spec.evse))
 	}
+	for _, session := range spec.sessions {
+		episode := componentResource(session, "resource.charging_session", "session-"+session, spec.evse)
+		episode.Anchor.Class = semreg.AnchorEpisode
+		resources = append(resources, episode)
+	}
 	if spec.foreignEVSE != "" {
 		resources = append(resources, componentResource(spec.foreignEVSE, "resource.evse", "evse-"+spec.foreignEVSE, plantStation))
 		resources = append(resources, componentResource(spec.foreignConnector, "resource.connector", "connector-"+spec.foreignConnector, spec.foreignEVSE))
@@ -336,6 +343,11 @@ func connectorPhaseRelations(spec evseSpec) []semreg.RelationInstance {
 	}
 	for _, phase := range spec.foreignPhases {
 		relations = append(relations, connectorPhaseRelation(spec, spec.foreignConnector, "resource:phase:"+phase.slot))
+	}
+	for _, session := range spec.sessions {
+		relation := connectorPhaseRelation(spec, spec.connectors[0], session)
+		relation.Definition = semreg.PackElement(definitionRef(packEVSE, "evse.relation.connector_session"))
+		relations = append(relations, relation)
 	}
 	sortRelations(relations)
 	return relations
@@ -408,6 +420,11 @@ func evseFacts(spec evseSpec) []semreg.FactCandidate {
 	}
 	if spec.minimum != "" && len(spec.connectors) > 0 {
 		facts = append(facts, quantityFact("candidate:minimum", factMinimumChargeCurrent, dimensionConnector, spec.connectors[0], spec.minimum, unitAmpere, "", "", "", spec))
+	}
+	if spec.connection != "" {
+		fact := quantityFact("candidate:connection", "evse.status.connection", dimensionConnector, spec.connectors[0], "0", unitAmpere, "", "", "", spec)
+		fact.Value = &semreg.Value{Kind: semreg.ValueSymbol, Symbol: &semreg.Symbol{Namespace: "evse.status.connection", Token: spec.connection, Known: true}}
+		facts = append(facts, fact)
 	}
 	sort.Slice(facts, func(i, j int) bool { return facts[i].CandidateID < facts[j].CandidateID })
 	return facts
