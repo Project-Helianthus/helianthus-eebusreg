@@ -153,6 +153,8 @@ type remoteRetainedEntity struct {
 	requested     uint64
 	aggregate     aggregateEvidence
 
+	identification remoteStatedIdentification
+
 	descriptionRows map[uint]remoteListRow[spinemodel.MeasurementDescriptionDataType]
 	measurementRows map[uint]remoteListRow[spinemodel.MeasurementDataType]
 }
@@ -468,7 +470,29 @@ func remoteText[T ~string](item *T) *string {
 	return &text
 }
 
+func deviceInformation(entity spineapi.EntityRemoteInterface) bool {
+	return !isNilRawRuntimeValue(entity) && entity.EntityType() == spinemodel.EntityTypeTypeDeviceInformation
+}
+
+type remoteStatedIdentification struct {
+	session      uint64
+	manufacturer string
+	serial       string
+}
+
+func (remote *remoteRetainedRemote) statedIdentification(session uint64) (manufacturer, serial string) {
+	for _, entity := range remote.entities {
+		if entity.entityType == string(spinemodel.EntityTypeTypeDeviceInformation) && entity.identification.session == session {
+			return entity.identification.manufacturer, entity.identification.serial
+		}
+	}
+	return "", ""
+}
+
 func (entity *remoteRetainedEntity) recordManufacturer(data *spinemodel.DeviceClassificationManufacturerDataType, value remoteRetainedValue) {
+	entity.identification = remoteStatedIdentification{
+		session: value.session, manufacturer: string(remoteDeref(data.BrandName)), serial: string(remoteDeref(data.SerialNumber)),
+	}
 	for name, text := range map[string]*string{
 		"deviceName": remoteText(data.DeviceName), "deviceCode": remoteText(data.DeviceCode),
 		"serialNumber": remoteText(data.SerialNumber), "softwareRevision": remoteText(data.SoftwareRevision),

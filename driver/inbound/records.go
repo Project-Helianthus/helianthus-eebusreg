@@ -1,7 +1,6 @@
 package inbound
 
 import (
-	"fmt"
 	"strconv"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
@@ -9,7 +8,7 @@ import (
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
 )
 
-func resourceRecord(scope Scope, node placedNode, parent semreg.ResourceID) (semreg.Resource, error) {
+func resourceRecord(scope Scope, node placedNode, id, parent semreg.ResourceID) (semreg.Resource, error) {
 	proof, err := proofFor(node.slot, node.kind)
 	if err != nil {
 		return semreg.Resource{}, err
@@ -24,9 +23,6 @@ func resourceRecord(scope Scope, node placedNode, parent semreg.ResourceID) (sem
 		Class: class, Basis: semreg.AnchorNativeSlot, Slot: &slot, Evidence: []semreg.EvidenceRef{proof},
 	}
 	if node.parentSlot != "" {
-		if parent == "" {
-			return semreg.Resource{}, fmt.Errorf("inbound: %s names a missing parent", node.slot)
-		}
 		anchor.Parent = &parent
 	}
 	state, revision := semreg.ResourceCurrent, semreg.Uint64("1")
@@ -34,7 +30,7 @@ func resourceRecord(scope Scope, node placedNode, parent semreg.ResourceID) (sem
 		state, revision = semreg.ResourceRetired, "2"
 	}
 	return semreg.Resource{
-		ResourceID: scope.nodeID(node),
+		ResourceID: id,
 		Kind:       semreg.DefinitionID(node.kind),
 		Anchor:     anchor,
 		State:      state,

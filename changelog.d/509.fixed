@@ -1,0 +1,1 @@
+The partner tests of the eeBUS driver no longer disturb each other when two checkouts run them on one computer.

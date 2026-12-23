@@ -53,6 +53,7 @@ func (useCases *remoteUseCases) qualifiedReadings(observation runtimeGraphObserv
 	notice.Commands = useCases.qualifiedInboundCommands(observation.RemoteSKI, remote, session)
 	notice.Heating = useCases.qualifiedHeating(observation.RemoteSKI, remote, session)
 	notice.Monitored = remote.qualifiedMonitored(session)
+	notice.Manufacturer, notice.Serial = remote.statedIdentification(session)
 	return notice
 }
 
@@ -293,7 +294,7 @@ func (useCases *remoteUseCases) publishReadings(ski string, payload spineapi.Eve
 		*spinemodel.HvacOverrunDescriptionListDataType, *spinemodel.DeviceClassificationUserDataType:
 		useCases.publish(useCases, ski)
 	case *spinemodel.DeviceClassificationManufacturerDataType:
-		if heatingDevice(payload.Device) || useCases.monitors(ski, payload.Entity) {
+		if deviceInformation(payload.Entity) || heatingDevice(payload.Device) || useCases.monitors(ski, payload.Entity) {
 			useCases.publish(useCases, ski)
 		}
 	case *spinemodel.ElectricalConnectionPermittedValueSetListDataType, *spinemodel.ElectricalConnectionCharacteristicListDataType,
