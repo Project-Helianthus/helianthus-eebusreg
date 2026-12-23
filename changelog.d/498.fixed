@@ -1,0 +1,1 @@
+While a consumption limit is in force, the charging current of a charger is computed again from each new measurement of phase current, phase voltage and configured current, and a request is sent only when the whole-ampere result changes. A missing voltage, phase count or configured current keeps the last current and is reported as the missing input.

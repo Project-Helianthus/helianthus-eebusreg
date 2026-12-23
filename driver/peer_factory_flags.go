@@ -110,21 +110,11 @@ func (f *Factory) BindFlags(fs *flag.FlagSet) func() (enabled bool, options semd
 		fallbacks = parsed
 		return nil
 	})
-	var links []eebusruntime.RemoteLink
-	fs.Func("eebus-remote-links", "comma-separated ski/entity-address:resource links of paired entities to resources of other drivers (ski/entity-address/phase:resource for one phase)", func(value string) error {
-		parsed, err := parseEEBusRemoteLinks(value)
-		if err != nil {
-			return err
-		}
-		links = parsed
-		return nil
-	})
 	return func() (bool, semdriver.Config) {
 		options := peerRuntimeOptions{
 			Config: eebusruntime.Config{
 				Enabled: cfg.Enabled, StateRoot: cfg.StateRoot, DiscoveryEnabled: cfg.DiscoveryEnabled, PairingPolicy: cfg.PairingWindowMode,
 				OutputPowerLimitFallbacks: fallbacks,
-				RemoteLinks:               links,
 			},
 			Interfaces: &cfg.Interfaces, Subnets: &cfg.Subnets, ListenPort: &cfg.ListenPort, CertificatePath: cfg.CertificatePath,
 			PrivateKeyPath: cfg.PrivateKeyPath, TrustStorePath: cfg.TrustStorePath, RemoteSKIAllowlist: &cfg.RemoteSKIAllowlist,

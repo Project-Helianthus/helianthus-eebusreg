@@ -1,1 +1,0 @@
-The registered eeBUS driver publishes the values of a paired device again after a restart that keeps the host state: it continues the revision of the resources it published before instead of being refused with a revision conflict.

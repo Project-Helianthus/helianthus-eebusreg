@@ -77,7 +77,6 @@ type RedactedSnapshotMetaV1
 type RedactedSnapshotV1
 type RedactedUseCaseV1
 type Remote
-type RemoteLink
 type Runtime
 type RuntimeObservationV1
 type ServiceKindV1

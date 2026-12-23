@@ -438,7 +438,8 @@ func TestSecondHostReadsAndWrites(t *testing.T) {
 	calendar := "UTC"
 	site, err := host.Open(ctx, host.Config{
 		InstallationKey: proofInstallation, BridgeID: proofBridge, StateDir: t.TempDir(), Calendar: &calendar,
-		Instances: []host.InstanceConfig{{Kind: eebusdriver.Kind, Instance: proofInstanceName, Enabled: true}},
+		Instances:                   []host.InstanceConfig{{Kind: eebusdriver.Kind, Instance: proofInstanceName, Enabled: true}},
+		RetainedObservationCapacity: 4096,
 	}, factory)
 	if err != nil {
 		t.Fatal(err)

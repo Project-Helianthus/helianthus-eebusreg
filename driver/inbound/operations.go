@@ -721,7 +721,7 @@ func (p *Publisher) remember(remotes []Remote) {
 	}
 }
 
-func (p *Publisher) stageWrites(native driver.NativeRegistry, current *world, ids map[string]semreg.ResourceID) error {
+func (p *Publisher) stageWrites(native driver.NativeRegistry, current *world) error {
 	if len(current.writes) == 0 {
 		return nil
 	}
@@ -730,6 +730,7 @@ func (p *Publisher) stageWrites(native driver.NativeRegistry, current *world, id
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
+	ids := slotIDs(p.scope, current.nodes)
 	for _, key := range keys {
 		call := current.writes[key]
 		if call.limits != nil {

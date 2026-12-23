@@ -129,6 +129,8 @@ type relayCall struct {
 	peer        bool
 	peerLimit   bool
 	callBound   bool
+	onChange    bool
+	inputsOnly  bool
 	arguments   []semreg.TypedField
 	budget      Budget
 	declared    bool
@@ -209,7 +211,7 @@ func (r *Relay) CallBoundLimit(ctx context.Context, ops semdriver.ScopedOperatio
 		return Outcome{}, errRelay
 	}
 	call := limitCall(resource, use, write)
-	call.callBound = true
+	call.callBound, call.onChange, call.inputsOnly = true, write.OnChange, write.InputsOnly
 	return r.relay(ctx, ops, capture, call)
 }
 
@@ -262,6 +264,12 @@ func (r *Relay) relay(ctx context.Context, ops semdriver.ScopedOperations, captu
 	if !ok {
 		return heldOutcome(), nil
 	}
+	if call.inputsOnly {
+		if !call.consumption {
+			return Outcome{}, nil
+		}
+		return Outcome{Reason: r.missingConsumptionInput(capture, call.resource)}, nil
+	}
 	request, outcome, stop := r.prepare(capture, &call, timeout)
 	if stop {
 		return outcome, nil
@@ -289,6 +297,55 @@ func (r *Relay) prepare(capture Capture, call *relayCall, timeout time.Duration)
 		return semdriver.OperationRequest{}, outcome, true
 	}
 	return requestFor(capture, *call, timeout)
+}
+
+func (r *Relay) missingConsumptionInput(capture Capture, evse string) string {
+	connector, outcome, stop := oneConnector(capture.Snapshot, evse)
+	if stop {
+		return outcome.Reason
+	}
+	view, err := evaluateCapture(capture)
+	if err != nil {
+		return reasonEvaluation
+	}
+	phases := phaseRecords(capture.Snapshot, view, connector)
+	connection := connectionState(capture.Snapshot, view, connector)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	key := string(capture.Snapshot.AssetID) + "\x00" + connector
+	// A disconnect or another session ends the remembered phases even when an
+	// input is missing in this cut.
+	memory := r.phases[key].follow(connectorSession(capture.Snapshot, connector), connection)
+	r.phases[key] = memory
+	for _, phase := range phases {
+		if (phase.voltagePresent || phase.currentPresent) && !phase.currentMeasured {
+			return factCurrent
+		}
+	}
+	carrying := carryingPhases(phases)
+	if connection != connectionDisconnected {
+		memory = memory.observe(carrying)
+	}
+	r.phases[key] = memory
+	if len(carrying) == 0 && len(memory.paused) == 0 {
+		for _, phase := range phases {
+			if phase.currentPresent && !phase.voltagePresent {
+				return reasonVoltage
+			}
+		}
+	}
+	_, declared, _, counted := activeVoltages(phases, memory.counted(phases, carrying))
+	switch {
+	case declared:
+		return reasonVoltage
+	case !counted:
+		return reasonPhases
+	}
+	// Without the station's configured current the result has no upper bound.
+	if configured := configuredCurrent(capture.Snapshot, view, evse); configured == nil || configured.Sign() < 0 {
+		return factConfiguredCurrent
+	}
+	return ""
 }
 
 func (r *Relay) sendPeer(ctx context.Context, ops semdriver.ScopedOperations, call relayCall, request semdriver.OperationRequest) (Outcome, error) {
@@ -331,7 +388,7 @@ func (r *Relay) sendOwned(ctx context.Context, ops semdriver.ScopedOperations, c
 	key := ownerKey(request)
 	arg := argumentKey(request.Arguments)
 	for {
-		unchanged, flight, owned := r.claim(key, arg, !call.callBound)
+		unchanged, flight, owned := r.claim(key, arg, !call.callBound || call.onChange)
 		if unchanged {
 			return unchangedOutcome(call.declared, call.inputs), nil
 		}

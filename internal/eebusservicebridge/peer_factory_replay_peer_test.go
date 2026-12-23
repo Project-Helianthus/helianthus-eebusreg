@@ -276,7 +276,8 @@ func startReplayPeer(t *testing.T, recorded twoHostRecording, network replayNetw
 	service.SetShipID(name)
 	service.SetDeviceType(string(model.DeviceTypeTypeEnergyManagementSystem))
 	port := reserveReplayPortOn(t, network.address)
-	discovery := mdns.NewMDNS(ski, "Synthetic", name, service.DeviceType(), name, name, int(port), []string{network.interfaceName}, mdns.MdnsProviderSelectionGoZeroConfOnly)
+	// Browsers keep one service for each instance name, and another test run on this computer starts partners of the same names.
+	discovery := mdns.NewMDNS(ski, "Synthetic", name, service.DeviceType(), name, name+"-"+ski[:16], int(port), []string{network.interfaceName}, mdns.MdnsProviderSelectionGoZeroConfOnly)
 	peer.hub, err = hub.NewHubWithListenerPolicy(peer, discovery, int(port), certificate, service,
 		shipapi.ListenerPolicy{ListenAddress: replayEndpoint(network.address, port), DiscoveryEnabled: true})
 	requireReplay(t, err)

@@ -87,9 +87,6 @@ type Config struct {
 	OutputPowerLimitFallbacks []OutputPowerLimitFallback
 	// OutputVehiclePeers associates each vehicle and coordination role with an authenticated peer.
 	OutputVehiclePeers []OutputVehiclePeer
-	// RemoteLinks names the entities of paired devices that are the same thing as
-	// a resource of another driver. Host grants say which facts they supply.
-	RemoteLinks []RemoteLink
 }
 
 // PowerLimitDirection is the declared direction of one power-limit fallback.
@@ -750,7 +747,7 @@ func normalizeRuntimeConfig(config Config) (Config, error) {
 		if config.StateRoot != "" || config.Interface != "" ||
 			config.ListenAddress != (netip.AddrPort{}) || config.DiscoveryEnabled ||
 			config.Remotes != nil || config.PairingPolicy != "" ||
-			config.MutationLabProfiles != nil || config.OutputPowerLimitFallbacks != nil || config.OutputVehiclePeers != nil || config.RemoteLinks != nil {
+			config.MutationLabProfiles != nil || config.OutputPowerLimitFallbacks != nil || config.OutputVehiclePeers != nil {
 			return Config{}, errors.New("disabled runtime configuration must be empty")
 		}
 		return Config{}, nil
@@ -849,11 +846,6 @@ func normalizeRuntimeConfig(config Config) (Config, error) {
 		return Config{}, err
 	}
 	config.OutputVehiclePeers = peers
-	links, err := normalizeRemoteLinks(config.RemoteLinks)
-	if err != nil {
-		return Config{}, err
-	}
-	config.RemoteLinks = links
 	return config, nil
 }
 
@@ -948,7 +940,6 @@ func cloneRuntimeConfig(config Config) Config {
 	for index := range config.OutputVehiclePeers {
 		config.OutputVehiclePeers[index].RemoteEntity = slices.Clone(config.OutputVehiclePeers[index].RemoteEntity)
 	}
-	config.RemoteLinks = cloneRemoteLinks(config.RemoteLinks)
 	return config
 }
 

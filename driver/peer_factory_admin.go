@@ -126,9 +126,6 @@ func (instance *peerInstance) operatorStatus(ctx context.Context, raw []byte) ([
 		DiscoveredCount: snapshot.DiscoveredCount, CandidateCount: snapshot.CandidateCount,
 		DegradedCode: string(snapshot.DegradedCode),
 	}
-	if links := instance.linkStatus(); len(links) != 0 {
-		data.RemoteLinks = &links
-	}
 	if action := instance.takeActiveAction(snapshot.ActiveAction, console.now()); action != nil {
 		data.ActiveAction = &operatorActiveAction{
 			ActionID: action.ActionID, Kind: action.Kind, State: action.State,
