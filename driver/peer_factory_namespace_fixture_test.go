@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"maps"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -84,7 +88,7 @@ func firstRow(t *testing.T, data map[string]any, list, field string) string {
 
 func recordAdministration(t *testing.T, recorder *namespaceRecorder) {
 	t.Helper()
-	outcome := eebusruntime.AdminOutcomeV1("connected")
+	outcome := eebusruntime.AdminOutcomeV1("connection_completed")
 	recorder.admin.action = &eebusruntime.ActiveActionV1{
 		ActionID: "action-1", Kind: "connect", State: "terminal", Outcome: &outcome, Expiry: recorder.admin.snapshot.WindowDeadline,
 	}
@@ -224,5 +228,81 @@ func TestOperatorNamespaceFixture(t *testing.T) {
 	}
 	if len(got) != len(want) {
 		t.Fatalf("replies have %d lines; recorded %d", len(got), len(want))
+	}
+}
+
+func runtimeOutcomes(t *testing.T, path, function string) map[string]bool {
+	t.Helper()
+	file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outcomes := map[string]bool{}
+	for _, declaration := range file.Decls {
+		if found, ok := declaration.(*ast.FuncDecl); ok && found.Name.Name == function {
+			ast.Inspect(found, func(node ast.Node) bool {
+				if clause, ok := node.(*ast.CaseClause); ok && len(outcomes) == 0 {
+					for _, expression := range clause.List {
+						literal, ok := expression.(*ast.BasicLit)
+						if !ok {
+							t.Fatalf("%s lists an outcome that is not a literal", function)
+						}
+						value, err := strconv.Unquote(literal.Value)
+						if err != nil {
+							t.Fatal(err)
+						}
+						outcomes[value] = true
+					}
+				}
+				return true
+			})
+		}
+	}
+	if len(outcomes) == 0 {
+		t.Fatalf("%s in %s lists no outcome", function, path)
+	}
+	return outcomes
+}
+
+func TestOperatorNamespaceFixtureOutcomesAreDefinedByTheRuntime(t *testing.T) {
+	actions := runtimeOutcomes(t, filepath.Join("..", "admin_v1_validation.go"), "validOperatorAdminV1ActionOutcome")
+	mutations := runtimeOutcomes(t, filepath.Join("..", "internal", "eebusfacade", "operator_admin_v1.go"), "mapOperatorAdminV1CoordinatorOutcome")
+	mutations["pairing_closed"] = true
+	recorded, err := os.ReadFile(filepath.Join("testdata", "operator_namespace.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture any
+	if err := json.Unmarshal(recorded, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	actionCount, mutationCount := 0, 0
+	var walk func(parent string, value any)
+	walk = func(parent string, value any) {
+		switch node := value.(type) {
+		case []any:
+			for _, child := range node {
+				walk(parent, child)
+			}
+		case map[string]any:
+			for key, child := range node {
+				if key == "outcome" {
+					allowed := mutations
+					if parent == "active_action" {
+						allowed, actionCount = actions, actionCount+1
+					} else {
+						mutationCount++
+					}
+					if outcome, ok := child.(string); !ok || !allowed[outcome] {
+						t.Errorf("%s outcome %v is not one the runtime defines", parent, child)
+					}
+				}
+				walk(key, child)
+			}
+		}
+	}
+	walk("", fixture)
+	if actionCount == 0 || mutationCount == 0 {
+		t.Fatalf("fixture holds %d action and %d mutation outcomes", actionCount, mutationCount)
 	}
 }

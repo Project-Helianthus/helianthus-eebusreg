@@ -92,7 +92,7 @@
           "action_id": "action-1",
           "kind": "connect",
           "state": "terminal",
-          "outcome": "connected",
+          "outcome": "connection_completed",
           "retryable": false,
           "expiry": "2030-01-02T03:05:05Z"
         }
@@ -517,7 +517,7 @@
     },
     "reply": {
       "state_revision": 22,
-      "outcome": "selected",
+      "outcome": "candidate_selected",
       "selection_id": "7i_dbHOgj7p00XxWY3v9iOLfnmV960guBKnUPrWfeHE"
     },
     "error": ""
@@ -539,7 +539,7 @@
     },
     "reply": {
       "state_revision": 22,
-      "outcome": "selected",
+      "outcome": "candidate_selected",
       "replayed": true,
       "selection_id": "7i_dbHOgj7p00XxWY3v9iOLfnmV960guBKnUPrWfeHE"
     },
@@ -652,7 +652,7 @@
     },
     "reply": {
       "state_revision": 24,
-      "outcome": "selected",
+      "outcome": "candidate_selected",
       "selection_id": "ipitAYNEyNbPQ_8dPwxNa85xULG7B6BU4hgfTfEKDRE"
     },
     "error": ""
@@ -692,7 +692,7 @@
     },
     "reply": {
       "state_revision": 26,
-      "outcome": "opened"
+      "outcome": "open_empty"
     },
     "error": ""
   },
@@ -710,7 +710,7 @@
     },
     "reply": {
       "state_revision": 27,
-      "outcome": "confirmed"
+      "outcome": "trusted"
     },
     "error": ""
   },
@@ -744,7 +744,7 @@
     "input": {},
     "reply": {
       "state_revision": 29,
-      "outcome": "closed"
+      "outcome": "pairing_closed"
     },
     "error": ""
   },
@@ -797,7 +797,7 @@
     },
     "reply": {
       "state_revision": 30,
-      "outcome": "retrying"
+      "outcome": "retry_requested"
     },
     "error": ""
   },
@@ -850,7 +850,7 @@
     },
     "reply": {
       "state_revision": 31,
-      "outcome": "untrusted"
+      "outcome": "revoked"
     },
     "error": ""
   },

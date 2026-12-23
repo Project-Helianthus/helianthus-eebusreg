@@ -1,0 +1,1 @@
+The recorded replies of the eeBUS administration namespace hold only the outcomes the runtime produces: a finished connection reads `connection_completed`, and the mutation replies read `candidate_selected`, `open_empty`, `trusted`, `pairing_closed`, `retry_requested` and `revoked`.

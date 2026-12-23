@@ -115,21 +115,21 @@ func (admin *consoleAdmin) OpenPairingWindow(_ context.Context, request eebusrun
 	admin.mu.Lock()
 	defer admin.mu.Unlock()
 	admin.opened = append(admin.opened, request)
-	return admin.advance(request.MutationPreconditionV1, "opened")
+	return admin.advance(request.MutationPreconditionV1, "open_empty")
 }
 
 func (admin *consoleAdmin) ClosePairingWindow(_ context.Context, request eebusruntime.ClosePairingWindowRequestV1) (eebusruntime.AdminMutationResultV1, *eebusruntime.AdminErrorV1) {
 	admin.mu.Lock()
 	defer admin.mu.Unlock()
 	admin.closed = append(admin.closed, request)
-	return admin.advance(request.MutationPreconditionV1, "closed")
+	return admin.advance(request.MutationPreconditionV1, "pairing_closed")
 }
 
 func (admin *consoleAdmin) Select(_ context.Context, request eebusruntime.SelectRequestV1) (eebusruntime.AdminSelectionResultV1, *eebusruntime.AdminErrorV1) {
 	admin.mu.Lock()
 	defer admin.mu.Unlock()
 	admin.selected = append(admin.selected, request)
-	result, failure := admin.advance(request.MutationPreconditionV1, "selected")
+	result, failure := admin.advance(request.MutationPreconditionV1, "candidate_selected")
 	return eebusruntime.AdminSelectionResultV1{
 		AdminMutationResultV1: result, Selection: opaqueHandle[eebusruntime.SelectionHandleV1](handleByte(request.Observation) + 100),
 	}, failure
@@ -161,7 +161,7 @@ func (admin *consoleAdmin) Confirm(_ context.Context, request eebusruntime.Confi
 	admin.mu.Lock()
 	defer admin.mu.Unlock()
 	admin.confirmed = append(admin.confirmed, request)
-	return admin.advance(request.MutationPreconditionV1, "confirmed")
+	return admin.advance(request.MutationPreconditionV1, "trusted")
 }
 
 func (admin *consoleAdmin) Cancel(_ context.Context, request eebusruntime.CancelRequestV1) (eebusruntime.AdminMutationResultV1, *eebusruntime.AdminErrorV1) {
@@ -175,14 +175,14 @@ func (admin *consoleAdmin) RetryTrusted(_ context.Context, request eebusruntime.
 	admin.mu.Lock()
 	defer admin.mu.Unlock()
 	admin.retried = append(admin.retried, request)
-	return admin.advance(request.MutationPreconditionV1, "retrying")
+	return admin.advance(request.MutationPreconditionV1, "retry_requested")
 }
 
 func (admin *consoleAdmin) Untrust(_ context.Context, request eebusruntime.UntrustRequestV1) (eebusruntime.AdminMutationResultV1, *eebusruntime.AdminErrorV1) {
 	admin.mu.Lock()
 	defer admin.mu.Unlock()
 	admin.untrusted = append(admin.untrusted, request)
-	return admin.advance(request.MutationPreconditionV1, "untrusted")
+	return admin.advance(request.MutationPreconditionV1, "revoked")
 }
 
 func opaqueHandle[T any](marker byte) T {
@@ -327,7 +327,7 @@ func TestStatusReportsTheAdministrationState(t *testing.T) {
 
 func TestStatusReturnsATerminalActionThatAnotherReadAcknowledged(t *testing.T) {
 	terminal := func(world *consoleWorld) *eebusruntime.ActiveActionV1 {
-		outcome := eebusruntime.AdminOutcomeV1("connected")
+		outcome := eebusruntime.AdminOutcomeV1("connection_completed")
 		return &eebusruntime.ActiveActionV1{ActionID: "action-7", Kind: "connect", State: "terminal", Outcome: &outcome, Expiry: world.clock.read().Add(time.Minute)}
 	}
 	shown := func(t *testing.T, world *consoleWorld) bool {
