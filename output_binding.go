@@ -115,19 +115,6 @@ type OutputBinding struct {
 	fallbacks  []OutputPowerLimitFallback
 }
 
-type retainedBindingSession struct {
-	operations interface{}
-	diagnosis  vehiclePeerObservations
-	managed    *managedPowerLimits // kept when the operation port is replaced
-}
-
-func (b *OutputBinding) retainedSession() retainedBindingSession {
-	if session, ok := b.operations.(retainedBindingSession); ok {
-		return session
-	}
-	return retainedBindingSession{operations: b.operations}
-}
-
 type vehiclePeerObservations interface {
 	Observe(semreg.ResourceID, outputpeer.Observation)
 	Current(semreg.ResourceID, string, any, string, ...string) bool

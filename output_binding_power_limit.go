@@ -56,6 +56,19 @@ func (b *OutputBinding) settingFeed() outputSettingFeed {
 	}
 }
 
+type retainedBindingSession struct {
+	operations interface{}
+	diagnosis  vehiclePeerObservations
+	managed    *managedPowerLimits // kept when the operation port is replaced
+}
+
+func (b *OutputBinding) retainedSession() retainedBindingSession {
+	if session, ok := b.operations.(retainedBindingSession); ok {
+		return session
+	}
+	return retainedBindingSession{operations: b.operations}
+}
+
 // managedPowerLimits keeps, for each limit, the latest machine that a manager wrote through.
 type managedPowerLimits struct {
 	mu       sync.Mutex
