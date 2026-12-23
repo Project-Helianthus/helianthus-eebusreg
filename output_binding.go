@@ -115,18 +115,6 @@ type OutputBinding struct {
 	fallbacks  []OutputPowerLimitFallback
 }
 
-type retainedBindingSession struct {
-	operations interface{}
-	diagnosis  vehiclePeerObservations
-}
-
-func (b *OutputBinding) retainedSession() retainedBindingSession {
-	if session, ok := b.operations.(retainedBindingSession); ok {
-		return session
-	}
-	return retainedBindingSession{operations: b.operations}
-}
-
 type vehiclePeerObservations interface {
 	Observe(semreg.ResourceID, outputpeer.Observation)
 	Current(semreg.ResourceID, string, any, string, ...string) bool
@@ -439,6 +427,9 @@ func (b *OutputBinding) RetainSession(operations interface{}, fallbacks []Output
 		}
 	}
 	retained.operations = operations
+	if retained.limits == nil {
+		retained.limits = &keptPowerLimits{}
+	}
 	b.operations = retained
 	b.fallbacks = append([]OutputPowerLimitFallback(nil), fallbacks...)
 }
