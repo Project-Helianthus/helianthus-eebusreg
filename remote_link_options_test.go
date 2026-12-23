@@ -152,13 +152,19 @@ type linkFixtureSite struct {
 	recorder     *linkRecorder
 }
 
-func openLinkFixture(t *testing.T, stateDir string, links []inbound.Link, grants []runtime.ObservationGrant) *linkFixtureSite {
+// openLinkFixture takes the paired unit's observation; without one the unit is
+// not plugged in.
+func openLinkFixture(t *testing.T, stateDir string, links []inbound.Link, grants []runtime.ObservationGrant, observed ...inbound.Remote) *linkFixtureSite {
 	t.Helper()
+	remote := linkFixtureRemote(linkFixtureUnit, linkFixtureSKI, "11")
+	if len(observed) > 0 {
+		remote = observed[0]
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	t.Cleanup(cancel)
 	initial, recorder := new(sync.Mutex), &linkRecorder{}
 	native := linkFixtureFactory{kind: "fixture.charger", recorder: recorder, remote: linkFixtureRemote(linkFixtureNative, "synthetic-native", "10"), initial: initial, started: make(chan linkFixtureInstance, 1)}
-	unit := linkFixtureFactory{kind: "fixture.unit", recorder: recorder, remote: linkFixtureRemote(linkFixtureUnit, linkFixtureSKI, "11"), links: links, initial: initial, started: make(chan linkFixtureInstance, 1)}
+	unit := linkFixtureFactory{kind: "fixture.unit", recorder: recorder, remote: remote, links: links, initial: initial, started: make(chan linkFixtureInstance, 1)}
 	site, err := host.Open(ctx, host.Config{
 		InstallationKey: "remote-link-fixture", BridgeID: "bridge.link", StateDir: stateDir,
 		Instances:         []host.InstanceConfig{{Kind: native.kind, Instance: "wallbox", Enabled: true}, {Kind: unit.kind, Instance: "paired", Enabled: true}},
@@ -579,6 +585,38 @@ func TestRemoteLinkRemovedAfterRestartRestoresTheOwnResources(t *testing.T) {
 	}
 }
 
+// A charging session's slot names its observation time, so a restarted host
+// never sees the retained session's slot again. The second case also no longer
+// reports the linked entity itself.
+func TestRemoteLinkWithdrawsRetainedChildrenThatAreNotReportedAgain(t *testing.T) {
+	for _, reported := range []uint64{1, 2} {
+		world := newLinkWorld(t, 10)
+		remote := linkFixtureRemote(linkFixtureUnit, linkFixtureSKI, "11")
+		remote.Entities[0].Readings = append(remote.Entities[0].Readings, inbound.Reading{
+			Field: "connected", Text: "true", Rank: "producer", Carrier: "notify", Generation: 4, ObservedUnix: time.Now().UnixNano(),
+		})
+		fixture := openLinkFixture(t, world.stateDir, nil, nil, remote)
+		session := fixture.graph().resource(t, linkFixtureUnit, "resource.charging_session")
+		fixture.close()
+
+		remote.Entities[0].Address = []uint64{reported}
+		remote.Entities[0].Readings[len(remote.Entities[0].Readings)-1].ObservedUnix += int64(time.Second)
+		for range 2 {
+			fixture = openLinkFixture(t, world.stateDir, world.links, world.grants, remote)
+			graph := fixture.graph()
+			if _, current := graph.resources[session]; current {
+				t.Fatalf("entity %d reported: the retained session of the linked entity is still current", reported)
+			}
+			for _, id := range graph.device(linkFixtureUnit) {
+				if slot := *graph.resources[id].Anchor.Slot; strings.HasSuffix(slot, "/entity/1") || strings.Contains(slot, "/entity/1/") {
+					t.Fatalf("entity %d reported: own resource of the linked entity is still current: %s", reported, slot)
+				}
+			}
+			fixture.close()
+		}
+	}
+}
+
 func TestRemoteLinkDisconnectWithdrawsTheContributionOnly(t *testing.T) {
 	world := newLinkWorld(t, 10)
 	fixture := openLinkFixture(t, world.stateDir, world.links, world.grants)
@@ -793,7 +831,14 @@ func TestRemoteLinkNamesOneEntityOfOneDevice(t *testing.T) {
 			}
 			if grants[index].Resource == world.phaseID {
 				grants[index].Resource = absent
-				grants[index].Keys = linkFixtureKeys(grants[index].Keys, absent)
+				grants[index].Keys = slices.Clone(grants[index].Keys)
+				for key := range grants[index].Keys {
+					grants[index].Keys[key].Dimensions = slices.Clone(grants[index].Keys[key].Dimensions)
+					for dimension := range grants[index].Keys[key].Dimensions {
+						text := string(absent)
+						grants[index].Keys[key].Dimensions[dimension].Value.Text = &text
+					}
+				}
 			}
 		}
 		fixture := openLinkFixture(t, t.TempDir(), links, grants)
@@ -807,16 +852,4 @@ func TestRemoteLinkNamesOneEntityOfOneDevice(t *testing.T) {
 			t.Fatalf("status = %v", states)
 		}
 	})
-}
-
-func linkFixtureKeys(keys []semreg.FactKey, resource semreg.ResourceID) []semreg.FactKey {
-	out := slices.Clone(keys)
-	for index := range out {
-		out[index].Dimensions = slices.Clone(out[index].Dimensions)
-		for dimension := range out[index].Dimensions {
-			text := string(resource)
-			out[index].Dimensions[dimension].Value.Text = &text
-		}
-	}
-	return out
 }

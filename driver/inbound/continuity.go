@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
@@ -53,7 +54,9 @@ func (c *continuity) prior(id semreg.ResourceID, epoch semreg.SourceEpochID) (se
 	return record, current, ok
 }
 
-func (c *continuity) leaving(scope Scope, full, shown *world) ([]semreg.Resource, []string, error) {
+// leaving returns the withdrawals of the current own resources that the linked
+// units no longer show.
+func (c *continuity) leaving(scope Scope, full, shown *world, units map[linkedUnit]bool) ([]semreg.Resource, []string, error) {
 	ids := full.ids
 	var records []semreg.Resource
 	var devices []string
@@ -73,8 +76,75 @@ func (c *continuity) leaving(scope Scope, full, shown *world) ([]semreg.Resource
 		records = append(records, record)
 		devices = append(devices, node.device)
 	}
+	for id, node := range c.unreported(scope, full, shown, units) {
+		var parent semreg.ResourceID
+		if anchored := c.retained[id].Anchor.Parent; anchored != nil {
+			parent = *anchored
+		}
+		record, err := resourceRecord(scope, node, id, parent)
+		if err != nil {
+			return nil, nil, err
+		}
+		record.State = semreg.ResourceWithdrawn
+		records = append(records, record)
+		devices = append(devices, node.device)
+	}
 	slices.SortFunc(records, func(a, b semreg.Resource) int { return cmp.Compare(a.ResourceID, b.ResourceID) })
 	return records, devices, nil
+}
+
+// unreported returns the current resources of linked units that the host retains
+// and this process has not placed, such as the charging session of an earlier run.
+// They are the ones in the slot of a linked entity, below it, or below a resource
+// that is omitted.
+func (c *continuity) unreported(scope Scope, full, shown *world, units map[linkedUnit]bool) map[semreg.ResourceID]placedNode {
+	placed, gone := map[semreg.ResourceID]bool{}, map[semreg.ResourceID]bool{}
+	var entities []string
+	for slot, node := range full.nodes {
+		placed[full.ids[slot]] = true
+		if _, kept := shown.nodes[slot]; !kept {
+			gone[full.ids[slot]] = true
+		}
+		ski := full.deviceSKI(node)
+		for unit := range units {
+			if unit.ski == ski {
+				entities = append(entities, entitySlot(node.device, unit.entity))
+			}
+		}
+	}
+	out := map[semreg.ResourceID]placedNode{}
+	for grown := true; grown; {
+		grown = false
+		for id := range c.retained {
+			prior, _, _ := c.prior(id, "")
+			if _, taken := out[id]; taken || placed[id] || prior.State != semreg.ResourceCurrent || prior.Anchor.Slot == nil {
+				continue
+			}
+			slot := *prior.Anchor.Slot
+			node := placedNode{kind: string(prior.Kind), slot: slot, device: deviceFromSlot(slot), anchor: prior.Anchor.Class}
+			_, _, binding := deviceBinding(scope, node.device)
+			// The host adds the source epoch to the binding of a retained record.
+			if prior.Origin.BindingID == nil {
+				continue
+			}
+			if own, _, _ := strings.Cut(string(*prior.Origin.BindingID), "@"); own != string(binding) {
+				continue
+			}
+			below := false
+			if parent := prior.Anchor.Parent; parent != nil {
+				if anchor := c.retained[*parent].Anchor.Slot; anchor != nil {
+					node.parentSlot = *anchor
+				}
+				below = gone[*parent]
+			}
+			if below || slices.ContainsFunc(entities, func(entity string) bool {
+				return slot == entity || strings.HasPrefix(slot, entity+"/")
+			}) {
+				out[id], gone[id], grown = node, true, true
+			}
+		}
+	}
+	return out
 }
 
 // keepDevices keeps the device binding that the origin of a withdrawn resource names.

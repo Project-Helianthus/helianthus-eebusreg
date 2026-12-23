@@ -34,7 +34,7 @@ func stage(ctx context.Context, session driver.Session, publisher *Publisher, fu
 	if err != nil {
 		return fail(ctx, tx, err)
 	}
-	leaving, devices, err := publisher.kept.leaving(scope, full, current)
+	leaving, devices, err := publisher.kept.leaving(scope, full, current, publisher.linking.linkedUnits(session))
 	if err != nil {
 		return fail(ctx, tx, err)
 	}
