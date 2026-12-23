@@ -1,0 +1,1 @@
+A charger that is read over eeBUS reports one charging state on its connector (`evse.status.state`): no vehicle, vehicle charging, or vehicle without demand; a vehicle in standby or in another operating state gives no charging state, and the retained vehicle rows no longer report a paused vehicle as idle.

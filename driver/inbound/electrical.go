@@ -104,6 +104,9 @@ func (w *world) ingestElectrical(remote Remote) error {
 	w.retireSessions(remote, opened)
 	w.noteConfigurationGaps(remote)
 	w.markElectricalIdentity(remote)
+	if err := w.deriveChargingState(remote, updated); err != nil {
+		return err
+	}
 	w.omitAbsent(remote.SKI, updated)
 	w.admitCommands(remote)
 	return nil

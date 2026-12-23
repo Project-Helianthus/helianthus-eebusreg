@@ -367,20 +367,6 @@ func (w *world) projectOperating(remote Remote, entity Entity, reading Reading, 
 	return nil
 }
 
-func (w *world) projectCharge(remote Remote, _ Entity, reading Reading, updated map[string]struct{}) error {
-	generation, priority, ok, err := w.readyReading(remote, reading)
-	if err != nil || !ok {
-		return err
-	}
-	node, ok := w.oneKind(remote.Device, "resource.connector")
-	if !ok {
-		w.note(remote.Device, "subject:"+reading.Field)
-		return nil
-	}
-	w.projectSymbol(remote, reading, node, node.slot, "evse.status.charging", chargeSymbols, generation, priority, updated)
-	return nil
-}
-
 func (w *world) projectSymbol(remote Remote, reading Reading, node placedNode, pathEntity, factID string, table map[string]string, generation uint64, priority int32, updated map[string]struct{}) {
 	token, ok := table[reading.Text]
 	if !ok {
