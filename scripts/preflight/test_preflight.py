@@ -302,6 +302,16 @@ def fill(signature, values):
     return {field: values[field] for field in signature["selector_fields"]}
 
 
+def copy_tool(source, tool):
+    """Copy the manifest tool and its Go helper sources, where it has any."""
+    origin = source / "acceptance" / "tools" / "manifest"
+    for name in ("main.py", "manifestlib.py", "closure.py", "gitstore.py", "patterns.py"):
+        shutil.copy(origin / name, tool / name)
+    for path in sorted((origin / "gotypes").glob("*.go")):
+        (tool / "gotypes").mkdir(exist_ok=True)
+        shutil.copy(path, tool / "gotypes" / path.name)
+
+
 class BaselineCase(unittest.TestCase):
     def setUp(self):
         move_driver()
@@ -797,8 +807,7 @@ class ToolFixture:
         )
         tool = self.root / "acceptance" / "tools" / "manifest"
         tool.mkdir(parents=True, exist_ok=True)
-        for name in ("main.py", "manifestlib.py", "closure.py", "gitstore.py", "patterns.py"):
-            shutil.copy(source / "acceptance" / "tools" / "manifest" / name, tool / name)
+        copy_tool(source, tool)
         (self.root / "acceptance" / "manifests").mkdir(parents=True, exist_ok=True)
         selectors = selector_map(self.signature, MEAS)
         self._write_json("vec/meas.json", {"fields": {"reading": "230"}, "inputs": {}, "selectors": selectors})
@@ -1156,8 +1165,7 @@ class ShallowTest(BaselineCase):
         shutil.copy(closed, target)
         tool = donor / "acceptance" / "tools" / "manifest"
         tool.mkdir(parents=True)
-        for name in ("main.py", "manifestlib.py", "closure.py", "gitstore.py", "patterns.py"):
-            shutil.copy(source / "acceptance" / "tools" / "manifest" / name, tool / name)
+        copy_tool(source, tool)
         (donor / "acceptance" / "manifests").mkdir(parents=True)
         signature = load_signature(source)
         vector = donor / "vec" / "meas.json"
@@ -1279,8 +1287,7 @@ class ShallowTest(BaselineCase):
         full.mkdir(parents=True)
         tool = full / "acceptance" / "tools" / "manifest"
         tool.mkdir(parents=True)
-        for name in ("main.py", "manifestlib.py", "closure.py", "gitstore.py", "patterns.py"):
-            shutil.copy(source / "acceptance" / "tools" / "manifest" / name, tool / name)
+        copy_tool(source, tool)
         (full / "acceptance" / "manifests").mkdir(parents=True)
         vector = full / "vec" / "ref.json"
         vector.parent.mkdir(parents=True)

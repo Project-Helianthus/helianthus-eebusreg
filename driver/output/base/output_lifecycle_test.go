@@ -37,9 +37,14 @@ func TestOutputFeedMemberSum(t *testing.T) {
 	if !partial.Withheld || partial.Reason != "partial_cut" || partial.Coefficient != "" || partial.NotIncludedCount != 1 || len(partial.NotIncluded) != 1 || partial.NotIncluded[0].Asset != "asset-missing" || partial.NotIncluded[0].Reason != "source_unavailable" {
 		t.Fatalf("partial %+v", partial)
 	}
-	native := readSum(t, &fact, graph.MemberSum{Withheld: true, Reason: graph.SumNativeConvention}, nil, oneGap("asset-missing", graph.NotIncludedSourceUnavailable))
-	if native.Reason != "native_convention" {
-		t.Fatalf("reason %+v", native)
+	unstated := readSum(t, &fact, graph.MemberSum{Withheld: true, Reason: graph.SumDirectionUnstated}, nil, oneGap("asset-missing", graph.NotIncludedSourceUnavailable))
+	if unstated.Reason != "direction_unstated" {
+		t.Fatalf("reason %+v", unstated)
+	}
+	marked := wattSum("7", 1, "unit.watt")
+	marked.DirectionUnstated = true
+	if kept := readSum(t, &fact, marked, nil, nil); !kept.Withheld || kept.Coefficient != "" || kept.Reason != "direction_unstated" {
+		t.Fatalf("unstated value %+v", kept)
 	}
 	otherAsset := readSum(t, &fact, graph.MemberSum{Withheld: true, Reason: graph.SumPartialCut}, nil, oneGap("asset-other", graph.NotIncludedSourceUnavailable))
 	if len(otherAsset.NotIncluded) != 1 || otherAsset.NotIncluded[0].Asset != "asset-other" {

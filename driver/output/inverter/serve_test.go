@@ -43,7 +43,7 @@ func TestInverterNominalsWithoutAggregateMeasurements(t *testing.T) {
 			t.Fatalf("serve losses %v, error %v", losses, err)
 		}
 	}
-	serve(append(slices.Clone(ratings), quantityFact("pv.ac.active_power", "a", "-1", 3, "unit.watt")))
+	serve(append(slices.Clone(ratings), quantityFact("pv.ac.active_power", "a", "1", 3, "unit.watt")))
 
 	electrical := serverFeature(entity, model.FeatureTypeTypeElectricalConnection)
 	assertParameters := func(linked bool) {
@@ -94,7 +94,7 @@ func TestInverterNominalsWithoutAggregateMeasurements(t *testing.T) {
 	}
 
 	serve([]fact{
-		quantityFact("pv.ac.aggregate_active_power", "", "-1", 3, "unit.watt"),
+		quantityFact("pv.ac.aggregate_active_power", "", "1", 3, "unit.watt"),
 		quantityFact("pv.ac.aggregate_apparent_power", "", "12", 2, "unit.volt_ampere"),
 	})
 	assertParameters(true)
@@ -108,7 +108,7 @@ func TestInverterNominalsWithoutAggregateMeasurements(t *testing.T) {
 func TestInverterServesMonitoringScenariosAndMeasurements(t *testing.T) {
 	node, entity := preparedInverter(t, "PVESHybrid")
 	facts := []fact{
-		quantityFact("pv.ac.aggregate_active_power", "", "-1", 3, "unit.watt"),
+		quantityFact("pv.ac.aggregate_active_power", "", "1", 3, "unit.watt"),
 		quantityFact("pv.ac.aggregate_apparent_power", "", "12", 2, "unit.volt_ampere"),
 		quantityFact("pv.ac.apparent_power", "a", "4", 2, "unit.volt_ampere"),
 		quantityFact("pv.ac.apparent_power", "b", "5", 2, "unit.volt_ampere"),
@@ -194,14 +194,15 @@ func TestInverterMeasurementNeedsElementPhaseAndPassiveConvention(t *testing.T) 
 		{"admitted", func(*fact) {}, true, true},
 		{"element", func(f *fact) { f.Element = "pv.ac.apparent_power" }, false, false},
 		{"phase", func(f *fact) { f.Phase = "b" }, false, false},
-		{"sign convention", func(f *fact) { f.PassiveSign = false }, true, false},
+		{"passive sign unread", func(f *fact) { f.PassiveSign = false }, true, true},
+		{"no quantity", func(f *fact) { f.Value.Quantity = nil }, true, false},
 		{"unit", func(f *fact) { f.Value.Quantity.Unit = "unit.volt" }, true, false},
 		{"kind", func(f *fact) { f.Value.Kind = semreg.ValueText }, true, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			node, entity := preparedInverter(t, "PV")
-			candidate := quantityFact("pv.ac.active_power", "a", "-3", 2, "unit.watt")
+			candidate := quantityFact("pv.ac.active_power", "a", "3", 2, "unit.watt")
 			tc.change(&candidate)
 			frequency := quantityFact("pv.ac.frequency", "", "5", 1, "unit.hertz")
 			if _, err := Serve(node, "b", []fact{candidate, frequency}); err != nil {

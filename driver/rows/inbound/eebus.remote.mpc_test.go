@@ -11,17 +11,26 @@ func TestMonitoredUnitTypeSelectsPowerSubject(t *testing.T) {
 	for _, tc := range []struct {
 		entity                 model.EntityTypeType
 		resource, total, phase semreg.DefinitionID
+		consumed, produced     string
 	}{
-		{model.EntityTypeTypeHeatPumpAppliance, "resource.load", "infrastructure.load.active_power", "infrastructure.ac.active_power"},
-		{model.EntityTypeTypeInverter, "resource.inverter", "pv.ac.aggregate_active_power", "pv.ac.active_power"},
-		{model.EntityTypeTypeEVSE, "resource.evse", "evse.ac.total_active_power", "evse.ac.active_power"},
+		{model.EntityTypeTypeHeatPumpAppliance, "resource.load", "infrastructure.load.active_power", "infrastructure.ac.active_power", "137", "-137"},
+		{model.EntityTypeTypeInverter, "resource.inverter", "pv.ac.aggregate_active_power", "pv.ac.active_power", "-137", "137"},
+		{model.EntityTypeTypeEVSE, "resource.evse", "evse.ac.total_active_power", "evse.ac.active_power", "137", "-137"},
 	} {
 		t.Run(string(tc.entity), func(t *testing.T) {
 			in := numeric(model.UseCaseNameTypeMonitoringOfPowerConsumption, 1, "power", "W", "137")
 			in.Entity = tc.entity
-			expectQuantity(t, in, tc.resource, tc.total, "unit.watt", "137", 0)
-			in.Name, in.Phase = "powerPerPhase", "c"
-			expectQuantity(t, in, "resource.phase", tc.phase, "unit.watt", "137", 0)
+			for _, direction := range []model.EnergyDirectionType{"", model.EnergyDirectionTypeConsume, model.EnergyDirectionTypeProduce} {
+				want := tc.consumed
+				if direction == model.EnergyDirectionTypeProduce {
+					want = tc.produced
+				}
+				in.Direction = direction
+				in.Name, in.Phase = "power", ""
+				expectQuantity(t, in, tc.resource, tc.total, "unit.watt", want, 0)
+				in.Name, in.Phase = "powerPerPhase", "c"
+				expectQuantity(t, in, "resource.phase", tc.phase, "unit.watt", want, 0)
+			}
 		})
 	}
 }

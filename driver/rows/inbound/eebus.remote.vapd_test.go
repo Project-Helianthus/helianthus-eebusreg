@@ -23,6 +23,6 @@ func TestAggregatePVYieldRequiresQualifiedConsumptionDirection(t *testing.T) {
 		}
 	}
 	in.Scenario, in.Name, in.Unit, in.Direction = 2, "power", "W", model.EnergyDirectionTypeConsume
-	expectQuantity(t, in, "resource.pv_system", "pv.system.active_power", "unit.watt", "-2", 0)
+	expectQuantity(t, in, "resource.pv_system", "pv.system.active_power", "unit.watt", "2", 0)
 	expectQuantity(t, numeric(useCase, 1, "nominalPeakPower", "W", "321"), "resource.pv_system", "pv.nameplate.peak_power", "unit.watt", "321", 0)
 }

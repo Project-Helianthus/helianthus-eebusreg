@@ -61,6 +61,7 @@ func publishMeasurements(entity spineapi.EntityLocalInterface, rows []measuremen
 				ScopeType: ptr(row.scope), Unit: ptr(row.wireUnit),
 			})
 			parameters.ElectricalConnectionParameterDescriptionData = append(parameters.ElectricalConnectionParameterDescriptionData, parameter(id, row, phase))
+			fact.Value = directed(row, fact, facts)
 			reading := measurementValue(id, row, fact)
 			if reading.Value == nil {
 				losses = append(losses, row.element)
@@ -111,8 +112,7 @@ func parameter(id model.MeasurementIdType, row measurementRow, phase phaseRow) m
 func measurementValue(id model.MeasurementIdType, row measurementRow, fact fact) model.MeasurementDataType {
 	reading := model.MeasurementDataType{MeasurementId: &id, ValueType: ptr(model.MeasurementValueTypeTypeValue)}
 	value := scaled(fact.Value, row.quantityRow)
-	if value == nil || fact.Assertion != semreg.AssertionObserved || (row.passiveSign && !fact.PassiveSign) ||
-		(row.exportCounter && *value.Number != 0) {
+	if value == nil || fact.Assertion != semreg.AssertionObserved {
 		reading.ValueState = ptr(model.MeasurementValueStateTypeError)
 		return reading
 	}

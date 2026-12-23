@@ -26,37 +26,46 @@ var powerScenarios = []scenario{
 }
 
 type measurementRow struct {
-	element     string
-	scope       model.ScopeTypeType
-	kind        model.MeasurementTypeType
-	unit        string
-	wireUnit    model.UnitOfMeasurementType
-	acType      model.ElectricalConnectionAcMeasurementTypeType
-	phased      bool
-	passiveSign bool
-	produced    bool
+	element  string
+	scope    model.ScopeTypeType
+	kind     model.MeasurementTypeType
+	unit     string
+	wireUnit model.UnitOfMeasurementType
+	acType   model.ElectricalConnectionAcMeasurementTypeType
+	phased   bool
+	positive model.EnergyDirectionType
+	follows  string
+	produced bool
 }
 
+const (
+	aggregatePower = "pv.ac.aggregate_active_power"
+	phasePower     = "pv.ac.active_power"
+
+	wireDirection = model.EnergyDirectionTypeConsume
+	generation    = model.EnergyDirectionTypeProduce
+)
+
 var measurements = []measurementRow{
-	{"pv.ac.aggregate_active_power", "acPowerTotal", "power", "unit.watt", "W", "real", false, true, false},
-	{"pv.ac.aggregate_apparent_power", "acPowerApparentTotal", "power", "unit.volt_ampere", "VA", "apparent", false, false, false},
-	{"pv.ac.aggregate_reactive_power", "acPowerReactiveTotal", "power", "unit.volt_ampere_reactive", "var", "reactive", false, true, false},
-	{"pv.ac.aggregate_current", "acCurrentTotal", "current", "unit.ampere", "A", "real", false, true, false},
-	{"pv.ac.active_power", "acPower", "power", "unit.watt", "W", "real", true, true, false},
-	{"pv.ac.apparent_power", "acPowerApparent", "power", "unit.volt_ampere", "VA", "apparent", true, false, false},
-	{"pv.ac.reactive_power", "acPowerReactive", "power", "unit.volt_ampere_reactive", "var", "reactive", true, true, false},
-	{"pv.ac.current", "acCurrent", "current", "unit.ampere", "A", "real", true, true, false},
-	{"pv.ac.voltage", "acVoltage", "voltage", "unit.volt", "V", "apparent", true, false, false},
-	{"pv.ac.frequency", "acFrequency", "frequency", "unit.hertz", "Hz", "real", false, false, false},
-	{"pv.ac.power_factor", "acCosPhi", "powerFactor", "unit.ratio", "1", "phase", false, true, false},
-	{"pv.ac.phase_power_factor", "acCosPhi", "powerFactor", "unit.ratio", "1", "phase", true, true, false},
-	{"pv.energy.generated", "acEnergyProduced", "energy", "unit.joule", "Wh", "real", false, false, true},
-	{"pv.energy.consumed", "acEnergyConsumed", "energy", "unit.joule", "Wh", "real", false, false, false},
-	{"pv.moi.ac_yield_total", "acYieldTotal", "energy", "unit.joule", "Wh", "real", false, false, false},
-	{"pv.moi.ac_yield_day", "acYieldDay", "energy", "unit.joule", "Wh", "real", false, false, false},
-	{"pv.moi.ac_yield_month", "acYieldMonth", "energy", "unit.joule", "Wh", "real", false, false, false},
-	{"pv.moi.ac_yield_year", "acYieldYear", "energy", "unit.joule", "Wh", "real", false, false, false},
-	{"pv.temperature.inverter", "componentTemperature", "temperature", "unit.kelvin", "degC", "", false, false, false},
+	{aggregatePower, "acPowerTotal", "power", "unit.watt", "W", "real", false, generation, "", false},
+	{"pv.ac.aggregate_apparent_power", "acPowerApparentTotal", "power", "unit.volt_ampere", "VA", "apparent", false, "", "", false},
+	{"pv.ac.aggregate_reactive_power", "acPowerReactiveTotal", "power", "unit.volt_ampere_reactive", "var", "reactive", false, generation, "", false},
+	{"pv.ac.aggregate_current", "acCurrentTotal", "current", "unit.ampere", "A", "real", false, generation, aggregatePower, false},
+	{phasePower, "acPower", "power", "unit.watt", "W", "real", true, generation, "", false},
+	{"pv.ac.apparent_power", "acPowerApparent", "power", "unit.volt_ampere", "VA", "apparent", true, "", "", false},
+	{"pv.ac.reactive_power", "acPowerReactive", "power", "unit.volt_ampere_reactive", "var", "reactive", true, generation, "", false},
+	{"pv.ac.current", "acCurrent", "current", "unit.ampere", "A", "real", true, generation, phasePower, false},
+	{"pv.ac.voltage", "acVoltage", "voltage", "unit.volt", "V", "apparent", true, "", "", false},
+	{"pv.ac.frequency", "acFrequency", "frequency", "unit.hertz", "Hz", "real", false, "", "", false},
+	{"pv.ac.power_factor", "acCosPhi", "powerFactor", "unit.ratio", "1", "phase", false, generation, "", false},
+	{"pv.ac.phase_power_factor", "acCosPhi", "powerFactor", "unit.ratio", "1", "phase", true, generation, "", false},
+	{"pv.energy.generated", "acEnergyProduced", "energy", "unit.joule", "Wh", "real", false, "", "", true},
+	{"pv.energy.consumed", "acEnergyConsumed", "energy", "unit.joule", "Wh", "real", false, "", "", false},
+	{"pv.moi.ac_yield_total", "acYieldTotal", "energy", "unit.joule", "Wh", "real", false, "", "", false},
+	{"pv.moi.ac_yield_day", "acYieldDay", "energy", "unit.joule", "Wh", "real", false, "", "", false},
+	{"pv.moi.ac_yield_month", "acYieldMonth", "energy", "unit.joule", "Wh", "real", false, "", "", false},
+	{"pv.moi.ac_yield_year", "acYieldYear", "energy", "unit.joule", "Wh", "real", false, "", "", false},
+	{"pv.temperature.inverter", "componentTemperature", "temperature", "unit.kelvin", "degC", "", false, "", "", false},
 }
 
 type phaseRow struct {

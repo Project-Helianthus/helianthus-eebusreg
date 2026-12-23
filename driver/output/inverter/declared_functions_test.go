@@ -153,7 +153,7 @@ func TestInverterPairedClientReadsActivePowerAndIsNotified(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	serve("-12")
+	serve("12")
 	pair := pairClient(t, entity)
 
 	measurement := pair.server(t, model.FeatureTypeTypeMeasurement)
@@ -206,7 +206,7 @@ func TestInverterPairedClientReadsActivePowerAndIsNotified(t *testing.T) {
 		t.Fatal(err)
 	}
 	pair.pump()
-	serve("-15")
+	serve("15")
 	notified := pair.pump()
 	if !slices.ContainsFunc(notified, func(command model.CmdType) bool {
 		return command.MeasurementListData != nil && activePower(command.MeasurementListData) == -1500

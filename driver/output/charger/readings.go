@@ -211,6 +211,28 @@ func measurementRows(result Result) []wireRow {
 		row.connector = fact.Connector
 		rows = append(rows, row)
 	}
+	return signedCurrents(rows)
+}
+
+func signedCurrents(rows []wireRow) []wireRow {
+	type subject struct {
+		connector string
+		phase     spinemodel.ElectricalConnectionPhaseNameType
+	}
+	discharging := map[subject]bool{}
+	for _, row := range rows {
+		if row.measure != spinemodel.MeasurementTypeTypePower {
+			continue
+		}
+		key := subject{row.connector, row.phase}
+		prior, seen := discharging[key]
+		discharging[key] = row.number < 0 && (!seen || prior)
+	}
+	for index, row := range rows {
+		if row.measure == spinemodel.MeasurementTypeTypeCurrent && row.number > 0 && discharging[subject{row.connector, row.phase}] {
+			rows[index].number = -row.number
+		}
+	}
 	return rows
 }
 

@@ -144,6 +144,10 @@ func sampleOf(scope Scope, fact placedFact, source driver.Source, subject semreg
 	if policy == "" {
 		policy = "policy.heating"
 	}
+	reasons := []semreg.DefinitionID{"declared_by_specification"}
+	if fact.directionUnstated {
+		reasons = append(reasons, semreg.ReasonDirectionUnstated)
+	}
 	candidate := semreg.FactCandidate{
 		CandidateID: factCandidateID(scope, fact.path),
 		Key:         factKey(fact.fact, subject),
@@ -151,7 +155,7 @@ func sampleOf(scope Scope, fact placedFact, source driver.Source, subject semreg
 		Quality: semreg.Quality{
 			Assertion: semreg.AssertionObserved, Qualification: semreg.QualificationQualified, Promotion: semreg.PromotionPromoted,
 			Validity: semreg.ValidityGood, Availability: fact.availability, Freshness: fact.freshness,
-			Reasons: []semreg.DefinitionID{"declared_by_specification"},
+			Reasons: reasons,
 		},
 		Times: semreg.Times{
 			PhenomenonAt: phenomenon, SourceAt: sourceAt, ReceivedAt: point, ReceiptMonotonic: monotonic(fact.observed),

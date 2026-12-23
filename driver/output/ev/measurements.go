@@ -2,6 +2,7 @@ package ev
 
 import (
 	"slices"
+	"strings"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
@@ -39,6 +40,9 @@ func publishMeasurements(entity spineapi.EntityLocalInterface, selected map[fact
 			})
 			key := factKey{row.element, string(phase)}
 			input, present := selected[key]
+			if row.kind == model.MeasurementTypeTypeCurrent {
+				input = signedCurrent(input, selected[factKey{activePowerElement, string(phase)}])
+			}
 			reading := measurementValue(id, row, input)
 			if present && reading.Value == nil {
 				losses = append(losses, row.element)
@@ -92,6 +96,19 @@ func publishMeasurements(entity spineapi.EntityLocalInterface, selected map[fact
 
 	capacity, err := publishCapacity(entity, selected, ready)
 	return append(losses, capacity...), err
+}
+
+func signedCurrent(current, power fact) fact {
+	if current.Value.Quantity == nil || power.Value.Quantity == nil ||
+		!strings.HasPrefix(power.Value.Quantity.Number.Coefficient, "-") {
+		return current
+	}
+	quantity := *current.Value.Quantity
+	if quantity.Number.Coefficient != "0" && !strings.HasPrefix(quantity.Number.Coefficient, "-") {
+		quantity.Number.Coefficient = "-" + quantity.Number.Coefficient
+	}
+	current.Value.Quantity = &quantity
+	return current
 }
 
 func measureDescription(id model.MeasurementIdType, row measurementRow, useCase model.UseCaseNameType) model.MeasurementDescriptionDataType {

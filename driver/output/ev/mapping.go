@@ -35,6 +35,7 @@ var measurements = []measurementRow{
 }
 
 const (
+	activePowerElement     = "evse.ac.active_power"
 	capacityElement        = "evse.vehicle.battery_capacity"
 	connectedPhasesElement = "evse.ac.connected_phases"
 	standardElement        = "evse.session.communication_standard"
