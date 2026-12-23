@@ -17,8 +17,10 @@ import (
 )
 
 type pinnedParent struct {
-	fd    int
-	child string
+	fd     int
+	child  string
+	stat   func(int, string, *unix.Stat_t, int) error
+	unlink func(int, string, int) error
 }
 
 type socketIdentity struct {
@@ -35,6 +37,7 @@ type anchoredListener struct {
 	once     sync.Once
 	parent   *pinnedParent
 	identity socketIdentity
+	held     int
 }
 
 func (listener *anchoredListener) Close() error {
@@ -43,6 +46,9 @@ func (listener *anchoredListener) Close() error {
 		result = listener.UnixListener.Close()
 		if removeErr := listener.parent.removeIfSame(listener.identity); result == nil {
 			result = removeErr
+		}
+		if closeErr := unix.Close(listener.held); result == nil {
+			result = closeErr
 		}
 		if closeErr := unix.Close(listener.parent.fd); result == nil {
 			result = closeErr
@@ -75,17 +81,19 @@ func listenOperatorSocket(socketPath string) (net.Listener, error) {
 	}
 	base.SetUnlinkOnClose(false)
 	keepListener := false
+	held := -1
 	var cleanupIdentity *socketIdentity
 	defer func() {
 		if !keepListener {
 			_ = base.Close()
 			if cleanupIdentity != nil {
 				_ = parent.removeIfSame(*cleanupIdentity)
+				_ = unix.Close(held)
 			}
 		}
 	}()
 
-	before, err := parent.statChild()
+	held, before, err := parent.holdChild()
 	if err != nil {
 		return nil, err
 	}
@@ -99,7 +107,7 @@ func listenOperatorSocket(socketPath string) (net.Listener, error) {
 	}
 	keepParent = true
 	keepListener = true
-	return &anchoredListener{UnixListener: base, parent: parent, identity: after}, nil
+	return &anchoredListener{UnixListener: base, parent: parent, identity: after, held: held}, nil
 }
 
 func openPinnedParent(socketPath string) (*pinnedParent, error) {
@@ -156,7 +164,7 @@ func openPinnedParent(socketPath string) (*pinnedParent, error) {
 		_ = unix.Close(current)
 		return nil, errors.New("eeBUS operator socket parent permission proof failed")
 	}
-	return &pinnedParent{fd: current, child: child}, nil
+	return &pinnedParent{fd: current, child: child, stat: unix.Fstatat, unlink: unix.Unlinkat}, nil
 }
 
 func (parent *pinnedParent) anchoredPath() string {
@@ -165,13 +173,30 @@ func (parent *pinnedParent) anchoredPath() string {
 
 func (parent *pinnedParent) statChild() (socketIdentity, error) {
 	var stat unix.Stat_t
-	if err := unix.Fstatat(parent.fd, parent.child, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := parent.stat(parent.fd, parent.child, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return socketIdentity{}, err
 	}
+	return identityOfSocket(stat), nil
+}
+
+func (parent *pinnedParent) holdChild() (int, socketIdentity, error) {
+	held, err := unix.Openat(parent.fd, parent.child, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, socketIdentity{}, err
+	}
+	var stat unix.Stat_t
+	if err := unix.Fstat(held, &stat); err != nil {
+		_ = unix.Close(held)
+		return -1, socketIdentity{}, err
+	}
+	return held, identityOfSocket(stat), nil
+}
+
+func identityOfSocket(stat unix.Stat_t) socketIdentity {
 	return socketIdentity{
 		device: uint64(stat.Dev), inode: stat.Ino, mode: stat.Mode, uid: stat.Uid,
 		ctimeS: int64(stat.Ctim.Sec), ctimeN: int64(stat.Ctim.Nsec),
-	}, nil
+	}
 }
 
 func (identity socketIdentity) sameObject(other socketIdentity) bool {
@@ -188,13 +213,14 @@ func (identity socketIdentity) isOwnedSocket(permissions uint32) bool {
 }
 
 func (parent *pinnedParent) removeStale(dial func(string, time.Duration) (net.Conn, error)) error {
-	initial, err := parent.statChild()
+	held, initial, err := parent.holdChild()
 	if errors.Is(err, unix.ENOENT) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
+	defer func() { _ = unix.Close(held) }()
 	if !initial.isOwnedSocket(initial.mode & 0o777) {
 		return errors.New("eeBUS operator socket path is not an owned socket")
 	}
@@ -213,7 +239,7 @@ func (parent *pinnedParent) removeStale(dial func(string, time.Duration) (net.Co
 	if current != initial {
 		return errors.New("eeBUS operator socket identity changed during stale proof")
 	}
-	return unix.Unlinkat(parent.fd, parent.child, 0)
+	return parent.unlink(parent.fd, parent.child, 0)
 }
 
 func (parent *pinnedParent) removeIfSame(expected socketIdentity) error {
@@ -227,7 +253,7 @@ func (parent *pinnedParent) removeIfSame(expected socketIdentity) error {
 	if current != expected {
 		return nil
 	}
-	return unix.Unlinkat(parent.fd, parent.child, 0)
+	return parent.unlink(parent.fd, parent.child, 0)
 }
 
 func platformPeerUser() peerUserResolver {
