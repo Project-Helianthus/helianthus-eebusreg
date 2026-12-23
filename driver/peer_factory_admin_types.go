@@ -4,6 +4,7 @@ import (
 	"time"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/inbound"
 )
 
 const operatorAdminContract = "helianthus.eebus.operator-admin.v1"
@@ -71,6 +72,7 @@ type operatorStatus struct {
 	CandidateCount  uint16                `json:"candidate_count"`
 	DegradedCode    string                `json:"degraded_code,omitempty"`
 	ActiveAction    *operatorActiveAction `json:"active_action,omitempty"`
+	RemoteLinks     *[]inbound.LinkStatus `json:"remote_links,omitempty"`
 }
 
 type operatorActiveAction struct {

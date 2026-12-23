@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 )
@@ -136,10 +137,10 @@ func (p *Publisher) publish(ctx context.Context, resource semreg.ResourceID, eve
 		return err
 	}
 	binding := semreg.NativeBindingID("binding:vehicle-peer:" + string(bindingProof.Digest))
+	var declare *semreg.NativeBinding
 	if len(values) > 0 && !next.bound {
 		next.bound = true
-		batch.BindingUpserts = []semreg.NativeBinding{{BindingID: binding, NativeResource: bindingProof, State: semreg.BindingCurrent, Revision: "1"}}
-		batch.IdentityLinkUpserts = []semreg.IdentityLink{{BindingID: binding, State: semreg.LinkQualified, Basis: []semreg.EvidenceRef{bindingProof}, Revision: "1", Resource: &resource}}
+		declare = &semreg.NativeBinding{BindingID: binding, NativeResource: bindingProof}
 	}
 	if !p.sources[owner] {
 		sourceProof, err := peerDiagnosisEvidence("eebus vehicle peer diagnosis")
@@ -160,17 +161,10 @@ func (p *Publisher) publish(ctx context.Context, resource semreg.ResourceID, eve
 		return err
 	}
 
-	var sources []semdriver.Source
-	root := p.session.Native().Root()
 	for _, field := range values {
 		revision := next.known[field.Field] + 1
 		fact := peerDiagnosisFact(batch, resource, role.role, binding, field, evidence, publication.FreshnessPolicy(), revision)
 		batch.FactUpserts = append(batch.FactUpserts, fact)
-		sources = append(sources, semdriver.Source{
-			For:      semdriver.Element{Subject: semdriver.NodeRef{Bridge: root.Bridge, ID: resource}, Key: fact.Key},
-			Producer: root, PathKey: string(fact.CandidateID), Priority: publication.Priority(),
-			Via: []semdriver.NodeRef{},
-		})
 		next.known[field.Field] = revision
 	}
 	priorBinding := binding
@@ -197,32 +191,12 @@ func (p *Publisher) publish(ctx context.Context, resource semreg.ResourceID, eve
 		p.peers[role] = next
 		return nil
 	}
-	if err := stagePeerDiagnosis(ctx, publication, batch, sources); err != nil {
+	if err := eebusfacade.CommitObservation(ctx, publication, p.session.Native().Root(), resource, batch, declare); err != nil {
 		return err
 	}
 	p.sources[owner] = true
 	p.peers[role] = next
 	return nil
-}
-
-func stagePeerDiagnosis(ctx context.Context, publication semdriver.ObservationPublication, batch semreg.PublicationBatch, sources []semdriver.Source) error {
-	tx, err := publication.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Abort(ctx) }()
-	if err := tx.Stage(batch); err != nil {
-		return err
-	}
-	for i, source := range sources {
-		if err := tx.DeclareSource(source); err != nil {
-			return err
-		}
-		if err := tx.StageSample(semdriver.Sample{From: source, Candidate: batch.FactUpserts[i]}); err != nil {
-			return err
-		}
-	}
-	return tx.Commit(ctx)
 }
 
 func peerDiagnosisEvidence(raw any) (semreg.EvidenceRef, error) {
