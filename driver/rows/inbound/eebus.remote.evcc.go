@@ -4,7 +4,7 @@ var evccRows = []readRow{
 	symbolRow(1, "connected", "resource.connector", "evse.status.connection",
 		map[string]string{"true": "connected", "false": "disconnected"}),
 	symbolRow(2, "communicationStandard", "resource.charging_session", "evse.session.communication_standard",
-		map[string]string{"iec61851": "iec_61851", "iso15118-2ed1": "iso_15118_2"}),
+		map[string]string{"iec61851": "iec_61851", "iso15118-2ed1": "iso_15118_2", "iso15118-2ed2": "iso_15118_20"}),
 	symbolRow(3, "asymmetricChargingSupported", "resource.charging_session", "evse.session.asymmetric_charging", nil),
 	symbolRow(4, "identificationEui48", "resource.vehicle", "evse.vehicle.identifier", nil),
 	symbolRow(4, "identificationEui64", "resource.vehicle", "evse.vehicle.identifier", nil),

@@ -54,3 +54,16 @@ func TestVehicleIdentificationPreservesBothNativeArms(t *testing.T) {
 		}
 	}
 }
+
+func TestCommunicationStandardSymbols(t *testing.T) {
+	in := Observation{
+		UseCase:  model.UseCaseNameTypeEVCommissioningAndConfiguration,
+		Scenario: 2, Name: "communicationStandard", Paired: true,
+	}
+	for wire, token := range map[string]string{
+		"iec61851": "iec_61851", "iso15118-2ed1": "iso_15118_2", "iso15118-2ed2": "iso_15118_20",
+	} {
+		in.Text = &wire
+		expectSymbol(t, Project(in), "evse.session.communication_standard", token)
+	}
+}

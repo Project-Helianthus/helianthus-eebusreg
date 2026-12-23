@@ -184,7 +184,7 @@ func assertVehiclePeerValues(t *testing.T, peer *vehicleReader, address []uint, 
 	t.Helper()
 	want := map[string][]uint{
 		"evStateOfCharge":                          {1},
-		"measurementOfElectricityDuringEvCharging": {1, 2},
+		"measurementOfElectricityDuringEvCharging": {1, 2, 3},
 		"evCommissioningAndConfiguration":          {1, 2, 3, 8},
 	}
 	if got := peer.evUseCases(t, address); !reflect.DeepEqual(got, want) {

@@ -63,12 +63,14 @@ func publishMeasurements(entity spineapi.EntityLocalInterface, selected map[fact
 			if slot < 0 {
 				continue
 			}
+			if row.scope == model.ScopeTypeTypeCharge {
+				ready[scenarioKey{useCase, row.scenario}] = values.MeasurementData[slot].Value != nil
+				continue
+			}
 			if useCase == evcem {
 				parameters.ElectricalConnectionParameterDescriptionData = append(parameters.ElectricalConnectionParameterDescriptionData, measureParameter(id, row, phase))
 			}
-			if row.scope != model.ScopeTypeTypeCharge {
-				ready[scenarioKey{useCase, row.scenario}] = true
-			}
+			ready[scenarioKey{useCase, row.scenario}] = true
 		}
 	}
 
@@ -95,7 +97,12 @@ func publishMeasurements(entity spineapi.EntityLocalInterface, selected map[fact
 	ready[currentScenario] = ready[currentScenario] && phases != nil
 
 	capacity, err := publishCapacity(entity, selected, ready)
-	return append(losses, capacity...), err
+	losses = append(losses, capacity...)
+	if err != nil {
+		return losses, err
+	}
+	power, err := publishVehicleParameters(entity, selected, phases, ready)
+	return append(losses, power...), err
 }
 
 func signedCurrent(current, power fact) fact {
@@ -179,13 +186,7 @@ func publishConnection(entity spineapi.EntityLocalInterface, parameters *model.E
 
 	electrical = serverFeature(entity, model.FeatureTypeTypeElectricalConnection, function,
 		model.FunctionTypeElectricalConnectionParameterDescriptionListData)
-	description := &model.ElectricalConnectionDescriptionListDataType{
-		ElectricalConnectionDescriptionData: []model.ElectricalConnectionDescriptionDataType{{
-			ElectricalConnectionId: ptr(connectionID), PowerSupplyType: ptr(model.ElectricalConnectionVoltageTypeTypeAc),
-			PositiveEnergyDirection: ptr(model.EnergyDirectionTypeConsume), AcConnectedPhases: phases,
-		}},
-	}
-	if err := writeData(electrical, function, description); err != nil {
+	if err := writeData(electrical, function, connectionDescription(phases)); err != nil {
 		return nil, err
 	}
 	// Withdrawal can remove these parameters while EVSOC retains the measurements.
@@ -195,6 +196,131 @@ func publishConnection(entity spineapi.EntityLocalInterface, parameters *model.E
 		}
 	}
 	return phases, nil
+}
+
+func connectionDescription(phases *uint) *model.ElectricalConnectionDescriptionListDataType {
+	return &model.ElectricalConnectionDescriptionListDataType{
+		ElectricalConnectionDescriptionData: []model.ElectricalConnectionDescriptionDataType{{
+			ElectricalConnectionId: ptr(connectionID), PowerSupplyType: ptr(model.ElectricalConnectionVoltageTypeTypeAc),
+			PositiveEnergyDirection: ptr(model.EnergyDirectionTypeConsume), AcConnectedPhases: phases,
+		}},
+	}
+}
+
+func publishVehicleParameters(entity spineapi.EntityLocalInterface, selected map[factKey]fact, phases *uint, ready map[scenarioKey]bool) ([]string, error) {
+	const descriptionFunction = model.FunctionTypeElectricalConnectionDescriptionListData
+	const parameterFunction = model.FunctionTypeElectricalConnectionParameterDescriptionListData
+	const valueFunction = model.FunctionTypeElectricalConnectionPermittedValueSetListData
+
+	electrical := entity.FeatureOfTypeAndRole(model.FeatureTypeTypeElectricalConnection, model.RoleTypeServer)
+	priorValues := localData[*model.ElectricalConnectionPermittedValueSetListDataType](electrical, valueFunction)
+	power, losses := chargingPowerSet(priorValues, selected)
+	ready[scenarioKey{evcc, 6}] = power != nil
+
+	measured := model.ElectricalConnectionPhaseNameTypeNone
+	if phases != nil && *phases == 3 {
+		measured = model.ElectricalConnectionPhaseNameTypeAbc
+	}
+	energy, replaced := ready[scenarioKey{evcem, 3}], false
+	parameters := &model.ElectricalConnectionParameterDescriptionListDataType{}
+	current := localData[*model.ElectricalConnectionParameterDescriptionListDataType](electrical, parameterFunction)
+	if current != nil {
+		for _, parameter := range current.ElectricalConnectionParameterDescriptionData {
+			switch {
+			case parameter.ParameterId != nil && *parameter.ParameterId == sessionEnergyParameterID:
+				energy = true
+			case parameter.ParameterId != nil && *parameter.ParameterId == chargingPowerParameterID:
+				replaced = true
+			default:
+				parameters.ElectricalConnectionParameterDescriptionData = append(parameters.ElectricalConnectionParameterDescriptionData, parameter)
+			}
+		}
+	}
+	if energy {
+		parameters.ElectricalConnectionParameterDescriptionData = append(parameters.ElectricalConnectionParameterDescriptionData,
+			sessionEnergyParameter(measured))
+	}
+	if power != nil {
+		parameters.ElectricalConnectionParameterDescriptionData = append(parameters.ElectricalConnectionParameterDescriptionData,
+			model.ElectricalConnectionParameterDescriptionDataType{
+				ElectricalConnectionId: ptr(connectionID), ParameterId: ptr(chargingPowerParameterID),
+				AcMeasuredPhases: &measured, ScopeType: ptr(model.ScopeTypeTypeACPowerTotal),
+			})
+	}
+	if !energy && power == nil && !replaced {
+		return losses, nil
+	}
+
+	electrical = serverFeature(entity, model.FeatureTypeTypeElectricalConnection, descriptionFunction, parameterFunction)
+	if localData[*model.ElectricalConnectionDescriptionListDataType](electrical, descriptionFunction) == nil {
+		if err := writeData(electrical, descriptionFunction, connectionDescription(phases)); err != nil {
+			return losses, err
+		}
+	}
+	slices.SortStableFunc(parameters.ElectricalConnectionParameterDescriptionData, func(a, b model.ElectricalConnectionParameterDescriptionDataType) int {
+		return int(*a.ParameterId) - int(*b.ParameterId)
+	})
+	if err := writeData(electrical, parameterFunction, parameters); err != nil {
+		return losses, err
+	}
+	if power == nil && priorValues == nil {
+		return losses, nil
+	}
+	values := &model.ElectricalConnectionPermittedValueSetListDataType{}
+	if power != nil {
+		values.ElectricalConnectionPermittedValueSetData = []model.ElectricalConnectionPermittedValueSetDataType{{
+			ElectricalConnectionId: ptr(connectionID), ParameterId: ptr(chargingPowerParameterID),
+			PermittedValueSet: []model.ScaledNumberSetType{*power},
+		}}
+	}
+	electrical = serverFeature(entity, model.FeatureTypeTypeElectricalConnection, valueFunction)
+	return losses, writeData(electrical, valueFunction, values)
+}
+
+func sessionEnergyParameter(measured model.ElectricalConnectionPhaseNameType) model.ElectricalConnectionParameterDescriptionDataType {
+	id := model.MeasurementIdType(sessionEnergyParameterID)
+	return measureParameter(id, measurementRow{kind: model.MeasurementTypeTypeEnergy}, measured)
+}
+
+func chargingPowerSet(prior *model.ElectricalConnectionPermittedValueSetListDataType, selected map[factKey]fact) (*model.ScaledNumberSetType, []string) {
+	var minimum, maximum, standby *model.ScaledNumberType
+	if prior != nil {
+		for _, entry := range prior.ElectricalConnectionPermittedValueSetData {
+			for _, set := range entry.PermittedValueSet {
+				for _, window := range set.Range {
+					minimum, maximum = window.Min, window.Max
+				}
+				for _, value := range set.Value {
+					standby = &value
+				}
+			}
+		}
+	}
+	var losses []string
+	for _, row := range []struct {
+		element string
+		target  **model.ScaledNumberType
+	}{{minimumPowerElement, &minimum}, {maximumPowerElement, &maximum}, {standbyPowerElement, &standby}} {
+		input, present := selected[factKey{element: row.element}]
+		if !present {
+			continue
+		}
+		*row.target = nil
+		if input.Assertion == semreg.AssertionObserved {
+			*row.target = scaled(input.Value, quantityRow{"unit.watt", identity})
+		}
+		if *row.target == nil {
+			losses = append(losses, row.element)
+		}
+	}
+	if minimum == nil {
+		return nil, losses
+	}
+	set := &model.ScaledNumberSetType{Range: []model.ScaledNumberRangeType{{Min: minimum, Max: maximum}}}
+	if standby != nil {
+		set.Value = []model.ScaledNumberType{*standby}
+	}
+	return set, losses
 }
 
 func connectedPhaseCount(input fact) *uint {

@@ -31,6 +31,7 @@ const (
 var communicationSymbols = map[string]string{
 	"iec61851":      "iec_61851",
 	"iso15118-2ed1": "iso_15118_2",
+	"iso15118-2ed2": "iso_15118_20",
 }
 
 var faultSymbols = map[string]string{

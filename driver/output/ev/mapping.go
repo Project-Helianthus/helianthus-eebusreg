@@ -1,6 +1,10 @@
 package ev
 
-import model "github.com/Project-Helianthus/helianthus-spine-go/model"
+import (
+	"regexp"
+
+	model "github.com/Project-Helianthus/helianthus-spine-go/model"
+)
 
 type conversion uint8
 
@@ -34,6 +38,20 @@ var measurements = []measurementRow{
 	{"evse.energy.session", model.MeasurementTypeTypeEnergy, model.ScopeTypeTypeCharge, "Wh", 3, false, quantityRow{"unit.joule", jouleToWattHour}},
 }
 
+var communicationStandards = map[string]model.DeviceConfigurationKeyValueStringType{
+	"iec_61851":    model.DeviceConfigurationKeyValueStringTypeIEC61851,
+	"iso_15118_2":  model.DeviceConfigurationKeyValueStringTypeISO151182ED1,
+	"iso_15118_20": model.DeviceConfigurationKeyValueStringTypeISO151182ED2,
+}
+
+var identificationForms = []struct {
+	form *regexp.Regexp
+	kind model.IdentificationTypeType
+}{
+	{regexp.MustCompile(`^[0-9A-F]{2}(-[0-9A-F]{2}){5}$`), model.IdentificationTypeTypeEui48},
+	{regexp.MustCompile(`^[0-9A-F]{2}(-[0-9A-F]{2}){7}$`), model.IdentificationTypeTypeEui64},
+}
+
 const (
 	activePowerElement     = "evse.ac.active_power"
 	capacityElement        = "evse.vehicle.battery_capacity"
@@ -41,6 +59,10 @@ const (
 	standardElement        = "evse.session.communication_standard"
 	asymmetryElement       = "evse.session.asymmetric_charging"
 	sleepElement           = "evse.vehicle.sleep"
+	identifierElement      = "evse.vehicle.identifier"
+	minimumPowerElement    = "evse.vehicle.minimum_power"
+	maximumPowerElement    = "evse.vehicle.maximum_power"
+	standbyPowerElement    = "evse.vehicle.standby_power"
 
 	evcc  = model.UseCaseNameTypeEVCommissioningAndConfiguration
 	evcem = model.UseCaseNameTypeMeasurementOfElectricityDuringEVCharging
@@ -48,6 +70,11 @@ const (
 	opev  = model.UseCaseNameTypeOverloadProtectionByEVChargingCurrentCurtailment
 	oscev = model.UseCaseNameTypeOptimizationOfSelfConsumptionDuringEVCharging
 	cevc  = model.UseCaseNameTypeCoordinatedEVCharging
+)
+
+const (
+	sessionEnergyParameterID model.ElectricalConnectionParameterIdType = 21
+	chargingPowerParameterID model.ElectricalConnectionParameterIdType = 25
 )
 
 type obligation uint8
@@ -78,7 +105,7 @@ var commissioningScenarios = []scenarioRow{
 	{3, mandatory, asymmetryElement},
 	{4, recommended, "typed EV identification"},
 	{5, recommended, "EV manufacturer data"},
-	{6, recommended, "EV charging power parameter phase"},
+	{6, recommended, minimumPowerElement},
 	{7, recommended, sleepElement},
 	{8, mandatory, ""},
 }
@@ -120,10 +147,10 @@ var coordinatedScenarios = []scenarioRow{
 }
 
 var useCases = []useCaseRow{
-	{evcc, "1.0.1", model.UseCaseDocumentSubRevisionRelease, commissioningScenarios, false},
 	{evcem, "1.0.1", model.UseCaseDocumentSubRevisionRelease, measurementScenarios, true},
 	{evsoc, "1.0.0", "RC1", chargeScenarios, false},
 	{opev, "1.0.1", model.UseCaseDocumentSubRevisionRelease, overloadScenarios, false},
 	{oscev, "1.0.1", model.UseCaseDocumentSubRevisionRelease, selfConsumptionScenarios, false},
 	{cevc, "1.0.1", model.UseCaseDocumentSubRevisionRelease, coordinatedScenarios, false},
+	{evcc, "1.0.1", model.UseCaseDocumentSubRevisionRelease, commissioningScenarios, false},
 }
