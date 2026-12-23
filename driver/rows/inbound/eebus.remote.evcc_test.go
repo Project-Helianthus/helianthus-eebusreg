@@ -10,18 +10,21 @@ import (
 func TestEVChargeStateDoesNotInferEVSEFaultOrDisconnect(t *testing.T) {
 	in := Observation{UseCase: model.UseCaseNameTypeEVCommissioningAndConfiguration, Scenario: 7, Name: "chargeState", Paired: true}
 	for state, token := range map[ucapi.EVChargeStateType]string{
-		ucapi.EVChargeStateTypeActive: "charging", ucapi.EVChargeStateTypePaused: "idle", ucapi.EVChargeStateTypeFinished: "complete",
+		ucapi.EVChargeStateTypeActive: "charging", ucapi.EVChargeStateTypeFinished: "complete",
 	} {
 		in.Text = pointer(string(state))
 		got := Project(in)
 		expectSymbol(t, got, "evse.status.charging", token)
-		if len(got.Facts) != 1 || got.EndSession || got.ChargingReduced != (state == ucapi.EVChargeStateTypePaused) {
+		if len(got.Facts) != 1 || got.EndSession || got.ChargingReduced {
 			t.Fatalf("%s produced %+v", state, got)
 		}
 	}
-	for _, state := range []ucapi.EVChargeStateType{ucapi.EVChargeStateTypeError, ucapi.EVChargeStateTypeUnknown} {
+	for _, state := range []ucapi.EVChargeStateType{
+		ucapi.EVChargeStateTypePaused, ucapi.EVChargeStateTypeError, ucapi.EVChargeStateTypeUnknown,
+	} {
 		in.Text = pointer(string(state))
-		if got := Project(in); len(got.Facts) != 0 || got.EndSession {
+		got := Project(in)
+		if len(got.Facts) != 0 || got.EndSession || got.ChargingReduced != (state == ucapi.EVChargeStateTypePaused) {
 			t.Fatalf("%s produced %+v", state, got)
 		}
 	}
