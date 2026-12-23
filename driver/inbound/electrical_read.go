@@ -340,6 +340,7 @@ func (w *world) storeObservation(remote Remote, reading Reading, node placedNode
 		freshness: semreg.FreshnessFresh, observed: reading.ObservedUnix, revision: 1, policy: "policy.electrical",
 		quantity: value.quantity, symbol: value.symbol, boolean: value.boolean, text: value.text,
 		directionUnstated: value.directionUnstated,
+		withdrawOnStop:    reading.WithdrawOnStop, withdrawOnAbsence: reading.WithdrawOnAbsence,
 	}
 	if previous, exists := w.facts[fact.path]; exists {
 		fact.revision = previous.revision

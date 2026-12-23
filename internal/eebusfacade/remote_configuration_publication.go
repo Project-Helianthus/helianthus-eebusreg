@@ -52,6 +52,7 @@ func (useCases *remoteUseCases) qualifiedReadings(observation runtimeGraphObserv
 	notice.RoomSetpoints = useCases.qualifiedRoomSetpoints(observation.RemoteSKI, remote, session)
 	notice.Commands = useCases.qualifiedInboundCommands(observation.RemoteSKI, remote, session)
 	notice.Heating = useCases.qualifiedHeating(observation.RemoteSKI, remote, session)
+	notice.Monitored = remote.qualifiedMonitored(session)
 	return notice
 }
 
@@ -292,7 +293,12 @@ func (useCases *remoteUseCases) publishReadings(ski string, payload spineapi.Eve
 		*spinemodel.HvacOverrunDescriptionListDataType, *spinemodel.DeviceClassificationUserDataType:
 		useCases.publish(useCases, ski)
 	case *spinemodel.DeviceClassificationManufacturerDataType:
-		if heatingDevice(payload.Device) {
+		if heatingDevice(payload.Device) || useCases.monitors(ski, payload.Entity) {
+			useCases.publish(useCases, ski)
+		}
+	case *spinemodel.ElectricalConnectionPermittedValueSetListDataType, *spinemodel.ElectricalConnectionCharacteristicListDataType,
+		*spinemodel.DeviceDiagnosisStateDataType, *spinemodel.IdentificationListDataType:
+		if useCases.monitors(ski, payload.Entity) {
 			useCases.publish(useCases, ski)
 		}
 	case *spinemodel.MeasurementDescriptionListDataType, *spinemodel.MeasurementListDataType,
@@ -304,6 +310,10 @@ func (useCases *remoteUseCases) publishReadings(ski string, payload spineapi.Eve
 				spinemodel.EntityTypeTypeGridConnectionPointOfPremises, spinemodel.EntityTypeTypeCEM,
 				spinemodel.EntityTypeTypeEV, spinemodel.EntityTypeTypeEVSE:
 				useCases.publish(useCases, ski)
+			default:
+				if useCases.monitors(ski, payload.Entity) {
+					useCases.publish(useCases, ski)
+				}
 			}
 		}
 	}
@@ -340,7 +350,8 @@ func (handler *runtimeServiceHandler) reconcileQualifiedReadingsTrust() {
 		}
 		notice := useCases.qualifiedReadings(observation)
 		if !observation.Paired || notice.PairingLineage != ([32]byte{}) || len(notice.Configuration) != 0 || len(notice.AggregateEnergy) != 0 || len(notice.BatterySOC) != 0 ||
-			len(notice.RoomSetpoints) != 0 || len(notice.Commands) != 0 || len(notice.Heating) != 0 {
+			len(notice.RoomSetpoints) != 0 || len(notice.Commands) != 0 || len(notice.Heating) != 0 ||
+			len(notice.Monitored.Entities) != 0 {
 			handler.notifySource(notice)
 		}
 	}
