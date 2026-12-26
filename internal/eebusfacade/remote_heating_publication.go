@@ -195,22 +195,17 @@ func (useCases *remoteUseCases) qualifiedHeating(ski string, remote *remoteRetai
 			model.CommodityTypeTypeAir, model.ScopeTypeTypeOutsideAirTemperature)
 	}
 	zones, rooms := entities[model.EntityTypeTypeHeatingZone], entities[model.EntityTypeTypeHvacRoom]
-	// Flat observations retain their existing placement.
-	if len(zones) == len(rooms) && flatHeatingEntities(zones) && flatHeatingEntities(rooms) {
-		for index := range zones {
-			qualification.room(rooms[index])
-			qualification.zone(zones[index], rooms[index], index+1)
+	for _, room := range rooms {
+		qualification.room(room)
+	}
+	for index, zone := range zones {
+		room, ok := heatingRoomForZone(zone, zones, rooms)
+		if !ok && len(zones) == len(rooms) {
+			// Preserve positional readings when the topology gives no unique room.
+			room, ok = rooms[index], true
 		}
-	} else {
-		for _, room := range rooms {
-			if len(room.Address().Entity) > 1 {
-				qualification.room(room)
-			}
-		}
-		for index, zone := range zones {
-			if room, ok := heatingRoomForZone(zone, zones, rooms); ok {
-				qualification.zone(zone, room, index+1)
-			}
+		if ok {
+			qualification.zone(zone, room, index+1)
 		}
 	}
 	if len(qualification.out) == 0 {

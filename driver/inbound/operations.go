@@ -530,13 +530,19 @@ type publishedCapability struct {
 	revision uint64
 }
 
+type routeDeclaration struct {
+	content string
+	route   driver.SettingRoute
+}
+
 type declarations struct {
-	routes    []driver.SettingRoute
-	known     []bool
-	withdrawn []semreg.CapabilityInstanceID
-	declared  map[string]string
-	published map[semreg.CapabilityInstanceID]publishedCapability
-	revisions map[semreg.CapabilityInstanceID]uint64
+	routes        []driver.SettingRoute
+	registrations []driver.SettingRoute
+	known         []bool
+	withdrawn     []semreg.CapabilityInstanceID
+	declared      map[string]routeDeclaration
+	published     map[semreg.CapabilityInstanceID]publishedCapability
+	revisions     map[semreg.CapabilityInstanceID]uint64
 }
 
 func revisedInstance(base semreg.CapabilityInstanceID, revision uint64) semreg.CapabilityInstanceID {
@@ -571,7 +577,7 @@ func (p *Publisher) declarations(routes []driver.SettingRoute, capabilities []se
 		declared: maps.Clone(p.declared), published: maps.Clone(p.published), revisions: maps.Clone(p.revisions),
 	}
 	if out.declared == nil {
-		out.declared = map[string]string{}
+		out.declared = map[string]routeDeclaration{}
 		out.published = map[semreg.CapabilityInstanceID]publishedCapability{}
 		out.revisions = map[semreg.CapabilityInstanceID]uint64{}
 	}
@@ -582,7 +588,7 @@ func (p *Publisher) declarations(routes []driver.SettingRoute, capabilities []se
 		if err != nil {
 			return declarations{}, err
 		}
-		if previous, ok := p.declared[key]; ok && previous != content {
+		if previous, ok := p.declared[key]; ok && previous.content != content {
 			changed[base] = true
 		}
 	}
@@ -602,9 +608,16 @@ func (p *Publisher) declarations(routes []driver.SettingRoute, capabilities []se
 		if err != nil {
 			return declarations{}, err
 		}
-		_, known := out.declared[key]
-		out.declared[key] = content
+		declaration, known := out.declared[key]
+		if !known {
+			declaration = routeDeclaration{content: content, route: route}
+			if route.Limits != nil {
+				declaration.route.Limits = copyLimits(route.Limits)
+			}
+			out.declared[key] = declaration
+		}
 		out.routes = append(out.routes, route)
+		out.registrations = append(out.registrations, declaration.route)
 		out.known = append(out.known, known)
 	}
 	for i := range capabilities {
@@ -642,7 +655,9 @@ func (p *Publisher) bindExecutors(session driver.Session, tx driver.PublicationT
 	p.cancels = nil
 	root := session.Native().Root()
 	for i, route := range declared.routes {
-		owned := route
+		// SemReg matches registrations to the original declaration, including evidence.
+		// The executor uses the latest route to verify the live limits and generation.
+		owned := declared.registrations[i]
 		owned.Owner.Producer = root
 		if !declared.known[i] {
 			if err := tx.DeclareSettingRoute(owned); err != nil {

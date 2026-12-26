@@ -2,6 +2,7 @@ package inbound
 
 import (
 	"context"
+	"reflect"
 	"slices"
 	"strconv"
 	"testing"
@@ -355,6 +356,21 @@ func TestDeclaredRouteIgnoresNewEvidence(t *testing.T) {
 }
 
 func TestOfferedSettingKeepsDeclaredLimitsAcrossGenerations(t *testing.T) {
+	for _, change := range []struct {
+		name, ski, minimum string
+	}{
+		{"same evidence", "synthetic-ski", "35"},
+		{"new SKI", "replacement-ski", "35"},
+		{"equal limit with new scale", "synthetic-ski", "350e-1"},
+	} {
+		t.Run(change.name, func(t *testing.T) {
+			checkOfferedSettingAcrossGenerations(t, change.ski, change.minimum)
+		})
+	}
+}
+
+func checkOfferedSettingAcrossGenerations(t *testing.T, ski, minimum string) {
+	t.Helper()
 	publisher, session := offeringPublisher(t), newHost()
 	var sent []string
 	accepted := uint(0)
@@ -368,6 +384,7 @@ func TestOfferedSettingKeepsDeclaredLimitsAcrossGenerations(t *testing.T) {
 	oldExecutor := executorFor(t, session, first)
 
 	remote.Generation++
+	remote.SKI, offer.ski, offer.minimum = ski, ski, minimum
 	for i := range remote.Entities[0].Readings {
 		remote.Entities[0].Readings[i].Generation = remote.Generation
 	}
@@ -378,6 +395,9 @@ func TestOfferedSettingKeepsDeclaredLimitsAcrossGenerations(t *testing.T) {
 	declared, registered := session.routes[0], session.registered[len(session.registered)-1]
 	if !slices.Equal(declared.Limits.Evidence, registered.Limits.Evidence) {
 		t.Fatal("registered limit evidence differs from the declared evidence after reconnect")
+	}
+	if !reflect.DeepEqual(declared, registered) {
+		t.Fatalf("registered route differs from the declared route after reconnect: declared %+v, registered %+v", declared, registered)
 	}
 
 	value := quantityValue("32415", -2, "unit.kelvin")

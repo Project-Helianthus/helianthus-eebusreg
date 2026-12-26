@@ -21,7 +21,7 @@ type Publisher struct {
 	commands map[string]func(kind, operation, feature, entity, value string) error
 	cancels  []func()
 
-	declared  map[string]string
+	declared  map[string]routeDeclaration
 	published map[semreg.CapabilityInstanceID]publishedCapability
 	revisions map[semreg.CapabilityInstanceID]uint64
 }
