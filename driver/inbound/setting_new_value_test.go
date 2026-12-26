@@ -353,3 +353,42 @@ func TestDeclaredRouteIgnoresNewEvidence(t *testing.T) {
 		t.Fatalf("new evidence declared the route again: %+v", out)
 	}
 }
+
+func TestOfferedSettingKeepsDeclaredLimitsAcrossGenerations(t *testing.T) {
+	publisher, session := offeringPublisher(t), newHost()
+	var sent []string
+	accepted := uint(0)
+	offer := waterOffer(func(_ context.Context, value string) (bool, *uint) {
+		sent = append(sent, value)
+		return true, &accepted
+	})
+	offer.minimum, offer.maximum, offer.step = "35", "60", "0.5"
+	remote := waterRemote("device.heat", "synthetic-ski", "45", 4)
+	first := onlyRoute(t, offerPublish(t, publisher, session, []testOffer{offer}, remote), offeredWaterTemperature)
+	oldExecutor := executorFor(t, session, first)
+
+	remote.Generation++
+	for i := range remote.Entities[0].Readings {
+		remote.Entities[0].Readings[i].Generation = remote.Generation
+	}
+	next := onlyRoute(t, offerPublish(t, publisher, session, []testOffer{offer}, remote), offeredWaterTemperature)
+	if len(session.routes) != 1 || next.Route.CapabilityInstance != first.Route.CapabilityInstance {
+		t.Fatal("unchanged limits declared another route")
+	}
+	declared, registered := session.routes[0], session.registered[len(session.registered)-1]
+	if !slices.Equal(declared.Limits.Evidence, registered.Limits.Evidence) {
+		t.Fatal("registered limit evidence differs from the declared evidence after reconnect")
+	}
+
+	value := quantityValue("32415", -2, "unit.kelvin")
+	dispatch := dispatchFor(first, value)
+	dispatch.Request.Operation = first.Operation
+	if completion, err := oldExecutor.Execute(context.Background(), dispatch); err != nil ||
+		completion.Outcome != operation.OutcomeFailedNoContact || len(sent) != 0 {
+		t.Fatalf("previous generation dispatched a write: %+v, %v, sent %v", completion, err, sent)
+	}
+	if completion := writeRoute(t, session, next, value); completion.Outcome != operation.OutcomeAcknowledgedUnverified ||
+		!slices.Equal(sent, []string{"51e0"}) {
+		t.Fatalf("new generation write: %+v, sent %v", completion, sent)
+	}
+}

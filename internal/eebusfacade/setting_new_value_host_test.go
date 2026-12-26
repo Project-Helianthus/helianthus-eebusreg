@@ -263,14 +263,20 @@ func openSettingHost(t *testing.T, ctx context.Context, serve func(*settingPeer)
 	// The first connection starts before trust is confirmed, so the simulated
 	// device connects once more and discovers the host as a paired one.
 	awaitPublishedIdentity(t, ctx, site, peer.identityPeer, "first publication", true)
-	peer.hub.SetAutoAccept(false)
-	hostSKI := <-peer.hosts
-	peer.hub.UnregisterRemoteSKI(hostSKI)
-	awaitPublishedIdentity(t, ctx, site, peer.identityPeer, "disconnect", false)
-	peer.hub.SetAutoAccept(true)
-	peer.hub.RegisterRemoteSKI(hostSKI)
-	awaitPublishedIdentity(t, ctx, site, peer.identityPeer, "reconnect", true)
-	return &settingHost{ctx: ctx, site: site, peer: peer}
+	h := &settingHost{ctx: ctx, site: site, peer: peer}
+	h.reconnect(t)
+	return h
+}
+
+func (h *settingHost) reconnect(t *testing.T) {
+	t.Helper()
+	h.peer.hub.SetAutoAccept(false)
+	hostSKI := <-h.peer.hosts
+	h.peer.hub.UnregisterRemoteSKI(hostSKI)
+	awaitPublishedIdentity(t, h.ctx, h.site, h.peer.identityPeer, "disconnect", false)
+	h.peer.hub.SetAutoAccept(true)
+	h.peer.hub.RegisterRemoteSKI(hostSKI)
+	awaitPublishedIdentity(t, h.ctx, h.site, h.peer.identityPeer, "reconnect", true)
 }
 
 func (h *settingHost) capture(t *testing.T) semdriver.SemanticCut {
@@ -631,6 +637,37 @@ func TestPairedPeerReceivesNewHeatingSettings(t *testing.T) {
 	if setpointText(t, features.waterSetpoint) != 50 || functionMode(features.room) != 1 {
 		t.Fatal("a refused write changed the peer")
 	}
+}
+
+func TestPairedPeerTemperatureSettingsSurviveReconnect(t *testing.T) {
+	if !runSettingProof(t, "TestPairedPeerTemperatureSettingsSurviveReconnect") {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	var features heatingFeatures
+	h := openSettingHost(t, ctx, func(peer *settingPeer) { features = peer.serveHeating(t, true) })
+	const water = "thermal.setpoint.dhw_temperature_setpoint"
+	const zone = "thermal.setpoint.temperature_setpoint"
+	h.awaitRoutes(t, setWaterTemperature, setZoneTemperature)
+	h.accepted(t, setWaterTemperature, settingQuantity(water, "32315", -2, "unit.kelvin"))
+	h.published(t, water, "32315e-2")
+	h.accepted(t, setZoneTemperature, settingQuantity(zone, "29465", -2, "unit.kelvin"))
+	h.published(t, zone, "29465e-2")
+
+	h.reconnect(t)
+	h.awaitRoutes(t, setWaterTemperature, setZoneTemperature)
+	h.accepted(t, setWaterTemperature, settingQuantity(water, "32415", -2, "unit.kelvin"))
+	h.published(t, water, "32415e-2")
+	h.accepted(t, setZoneTemperature, settingQuantity(zone, "29515", -2, "unit.kelvin"))
+	h.published(t, zone, "29515e-2")
+	if setpointText(t, features.waterSetpoint) != 51 || setpointText(t, features.roomSetpoint) != 22 {
+		t.Fatal("the peer did not receive the new temperatures after reconnect")
+	}
+
+	const outside = "semantic.operation.reason.outside_limit "
+	h.notSent(t, setWaterTemperature, outside+"max=33315e-2 unit.kelvin", settingQuantity(water, "33415", -2, "unit.kelvin"))
+	h.notSent(t, setZoneTemperature, outside+"min=27815e-2 unit.kelvin", settingQuantity(zone, "27715", -2, "unit.kelvin"))
 }
 
 func TestPairedPeerWithoutLimitsReceivesHeatingSettings(t *testing.T) {

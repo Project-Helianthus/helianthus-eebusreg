@@ -123,7 +123,8 @@ func settingLimits(row heatingRow, fact placedFact, offer offeredSetting, unit s
 			return nil, false
 		}
 	}
-	proof, err := proofFor(strings.Join([]string{fact.path, fact.ski, fact.feature, strconv.FormatUint(fact.generation, 10),
+	// Route evidence identifies the limits. The executor checks the connection generation separately.
+	proof, err := proofFor(strings.Join([]string{fact.path, fact.ski, fact.feature,
 		offer.minimum, offer.maximum, offer.step}, "\n"), unit)
 	if err != nil {
 		return nil, false
@@ -444,7 +445,7 @@ func roomSetpointLimits(row heatingRow, fact placedFact, reading Reading) *drive
 		}
 		limits.Step = &semreg.Quantity{Number: step, Unit: unit}
 	}
-	proof, err := proofFor(strings.Join([]string{fact.path, fact.ski, fact.feature, strconv.FormatUint(fact.generation, 10),
+	proof, err := proofFor(strings.Join([]string{fact.path, fact.ski, fact.feature,
 		native.Minimum, native.Maximum, native.Step}, "\n"), reading.Unit)
 	if err != nil {
 		return nil
@@ -976,6 +977,7 @@ func (p *Publisher) bindExecutors(session driver.Session, tx driver.PublicationT
 		executor := nativeExecutor{publisher: p, session: session, path: route.Owner.PathKey, argument: route.For.Key.FactID, setting: route.For.Key, operation: route.Operation.ID}
 		if route.Limits != nil {
 			executor.limitProof = route.Limits.Evidence[0].Digest
+			executor.generation = route.Route.DriverGeneration
 		}
 		cancel, err := session.RegisterExecutor(owned, executor)
 		if err != nil {
@@ -1076,6 +1078,7 @@ type nativeExecutor struct {
 	path       string
 	argument   semreg.DefinitionID
 	limitProof semreg.Digest
+	generation semreg.Uint64
 	setting    semreg.FactKey
 	operation  semreg.DefinitionID
 }
@@ -1110,6 +1113,7 @@ func (e nativeExecutor) Execute(ctx context.Context, dispatch driver.Dispatch) (
 			limits = scopedLimits(e.path, target.scoped)
 		} else {
 			limits = e.publisher.world.routeLimits(e.publisher.world.facts[e.path])
+			blocked = blocked || semreg.Uint64(strconv.FormatUint(target.generation, 10)) != e.generation
 		}
 		blocked = blocked || limits == nil || limits.Evidence[0].Digest != e.limitProof
 	}
