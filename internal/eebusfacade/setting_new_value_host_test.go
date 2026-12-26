@@ -305,7 +305,7 @@ func (h *settingHost) awaitRoutes(t *testing.T, operations ...string) {
 		cut := h.capture(t)
 		missing = missing[:0]
 		for _, id := range operations {
-			if _, ok := settingRouteOf(cut, id); !ok {
+			if !availableSettingRoute(cut, id) {
 				missing = append(missing, id)
 			}
 		}
@@ -317,6 +317,21 @@ func (h *settingHost) awaitRoutes(t *testing.T, operations ...string) {
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
+}
+
+func availableSettingRoute(cut semdriver.SemanticCut, operationID string) bool {
+	route, exists := settingRouteOf(cut, operationID)
+	if !exists {
+		return false
+	}
+	for _, snapshot := range cut.Snapshots {
+		for _, capability := range snapshot.Capabilities {
+			if capability.InstanceID == route.Route.CapabilityInstance {
+				return capability.Availability == semreg.AvailabilityAvailable
+			}
+		}
+	}
+	return false
 }
 
 // invoke calls one setting through the host's public method tree. A call built

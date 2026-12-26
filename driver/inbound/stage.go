@@ -43,6 +43,7 @@ func stage(ctx context.Context, session driver.Session, publisher *Publisher, cu
 		return fail(ctx, tx, err)
 	}
 	result.Routes = declared.routes
+	attached.capabilities = declared.capabilities
 	source, err := sourceDescriptor()
 	if err != nil {
 		return fail(ctx, tx, err)

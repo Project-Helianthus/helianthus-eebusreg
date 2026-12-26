@@ -369,6 +369,39 @@ func TestOfferedSettingKeepsDeclaredLimitsAcrossGenerations(t *testing.T) {
 	}
 }
 
+func TestTemperatureSettingWaitsForFreshQualificationAfterReconnect(t *testing.T) {
+	publisher, session := offeringPublisher(t), newHost()
+	offer := waterOffer(unusedWrite)
+	offer.minimum, offer.maximum = "35", "60"
+	remote := waterRemote("device.heat", offer.ski, "45", 4)
+	first := onlyRoute(t, offerPublish(t, publisher, session, []testOffer{offer}, remote), offeredWaterTemperature)
+
+	remote.Ready = false
+	stopped := offerPublish(t, publisher, session, nil, remote)
+	capabilities := session.batches[len(session.batches)-1].CapabilityUpserts
+	if routeCount(stopped, offeredWaterTemperature) != 0 || len(capabilities) != 1 ||
+		capabilities[0].InstanceID != first.Route.CapabilityInstance ||
+		capabilities[0].Availability != semreg.AvailabilityUnavailable || capabilities[0].Revision != "2" {
+		t.Fatalf("without fresh qualification: routes = %v, capabilities = %v", stopped.Routes, capabilities)
+	}
+	remote.Ready = true
+	remote.Generation++
+	for i := range remote.Entities[0].Readings {
+		remote.Entities[0].Readings[i].Generation = remote.Generation
+	}
+	unqualified := offerPublish(t, publisher, session, nil, remote)
+	if routeCount(unqualified, offeredWaterTemperature) != 0 || len(session.batches[len(session.batches)-1].CapabilityUpserts) != 0 {
+		t.Fatalf("reconnect before qualification published a route or capability: %v", unqualified.Routes)
+	}
+
+	next := onlyRoute(t, offerPublish(t, publisher, session, []testOffer{offer}, remote), offeredWaterTemperature)
+	capability := session.batches[len(session.batches)-1].CapabilityUpserts[0]
+	if next.Route.CapabilityInstance != first.Route.CapabilityInstance || len(session.routes) != 1 ||
+		capability.Availability != semreg.AvailabilityAvailable || capability.Revision != "3" {
+		t.Fatalf("requalified route = %+v, capability = %+v, declarations = %d", next, capability, len(session.routes))
+	}
+}
+
 func checkOfferedSettingAcrossGenerations(t *testing.T, ski, minimum string) {
 	t.Helper()
 	publisher, session := offeringPublisher(t), newHost()

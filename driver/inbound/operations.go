@@ -525,8 +525,9 @@ func entityOfPath(path string) string {
 }
 
 type publishedCapability struct {
-	content  string
-	revision uint64
+	content     string
+	revision    uint64
+	temperature *semreg.CapabilityInstance
 }
 
 type routeDeclaration struct {
@@ -536,6 +537,7 @@ type routeDeclaration struct {
 
 type declarations struct {
 	routes        []driver.SettingRoute
+	capabilities  []semreg.CapabilityInstance
 	registrations []driver.SettingRoute
 	known         []bool
 	withdrawn     []semreg.CapabilityInstanceID
@@ -620,9 +622,11 @@ func (p *Publisher) declarations(routes []driver.SettingRoute, capabilities []se
 		out.known = append(out.known, known)
 	}
 	for i := range capabilities {
-		base := capabilities[i].InstanceID
-		capabilities[i].InstanceID = revisedInstance(base, out.revisions[base])
-		revised := capabilities[i]
+		capabilities[i].InstanceID = revisedInstance(capabilities[i].InstanceID, out.revisions[capabilities[i].InstanceID])
+	}
+	out.capabilities = out.keepUnavailableTemperatures(capabilities)
+	for i := range out.capabilities {
+		revised := out.capabilities[i]
 		revised.Revision = "1"
 		content, err := semreg.CanonicalJSON(revised)
 		if err != nil {
@@ -630,12 +634,16 @@ func (p *Publisher) declarations(routes []driver.SettingRoute, capabilities []se
 		}
 		published, ok := out.published[revised.InstanceID]
 		if !ok || published.content != string(content) {
-			published = publishedCapability{content: string(content), revision: published.revision + 1}
+			published.content = string(content)
+			published.revision++
+			if temperatureCapability(revised.Definition.ID) {
+				published.temperature = &revised
+			}
 			out.published[revised.InstanceID] = published
 		}
-		capabilities[i].Revision = semreg.Uint64(strconv.FormatUint(published.revision, 10))
+		out.capabilities[i].Revision = semreg.Uint64(strconv.FormatUint(published.revision, 10))
 	}
-	slices.SortFunc(capabilities, func(a, b semreg.CapabilityInstance) int {
+	slices.SortFunc(out.capabilities, func(a, b semreg.CapabilityInstance) int {
 		return strings.Compare(string(a.InstanceID), string(b.InstanceID))
 	})
 	return out, nil
