@@ -3,6 +3,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -68,6 +69,17 @@ class StepsTest(unittest.TestCase):
                 found = self.findings(listed, listed + added)
                 self.assertIn("the part list alone", found)
 
+    def test_part_step_and_its_check_cannot_change(self):
+        run_if = "      - id: part\n        if: github.event_name != 'pull_request' || needs.validate-route.outputs.suppress != 'true'\n"
+        guard = 'test "$SUPPRESSED" = true || test "$OUTCOME" = success\n'
+        for old, new in (
+            (run_if, run_if.rstrip("\n") + " && matrix.part != 'race-tag'\n"),
+            ("        if: ${{ always() }}\n        env:\n          OUTCOME:", "        env:\n          OUTCOME:"),
+            (guard, guard + "        continue-on-error: true\n"),
+        ):
+            with self.subTest(new=new):
+                self.assertIn("differs from PART_STEPS", self.findings(old, new))
+
 
 class WorkflowTest(unittest.TestCase):
     def job(self, name):
@@ -82,6 +94,30 @@ class WorkflowTest(unittest.TestCase):
         self.assertNotIn("read-result", parts)
         self.assertNotIn("steps.route.", parts)
         self.assertEqual(parts.count("needs.validate-route.outputs.suppress != 'true'"), 2)
+
+    def test_part_that_did_not_succeed_is_red_unless_suppressed(self):
+        step = self.job("validate-part").split("- name: Check that the part ran\n", 1)[1]
+        step = step.split("\n      - ", 1)[0]
+        self.assertIn("if: ${{ always() }}\n", step)
+        self.assertIn("OUTCOME: ${{ steps.part.outcome }}\n", step)
+        self.assertIn(
+            "SUPPRESSED: ${{ github.event_name == 'pull_request'"
+            " && needs.validate-route.outputs.suppress == 'true' }}\n", step)
+        command = textwrap.dedent(step.split("run: |\n", 1)[1])
+        for suppressed, outcome, green in (
+            ("false", "success", True),
+            ("false", "skipped", False),
+            ("false", "failure", False),
+            ("false", "cancelled", False),
+            ("false", "", False),
+            ("true", "skipped", True),
+        ):
+            with self.subTest(suppressed=suppressed, outcome=outcome):
+                completed = subprocess.run(
+                    ["bash", "-e", "-c", command],
+                    env=dict(os.environ, SUPPRESSED=suppressed, OUTCOME=outcome),
+                    capture_output=True, text=True, timeout=60)
+                self.assertEqual(completed.returncode == 0, green, completed.stderr)
 
     def test_parts_are_checked_outside_the_matrix(self):
         route = self.job("validate-route")

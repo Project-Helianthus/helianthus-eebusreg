@@ -60,8 +60,19 @@ jobs:
       - name: Download modules
         if: matrix.part != 'static' && (github.event_name != 'pull_request' || needs.validate-route.outputs.suppress != 'true')
         run: GOWORK=off GOTOOLCHAIN=local go mod download
-      - if: github.event_name != 'pull_request' || needs.validate-route.outputs.suppress != 'true'
+      - id: part
+        if: github.event_name != 'pull_request' || needs.validate-route.outputs.suppress != 'true'
         run: HELIANTHUS_EEBUSREG_MAX_GO_VERSION=1.22 GOTOOLCHAIN=local ./scripts/ci_local.sh ${{ matrix.part }}
+      # A skipped step leaves its job green: unless routing suppresses the
+      # parts, this one is red when its part did not run and succeed.
+      - name: Check that the part ran
+        if: ${{ always() }}
+        env:
+          OUTCOME: ${{ steps.part.outcome }}
+          SUPPRESSED: ${{ github.event_name == 'pull_request' && needs.validate-route.outputs.suppress == 'true' }}
+        run: |
+          echo "part: $OUTCOME, suppressed: $SUPPRESSED"
+          test "$SUPPRESSED" = true || test "$OUTCOME" = success
       - name: Generate API boundary manifest
         run: GOWORK=off GOTOOLCHAIN=local go run ./internal/apiboundary -manifest "$RUNNER_TEMP/helianthus-eebusreg-api-boundary.json"
         if: matrix.part == 'static'

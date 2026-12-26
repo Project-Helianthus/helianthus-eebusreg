@@ -5,7 +5,8 @@ Every step belongs to exactly one part: all work is in functions, every step_*
 function has exactly one "step <part> <function>" line, and nothing else runs
 at the top level of the script. The workflow's matrix is the list of the
 script's parts and nothing else (no exclude or include), so no part is left out
-on GitHub.
+on GitHub. The step that runs a part and the step that fails when it did not
+succeed stand as written here.
 """
 import re
 import sys
@@ -25,6 +26,23 @@ PRELUDE = frozenset({
     'selected="${1:-}"',
     'require_known_part "$@"',
 })
+# The two steps of the job, up to the step that follows them.
+PART_STEPS = """\
+      - id: part
+        if: github.event_name != 'pull_request' || needs.validate-route.outputs.suppress != 'true'
+        run: HELIANTHUS_EEBUSREG_MAX_GO_VERSION=1.22 GOTOOLCHAIN=local ./scripts/ci_local.sh ${{ matrix.part }}
+      # A skipped step leaves its job green: unless routing suppresses the
+      # parts, this one is red when its part did not run and succeed.
+      - name: Check that the part ran
+        if: ${{ always() }}
+        env:
+          OUTCOME: ${{ steps.part.outcome }}
+          SUPPRESSED: ${{ github.event_name == 'pull_request' && needs.validate-route.outputs.suppress == 'true' }}
+        run: |
+          echo "part: $OUTCOME, suppressed: $SUPPRESSED"
+          test "$SUPPRESSED" = true || test "$OUTCOME" = success
+      - name: Generate API boundary manifest
+"""
 PARTS = re.compile(r'parts="([a-z -]+)"')
 FUNCTION = re.compile(r"(\w+)\(\) \{")
 STEP = re.compile(r"step (\S+) (step_\w+)")
@@ -78,6 +96,8 @@ def check(script, workflow):
     for part in parts:
         if part not in {used_part for used_part, _name in steps}:
             findings.append(f"part {part}: has no step")
+    if workflow.count(PART_STEPS) != 1:
+        findings.append(f"{WORKFLOW}: the step of a part or the check that it ran differs from PART_STEPS")
 
     matrix = matrix_lines(workflow)
     listed = None
