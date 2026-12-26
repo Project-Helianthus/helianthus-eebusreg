@@ -129,7 +129,7 @@ func (useCases *remoteUseCases) settingTargets(ski string, remote *remoteRetaine
 		qualification.mode(room, room, model.HvacSystemFunctionTypeTypeHeating, "room_mode", settingRoomMode)
 	}
 	for _, zone := range zones {
-		room, ok := heatingRoomForZone(zone, rooms)
+		room, ok := heatingRoomForZone(zone, zones, rooms)
 		if !ok && len(zones) == 1 && len(rooms) == 1 && flatHeatingEntities(zones) && flatHeatingEntities(rooms) {
 			room, ok = rooms[0], true
 		}

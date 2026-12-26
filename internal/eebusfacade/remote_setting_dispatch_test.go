@@ -19,7 +19,7 @@ import (
 )
 
 func TestZoneSettingWritesToItsNativeRoom(t *testing.T) {
-	useCases, sink := heatingDispatchPeer(t, false)
+	useCases, sink := heatingDispatchPeer(t)
 	settings := useCases.qualifiedSettings("heating-peer", useCases.remotes["heating-peer"], 1)
 	for _, operation := range []string{settingZoneTemperature, settingZoneMode} {
 		var selected *QualifiedSetting
@@ -39,8 +39,77 @@ func TestZoneSettingWritesToItsNativeRoom(t *testing.T) {
 	}
 }
 
+func TestNestedSiblingHeatingKeepsReadingsAndRoutes(t *testing.T) {
+	zone, room := []model.AddressEntityType{1, 1}, []model.AddressEntityType{1, 2}
+	useCases, sink := heatingDispatchPeer(t, heatingDispatchPair{zone, room})
+	const ski = "heating-peer"
+	remote := useCases.remotes[ski]
+	var zoneFields, roomFields []string
+	for _, reading := range useCases.qualifiedHeating(ski, remote, 1) {
+		switch {
+		case slices.Equal(reading.Entity, []uint64{1, 1}):
+			zoneFields = append(zoneFields, reading.Field+"="+reading.Text)
+		case slices.Equal(reading.Entity, []uint64{1, 2}):
+			roomFields = append(roomFields, reading.Field+"="+reading.Text)
+		}
+	}
+	slices.Sort(zoneFields)
+	slices.Sort(roomFields)
+	wantZone := []string{"air_temperature=205e-1", "operation_mode_changeable=true", "temperature_setpoint=200e-1", "zone_mode=on"}
+	wantRoom := []string{"operation_mode_changeable=true", "room_air_temperature=205e-1", "room_mode=on"}
+	if !slices.Equal(zoneFields, wantZone) || !slices.Equal(roomFields, wantRoom) {
+		t.Fatalf("zone readings = %v, want %v; room readings = %v, want %v", zoneFields, wantZone, roomFields, wantRoom)
+	}
+	wantRoutes := map[string][]uint64{
+		settingZoneTemperature: {1, 1}, settingZoneMode: {1, 1}, settingRoomMode: {1, 2},
+	}
+	for _, setting := range useCases.qualifiedSettings(ski, remote, 1) {
+		if !slices.Equal(setting.Entity, wantRoutes[setting.Operation]) {
+			t.Fatalf("unexpected %s route at %v", setting.Operation, setting.Entity)
+		}
+		delete(wantRoutes, setting.Operation)
+		value := "off"
+		if setting.Operation == settingZoneTemperature {
+			value = "225e-1"
+		}
+		executeHeatingDispatch(t, sink, setting, value, room)
+	}
+	if len(wantRoutes) != 0 {
+		t.Fatalf("missing routes: %v", wantRoutes)
+	}
+}
+
+func TestAmbiguousNestedSiblingsKeepOnlyRoomReadingsAndRoutes(t *testing.T) {
+	useCases, _ := heatingDispatchPeer(t,
+		heatingDispatchPair{[]model.AddressEntityType{1, 1}, []model.AddressEntityType{1, 3}},
+		heatingDispatchPair{[]model.AddressEntityType{1, 2}, []model.AddressEntityType{1, 4}},
+	)
+	const ski = "heating-peer"
+	remote := useCases.remotes[ski]
+	for _, address := range [][]uint64{{1, 3}, {1, 4}} {
+		var fields []string
+		for _, reading := range useCases.qualifiedHeating(ski, remote, 1) {
+			if reading.EntityType != string(model.EntityTypeTypeHvacRoom) {
+				t.Fatalf("ambiguous siblings produced a zone reading: %+v", reading)
+			}
+			if slices.Equal(reading.Entity, address) {
+				fields = append(fields, reading.Field)
+			}
+		}
+		slices.Sort(fields)
+		if want := []string{"operation_mode_changeable", "room_air_temperature", "room_mode"}; !slices.Equal(fields, want) {
+			t.Fatalf("room %v fields = %v, want %v", address, fields, want)
+		}
+	}
+	settings := useCases.qualifiedSettings(ski, remote, 1)
+	if len(settings) != 2 || settings[0].Operation != settingRoomMode || settings[1].Operation != settingRoomMode ||
+		!slices.Equal(settings[0].Entity, []uint64{1, 3}) || !slices.Equal(settings[1].Entity, []uint64{1, 4}) {
+		t.Fatalf("expected one mode route for each room, got %+v", settings)
+	}
+}
+
 func TestHeatingSettingRechecksLiveMaximum(t *testing.T) {
-	useCases, sink := heatingDispatchPeer(t, true)
+	useCases, sink := heatingDispatchPeer(t, heatingDispatchPair{[]model.AddressEntityType{1, 2}, []model.AddressEntityType{1, 2, 9}})
 	const ski = "heating-peer"
 	remote := useCases.remotes[ski]
 	var admitted *QualifiedSetting
@@ -98,20 +167,32 @@ func addressedSettingEvent(ski string, entity spineapi.EntityRemoteInterface, fe
 	return event
 }
 
-func heatingDispatchPeer(t *testing.T, singleZone bool) (*remoteUseCases, *powerLimitSink) {
+type heatingDispatchPair struct {
+	zone, room []model.AddressEntityType
+}
+
+func heatingDispatchPeer(t *testing.T, pairs ...heatingDispatchPair) (*remoteUseCases, *powerLimitSink) {
 	t.Helper()
 	const ski = "heating-peer"
 	local := spine.NewDeviceLocal("", "", "", "", "d:_n:synthetic-cem", model.DeviceTypeTypeEnergyManagementSystem, "")
 	peer := spine.NewDeviceLocal("", "", "", "", "d:_n:synthetic-heating", model.DeviceTypeTypeElectricitySupplySystem, "")
 	cem := spine.NewEntityLocal(local, model.EntityTypeTypeCEM, []model.AddressEntityType{1}, 0)
 	local.AddEntity(cem)
-	addresses := [][]model.AddressEntityType{{1, 2, 9}, {1, 2, 1, 1}}
-	if singleZone {
-		addresses = addresses[:1]
+	peer.AddEntity(spine.NewEntityLocal(peer, model.EntityTypeTypeHeatingCircuit, []model.AddressEntityType{1}, 0))
+	if len(pairs) == 0 {
+		pairs = []heatingDispatchPair{
+			{[]model.AddressEntityType{1, 2}, []model.AddressEntityType{1, 2, 9}},
+			{[]model.AddressEntityType{1, 2, 1}, []model.AddressEntityType{1, 2, 1, 1}},
+		}
 	}
-	for _, address := range addresses {
-		peer.AddEntity(spine.NewEntityLocal(peer, model.EntityTypeTypeHeatingZone, address[:len(address)-1], 0))
-		room := spine.NewEntityLocal(peer, model.EntityTypeTypeHvacRoom, address, 0)
+	for _, pair := range pairs {
+		peer.AddEntity(spine.NewEntityLocal(peer, model.EntityTypeTypeHeatingZone, pair.zone, 0))
+		room := spine.NewEntityLocal(peer, model.EntityTypeTypeHvacRoom, pair.room, 0)
+		measurement := room.GetOrAddFeature(model.FeatureTypeTypeMeasurement, model.RoleTypeServer)
+		for function, data := range heatingTestMeasurement(model.CommodityTypeTypeAir, model.ScopeTypeTypeRoomAirTemperature, 205) {
+			measurement.AddFunctionType(function, true, false)
+			measurement.SetData(function, data)
+		}
 		setpoint := room.GetOrAddFeature(model.FeatureTypeTypeSetpoint, model.RoleTypeServer)
 		hvac := room.GetOrAddFeature(model.FeatureTypeTypeHvac, model.RoleTypeServer)
 		id := model.SetpointIdType(1)
@@ -177,7 +258,7 @@ func heatingDispatchPeer(t *testing.T, singleZone bool) (*remoteUseCases, *power
 		pump()
 		useCases.mu.Lock()
 		servers := useCases.settingServers(ski, useCases.remotes[ski])
-		ready := len(servers) == 2*len(addresses)
+		ready := len(servers) == 2*len(pairs)
 		for _, server := range servers {
 			_, bound := useCases.boundClient(ski, 1, server)
 			ready = ready && bound
@@ -238,7 +319,7 @@ func TestPhaseCurrentDispatchRechecksLiveMaximum(t *testing.T) {
 
 func TestRoomModeRelationChangeAdvancesPublicChoices(t *testing.T) {
 	const ski = "heating-peer"
-	useCases, _ := heatingDispatchPeer(t, false)
+	useCases, _ := heatingDispatchPeer(t)
 	remote := useCases.remotes[ski]
 	address := []model.AddressEntityType{1, 2, 9}
 	entity := useCases.local.RemoteDeviceForSki(ski).Entity(address)

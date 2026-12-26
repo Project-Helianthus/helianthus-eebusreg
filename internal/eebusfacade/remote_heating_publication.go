@@ -195,15 +195,20 @@ func (useCases *remoteUseCases) qualifiedHeating(ski string, remote *remoteRetai
 			model.CommodityTypeTypeAir, model.ScopeTypeTypeOutsideAirTemperature)
 	}
 	zones, rooms := entities[model.EntityTypeTypeHeatingZone], entities[model.EntityTypeTypeHvacRoom]
-	// Flat observations retain their existing placement. Nested observations use
-	// the same parent addresses as their writable setting targets.
+	// Flat observations retain their existing placement.
 	if len(zones) == len(rooms) && flatHeatingEntities(zones) && flatHeatingEntities(rooms) {
 		for index := range zones {
+			qualification.room(rooms[index])
 			qualification.zone(zones[index], rooms[index], index+1)
 		}
 	} else {
+		for _, room := range rooms {
+			if len(room.Address().Entity) > 1 {
+				qualification.room(room)
+			}
+		}
 		for index, zone := range zones {
-			if room, ok := heatingRoomForZone(zone, rooms); ok {
+			if room, ok := heatingRoomForZone(zone, zones, rooms); ok {
 				qualification.zone(zone, room, index+1)
 			}
 		}
@@ -232,11 +237,34 @@ func heatingEntities(device spineapi.DeviceRemoteInterface) map[model.EntityType
 	return entities
 }
 
-func heatingRoomForZone(zone spineapi.EntityRemoteInterface, rooms []spineapi.EntityRemoteInterface) (spineapi.EntityRemoteInterface, bool) {
-	return onlyRow(rooms, func(room spineapi.EntityRemoteInterface) bool {
-		address := room.Address().Entity
-		return len(address) > 1 && slices.Equal(zone.Address().Entity, address[:len(address)-1])
+func heatingRoomForZone(
+	zone spineapi.EntityRemoteInterface, zones, rooms []spineapi.EntityRemoteInterface,
+) (spineapi.EntityRemoteInterface, bool) {
+	address := zone.Address().Entity
+	room, unique := onlyRow(rooms, func(room spineapi.EntityRemoteInterface) bool {
+		return heatingChildOf(room, address)
 	})
+	// An explicit child takes precedence. Multiple children leave the zone ambiguous.
+	if room != nil {
+		return room, unique
+	}
+	if len(address) < 2 {
+		return nil, false
+	}
+	parent := address[:len(address)-1]
+	if entity := zone.Device().Entity(parent); !isNilRawRuntimeValue(entity) && entity.EntityType() == model.EntityTypeTypeHeatingZone {
+		return nil, false
+	}
+	sibling := func(entity spineapi.EntityRemoteInterface) bool { return heatingChildOf(entity, parent) }
+	if _, uniqueZone := onlyRow(zones, sibling); !uniqueZone {
+		return nil, false
+	}
+	return onlyRow(rooms, sibling)
+}
+
+func heatingChildOf(entity spineapi.EntityRemoteInterface, parent []model.AddressEntityType) bool {
+	address := entity.Address().Entity
+	return len(address) > 1 && slices.Equal(parent, address[:len(address)-1])
 }
 
 func flatHeatingEntities(entities []spineapi.EntityRemoteInterface) bool {
@@ -457,10 +485,13 @@ func (qualification *heatingQualification) hotWater(circuit spineapi.EntityRemot
 	qualification.systemFunction(circuit, circuit, model.HvacSystemFunctionTypeTypeDhw, "dhw_mode", "one_time_dhw")
 }
 
-func (qualification *heatingQualification) zone(zone, room spineapi.EntityRemoteInterface, number int) {
+func (qualification *heatingQualification) room(room spineapi.EntityRemoteInterface) {
 	qualification.temperature(room, room, "room_air_temperature",
 		model.CommodityTypeTypeAir, model.ScopeTypeTypeRoomAirTemperature)
 	qualification.systemFunction(room, room, model.HvacSystemFunctionTypeTypeHeating, "room_mode", "")
+}
+
+func (qualification *heatingQualification) zone(zone, room spineapi.EntityRemoteInterface, number int) {
 	qualification.temperature(zone, room, "air_temperature",
 		model.CommodityTypeTypeAir, model.ScopeTypeTypeRoomAirTemperature)
 	qualification.systemFunction(zone, room, model.HvacSystemFunctionTypeTypeHeating, "zone_mode", "")
