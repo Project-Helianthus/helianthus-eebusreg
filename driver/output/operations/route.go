@@ -329,7 +329,7 @@ func (r *Relay) missingConsumptionInput(capture Capture, evse string, effective 
 	carrying := carryingPhases(phases)
 	switch {
 	case connection == connectionDisconnected:
-	case effective || connection != "":
+	case effective || memory.session != "" || connection != "":
 		memory = memory.observe(carrying)
 	default:
 		memory.carried = nil

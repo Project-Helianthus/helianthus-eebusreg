@@ -751,7 +751,7 @@ func TestPowerLimitReleaseAndThePhaseMemory(t *testing.T) {
 		drawing string
 	}{
 		"connection": {evseSpec{connection: "connected"}, "13", "6"},
-		"session":    {evseSpec{sessions: session}, "0", "13"},
+		"session":    {evseSpec{sessions: session}, "13", "6"},
 		"neither":    {evseSpec{}, "0", "13"},
 	} {
 		t.Run(name, func(t *testing.T) {

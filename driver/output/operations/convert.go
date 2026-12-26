@@ -61,10 +61,10 @@ func (m phaseMemory) released(capture Capture, connector string) phaseMemory {
 	session := connectorSession(capture.Snapshot, connector)
 	connection := connectionState(capture.Snapshot, view, connector)
 	m = m.follow(session, connection)
-	switch connection {
-	case connectionConnected:
+	switch {
+	case connection == connectionConnected || (connection == "" && session != ""):
 		return m.observe(carryingPhases(phaseRecords(capture.Snapshot, view, connector)))
-	case "":
+	case connection == "":
 		m.carried = nil
 	}
 	return m
@@ -101,6 +101,9 @@ func convertConsumption(capture Capture, evse, connector string, watts int64, me
 	carrying := carryingPhases(phases)
 	if connection != connectionDisconnected {
 		*memory = memory.observe(carrying)
+	}
+	if len(phases) == 0 {
+		return convertedCurrent{}, refusedOutcome(reasonPhases), true
 	}
 	counted := memory.counted(phases, carrying)
 	active, declared, inputs, ok := activeVoltages(phases, counted, stationSource(capture.Snapshot, connector))

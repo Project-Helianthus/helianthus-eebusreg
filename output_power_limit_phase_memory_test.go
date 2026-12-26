@@ -268,6 +268,21 @@ func TestPowerLimitWithoutAConnectionStateCountsFromTheEffectiveLimit(t *testing
 	fixture.write(t, 3000, "0", false)
 }
 
+func TestPowerLimitKeepsKnownSessionWithoutConnectionState(t *testing.T) {
+	fixture := newFollowFixture(t)
+	drawing := connectedCharger(onA)
+	drawing.connection = ""
+	resting := drawing
+	resting.amperes = noCurrent
+	fixture.observe(t, drawing)
+	fixture.observe(t, resting)
+	fixture.write(t, 3000, "13", false)
+	fixture.observe(t, resting)
+	fixture.requireQuiet(t, deviceChargerResource)
+	fixture.release(t)
+	fixture.write(t, 3000, "13", false)
+}
+
 func TestPowerLimitRefusedWriteCountsNoPhasesWithoutAConnectionState(t *testing.T) {
 	silent := func(amperes [3]string) sessionCharger {
 		charger := connectedCharger(amperes)
@@ -434,4 +449,20 @@ func TestPowerLimitMissingPhaseCountKeepsTheLastCurrent(t *testing.T) {
 	fixture.binding.Apply(LensResult{Family: "charger", ResourceID: deviceChargerResource, LensAdmitted: true, RuntimeEnabled: true})
 	requireMissingInput(t, fixture.binding.MonitoringLoss(deviceChargerResource), "active phases")
 	fixture.requireQuiet(t, deviceChargerResource)
+
+	limit := fixture.limit(t, deviceChargerResource)
+	limit.handle(eebusfacade.PowerLimitEvent{Address: limit.address, Kind: limit.kind, Signal: eebusfacade.PowerLimitSignalHeartbeat})
+	if answer := limit.handle(expiryEvent(limit.address, limit.kind, 3500, true, time.Now().Add(10*time.Second))); answer.Approve {
+		t.Fatalf("manager write without phase relations approved: %+v", answer)
+	}
+	if outcome := expiryReceive(t, fixture.port.outcomes); outcome.Reason != "active phases" {
+		t.Fatalf("manager write without phase relations returned %+v, want active phases", outcome)
+	}
+	fixture.requireQuiet(t, deviceChargerResource)
+
+	restored := connectedCharger(noCurrent)
+	restored.volts = [3]string{}
+	fixture.observe(t, restored)
+	fixture.requireQuiet(t, deviceChargerResource)
+	fixture.write(t, 3500, "15", true)
 }
