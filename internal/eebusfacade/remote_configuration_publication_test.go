@@ -248,7 +248,11 @@ func runManagedChargingCommands(t *testing.T, selectedInverse bool) {
 	phaseData := func() *spinemodel.LoadControlLimitListDataType {
 		return entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeLoadControl, spinemodel.RoleTypeServer).DataCopy(limits).(*spinemodel.LoadControlLimitListDataType)
 	}
-	invoke(inboundAllocation, "/7/a", []semreg.TypedField{quantity("evse.limit.allocated_current_phase", "13", "unit.ampere", 0), active(true)}, operation.DeliveryNotSent)
+	changed := invoke(inboundAllocation, "/7/a", []semreg.TypedField{quantity("evse.limit.allocated_current_phase", "13", "unit.ampere", 0), active(true)}, operation.DeliverySent)
+	written, found := rows.ReadPhaseLimit(*phaseData(), 7)
+	if changed[0].LoadControlLimitListData == nil || !found || written.Value.GetValue() != 13 {
+		t.Fatalf("new phase current was not written: %+v, readback %+v", changed, written)
+	}
 	for _, on := range []bool{true, false} {
 		args := []semreg.TypedField{active(on)}
 		if on {

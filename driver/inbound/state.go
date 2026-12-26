@@ -19,6 +19,8 @@ type world struct {
 	retiredPairings  map[peerLineage]struct{}
 	withdrawn        []builtLink
 	writes           map[string]writeCall
+	offered          map[settingKey]offeredSetting
+	settings         map[string]heatingSetting
 	commands         []commandRoute
 	curveWithdrawals []semreg.CandidateID
 	targets          map[string]callTarget
@@ -103,6 +105,7 @@ func freshWorld() *world {
 		pairings:        map[string]pairedGeneration{},
 		retiredPairings: map[peerLineage]struct{}{},
 		writes:          map[string]writeCall{},
+		settings:        map[string]heatingSetting{},
 		targets:         map[string]callTarget{},
 	}
 }
@@ -135,6 +138,7 @@ func (w *world) clone() *world {
 		next.writes[key] = call
 	}
 	next.commands = append([]commandRoute(nil), w.commands...)
+	maps.Copy(next.settings, w.settings)
 	for path, target := range w.targets {
 		next.targets[path] = target
 	}

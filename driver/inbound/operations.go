@@ -3,6 +3,7 @@ package inbound
 import (
 	"context"
 	"errors"
+	"maps"
 	"reflect"
 	"slices"
 	"sort"
@@ -31,6 +32,171 @@ type callTarget struct {
 	ski, operation, feature, entity, path, kind string
 	generation                                  uint64
 	scoped                                      *scopedCommand
+}
+
+type settingKey struct {
+	device, entity, field string
+}
+
+type offeredSetting struct {
+	operation, minimum, maximum, step string
+	modes                             []string
+	execute                           func(context.Context, string) (bool, *uint)
+}
+
+type heatingSetting struct {
+	device, operation string
+	modes             []string
+	limits            *driver.ValueLimits
+	execute           func(context.Context, string) (bool, *uint)
+}
+
+func (w *world) offerSettings(source inboundSettingSource, remotes []Remote) {
+	w.offered = map[settingKey]offeredSetting{}
+	for _, remote := range remotes {
+		if !remote.Ready || remote.Generation == 0 || remote.Device == "" {
+			continue
+		}
+		source.VisitInboundSettings(remote.SKI, remote.Device, remote.Generation,
+			func(operation, field string, entity []uint64, modes []string, minimum, maximum, step string,
+				execute func(context.Context, string) (bool, *uint)) {
+				w.offered[settingKey{remote.Device, entityText(entity), field}] = offeredSetting{operation, minimum, maximum, step, modes, execute}
+			})
+	}
+}
+
+func (w *world) admitSetting(remote Remote, row heatingRow, reading Reading, entity string, fact *placedFact) {
+	offer, ok := w.offered[settingKey{remote.Device, entity, reading.Field}]
+	if !ok || offer.execute == nil || reading.Feature == "" || fact.generation != remote.Generation {
+		return
+	}
+	setting := heatingSetting{device: remote.Device, operation: offer.operation, execute: offer.execute}
+	for _, mode := range offer.modes {
+		if token, known := row.Symbols[mode]; known {
+			setting.modes = append(setting.modes, token)
+		}
+	}
+	if len(offer.modes) != 0 && len(setting.modes) == 0 {
+		return
+	}
+	fact.operation, fact.feature = offer.operation, reading.Feature
+	if offer.minimum != "" || offer.maximum != "" || offer.step != "" {
+		limits, ok := settingLimits(row, *fact, offer, reading.Unit)
+		if !ok {
+			fact.operation, fact.feature = "", ""
+			return
+		}
+		setting.limits = limits
+	}
+	w.settings[fact.path] = setting
+}
+
+func settingLimits(row heatingRow, fact placedFact, offer offeredSetting, unit string) (*driver.ValueLimits, bool) {
+	if fact.quantity == nil {
+		return nil, false
+	}
+	limits := &driver.ValueLimits{Origin: driver.LimitDeviceQuery}
+	for _, bound := range []struct {
+		text   string
+		target **semreg.Quantity
+	}{{offer.minimum, &limits.Min}, {offer.maximum, &limits.Max}} {
+		if bound.text == "" {
+			continue
+		}
+		number, err := convertTemperature(row, bound.text, unit)
+		if err != nil {
+			return nil, false
+		}
+		*bound.target = &semreg.Quantity{Number: number, Unit: fact.quantity.Unit}
+	}
+	if offer.step != "" {
+		step, err := parseDecimal(offer.step)
+		if err != nil || step.Coefficient == "0" || strings.HasPrefix(step.Coefficient, "-") {
+			return nil, false
+		}
+		limits.Step = &semreg.Quantity{Number: step, Unit: fact.quantity.Unit}
+	}
+	if limits.Min != nil && limits.Max != nil {
+		lower, lowerErr := decimalRat(limits.Min.Number)
+		upper, upperErr := decimalRat(limits.Max.Number)
+		if lowerErr != nil || upperErr != nil || lower.Cmp(upper) > 0 {
+			return nil, false
+		}
+	}
+	proof, err := proofFor(strings.Join([]string{fact.path, fact.ski, fact.feature, strconv.FormatUint(fact.generation, 10),
+		offer.minimum, offer.maximum, offer.step}, "\n"), unit)
+	if err != nil {
+		return nil, false
+	}
+	limits.Evidence = []semreg.EvidenceRef{proof}
+	return limits, limits.Validate() == nil
+}
+
+func scopedLimits(path string, command *scopedCommand) *driver.ValueLimits {
+	if command == nil || (command.Minimum == nil && command.Maximum == nil) {
+		return nil
+	}
+	text := []string{path}
+	for _, bound := range []*semreg.Quantity{command.Minimum, command.Maximum} {
+		if bound == nil {
+			text = append(text, "")
+			continue
+		}
+		text = append(text, bound.Number.Coefficient+"e"+strconv.FormatInt(int64(bound.Number.Exponent10), 10))
+	}
+	proof, err := proofFor(strings.Join(text, "\n"), "unit.ampere")
+	if err != nil {
+		return nil
+	}
+	limits := copyLimits(&driver.ValueLimits{
+		Min: command.Minimum, Max: command.Maximum, Origin: driver.LimitDeviceQuery, Evidence: []semreg.EvidenceRef{proof},
+	})
+	if limits.Validate() != nil {
+		return nil
+	}
+	return limits
+}
+
+func copyLimits(limits *driver.ValueLimits) *driver.ValueLimits {
+	out := *limits
+	for _, bound := range []**semreg.Quantity{&out.Min, &out.Max, &out.Step} {
+		if *bound != nil {
+			quantity := **bound
+			*bound = &quantity
+		}
+	}
+	out.Evidence = append([]semreg.EvidenceRef(nil), limits.Evidence...)
+	return &out
+}
+
+func (w *world) routeLimits(fact placedFact) *driver.ValueLimits {
+	if setting, ok := w.settings[fact.path]; ok {
+		return setting.limits
+	}
+	return w.currentRoomSetpointLimits(fact)
+}
+
+func (setting heatingSetting) argument(value semreg.Value) (string, bool) {
+	switch {
+	case value.Kind == semreg.ValueQuantity && value.Quantity != nil && value.Quantity.Unit == "unit.kelvin":
+		kelvin, err := decimalRat(value.Quantity.Number)
+		if err != nil {
+			return "", false
+		}
+		offset, err := decimalRat(celsiusAffine().Add)
+		if err != nil {
+			return "", false
+		}
+		celsius, err := canonicalDecimal(kelvin.Sub(kelvin, offset))
+		if err != nil {
+			return "", false
+		}
+		return celsius.Coefficient + "e" + strconv.FormatInt(int64(celsius.Exponent10), 10), true
+	case value.Kind == semreg.ValueSymbol && value.Symbol != nil:
+		token := strings.TrimPrefix(value.Symbol.Token, string(value.Symbol.Namespace)+".")
+		return token, len(setting.modes) == 0 || slices.Contains(setting.modes, token)
+	}
+	return "", false
 }
 
 type opSpec struct {
@@ -138,6 +304,11 @@ func (w *world) addWrite(slot string, remote Remote, reading Reading, entity str
 }
 
 func (w *world) clearOperations(device string) {
+	for path, setting := range w.settings {
+		if setting.device == device {
+			delete(w.settings, path)
+		}
+	}
 	for key, call := range w.writes {
 		if call.device == device {
 			delete(w.writes, key)
@@ -480,7 +651,7 @@ func factRecords(scope Scope, current *world, ids map[string]semreg.ResourceID) 
 			return nil, nil, nil, err
 		}
 		facts = append(facts, sample.Candidate)
-		if choices, ok := roomChoiceSample(fact, sample); ok {
+		if choices, ok := modeChoiceSample(fact, sample, current.settings[path].modes); ok {
 			facts = append(facts, choices.Candidate)
 		}
 		if sample.Candidate.BindingID != nil {
@@ -496,9 +667,9 @@ func factRecords(scope Scope, current *world, ids map[string]semreg.ResourceID) 
 	return facts, bindings, links, nil
 }
 
-func operationConstraints(operationID, argument string, value *semreg.Value) ([]semreg.TypedField, bool) {
-	if operationID == roomModeOperation {
-		choice, ok := observedRoomChoice(value)
+func operationConstraints(operationID, argument string, value *semreg.Value, listed []string) ([]semreg.TypedField, bool) {
+	if operationID == roomModeOperation || operationID == dhwModeOperation {
+		choice, ok := modeChoice(operationID, value, listed)
 		return []semreg.TypedField{choice}, ok
 	}
 	if operationID == withdrawCurveSlot || strings.HasPrefix(operationID, "energy.") {
@@ -534,13 +705,13 @@ func operationRecords(scope Scope, current *world, ids map[string]semreg.Resourc
 	services := map[semreg.ServiceInstanceID]semreg.ServiceInstance{}
 	capabilities := map[semreg.CapabilityInstanceID]semreg.CapabilityInstance{}
 	bindings := map[semreg.NativeBindingID]semreg.NativeBinding{}
-	add := func(device, slot, operationID, feature string, generation uint64, value *semreg.Value, selector string) error {
+	add := func(device, slot, operationID, feature string, generation uint64, value *semreg.Value, selector string, listed []string) error {
 		spec, ok := operationSpec(operationID)
 		node, placed := current.nodes[slot]
 		if !ok || !placed || ids[slot] == "" || generation == 0 || feature == "" || !serviceAdmitted(spec.service, node) {
 			return nil
 		}
-		constraints, ok := operationConstraints(operationID, spec.argument, value)
+		constraints, ok := operationConstraints(operationID, spec.argument, value, listed)
 		if !ok {
 			return nil
 		}
@@ -583,7 +754,7 @@ func operationRecords(scope Scope, current *world, ids map[string]semreg.Resourc
 		if !current.routableFact(fact) || !admittedSample(fact) {
 			continue
 		}
-		if err := add(fact.device, fact.slot, fact.operation, fact.feature, fact.generation, factValue(fact), ""); err != nil {
+		if err := add(fact.device, fact.slot, fact.operation, fact.feature, fact.generation, factValue(fact), "", current.settings[path].modes); err != nil {
 			return nil, nil, nil, err
 		}
 	}
@@ -596,7 +767,7 @@ func operationRecords(scope Scope, current *world, ids map[string]semreg.Resourc
 				value = &semreg.Value{Kind: semreg.ValueQuantity, Quantity: command.scoped.Current}
 			}
 		}
-		if err := add(command.device, command.slot, command.operation, command.feature, command.generation, value, selector); err != nil {
+		if err := add(command.device, command.slot, command.operation, command.feature, command.generation, value, selector, nil); err != nil {
 			return nil, nil, nil, err
 		}
 	}
@@ -678,7 +849,115 @@ func sortedCapabilities(in map[semreg.CapabilityInstanceID]semreg.CapabilityInst
 	return out
 }
 
-func (p *Publisher) bindExecutors(session driver.Session, tx driver.PublicationTransaction, routes []driver.SettingRoute) error {
+type publishedCapability struct {
+	content  string
+	revision uint64
+}
+
+type declarations struct {
+	routes    []driver.SettingRoute
+	known     []bool
+	withdrawn []semreg.CapabilityInstanceID
+	declared  map[string]string
+	published map[semreg.CapabilityInstanceID]publishedCapability
+	revisions map[semreg.CapabilityInstanceID]uint64
+}
+
+func revisedInstance(base semreg.CapabilityInstanceID, revision uint64) semreg.CapabilityInstanceID {
+	if revision == 0 {
+		return base
+	}
+	return semreg.CapabilityInstanceID(opaqueID("capability.", string(base), strconv.FormatUint(revision, 10)))
+}
+
+func declarationText(route driver.SettingRoute, instance semreg.CapabilityInstanceID) (string, string, error) {
+	key, err := semreg.CanonicalJSON(route.For)
+	if err != nil {
+		return "", "", err
+	}
+	content := []string{route.Owner.PathKey, string(route.Route.ServiceInstance)}
+	if limits := route.Limits; limits != nil {
+		content = append(content, string(limits.Origin))
+		for _, bound := range []*semreg.Quantity{limits.Min, limits.Max, limits.Step} {
+			if bound == nil {
+				content = append(content, "")
+				continue
+			}
+			content = append(content, bound.Number.Coefficient+"e"+strconv.FormatInt(int64(bound.Number.Exponent10), 10)+" "+string(bound.Unit))
+		}
+	}
+	return strings.Join([]string{string(instance), string(route.Operation.ID), string(route.Route.BindingID), string(key)}, "\n"),
+		strings.Join(content, "\n"), nil
+}
+
+func (p *Publisher) declarations(routes []driver.SettingRoute, capabilities []semreg.CapabilityInstance) (declarations, error) {
+	out := declarations{
+		declared: maps.Clone(p.declared), published: maps.Clone(p.published), revisions: maps.Clone(p.revisions),
+	}
+	if out.declared == nil {
+		out.declared = map[string]string{}
+		out.published = map[semreg.CapabilityInstanceID]publishedCapability{}
+		out.revisions = map[semreg.CapabilityInstanceID]uint64{}
+	}
+	changed := map[semreg.CapabilityInstanceID]bool{}
+	for _, route := range routes {
+		base := route.Route.CapabilityInstance
+		key, content, err := declarationText(route, revisedInstance(base, p.revisions[base]))
+		if err != nil {
+			return declarations{}, err
+		}
+		if previous, ok := p.declared[key]; ok && previous != content {
+			changed[base] = true
+		}
+	}
+	for base := range changed {
+		previous := revisedInstance(base, out.revisions[base])
+		if _, published := out.published[previous]; published {
+			out.withdrawn = append(out.withdrawn, previous)
+			delete(out.published, previous)
+		}
+		out.revisions[base]++
+	}
+	slices.Sort(out.withdrawn)
+	for _, route := range routes {
+		base := route.Route.CapabilityInstance
+		route.Route.CapabilityInstance = revisedInstance(base, out.revisions[base])
+		key, content, err := declarationText(route, route.Route.CapabilityInstance)
+		if err != nil {
+			return declarations{}, err
+		}
+		_, known := out.declared[key]
+		out.declared[key] = content
+		out.routes = append(out.routes, route)
+		out.known = append(out.known, known)
+	}
+	for i := range capabilities {
+		base := capabilities[i].InstanceID
+		capabilities[i].InstanceID = revisedInstance(base, out.revisions[base])
+		revised := capabilities[i]
+		revised.Revision = "1"
+		content, err := semreg.CanonicalJSON(revised)
+		if err != nil {
+			return declarations{}, err
+		}
+		published, ok := out.published[revised.InstanceID]
+		if !ok || published.content != string(content) {
+			published = publishedCapability{content: string(content), revision: published.revision + 1}
+			out.published[revised.InstanceID] = published
+		}
+		capabilities[i].Revision = semreg.Uint64(strconv.FormatUint(published.revision, 10))
+	}
+	slices.SortFunc(capabilities, func(a, b semreg.CapabilityInstance) int {
+		return strings.Compare(string(a.InstanceID), string(b.InstanceID))
+	})
+	return out, nil
+}
+
+func (p *Publisher) recordDeclarations(out declarations) {
+	p.declared, p.published, p.revisions = out.declared, out.published, out.revisions
+}
+
+func (p *Publisher) bindExecutors(session driver.Session, tx driver.PublicationTransaction, declared declarations) error {
 	for _, cancel := range p.cancels {
 		if cancel != nil {
 			cancel()
@@ -686,11 +965,13 @@ func (p *Publisher) bindExecutors(session driver.Session, tx driver.PublicationT
 	}
 	p.cancels = nil
 	root := session.Native().Root()
-	for _, route := range routes {
+	for i, route := range declared.routes {
 		owned := route
 		owned.Owner.Producer = root
-		if err := tx.DeclareSettingRoute(owned); err != nil {
-			return err
+		if !declared.known[i] {
+			if err := tx.DeclareSettingRoute(owned); err != nil {
+				return err
+			}
 		}
 		executor := nativeExecutor{publisher: p, session: session, path: route.Owner.PathKey, argument: route.For.Key.FactID, setting: route.For.Key, operation: route.Operation.ID}
 		if route.Limits != nil {
@@ -820,9 +1101,16 @@ func (e nativeExecutor) Execute(ctx context.Context, dispatch driver.Dispatch) (
 	e.publisher.pass <- struct{}{}
 	target, ok := e.publisher.world.targets[e.path]
 	command := e.publisher.commands[target.ski]
-	blocked := !ok || (command == nil && target.scoped == nil)
+	setting, offered := e.publisher.world.settings[e.path]
+	offered = offered && setting.operation == target.operation
+	blocked := !ok || (command == nil && target.scoped == nil && !offered)
 	if e.limitProof != "" {
-		limits := e.publisher.world.currentRoomSetpointLimits(e.publisher.world.facts[e.path])
+		var limits *driver.ValueLimits
+		if target.scoped != nil {
+			limits = scopedLimits(e.path, target.scoped)
+		} else {
+			limits = e.publisher.world.routeLimits(e.publisher.world.facts[e.path])
+		}
 		blocked = blocked || limits == nil || limits.Evidence[0].Digest != e.limitProof
 	}
 	if ok {
@@ -836,6 +1124,12 @@ func (e nativeExecutor) Execute(ctx context.Context, dispatch driver.Dispatch) (
 	<-e.publisher.pass
 	if blocked {
 		return notSent(dispatch.AdmittedAt)
+	}
+	answer := ctx
+	if dispatch.Request.Timeout > 0 {
+		var cancel context.CancelFunc
+		answer, cancel = context.WithTimeout(ctx, dispatch.Request.Timeout)
+		defer cancel()
 	}
 	if target.scoped != nil {
 		effect := e.setting
@@ -853,17 +1147,28 @@ func (e nativeExecutor) Execute(ctx context.Context, dispatch driver.Dispatch) (
 			effect.Dimensions = append([]semreg.Dimension{effect.Dimensions[0], slot}, effect.Dimensions[1:]...)
 		}
 		if dispatch.Request.Operation.ID != e.operation || dispatch.ExpectedEffect.Rule != thermalRef(rule) ||
-			!reflect.DeepEqual(dispatch.ExpectedEffect.Fact, effect) ||
-			!target.scoped.Execute(ctx, dispatch.Request.Arguments) {
+			!reflect.DeepEqual(dispatch.ExpectedEffect.Fact, effect) {
 			return notSent(dispatch.AdmittedAt)
 		}
-		result, err := sent(dispatch.AdmittedAt, target.operation, "native write")
-		result.Outcome = operation.OutcomeIndeterminate
-		result.Acknowledgement = nil
-		return result, err
+		delivered, reply := target.scoped.Execute(answer, dispatch.Request.Arguments)
+		if !delivered {
+			return notSent(dispatch.AdmittedAt)
+		}
+		return answered(dispatch.AdmittedAt, target.operation, reply)
 	}
 	if selected == nil {
 		return notSent(dispatch.AdmittedAt)
+	}
+	if offered {
+		native, ok := setting.argument(selected.Value)
+		if !ok || dispatch.Request.Operation.ID != e.operation {
+			return notSent(dispatch.AdmittedAt)
+		}
+		delivered, reply := setting.execute(answer, native)
+		if !delivered {
+			return notSent(dispatch.AdmittedAt)
+		}
+		return answered(dispatch.AdmittedAt, target.operation, reply)
 	}
 	value := commandedText(selected.Value)
 	if err := command("semreg", target.operation, target.feature, target.entity, value); err != nil {
@@ -960,6 +1265,24 @@ func guardMatches(dispatch driver.Dispatch) bool {
 	return guard.BindingID == route.BindingID && guard.SourceID == route.SourceID && guard.SourceEpochID == route.SourceEpochID &&
 		guard.DriverGeneration == route.DriverGeneration && guard.CapabilityInstance == route.CapabilityInstance &&
 		guard.ServiceInstance == route.ServiceInstance
+}
+
+func answered(at semreg.TimePoint, operationID string, reply *uint) (driver.Completion, error) {
+	if reply != nil && *reply != 0 {
+		result, err := sent(at, operationID, "native refusal "+strconv.FormatUint(uint64(*reply), 10))
+		if err != nil {
+			return driver.Completion{}, err
+		}
+		result.Outcome = operation.OutcomeNoEffect
+		result.Acknowledgement.State = operation.AckRejected
+		return result, nil
+	}
+	result, err := sent(at, operationID, "native write")
+	if reply == nil {
+		result.Outcome = operation.OutcomeIndeterminate
+		result.Acknowledgement = nil
+	}
+	return result, err
 }
 
 func notSent(at semreg.TimePoint) (driver.Completion, error) {

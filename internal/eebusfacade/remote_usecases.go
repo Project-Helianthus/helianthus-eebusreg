@@ -182,6 +182,8 @@ type remoteUseCases struct {
 	commandData     map[string]map[string]inboundCommandObservation
 	commandRequests map[string]map[string]inboundCommandRequest
 	commandResults  bool
+	resultClients   map[spineapi.FeatureLocalInterface]bool
+	writeResults    map[writeResultKey]chan uint
 }
 
 func registerRemoteUseCases(

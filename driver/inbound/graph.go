@@ -414,8 +414,8 @@ func (w *world) routes(scope Scope, ids map[string]semreg.ResourceID) ([]driver.
 			continue
 		}
 		route := settingRoute(scope, ids, fact.device, fact.slot, fact.fact, fact.operation, fact.feature, fact.path, fact.generation)
-		if limits := w.currentRoomSetpointLimits(fact); limits != nil {
-			route.Limits = copyRoomSetpointLimits(limits)
+		if limits := w.routeLimits(fact); limits != nil {
+			route.Limits = copyLimits(limits)
 		}
 		routes = append(routes, route)
 	}
@@ -431,6 +431,7 @@ func (w *world) routes(scope Scope, ids map[string]semreg.ResourceID) ([]driver.
 				continue
 			}
 			route.Route.ServiceInstance, route.Route.CapabilityInstance = settingInstances(command.operation, command.slot, command.feature)
+			route.Limits = scopedLimits(command.path, command.scoped)
 			switch command.operation {
 			case modifySeriesSlot:
 				slot, err := parseDecimal(strconv.FormatUint(*command.scoped.Slot, 10))
@@ -459,18 +460,6 @@ func (w *world) routes(scope Scope, ids map[string]semreg.ResourceID) ([]driver.
 func seriesIndexDimension(id semreg.DefinitionID, index uint64) (semreg.Dimension, error) {
 	number, err := parseDecimal(strconv.FormatUint(index, 10))
 	return semreg.Dimension{ID: id, Value: semreg.Value{Kind: semreg.ValueQuantity, Quantity: &semreg.Quantity{Number: number, Unit: "unit.one"}}}, err
-}
-
-func copyRoomSetpointLimits(limits *driver.ValueLimits) *driver.ValueLimits {
-	copy := *limits
-	min, max := *limits.Min, *limits.Max
-	copy.Min, copy.Max = &min, &max
-	if limits.Step != nil {
-		step := *limits.Step
-		copy.Step = &step
-	}
-	copy.Evidence = append([]semreg.EvidenceRef(nil), limits.Evidence...)
-	return &copy
 }
 
 func settingInstances(operationID, slot, selector string) (semreg.ServiceInstanceID, semreg.CapabilityInstanceID) {
