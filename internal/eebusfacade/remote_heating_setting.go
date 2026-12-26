@@ -12,6 +12,7 @@ import (
 	model "github.com/Project-Helianthus/helianthus-spine-go/model"
 )
 
+// QualifiedSetting carries the native address, reported constraints, and write callback for a heating setting.
 type QualifiedSetting struct {
 	Device    string
 	Entity    []uint64

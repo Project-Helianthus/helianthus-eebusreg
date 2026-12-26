@@ -157,25 +157,7 @@ func runManagedChargingCommands(t *testing.T, selectedInverse bool) {
 	if selectedInverse {
 		instanceKey = "alpha"
 	}
-	site, err := host.Open(ctx, host.Config{InstallationKey: "installation.charging", BridgeID: "bridge.charging", StateDir: t.TempDir(), Clock: clock,
-		Instances: []host.InstanceConfig{{Kind: gridFeedInDriverKind, Instance: semdriver.InstanceKey(instanceKey), Enabled: true}}}, gridFeedInFactory{instance})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		// Closing the host can withdraw its publications after the scenario ends.
-		closeCtx, cancelClose := context.WithTimeout(context.Background(), chargingStepTimeout)
-		defer cancelClose()
-		if err := site.Close(closeCtx); err != nil {
-			t.Errorf("close charging site: %v", err)
-		}
-	})
-	if err := site.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := site.WaitInitial(ctx); err != nil {
-		t.Fatal(err)
-	}
+	site := startManagedChargingSite(t, ctx, clock, instanceKey, instance)
 	cancel()
 	quantity := func(id, coef, unit string, exp int32) semreg.TypedField {
 		return semreg.TypedField{ID: semreg.DefinitionID(id), Value: semreg.Value{Kind: semreg.ValueQuantity, Quantity: &semreg.Quantity{
@@ -343,6 +325,30 @@ func runManagedChargingCommands(t *testing.T, selectedInverse bool) {
 	}
 	invoke(withdraw, "/7/4", remove, operation.DeliveryNotSent)
 
+}
+
+func startManagedChargingSite(t *testing.T, ctx context.Context, clock chargingSessionClock, instanceKey string, instance *gridFeedInInstance) *host.Site {
+	t.Helper()
+	site, err := host.Open(ctx, host.Config{InstallationKey: "installation.charging", BridgeID: "bridge.charging", StateDir: t.TempDir(), Clock: clock,
+		Instances: []host.InstanceConfig{{Kind: gridFeedInDriverKind, Instance: semdriver.InstanceKey(instanceKey), Enabled: true}}}, gridFeedInFactory{instance})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		// Closing the host can withdraw its publications after the scenario ends.
+		closeCtx, cancelClose := context.WithTimeout(context.Background(), chargingStepTimeout)
+		defer cancelClose()
+		if err := site.Close(closeCtx); err != nil {
+			t.Errorf("close charging site: %v", err)
+		}
+	})
+	if err := site.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := site.WaitInitial(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return site
 }
 
 func checkManagedChargingInverse(t *testing.T, instance string, request semdriver.OperationRequest, before *spinemodel.TimeSeriesListDataType, writes []spinemodel.CmdType, wire chargingSeriesReadback) {
