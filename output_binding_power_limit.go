@@ -230,14 +230,14 @@ func (limit *boundPowerLimit) followMeasurement(now time.Time) string {
 		limit.pending = nil
 	}
 	obligation := limit.service.Obligation()
-	if !limit.owned || limit.pending != nil || !obligation.InForce {
-		return ""
-	}
-	write := operations.LimitWrite{Active: true, WireWatts: obligation.WireWatts}
+	effective := obligation.InForce && (limit.owned || limit.pending != nil && limit.pending.Active)
+	write := operations.LimitWrite{Active: effective, WireWatts: obligation.WireWatts}
 	check := write
 	check.InputsOnly = true
 	outcome, err := limit.owner(limit.ctx, check)
 	switch {
+	case !limit.owned || limit.pending != nil || !obligation.InForce:
+		return ""
 	case err != nil || outcome.Held:
 		return ""
 	case outcome.Reason != "":

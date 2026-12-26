@@ -380,20 +380,13 @@ func TestPowerLimitMissingInputKeepsTheLastCurrent(t *testing.T) {
 		change(&measured)
 		return measured
 	}
-	resting := measuredCharger("220")
-	resting.amperes = [3]string{"0", "0", "0"}
-	resting.volts[1] = ""
 	for name, test := range map[string]struct {
 		measured chargerMeasurement
 		missing  string
 	}{
-		"voltage of a phase":  {without(func(m *chargerMeasurement) { m.volts[1] = "" }), "evse.ac.voltage"},
-		"every voltage":       {without(func(m *chargerMeasurement) { m.volts = [3]string{} }), "evse.ac.voltage"},
-		"resting voltage":     {resting, "evse.ac.voltage"},
 		"current of a phase":  {without(func(m *chargerMeasurement) { m.amperes[2] = "" }), "evse.ac.current"},
 		"every current":       {without(func(m *chargerMeasurement) { m.amperes = [3]string{} }), "evse.ac.current"},
-		"every phase reading": {chargerMeasurement{}, "active phases"},
-		"a voltage of zero":   {without(func(m *chargerMeasurement) { m.volts[0] = "0" }), "evse.ac.voltage"},
+		"every phase reading": {chargerMeasurement{}, "evse.ac.current"},
 		"carrying current":    {without(func(m *chargerMeasurement) { m.amperes[0] = "" }), "evse.ac.current"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -405,6 +398,41 @@ func TestPowerLimitMissingInputKeepsTheLastCurrent(t *testing.T) {
 			fixture.requireQuiet(t, deviceChargerResource)
 			requireMissingInput(t, fixture.measure(t, measuredCharger("220")), "")
 			fixture.requireFollowed(t, "16")
+		})
+	}
+}
+
+func TestPowerLimitMissingVoltageIsNoMissingInput(t *testing.T) {
+	resting := measuredCharger("220")
+	resting.amperes = [3]string{"0", "0", "0"}
+	resting.volts[1] = ""
+	without := func(index int, volts string) chargerMeasurement {
+		measured := measuredCharger("220")
+		measured.volts[index] = volts
+		return measured
+	}
+	everyVoltage := measuredCharger("220")
+	everyVoltage.volts = [3]string{}
+	for name, test := range map[string]struct {
+		measured chargerMeasurement
+		sent     string
+	}{
+		"voltage of a phase": {without(1, ""), "16"},
+		"a voltage of zero":  {without(0, "0"), "16"},
+		"resting voltage":    {resting, "16"},
+		"every voltage":      {everyVoltage, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fixture := newFollowFixture(t)
+			fixture.measure(t, measuredCharger("230"))
+			fixture.managerWrite(t, deviceChargerResource, 11000, true, 0)
+			fixture.requireManagerSent(t, "15")
+			requireMissingInput(t, fixture.measure(t, test.measured), "")
+			if test.sent == "" {
+				fixture.requireQuiet(t, deviceChargerResource)
+				return
+			}
+			fixture.requireFollowed(t, test.sent)
 		})
 	}
 }

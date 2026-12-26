@@ -273,7 +273,7 @@ func (r *Relay) relay(ctx context.Context, ops semdriver.ScopedOperations, captu
 		if !call.consumption {
 			return Outcome{}, nil
 		}
-		return Outcome{Reason: r.missingConsumptionInput(capture, call.resource)}, nil
+		return Outcome{Reason: r.missingConsumptionInput(capture, call.resource, !call.release)}, nil
 	}
 	request, outcome, stop := r.prepare(capture, &call, timeout)
 	if stop {
@@ -309,7 +309,7 @@ func (r *Relay) prepare(capture Capture, call *relayCall, timeout time.Duration)
 	return requestFor(capture, *call, timeout)
 }
 
-func (r *Relay) missingConsumptionInput(capture Capture, evse string) string {
+func (r *Relay) missingConsumptionInput(capture Capture, evse string, effective bool) string {
 	connector, outcome, stop := oneConnector(capture.Snapshot, evse)
 	if stop {
 		return outcome.Reason
@@ -326,35 +326,30 @@ func (r *Relay) missingConsumptionInput(capture Capture, evse string) string {
 	// A disconnect or another session ends the remembered phases even when an
 	// input is missing in this cut.
 	memory := r.phases[key].follow(connectorSession(capture.Snapshot, connector), connection)
+	carrying := carryingPhases(phases)
+	switch {
+	case connection == connectionDisconnected:
+	case effective || connection != "":
+		memory = memory.observe(carrying)
+	default:
+		memory.carried = nil
+	}
 	r.phases[key] = memory
+	if !effective {
+		return ""
+	}
 	configured := configuredCurrent(capture.Snapshot, view, evse)
 	bounded := configured != nil && configured.Sign() >= 0
 	if bounded {
 		r.capped[key] = true
 	}
+	if len(phases) == 0 {
+		return reasonPhases
+	}
 	for _, phase := range phases {
-		if (phase.voltagePresent || phase.currentPresent) && !phase.currentMeasured {
+		if !phase.currentMeasured {
 			return factCurrent
 		}
-	}
-	carrying := carryingPhases(phases)
-	if connection != connectionDisconnected {
-		memory = memory.observe(carrying)
-	}
-	r.phases[key] = memory
-	if len(carrying) == 0 && len(memory.paused) == 0 {
-		for _, phase := range phases {
-			if phase.currentPresent && !phase.voltagePresent {
-				return reasonVoltage
-			}
-		}
-	}
-	_, declared, _, counted := activeVoltages(phases, memory.counted(phases, carrying))
-	switch {
-	case declared:
-		return reasonVoltage
-	case !counted:
-		return reasonPhases
 	}
 	// A station that published its configured current and lost it would lose the
 	// upper bound of the result. A station that publishes none never had one.
