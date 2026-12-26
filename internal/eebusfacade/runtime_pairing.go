@@ -89,6 +89,7 @@ type RemoteSourceNotice struct {
 	RoomSetpoints   []QualifiedRoomSetpoint
 	Commands        []QualifiedInboundCommand
 	Heating         []heatingValue
+	Settings        []QualifiedSetting
 	Monitored       monitoredDevice
 	Manufacturer    string
 	Serial          string

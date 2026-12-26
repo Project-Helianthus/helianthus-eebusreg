@@ -20,6 +20,10 @@ type Publisher struct {
 	methods  map[string]struct{}
 	commands map[string]func(kind, operation, feature, entity, value string) error
 	cancels  []func()
+
+	declared  map[string]routeDeclaration
+	published map[semreg.CapabilityInstanceID]publishedCapability
+	revisions map[semreg.CapabilityInstanceID]uint64
 }
 
 // New returns a publisher for one instance. Installation, instance and bridge are required.
@@ -125,6 +129,9 @@ func (p *Publisher) apply(ctx context.Context, session driver.Session, remotes [
 				next.dropScopedCommands(remote.SKI, remote.Generation)
 			}
 		}
+		if source, ok := ctx.(inboundSettingSource); ok {
+			next.offerSettings(source, admitted)
+		}
 		if err := next.ingest(admitted); err != nil {
 			return err
 		}
@@ -136,8 +143,8 @@ func (p *Publisher) apply(ctx context.Context, session driver.Session, remotes [
 				var commands []scopedCommand
 				source.VisitInboundCommands(remote.SKI, remote.Device, remote.Generation,
 					func(operation, feature string, entity, connector []uint64, phase string, series uint64, slot *uint64, observed int64,
-						current *semreg.Quantity, execute func(context.Context, []semreg.TypedField) bool) {
-						commands = append(commands, scopedCommand{operation, feature, entity, connector, phase, series, observed, slot, current, execute})
+						current, minimum, maximum *semreg.Quantity, execute func(context.Context, []semreg.TypedField) (bool, *uint)) {
+						commands = append(commands, scopedCommand{operation, feature, entity, connector, phase, series, observed, slot, current, minimum, maximum, execute})
 					})
 				next.admitScopedCommands(remote, commands)
 			}
@@ -155,7 +162,13 @@ func (p *Publisher) apply(ctx context.Context, session driver.Session, remotes [
 type inboundCommandSource interface {
 	VisitInboundCommands(ski, device string, generation uint64, visit func(
 		operation, feature string, entity, connector []uint64, phase string, series uint64, slot *uint64, observed int64,
-		current *semreg.Quantity, execute func(context.Context, []semreg.TypedField) bool))
+		current, minimum, maximum *semreg.Quantity, execute func(context.Context, []semreg.TypedField) (bool, *uint)))
+}
+
+type inboundSettingSource interface {
+	VisitInboundSettings(ski, device string, generation uint64, visit func(
+		operation, field string, entity []uint64, modes []string, minimum, maximum, step string,
+		execute func(context.Context, string) (bool, *uint)))
 }
 
 // StopGeneration keeps the sources last updated at that generation, with their

@@ -189,7 +189,7 @@ func TestQualifiedHeatingPairsZonesWithRoomsInEntityOrder(t *testing.T) {
 	}
 }
 
-func TestQualifiedHeatingWithUnequalZoneAndRoomCountsPublishesNeither(t *testing.T) {
+func TestQualifiedHeatingWithUnequalZoneAndRoomCountsKeepsRoomReadings(t *testing.T) {
 	for name, plan := range map[string]heatingDevicePlan{
 		"more zones": {circuits: []uint{1}, zones: []uint{3, 12}, rooms: []uint{6}},
 		"more rooms": {circuits: []uint{1}, zones: []uint{3}, rooms: []uint{6, 13}},
@@ -200,6 +200,12 @@ func TestQualifiedHeatingWithUnequalZoneAndRoomCountsPublishesNeither(t *testing
 				"[1]dhw_temperature": "485e-1", "[1]dhw_temperature_setpoint": "500e-1", "[1]dhw_mode": "on",
 				"[1]operation_mode_changeable": "false", "[1]one_time_dhw": "true",
 				"[40]outdoor_air_temperature": "75e-1",
+				"[6]room_air_temperature":     "206e-1", "[6]room_mode": "on", "[6]operation_mode_changeable": "false",
+			}
+			if len(plan.rooms) == 2 {
+				want["[13]room_air_temperature"] = "213e-1"
+				want["[13]room_mode"] = "off"
+				want["[13]operation_mode_changeable"] = "false"
 			}
 			if !maps.Equal(got, want) {
 				t.Fatalf("heating values\n got %q\nwant %q", got, want)

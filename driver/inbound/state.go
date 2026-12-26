@@ -19,6 +19,8 @@ type world struct {
 	retiredPairings  map[peerLineage]struct{}
 	withdrawn        []builtLink
 	writes           map[string]writeCall
+	offered          map[settingKey]offeredSetting
+	settings         map[string]heatingSetting
 	commands         []commandRoute
 	curveWithdrawals []semreg.CandidateID
 	targets          map[string]callTarget
@@ -63,30 +65,31 @@ type placedNode struct {
 }
 
 type placedFact struct {
-	path         string
-	ski          string
-	device       string
-	slot         string
-	kind         string
-	fact         string
-	rank         string
-	priority     int32
-	generation   uint64
-	carrier      string
-	native       string
-	unit         string
-	quantity     *semreg.Quantity
-	symbol       *semreg.Symbol
-	availability semreg.Availability
-	freshness    semreg.Freshness
-	observed     int64
-	withdrawn    bool
-	operation    string
-	feature      string
-	revision     uint64
-	boolean      *bool
-	text         *string
-	policy       string
+	path           string
+	ski            string
+	device         string
+	slot           string
+	kind           string
+	fact           string
+	rank           string
+	priority       int32
+	generation     uint64
+	carrier        string
+	native         string
+	unit           string
+	quantity       *semreg.Quantity
+	symbol         *semreg.Symbol
+	availability   semreg.Availability
+	freshness      semreg.Freshness
+	observed       int64
+	withdrawn      bool
+	operation      string
+	feature        string
+	revision       uint64
+	choiceRevision uint64
+	boolean        *bool
+	text           *string
+	policy         string
 
 	directionUnstated bool
 	withdrawOnStop    bool
@@ -103,6 +106,7 @@ func freshWorld() *world {
 		pairings:        map[string]pairedGeneration{},
 		retiredPairings: map[peerLineage]struct{}{},
 		writes:          map[string]writeCall{},
+		settings:        map[string]heatingSetting{},
 		targets:         map[string]callTarget{},
 	}
 }
@@ -135,6 +139,7 @@ func (w *world) clone() *world {
 		next.writes[key] = call
 	}
 	next.commands = append([]commandRoute(nil), w.commands...)
+	maps.Copy(next.settings, w.settings)
 	for path, target := range w.targets {
 		next.targets[path] = target
 	}
@@ -164,12 +169,20 @@ func copyFact(fact placedFact) placedFact {
 func (w *world) settleFactRevisions(previous *world) {
 	for path, fact := range w.facts {
 		prior, ok := previous.facts[path]
-		if !ok || fact.revision <= prior.revision+1 {
-			continue
+		if ok && fact.revision > prior.revision+1 {
+			fact.revision = prior.revision
+			if !sameObservation(prior, fact) {
+				fact.revision++
+			}
 		}
-		fact.revision = prior.revision
-		if !sameObservation(prior, fact) {
-			fact.revision++
+		fact.choiceRevision = prior.choiceRevision
+		modes, priorModes := w.settings[path].modes, previous.settings[path].modes
+		if _, hasChoice := modeChoice(fact.operation, factValue(fact), modes); admittedSample(fact) && hasChoice {
+			_, hadChoice := modeChoice(prior.operation, factValue(prior), priorModes)
+			if fact.choiceRevision == 0 || !hadChoice || !admittedSample(prior) ||
+				fact.revision != prior.revision || !slices.Equal(modes, priorModes) {
+				fact.choiceRevision++
+			}
 		}
 		w.facts[path] = fact
 	}

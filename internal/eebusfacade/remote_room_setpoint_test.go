@@ -431,7 +431,7 @@ func TestManagedRoomSetpointOrdinarySession(t *testing.T) {
 	}{
 		{name: "changed in range", coefficient: "29465", want: operation.DeliverySent},
 		{name: "above maximum", coefficient: "29865", bound: "max", want: operation.DeliveryNotSent},
-		{name: "off step", coefficient: "29441", bound: "step", want: operation.DeliveryNotSent},
+		{name: "off step is rounded by the room", coefficient: "29441", want: operation.DeliverySent},
 		{name: "stale owner", coefficient: "29465", stale: true, want: operation.DeliveryNotSent},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -471,7 +471,8 @@ func TestManagedRoomSetpointOrdinarySession(t *testing.T) {
 			}
 			var want []string
 			if tc.want == operation.DeliverySent {
-				want = []string{"semreg thermal.room.operation_set_temperature setpoint/9/key/11 7.3 294.65"}
+				sent := map[string]string{"29465": "294.65", "29441": "294.41"}[tc.coefficient]
+				want = []string{"semreg thermal.room.operation_set_temperature setpoint/9/key/11 7.3 " + sent}
 			}
 			if !slices.Equal(i.sends, want) {
 				t.Fatalf("native sends = %v, want %v", i.sends, want)
