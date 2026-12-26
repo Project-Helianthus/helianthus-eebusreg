@@ -1,6 +1,7 @@
 package eebusruntime
 
 import (
+	"context"
 	"encoding/json"
 	"go/parser"
 	"go/token"
@@ -8,10 +9,15 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/operation"
 )
 
 const outputSelectionTrustedSKI = "1111111111111111111111111111111111111111"
@@ -411,5 +417,483 @@ func TestOutputSelectionHeldVehicleSlots(t *testing.T) {
 				t.Fatalf("partial %v, same connector %v: held slots %v, want %v", partial, sameConnector, got, kept)
 			}
 		}
+	}
+}
+
+func TestLensFactValueKeepsOnlyAnEmptySetEmpty(t *testing.T) {
+	const element = "pv.status.failure_states"
+	symbol := semreg.Symbol{Namespace: element, Token: "failure_4", Known: true}
+	for _, tc := range []struct {
+		name          string
+		symbols       []string
+		want          []semreg.Symbol
+		element, kind string
+	}{
+		{"no set", nil, nil, element, string(semreg.ValueSymbols)},
+		{"empty set", []string{}, []semreg.Symbol{}, element, string(semreg.ValueSymbols)},
+		{"token", []string{"failure_4"}, []semreg.Symbol{symbol}, element, string(semreg.ValueSymbols)},
+		{"qualified token", []string{element + ".failure_4"}, []semreg.Symbol{symbol}, element, string(semreg.ValueSymbols)},
+		{"empty token only", []string{""}, nil, element, string(semreg.ValueSymbols)},
+		{"empty set of another kind", []string{}, nil, element, string(semreg.ValueText)},
+		{"token of another element", []string{"failure_4"}, []semreg.Symbol{{Namespace: "pv.status.functional_states", Token: "failure_4", Known: true}},
+			"pv.status.functional_states", string(semreg.ValueSymbols)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := lensFactValue(LensFact{Element: tc.element, Value: LensValue{Kind: tc.kind, Symbols: tc.symbols}}).Symbols
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("symbols %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+}
+
+// replacedOwnerFeed names another setting owner for the same operations.
+type replacedOwnerFeed struct{ deadlineOwnerFeed }
+
+func (f replacedOwnerFeed) PowerLimitOwnerFor(resource string, use operations.UseCase) (context.Context, string, powerLimitOwnerWrite) {
+	ctx, key, write := f.deadlineOwnerFeed.PowerLimitOwnerFor(resource, use)
+	return ctx, key + ":replaced", write
+}
+
+func TestOutputBindingPowerLimitManagerLimitOutlivesTheSettingOwner(t *testing.T) {
+	replacements := map[string]func(*testing.T, *DevicePowerLimitFixture, limitDirection){
+		"owner changed": func(_ *testing.T, fixture *DevicePowerLimitFixture, _ limitDirection) {
+			fixture.Binding.RetainSession(replacedOwnerFeed{deadlineOwnerFeed{fixture.feed}}, nil)
+		},
+		"capability unavailable": func(_ *testing.T, fixture *DevicePowerLimitFixture, direction limitDirection) {
+			capture := fixture.feed.captures[direction.resource]
+			delete(fixture.feed.captures, direction.resource)
+			result := LensResult{Family: "charger", ResourceID: direction.resource, LensAdmitted: true, RuntimeEnabled: true}
+			if direction.resource == deviceInverterResource {
+				result.Family = "inverter"
+			}
+			fixture.Binding.Apply(result)
+			fixture.feed.captures[direction.resource] = capture
+		},
+		"entity withdrawn": func(t *testing.T, fixture *DevicePowerLimitFixture, direction limitDirection) {
+			if err := fixture.Binding.Withdraw(direction.resource); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for name, replace := range replacements {
+		for _, direction := range limitDirections {
+			// The node does not serve a withdrawn production limit again on
+			// the same entity, so that case has no handler to observe.
+			if name == "capability unavailable" && direction.resource == deviceInverterResource {
+				continue
+			}
+			t.Run(name+"/"+direction.name, func(t *testing.T) {
+				fixture := NewDevicePowerLimitFixture(t, t.TempDir())
+				before := direction.apply(t, fixture, direction.nominalFact, "9000")
+				direction.writeLimit(t, fixture, before, true)
+				replace(t, fixture, direction)
+				limit := direction.apply(t, fixture, direction.nominalFact, "9000")
+				if limit.powerLimitMachine == before.powerLimitMachine {
+					t.Fatal("the machine was not replaced")
+				}
+				direction.assertFailsafeSent(t, fixture, limit, 9000)
+				reconcileTimerTest(limit, time.Now().Add(121*time.Second))
+				expiryReceive(t, fixture.port.callBound)
+			})
+		}
+	}
+	// The manager's limit is still owned where nothing is written on open.
+	t.Run("release without a write on open", func(t *testing.T) {
+		fixture := NewDevicePowerLimitFixture(t, t.TempDir())
+		fixture.ApplyCharger(t, true, configuredSixteen)
+		direction := limitDirections[1]
+		before := fixture.limit(t, direction.resource)
+		direction.writeLimit(t, fixture, before, true)
+		fixture.Binding.RetainSession(replacedOwnerFeed{deadlineOwnerFeed{fixture.feed}}, nil)
+		fixture.ApplyCharger(t, true, configuredSixteen)
+		limit := fixture.limit(t, direction.resource)
+		fixture.assertNothingSent(t, direction.resource)
+		reconcileTimerTest(limit, time.Now().Add(121*time.Second))
+		expiryReceive(t, fixture.port.callBound)
+	})
+}
+
+// The setting owner is replaced, or the entity withdrawn, while the first
+// manager limit is still being written.
+func TestOutputBindingPowerLimitManagerLimitInFlightReachesTheReplacement(t *testing.T) {
+	replacements := map[string]func(*testing.T, *DevicePowerLimitFixture, limitDirection){
+		"owner changed": func(_ *testing.T, fixture *DevicePowerLimitFixture, _ limitDirection) {
+			fixture.Binding.RetainSession(replacedOwnerFeed{deadlineOwnerFeed{fixture.feed}}, nil)
+		},
+		"entity withdrawn": func(t *testing.T, fixture *DevicePowerLimitFixture, direction limitDirection) {
+			if err := fixture.Binding.Withdraw(direction.resource); err != nil {
+				t.Error(err)
+			}
+		},
+	}
+	for name, replace := range replacements {
+		for _, direction := range limitDirections {
+			t.Run(name+"/"+direction.name, func(t *testing.T) {
+				fixture := NewDevicePowerLimitFixture(t, t.TempDir())
+				before := direction.apply(t, fixture, direction.nominalFact, "9000")
+				fixture.port.status = operations.RouteResultProtocolAck
+				// The handler holds its machine until the outcome is received.
+				fixture.port.outcomes = make(chan operations.Outcome)
+				event := eebusfacade.PowerLimitEvent{Address: before.address, Kind: before.kind, Signal: eebusfacade.PowerLimitSignalHeartbeat}
+				before.handle(event)
+				event.Signal, event.Active, event.ActivePresent = eebusfacade.PowerLimitSignalLimit, true, true
+				event.WriteApprovalDeadline = time.Now().Add(10 * time.Second)
+				event.Watts = 6000
+				if before.kind == eebusfacade.PowerLimitKindProduction {
+					event.Watts = -event.Watts
+				}
+				answered := make(chan eebusfacade.PowerLimitAnswer, 1)
+				go func() { answered <- before.handle(event) }()
+				expiryReceive(t, fixture.port.calls)
+
+				replaced := make(chan struct{})
+				var limit *boundPowerLimit
+				go func() {
+					defer close(replaced)
+					replace(t, fixture, direction)
+					limit = direction.apply(t, fixture, direction.nominalFact, "9000")
+				}()
+				// Let the replacement get as far as it can before the limit ends.
+				select {
+				case <-replaced:
+				case <-time.After(500 * time.Millisecond):
+				}
+				expiryReceive(t, fixture.port.outcomes)
+				if answer := <-answered; !answer.Approve {
+					t.Fatalf("manager limit refused: %+v", answer)
+				}
+				<-replaced
+				if limit == nil || limit.powerLimitMachine == before.powerLimitMachine {
+					t.Fatal("the machine was not replaced")
+				}
+				direction.assertFailsafeSent(t, fixture, limit, 9000)
+				reconcileTimerTest(limit, time.Now().Add(121*time.Second))
+				expiryReceive(t, fixture.port.callBound)
+			})
+		}
+	}
+}
+
+// ownsObligation reads what a later cut reads before it writes the obligation in
+// force again: whether the device holds a limit of the output for it.
+func ownsObligation(limit *boundPowerLimit) bool {
+	limit.mu.Lock()
+	defer limit.mu.Unlock()
+	return limit.owned
+}
+
+// A limit of the output that stays on the device while a nominal maximum is not
+// written is released as before, and is not owned for that maximum.
+func TestOutputBindingPowerLimitUnsentNominalIsNotOwned(t *testing.T) {
+	for _, direction := range limitDirections {
+		for _, refused := range []bool{false, true} {
+			name := direction.name + "/changed source"
+			if refused {
+				name = direction.name + "/lost heartbeat"
+			}
+			t.Run(name, func(t *testing.T) {
+				fixture := NewDevicePowerLimitFixture(t, t.TempDir())
+				fixture.Binding.RetainSession(deadlineOwnerFeed{fixture.feed}, []OutputPowerLimitFallback{{
+					Resource: semreg.ResourceID(direction.resource), Direction: PowerLimitDirection(direction.name),
+					Power: semreg.Quantity{Number: routerDecimal("7000"), Unit: "unit.watt"},
+				}})
+				limit := direction.apply(t, fixture, "", "")
+				direction.assertFailsafeSent(t, fixture, limit, 7000)
+				if !ownsObligation(limit) {
+					t.Fatal("the written failsafe limit is not owned")
+				}
+				if refused {
+					// The obligation is not in force while the manager is heard,
+					// so the maximum first stands when the heartbeat is lost.
+					direction.refuseLimit(t, fixture, limit)
+					limit = direction.apply(t, fixture, direction.nominalFact, "9000")
+					loseHeartbeat(t, limit)
+				} else {
+					limit = direction.apply(t, fixture, direction.nominalFact, "9000")
+				}
+				fixture.assertNothingSent(t, direction.resource)
+				if ownsObligation(limit) {
+					t.Fatal("the unsent nominal maximum is owned")
+				}
+				reconcileTimerTest(limit, time.Now().Add(3*time.Hour))
+				expiryReceive(t, fixture.port.callBound)
+			})
+		}
+	}
+	// The manager's limit taken over by a replaced setting owner is not owned for
+	// the configured power, which is not written on open.
+	t.Run("replaced setting owner", func(t *testing.T) {
+		fixture := NewDevicePowerLimitFixture(t, t.TempDir())
+		fixture.ApplyCharger(t, true, configuredSixteen)
+		direction := limitDirections[1]
+		before := fixture.limit(t, direction.resource)
+		direction.writeLimit(t, fixture, before, true)
+		fixture.Binding.RetainSession(replacedOwnerFeed{deadlineOwnerFeed{fixture.feed}}, nil)
+		fixture.ApplyCharger(t, true, configuredSixteen)
+		limit := fixture.limit(t, direction.resource)
+		fixture.assertNothingSent(t, direction.resource)
+		if ownsObligation(limit) {
+			t.Fatal("the unsent configured power is owned")
+		}
+		reconcileTimerTest(limit, time.Now().Add(3*time.Hour))
+		expiryReceive(t, fixture.port.callBound)
+	})
+}
+
+// The source becomes a nominal maximum while the failsafe write of the earlier
+// source is still with the setting owner.
+func TestPowerLimitOwnerNominalReplacesASourceInFlight(t *testing.T) {
+	for name, nominal := range map[string]int64{"another value": 9000, "the same value": 815} {
+		for _, inFlight := range []bool{false, true} {
+			stage := name + "/after the write"
+			if inFlight {
+				stage = name + "/during the write"
+			}
+			t.Run(stage, func(t *testing.T) {
+				start := time.Unix(1000, 0)
+				declared := int64(815)
+				var follow func(operations.Source) bool
+				service, err := operations.Open(t.TempDir(), "resource:fixture", operations.UseCaseProduction, operations.Source{
+					Declared: &declared, Follow: func(f func(operations.Source) bool) { follow = f },
+				}, start)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var limit *boundPowerLimit
+				replace := func() {
+					limit.mu.Lock()
+					limit.follow = follow
+					limit.mu.Unlock()
+					limit.refresh(operations.Source{Nominal: &nominal}, limit.kind, true)
+				}
+				var sent []operations.LimitWrite
+				limit = timerTestBinding(t, service, func(ctx context.Context, write operations.LimitWrite) (operations.Outcome, error) {
+					sent = append(sent, write)
+					if inFlight && write.Active {
+						replace()
+						if ctx.Err() == nil {
+							t.Error("the write of the earlier source was not interrupted")
+						}
+					}
+					return operations.Outcome{Reply: operations.ReplyACK}, nil
+				})
+				limit.queueFailsafe(service.Obligation(), limit.kind)
+				reconcileTimerTest(limit, start)
+				if !inFlight {
+					replace()
+				}
+				if ownsObligation(limit) || limit.pending != nil || len(sent) != 1 {
+					t.Fatalf("owned %t, pending %+v, sent %+v", ownsObligation(limit), limit.pending, sent)
+				}
+				reconcileTimerTest(limit, start.Add(120*time.Second))
+				if len(sent) != 2 || sent[1].Active {
+					t.Fatalf("the earlier limit was not released: %+v", sent)
+				}
+			})
+		}
+	}
+}
+
+// scriptedPort answers each owner call from its script and ACKs every later one.
+// It does not return on cancellation, so a call stays with the owner until its
+// result is given.
+type scriptedPort struct {
+	semdriver.ScopedOperations
+	mu      sync.Mutex
+	script  []chan semdriver.OperationResult
+	calls   []semdriver.OperationRequest
+	entered chan struct{}
+}
+
+func (p *scriptedPort) InvokeCallBound(_ context.Context, request semdriver.OperationRequest) (semdriver.OperationResult, error) {
+	p.mu.Lock()
+	index := len(p.calls)
+	p.calls = append(p.calls, request)
+	p.mu.Unlock()
+	p.entered <- struct{}{}
+	if index < len(p.script) {
+		return <-p.script[index], nil
+	}
+	return ownerResult(operations.RouteResultProtocolAck, operation.DeliverySent), nil
+}
+
+func (p *scriptedPort) sent() []semdriver.OperationRequest {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.calls)
+}
+
+func ownerResult(status operations.RouteResult, delivery operation.DeliveryState) semdriver.OperationResult {
+	return semdriver.OperationResult{Status: semdriver.OperationStatus(status), Delivery: delivery}
+}
+
+// scriptedOwnerFeed sends the output's own writes to a scripted port. Its relay
+// is not the one of the manager's writes, which therefore do not wait for them.
+type scriptedOwnerFeed struct {
+	deadlineOwnerFeed
+	owner *scriptedPort
+	calls *operations.Relay
+}
+
+func (f scriptedOwnerFeed) PowerLimitOwnerFor(resource string, use operations.UseCase) (context.Context, string, powerLimitOwnerWrite) {
+	capture := f.captures[resource]
+	key, ok := capture.PowerLimitOwnerKey(resource, use)
+	if !ok {
+		return nil, "", nil
+	}
+	return f.ctx, key, func(ctx context.Context, write operations.LimitWrite) (operations.Outcome, error) {
+		return f.calls.CallBoundLimit(ctx, f.owner, capture, resource, use, write)
+	}
+}
+
+// newScriptedFixture has an operator's fallback of 7000 W and one scripted
+// result channel for each of the first scripted owner calls.
+func newScriptedFixture(t *testing.T, direction limitDirection, scripted int) (*DevicePowerLimitFixture, *scriptedPort) {
+	t.Helper()
+	fixture := NewDevicePowerLimitFixture(t, t.TempDir())
+	owner := &scriptedPort{entered: make(chan struct{}, 16)}
+	for range scripted {
+		owner.script = append(owner.script, make(chan semdriver.OperationResult, 1))
+	}
+	fixture.Binding.RetainSession(scriptedOwnerFeed{deadlineOwnerFeed{fixture.feed}, owner, operations.NewRelay()},
+		[]OutputPowerLimitFallback{{
+			Resource: semreg.ResourceID(direction.resource), Direction: PowerLimitDirection(direction.name),
+			Power: semreg.Quantity{Number: routerDecimal("7000"), Unit: "unit.watt"},
+		}})
+	return fixture, owner
+}
+
+// settle sends what is ready and waits until the owner holds no call.
+func settle(t *testing.T, limit *boundPowerLimit) {
+	t.Helper()
+	for until := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+		reconcileTimerTest(limit, time.Now())
+		limit.mu.Lock()
+		settled := limit.inFlight == nil && !limit.readyLocked()
+		limit.mu.Unlock()
+		if settled {
+			return
+		}
+		if time.Now().After(until) {
+			t.Fatal("the owner call did not settle")
+		}
+	}
+}
+
+func activeWrites(requests []semdriver.OperationRequest) []semdriver.OperationRequest {
+	return slices.DeleteFunc(slices.Clone(requests), isRelease)
+}
+
+// A nominal maximum that replaces the operator's value ends every write of that
+// value, whatever has happened to it, until a manager has written a limit.
+func TestOutputBindingPowerLimitNominalEndsTheEarlierWrite(t *testing.T) {
+	stages := []struct {
+		name     string
+		inFlight bool
+		result   semdriver.OperationResult
+		mayHold  bool
+	}{
+		{"not sent", false, ownerResult(operations.RouteResultRefused, operation.DeliveryNotSent), false},
+		{"in flight, then not sent", true, ownerResult(operations.RouteResultRefused, operation.DeliveryNotSent), false},
+		{"in flight, then sent with unknown result", true, ownerResult(operations.RouteResultUnknown, operation.DeliverySent), true},
+		{"in flight, then ACK", true, ownerResult(operations.RouteResultProtocolAck, operation.DeliverySent), true},
+		{"ACK", false, ownerResult(operations.RouteResultProtocolAck, operation.DeliverySent), true},
+	}
+	for _, direction := range limitDirections {
+		for _, stage := range stages {
+			for _, manager := range []string{"none", "refused", "written and deactivated"} {
+				t.Run(direction.name+"/"+stage.name+"/manager "+manager, func(t *testing.T) {
+					fixture, owner := newScriptedFixture(t, direction, 1)
+					if !stage.inFlight {
+						owner.script[0] <- stage.result
+					}
+					limit := direction.apply(t, fixture, "", "")
+					expiryReceive(t, owner.entered)
+					if !stage.inFlight {
+						settle(t, limit)
+					}
+					switch manager {
+					case "refused":
+						direction.refuseLimit(t, fixture, limit)
+					case "written and deactivated":
+						direction.writeLimit(t, fixture, limit, true)
+						direction.writeLimit(t, fixture, limit, false)
+					}
+					before := len(owner.sent())
+					limit = direction.apply(t, fixture, direction.nominalFact, "9000")
+					if stage.inFlight {
+						owner.script[0] <- stage.result
+					}
+					settle(t, limit)
+					limit = direction.apply(t, fixture, direction.nominalFact, "9000")
+					settle(t, limit)
+					managed := manager == "written and deactivated"
+					if active := activeWrites(owner.sent()[before:]); len(active) != 0 {
+						t.Fatalf("written on the change: %+v", active)
+					}
+					if ownsObligation(limit) {
+						t.Fatal("the unsent nominal maximum is owned")
+					}
+
+					// The heartbeat is lost, and later the release is due.
+					reconcileTimerTest(limit, time.Now().Add(121*time.Second))
+					settle(t, limit)
+					active := activeWrites(owner.sent()[before:])
+					if !managed {
+						if len(active) != 0 {
+							t.Fatalf("written without a manager: %+v", active)
+						}
+						if ownsObligation(limit) {
+							t.Fatal("the unsent nominal maximum is owned")
+						}
+					} else {
+						if len(active) != 1 {
+							t.Fatalf("active writes %+v, want the nominal maximum once", active)
+						}
+						sent := active[0].Arguments[0].Value.Quantity.Number
+						if direction.resource == deviceInverterResource && sent != routerDecimal("9000") && sent != (semreg.Decimal{Coefficient: "9", Exponent10: 3}) {
+							t.Fatalf("sent %+v, want 9000 W", sent)
+						}
+						if sent == owner.sent()[0].Arguments[0].Value.Quantity.Number {
+							t.Fatalf("sent the earlier value again: %+v", sent)
+						}
+					}
+					reconcileTimerTest(limit, time.Now().Add(3*time.Hour))
+					settle(t, limit)
+					releases := len(owner.sent()) - len(activeWrites(owner.sent()))
+					if (stage.mayHold || managed) && releases == 0 {
+						t.Fatal("what the device may hold was not released")
+					}
+				})
+			}
+		}
+	}
+}
+
+// A release that did not reach the device is still sent after the source has
+// become a nominal maximum.
+func TestOutputBindingPowerLimitNominalKeepsAnUndeliveredRelease(t *testing.T) {
+	for _, direction := range limitDirections {
+		t.Run(direction.name, func(t *testing.T) {
+			fixture, owner := newScriptedFixture(t, direction, 2)
+			owner.script[0] <- ownerResult(operations.RouteResultProtocolAck, operation.DeliverySent)
+			owner.script[1] <- ownerResult(operations.RouteResultRefused, operation.DeliveryNotSent)
+			limit := direction.apply(t, fixture, "", "")
+			expiryReceive(t, owner.entered)
+			settle(t, limit)
+			reconcileTimerTest(limit, time.Now().Add(121*time.Second))
+			settle(t, limit)
+			before := owner.sent()
+			if len(before) != 2 || !isRelease(before[1]) {
+				t.Fatalf("no release was tried: %+v", before)
+			}
+			limit = direction.apply(t, fixture, direction.nominalFact, "9000")
+			settle(t, limit)
+			after := owner.sent()[len(before):]
+			if len(after) != 1 || !isRelease(after[0]) {
+				t.Fatalf("sent %+v after the change, want the release", after)
+			}
+		})
 	}
 }

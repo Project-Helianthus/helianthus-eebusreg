@@ -244,6 +244,115 @@ func TestInverterHierarchyKeepsNamedParent(t *testing.T) {
 	}
 }
 
+func TestInverterEmptyStateSetsAreKnownAndInactive(t *testing.T) {
+	for _, tc := range []struct {
+		element  string
+		category model.StateInformationCategoryType
+		token    string
+		entries  int
+	}{
+		{"pv.status.failure_states", "failure", "failure_4", 18},
+		{"pv.status.functional_states", "functionality", "functional_10", 13},
+	} {
+		t.Run(tc.element, func(t *testing.T) {
+			node, entity := preparedInverter(t, "PV")
+			serve := func(symbols []semreg.Symbol, active int) {
+				t.Helper()
+				losses, err := Serve(node, "b", []fact{symbolSetFact(tc.element, symbols)})
+				if err != nil || len(losses) != 0 {
+					t.Fatalf("serve losses %v, error %v", losses, err)
+				}
+				rows := stateRows(t, entity, tc.category, tc.entries)
+				got := 0
+				for _, row := range rows {
+					if row.IsActive == nil {
+						t.Fatalf("state is unknown: %+v", row)
+					}
+					if *row.IsActive {
+						got++
+					}
+				}
+				if got != active {
+					t.Fatalf("%d active states, want %d", got, active)
+				}
+			}
+			one := []semreg.Symbol{{Namespace: semreg.DefinitionID(tc.element), Token: tc.token, Known: true}}
+			serve(one, 1)
+			serve([]semreg.Symbol{}, 0)
+			serve(one, 1)
+			serve([]semreg.Symbol{}, 0)
+		})
+	}
+}
+
+func TestInverterStatesWithoutAUsableSetStayUnknown(t *testing.T) {
+	const element = "pv.status.failure_states"
+	valid := semreg.Symbol{Namespace: element, Token: "failure_4", Known: true}
+	foreign := semreg.Symbol{Namespace: "pv.status.functional_states", Token: "failure_4", Known: true}
+	unrecognized := semreg.Symbol{Namespace: element, Token: "failure_4"}
+	for _, tc := range []struct {
+		name  string
+		facts []fact
+	}{
+		{"no set", []fact{symbolSetFact(element, nil)}},
+		{"no value", []fact{{Element: element}}},
+		{"another kind with an empty set", []fact{{Element: element, Value: semreg.Value{Kind: semreg.ValueText, Text: ptr(""), Symbols: []semreg.Symbol{}}}}},
+		{"another namespace", []fact{symbolSetFact(element, []semreg.Symbol{foreign})}},
+		{"another namespace beside a valid symbol", []fact{symbolSetFact(element, []semreg.Symbol{valid, foreign})}},
+		{"unknown symbol", []fact{symbolSetFact(element, []semreg.Symbol{unrecognized})}},
+		{"two empty sets for one scope", []fact{symbolSetFact(element, []semreg.Symbol{}), symbolSetFact(element, []semreg.Symbol{})}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node, entity := preparedInverter(t, "PV")
+			if _, err := Serve(node, "b", []fact{symbolSetFact(element, []semreg.Symbol{})}); err != nil {
+				t.Fatal(err)
+			}
+			losses, err := Serve(node, "b", tc.facts)
+			if err != nil || !slices.Equal(losses, []string{element}) {
+				t.Fatalf("serve losses %v, error %v", losses, err)
+			}
+			for _, row := range stateRows(t, entity, "failure", 18) {
+				if row.IsActive != nil {
+					t.Fatalf("unusable set states activity: %+v", row)
+				}
+			}
+		})
+	}
+}
+
+func symbolSetFact(element string, symbols []semreg.Symbol) fact {
+	return fact{Element: element, Value: semreg.Value{Kind: semreg.ValueSymbols, Symbols: symbols}}
+}
+
+// stateRows reads the state list as a peer does and returns one category.
+func stateRows(t *testing.T, entity spineapi.EntityLocalInterface, category model.StateInformationCategoryType, want int) []model.StateInformationDataType {
+	t.Helper()
+	server := serverFeature(entity, model.FeatureTypeTypeStateInformation)
+	peer := &readingPeer{}
+	remote := spine.NewDeviceRemote(server.Device(), "synthetic-peer", peer)
+	remoteEntity := spine.NewEntityRemote(remote, model.EntityTypeTypeCEM, []model.AddressEntityType{1})
+	client := spine.NewFeatureRemote(1, remoteEntity, model.FeatureTypeTypeStateInformation, model.RoleTypeClient)
+	if err := server.HandleMessage(&spineapi.Message{
+		CmdClassifier: model.CmdClassifierTypeRead, FeatureRemote: client, RequestHeader: &model.HeaderType{},
+		Cmd: model.CmdType{StateInformationListData: &model.StateInformationListDataType{}},
+	}); err != nil {
+		t.Fatal(err.String())
+	}
+	if peer.reply.StateInformationListData == nil {
+		t.Fatal("peer received no state information list")
+	}
+	var rows []model.StateInformationDataType
+	for _, row := range peer.reply.StateInformationListData.StateInformationData {
+		if row.Category != nil && *row.Category == category {
+			rows = append(rows, row)
+		}
+	}
+	if len(rows) != want {
+		t.Fatalf("%d %s states, want %d", len(rows), category, want)
+	}
+	return rows
+}
+
 func preparedInverter(t *testing.T, parent string) (*eebusfacade.OutputNode, spineapi.EntityLocalInterface) {
 	t.Helper()
 	service, err := eebusfacade.NewPreparedOutputService(eebusfacade.RuntimeConfig{

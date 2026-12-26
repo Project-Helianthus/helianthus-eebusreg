@@ -554,6 +554,9 @@ func lensFactValue(fact LensFact) semreg.Value {
 	case semreg.ValueText:
 		value.Text = &fact.Value.Text
 	case semreg.ValueSymbols:
+		if fact.Value.Symbols != nil && len(fact.Value.Symbols) == 0 {
+			value.Symbols = []semreg.Symbol{}
+		}
 		for _, raw := range fact.Value.Symbols {
 			token := strings.TrimPrefix(raw, fact.Element+".")
 			if token != "" {

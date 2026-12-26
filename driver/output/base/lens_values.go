@@ -21,6 +21,9 @@ func lensValue(element string, value semreg.Value) eebusruntime.LensValue {
 	if value.Symbol != nil {
 		out.Symbol = value.Symbol.Token
 	}
+	if value.Symbols != nil && len(value.Symbols) == 0 {
+		out.Symbols = []string{}
+	}
 	for _, symbol := range value.Symbols {
 		if symbol.Known && symbol.Namespace == semreg.DefinitionID(element) {
 			out.Symbols = append(out.Symbols, symbol.Token)
