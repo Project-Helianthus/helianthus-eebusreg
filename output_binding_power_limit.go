@@ -33,6 +33,18 @@ type outputPowerLimitOwnerFeed interface {
 	PowerLimitOwnerFor(string, operations.UseCase) (context.Context, string, powerLimitOwnerWrite)
 }
 
+type outputPowerLimitSessionFeed interface {
+	ObservePowerLimitSession(string)
+}
+
+// observePowerLimitSession keeps the charging session of a charger followed
+// while its consumption limit is not served.
+func (b *OutputBinding) observePowerLimitSession(resource string, use operations.UseCase) {
+	if feed, ok := b.retainedSession().operations.(outputPowerLimitSessionFeed); ok && use == operations.UseCaseConsumption {
+		feed.ObservePowerLimitSession(resource)
+	}
+}
+
 type powerLimitOwnerLifetime struct {
 	context.Context
 }
@@ -134,6 +146,7 @@ func (b *OutputBinding) serveBoundPowerLimit(result LensResult, kind eebusfacade
 	source, admitted := capture.PowerLimitSource(result.ResourceID, use, b.declaredPowerLimit(result.ResourceID, use))
 	previous, _ := entity.powerLimit.(*boundPowerLimit)
 	if write == nil || !admitted {
+		b.observePowerLimitSession(result.ResourceID, use)
 		previous.retire()
 		if err := node.WithdrawPowerLimit(entity.address, kind); err != nil {
 			return false, err.Error(), true
@@ -161,6 +174,7 @@ func (b *OutputBinding) serveBoundPowerLimit(result LensResult, kind eebusfacade
 			return false, err.Error(), true
 		}
 		if !service.Started() {
+			b.observePowerLimitSession(result.ResourceID, use)
 			previous.retire()
 			if err := node.WithdrawPowerLimit(entity.address, kind); err != nil {
 				return false, err.Error(), true
@@ -230,14 +244,14 @@ func (limit *boundPowerLimit) followMeasurement(now time.Time) string {
 		limit.pending = nil
 	}
 	obligation := limit.service.Obligation()
-	if !limit.owned || limit.pending != nil || !obligation.InForce {
-		return ""
-	}
-	write := operations.LimitWrite{Active: true, WireWatts: obligation.WireWatts}
+	effective := obligation.InForce && (limit.owned || limit.pending != nil && limit.pending.Active)
+	write := operations.LimitWrite{Active: effective, WireWatts: obligation.WireWatts}
 	check := write
 	check.InputsOnly = true
 	outcome, err := limit.owner(limit.ctx, check)
 	switch {
+	case !limit.owned || limit.pending != nil || !obligation.InForce:
+		return ""
 	case err != nil || outcome.Held:
 		return ""
 	case outcome.Reason != "":
