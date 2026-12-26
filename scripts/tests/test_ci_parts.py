@@ -1,4 +1,5 @@
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -54,6 +55,38 @@ class StepsTest(unittest.TestCase):
             with self.subTest(matrix=changed):
                 found = self.findings("[static, race-root, race-rest, race-tag]", changed)
                 self.assertIn("the matrix runs", found)
+
+    def test_matrix_cannot_leave_a_part_out_or_add_one(self):
+        listed = "        part: [static, race-root, race-rest, race-tag]\n"
+        for added in (
+            "        exclude:\n          - part: race-tag\n",
+            "        exclude: [{part: static}]\n",
+            "      # a comment\n        exclude: [{part: race-rest}]\n",
+            "        include:\n          - part: more\n",
+        ):
+            with self.subTest(added=added):
+                found = self.findings(listed, listed + added)
+                self.assertIn("the part list alone", found)
+
+
+class WorkflowTest(unittest.TestCase):
+    def job(self, name):
+        body = WORKFLOW.split(f"\n  {name}:\n", 1)[1]
+        return re.split(r"\n  (?=\S)", body, maxsplit=1)[0]
+
+    def test_one_routing_decision_for_all_parts(self):
+        route, parts = self.job("validate-route"), self.job("validate-part")
+        self.assertEqual(route.count("routing.py read-result"), 1)
+        self.assertIn("suppress: ${{ steps.route.outputs.suppress }}", route)
+        self.assertIn("needs: validate-route\n", parts)
+        self.assertNotIn("read-result", parts)
+        self.assertNotIn("steps.route.", parts)
+        self.assertEqual(parts.count("needs.validate-route.outputs.suppress != 'true'"), 2)
+
+    def test_parts_are_checked_outside_the_matrix(self):
+        route = self.job("validate-route")
+        self.assertIn("run: python3 -B scripts/check_ci_parts.py", route)
+        self.assertNotIn("strategy:", route)
 
 
 class RacePackagesTest(unittest.TestCase):

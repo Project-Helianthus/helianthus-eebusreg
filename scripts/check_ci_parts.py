@@ -3,8 +3,9 @@
 
 Every step belongs to exactly one part: all work is in functions, every step_*
 function has exactly one "step <part> <function>" line, and nothing else runs
-at the top level of the script. The workflow runs exactly the script's parts,
-so no part is left out on GitHub.
+at the top level of the script. The workflow's matrix is the list of the
+script's parts and nothing else (no exclude or include), so no part is left out
+on GitHub.
 """
 import re
 import sys
@@ -27,7 +28,22 @@ PRELUDE = frozenset({
 PARTS = re.compile(r'parts="([a-z -]+)"')
 FUNCTION = re.compile(r"(\w+)\(\) \{")
 STEP = re.compile(r"step (\S+) (step_\w+)")
-MATRIX = re.compile(r"^ +part: \[([^\]\n]*)\]$", re.MULTILINE)
+MATRIX_PARTS = re.compile(r"part: \[([^\]]*)\]")
+
+
+def matrix_lines(workflow):
+    """Return the lines of every matrix block, without comments and blank lines."""
+    found, depth = [], None
+    for line in workflow.splitlines():
+        text = line.strip()
+        if not text or text.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if depth is None or indent <= depth:
+            depth = indent if text.startswith("matrix:") else None
+        if depth is not None:
+            found.append(text)
+    return found
 
 
 def check(script, workflow):
@@ -63,8 +79,14 @@ def check(script, workflow):
         if part not in {used_part for used_part, _name in steps}:
             findings.append(f"part {part}: has no step")
 
-    matrix = MATRIX.findall(workflow)
-    run = [part.strip() for part in matrix[0].split(",")] if len(matrix) == 1 else []
+    matrix = matrix_lines(workflow)
+    listed = None
+    if len(matrix) == 2 and matrix[0] == "matrix:":
+        listed = MATRIX_PARTS.fullmatch(matrix[1])
+    if listed is None:
+        findings.append(f"{WORKFLOW}: one matrix with the part list alone is required, found {matrix}")
+        return findings
+    run = [part.strip() for part in listed[1].split(",")]
     if not parts or sorted(run) != sorted(parts):
         findings.append(f"{WORKFLOW}: the matrix runs {run}, {SCRIPT} has {parts}")
     return findings
