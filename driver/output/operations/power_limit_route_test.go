@@ -638,7 +638,7 @@ func TestPowerLimitPausedSessionResumesOnItsPhases(t *testing.T) {
 	requireAmpere(t, outcome, ops, "13")
 }
 
-func TestPowerLimitPauseWithoutCurrentRemembersNothing(t *testing.T) {
+func TestPowerLimitRestingCarKeepsItsCarriedPhases(t *testing.T) {
 	relay := NewRelay()
 	resting := chargerCapture(t, evseSpec{}, "0", "0", "0")
 	requireLimit(t, relay, resting, 1000, "0")
@@ -647,7 +647,7 @@ func TestPowerLimitPauseWithoutCurrentRemembersNothing(t *testing.T) {
 	relay = NewRelay()
 	requireLimit(t, relay, chargerCapture(t, evseSpec{}, "8", "0", "0"), 3000, "13")
 	requireLimit(t, relay, resting, 1000, "0")
-	requireLimit(t, relay, resting, 3000, "0")
+	requireInputs(t, requireLimit(t, relay, resting, 3000, "13"), []int64{230})
 }
 
 func TestPowerLimitPhaseMemoryKey(t *testing.T) {
@@ -708,7 +708,7 @@ func TestPowerLimitEarlierPhasesCountWhileCurrentFlows(t *testing.T) {
 	relay := NewRelay()
 	requireLimit(t, relay, chargerCapture(t, spec, "8", "0", "0"), 3000, "13")
 	requireInputs(t, requireLimit(t, relay, chargerCapture(t, spec, "0", "8", "0"), 3000, "6"), []int64{230, 230})
-	requireLimit(t, relay, chargerCapture(t, spec, "0", "0", "0"), 3000, "0")
+	requireLimit(t, relay, chargerCapture(t, spec, "0", "0", "0"), 3000, "6")
 
 	next := spec
 	next.sessions = []string{"resource:session:02"}
@@ -717,7 +717,7 @@ func TestPowerLimitEarlierPhasesCountWhileCurrentFlows(t *testing.T) {
 	requireLimit(t, relay, chargerCapture(t, next, "0", "8", "0"), 3000, "13")
 }
 
-func TestPowerLimitMorePhasesDropThePause(t *testing.T) {
+func TestPowerLimitMorePhasesJoinTheCount(t *testing.T) {
 	for name, drawing := range map[string][]string{
 		"one more": {"8", "8", "0"},
 		"another":  {"0", "8", "0"},
@@ -725,7 +725,7 @@ func TestPowerLimitMorePhasesDropThePause(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			relay := pausedOnOnePhase(t, evseSpec{})
 			requireLimit(t, relay, chargerCapture(t, evseSpec{}, drawing...), 3000, "6")
-			requireLimit(t, relay, chargerCapture(t, evseSpec{}, "0", "0", "0"), 3000, "0")
+			requireLimit(t, relay, chargerCapture(t, evseSpec{}, "0", "0", "0"), 3000, "6")
 		})
 	}
 
@@ -751,7 +751,7 @@ func TestPowerLimitReleaseAndThePhaseMemory(t *testing.T) {
 		drawing string
 	}{
 		"connection": {evseSpec{connection: "connected"}, "13", "6"},
-		"session":    {evseSpec{sessions: session}, "13", "13"},
+		"session":    {evseSpec{sessions: session}, "13", "6"},
 		"neither":    {evseSpec{}, "0", "13"},
 	} {
 		t.Run(name, func(t *testing.T) {
