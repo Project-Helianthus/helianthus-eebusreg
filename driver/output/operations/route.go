@@ -346,10 +346,17 @@ func (r *Relay) missingConsumptionInput(capture Capture, evse string, effective 
 	if len(phases) == 0 {
 		return reasonPhases
 	}
+	// A phase that publishes nothing is idle and needs no current, unless no
+	// phase publishes anything.
+	published := false
 	for _, phase := range phases {
-		if !phase.currentMeasured {
+		if phase.published && !phase.currentMeasured {
 			return factCurrent
 		}
+		published = published || phase.published
+	}
+	if !published {
+		return factCurrent
 	}
 	// A station that published its configured current and lost it would lose the
 	// upper bound of the result. A station that publishes none never had one.

@@ -42,6 +42,8 @@ type sessionCharger struct {
 	session    string
 	others     []voltageReading
 	noPhases   bool
+	// unavailable withdraws the allocated-current capability.
+	unavailable bool
 }
 
 func connectedCharger(amperes [3]string) sessionCharger {
@@ -92,7 +94,9 @@ func sessionChargerCapture(t *testing.T, charger sessionCharger) operations.Capt
 		if charger.volts[index] != "" {
 			add(stationSourceID, stationBindingID, "evse.ac.voltage", "evse.dimension.phase", phase, charger.volts[index], "unit.volt")
 		}
-		add(stationSourceID, stationBindingID, "evse.ac.current", "evse.dimension.phase", phase, charger.amperes[index], "unit.ampere")
+		if charger.amperes[index] != "" {
+			add(stationSourceID, stationBindingID, "evse.ac.current", "evse.dimension.phase", phase, charger.amperes[index], "unit.ampere")
+		}
 	}
 	if charger.connection != "" {
 		state := add(stationSourceID, stationBindingID, "evse.status.connection", "evse.dimension.connector", connector, "1", "unit.ampere")
@@ -173,6 +177,9 @@ func sessionChargerCapture(t *testing.T, charger sessionCharger) operations.Capt
 				Constraints:        []semreg.TypedField{routerQuantity("evse.limit.allocated_current", "15", "unit.ampere")},
 				ActivationEvidence: []semreg.EvidenceRef{routerEvidence("activation-cap")}, Revision: "1",
 			}}
+			if charger.unavailable {
+				batch.CapabilityUpserts = batch.CapabilityUpserts[:0]
+			}
 		}
 		sort.Slice(batch.FactUpserts, func(i, j int) bool { return batch.FactUpserts[i].CandidateID < batch.FactUpserts[j].CandidateID })
 		snapshot = routerApply(t, kernel, batch)
@@ -323,6 +330,39 @@ func TestPowerLimitNewSessionStartsWithoutPhases(t *testing.T) {
 		fixture.observe(t, connectedCharger(noCurrent))
 		fixture.write(t, 3000, "0", false)
 	})
+}
+
+func TestPowerLimitSilentIdlePhaseStillFollowsMorePhases(t *testing.T) {
+	silentC := func(amperes [3]string) sessionCharger {
+		charger := connectedCharger(amperes)
+		charger.volts[2], charger.amperes[2] = "", ""
+		return charger
+	}
+	fixture := newFollowFixture(t)
+	fixture.observe(t, silentC(onA))
+	fixture.write(t, 3000, "13", false)
+	fixture.observe(t, silentC(onAAndB))
+	fixture.requireFollowed(t, "6")
+}
+
+func TestPowerLimitDisconnectWithoutTheCapabilityForgetsThePhases(t *testing.T) {
+	charger := func(amperes [3]string, connection string) sessionCharger {
+		charger := connectedCharger(amperes)
+		charger.connection, charger.session = connection, ""
+		return charger
+	}
+	fixture := newFollowFixture(t)
+	fixture.observe(t, charger(onA, "connected"))
+	fixture.write(t, 3000, "13", false)
+	gone := charger(noCurrent, "disconnected")
+	gone.unavailable = true
+	fixture.feed.captures[deviceChargerResource] = sessionChargerCapture(t, gone)
+	fixture.binding.Apply(LensResult{Family: "charger", ResourceID: deviceChargerResource, LensAdmitted: true, RuntimeEnabled: true})
+	if limit := fixture.binding.byResource[deviceChargerResource].powerLimit; limit != nil {
+		t.Fatalf("limit served without the capability: %v", limit)
+	}
+	fixture.observe(t, charger(noCurrent, "connected"))
+	fixture.write(t, 3000, "0", false)
 }
 
 func TestPowerLimitVoltageOrder(t *testing.T) {

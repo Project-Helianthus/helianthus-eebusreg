@@ -11,6 +11,7 @@ import (
 type phaseRecord struct {
 	id              string
 	voltages        map[semreg.SourceID]*big.Rat
+	published       bool // the capture holds a voltage or a current of the phase
 	currentMeasured bool
 	carrying        bool
 	currentChoices  int
@@ -95,6 +96,7 @@ func phaseRecords(snapshot semreg.Snapshot, view map[semreg.CandidateID]semreg.E
 		if phase == nil {
 			continue
 		}
+		phase.published = phase.published || kind == factVoltage || kind == factCurrent
 		switch kind {
 		case factVoltage:
 			phase.measureVoltage(envelope, view)

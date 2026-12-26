@@ -46,6 +46,11 @@ func (f followFeed) PowerLimitOwnerFor(resource string, use operations.UseCase) 
 	}
 }
 
+func (f followFeed) ObservePowerLimitSession(resource string) {
+	check := operations.LimitWrite{InputsOnly: true}
+	_, _ = f.relay.CallBoundLimit(f.ctx, f.dispatch, f.captures[resource], resource, operations.UseCaseConsumption, check)
+}
+
 type heldPort struct {
 	*expiryPort
 	entered chan context.Context
