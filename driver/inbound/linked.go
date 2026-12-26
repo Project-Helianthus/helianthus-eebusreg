@@ -339,7 +339,12 @@ func (p *Publisher) syncLinks(ctx context.Context, session driver.Session) {
 	for _, link := range plan.links {
 		statuses = append(statuses, p.syncLink(ctx, session, observer, link, units, omitted, claimed))
 	}
-	for _, slot := range sortedKeys(omitted) {
+	left := make([]string, 0, len(omitted))
+	for slot := range omitted {
+		left = append(left, slot)
+	}
+	slices.SortFunc(left, p.world.compareSlots)
+	for _, slot := range left {
 		node := p.world.nodes[slot]
 		if claimed[slot] || node.incomplete || node.retired {
 			continue

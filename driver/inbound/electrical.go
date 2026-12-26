@@ -12,6 +12,8 @@ import (
 // maxSlotBytes is the anchor slot limit. A longer slot is an incomplete node.
 const maxSlotBytes = 128
 
+const unitMeterSuffix = "/meter"
+
 func heatingContent(remote Remote) bool {
 	if heatingReadings(remote.Readings, "") {
 		return true
@@ -85,14 +87,12 @@ func electricalKind(entityType string) (string, semreg.AnchorClass, bool) {
 	}
 }
 
-func (w *world) ingestElectrical(remote Remote) error {
-	w.clearOperations(remote.Device)
+func (w *world) ingestElectricalEntities(remote Remote, updated map[string]struct{}) error {
 	w.placeElectricalNodes(remote)
-	updated := map[string]struct{}{}
 	opened := w.openSeenSessions(remote)
 	for _, entity := range remote.Entities {
 		if entity.Type == "Battery" && entity.Actor == "Battery" {
-			if err := w.ingestBatterySOC(remote, entity, updated); err != nil {
+			if err := w.ingestBattery(remote, entity, updated); err != nil {
 				return err
 			}
 			continue
@@ -103,13 +103,52 @@ func (w *world) ingestElectrical(remote Remote) error {
 	}
 	w.retireSessions(remote, opened)
 	w.noteConfigurationGaps(remote)
-	w.markElectricalIdentity(remote)
-	if err := w.deriveChargingState(remote, updated); err != nil {
+	return w.deriveChargingState(remote, updated)
+}
+
+func (w *world) ingestElectrical(remote Remote) error {
+	w.clearOperations(remote.Device)
+	updated := map[string]struct{}{}
+	if err := w.ingestElectricalEntities(remote, updated); err != nil {
 		return err
 	}
+	w.markElectricalIdentity(remote)
 	w.omitAbsent(remote.SKI, updated)
 	w.admitCommands(remote)
 	return nil
+}
+
+func (w *world) ingestBattery(remote Remote, entity Entity, updated map[string]struct{}) error {
+	if err := w.ingestBatterySOC(remote, entity, updated); err != nil {
+		return err
+	}
+	unit := entity
+	unit.Actor, unit.Readings = "MonitoredUnit", nil
+	for _, reading := range entity.Readings {
+		if reading.Field != "stateOfCharge" {
+			unit.Readings = append(unit.Readings, reading)
+		}
+	}
+	pack, ok := w.liveNode(entitySlot(remote.Device, entityText(entity.Address)))
+	if !ok || len(unit.Readings) == 0 {
+		return nil
+	}
+	w.putNode(placedNode{
+		kind: "resource.meter", slot: pack.slot + unitMeterSuffix, device: remote.Device, entity: pack.entity,
+		entityType: "meter", ski: remote.SKI, anchor: semreg.AnchorEquipment, generation: remote.Generation,
+	})
+	w.note(remote.Device, "implied_resource:resource.meter")
+	return w.ingestElectricalEntity(remote, unit, updated)
+}
+
+func (w *world) selfSlot(device string, entity Entity) string {
+	slot := entitySlot(device, entityText(entity.Address))
+	if entity.Type == "Battery" && electricalEntityType(entity) == "MonitoredUnit" {
+		if _, ok := w.nodes[slot+unitMeterSuffix]; ok {
+			return slot + unitMeterSuffix
+		}
+	}
+	return slot
 }
 
 func (w *world) ingestBatterySOC(remote Remote, entity Entity, updated map[string]struct{}) error {
@@ -160,8 +199,8 @@ func (w *world) placeElectricalNodes(remote Remote) {
 		return
 	}
 	w.putNode(placedNode{
-		kind: "resource.charging_station", slot: deviceSlot(remote.Device), device: remote.Device,
-		entityType: "device", ski: remote.SKI, anchor: semreg.AnchorEquipment,
+		kind: "resource.charging_station", slot: stationSlot(remote.Device), anchorSlot: deviceSlot(remote.Device),
+		device: remote.Device, entityType: "device", ski: remote.SKI, anchor: semreg.AnchorEquipment,
 	})
 	for _, slot := range evse {
 		node := w.nodes[slot]
@@ -195,7 +234,7 @@ func (w *world) placeElectricalEntity(remote Remote, entity Entity) (string, boo
 		entityType: entity.Type, ski: remote.SKI, name: entity.Name, anchor: class, generation: remote.Generation,
 	}
 	if entity.Type == "EVSE" {
-		node.parentSlot = deviceSlot(remote.Device)
+		node.parentSlot = stationSlot(remote.Device)
 	}
 	w.putNode(node)
 	stored, ok := w.liveNode(node.slot)
@@ -250,7 +289,7 @@ func (w *world) ensurePhase(remote Remote, parent placedNode, phase string) (pla
 		return placedNode{}, false
 	}
 	if parent.kind == "resource.evse" || parent.kind == "resource.vehicle" {
-		connector, ok := w.oneKind(remote.Device, "resource.connector")
+		connector, ok := w.connectorOf(remote, parent.entity)
 		if !ok {
 			w.note(remote.Device, "connector_ambiguous")
 			return placedNode{}, false
@@ -291,6 +330,35 @@ func (w *world) oneKind(device, kind string) (placedNode, bool) {
 	return found, true
 }
 
+func (w *world) connectorOf(remote Remote, entity string) (placedNode, bool) {
+	for address := entity; address != ""; address = address[:max(strings.LastIndex(address, "."), 0)] {
+		if node, ok := w.nodes[entitySlot(remote.Device, address)]; ok && node.kind == "resource.evse" {
+			return w.liveNode(node.slot + "/connector")
+		}
+	}
+	if remote.MultipleChargers {
+		return placedNode{}, false
+	}
+	return w.oneKind(remote.Device, "resource.connector")
+}
+
+func (w *world) sessionOf(remote Remote, entity string) (placedNode, bool) {
+	connector, ok := w.connectorOf(remote, entity)
+	if !ok {
+		return placedNode{}, false
+	}
+	var sessions []placedNode
+	for _, node := range w.kindNodes(remote.Device, "resource.charging_session") {
+		if node.parentSlot == connector.slot {
+			sessions = append(sessions, node)
+		}
+	}
+	if len(sessions) != 1 {
+		return placedNode{}, false
+	}
+	return sessions[0], true
+}
+
 func sessionSlot(connector placedNode, unix int64) string {
 	episode := "unspecified"
 	if unix != 0 {
@@ -299,7 +367,7 @@ func sessionSlot(connector placedNode, unix int64) string {
 	return connector.slot + "/session/" + episode
 }
 
-func (w *world) openSession(remote Remote, connector placedNode, unix int64) (placedNode, bool) {
+func (w *world) openSession(remote Remote, connector placedNode, vehicle string, unix int64) (placedNode, bool) {
 	slot := sessionSlot(connector, unix)
 	if previous, ok := w.nodes[slot]; ok && previous.retired {
 		w.note(remote.Device, "session_retired:"+episodeOf(slot))
@@ -308,6 +376,7 @@ func (w *world) openSession(remote Remote, connector placedNode, unix int64) (pl
 	w.putNode(placedNode{
 		kind: "resource.charging_session", slot: slot, device: remote.Device, entity: connector.entity,
 		entityType: "session", ski: remote.SKI, anchor: semreg.AnchorEpisode, parentSlot: connector.slot,
+		vehicleSlot: vehicle,
 	})
 	return w.liveNode(slot)
 }
@@ -321,16 +390,17 @@ func episodeOf(slot string) string {
 
 func (w *world) openSeenSessions(remote Remote) map[string]struct{} {
 	opened := map[string]struct{}{}
-	connector, ok := w.oneKind(remote.Device, "resource.connector")
-	if !ok {
-		return opened
-	}
 	for _, entity := range remote.Entities {
 		for _, reading := range entity.Readings {
 			if reading.Field != "connected" || reading.Text != "true" {
 				continue
 			}
-			node, placed := w.openSession(remote, connector, reading.ObservedUnix)
+			address := entityText(entity.Address)
+			connector, ok := w.connectorOf(remote, address)
+			if !ok {
+				continue
+			}
+			node, placed := w.openSession(remote, connector, entitySlot(remote.Device, address), reading.ObservedUnix)
 			if placed {
 				opened[node.slot] = struct{}{}
 			}
@@ -375,7 +445,7 @@ func (w *world) noteConfigurationGaps(remote Remote) {
 		if node.kind == "resource.grid_connection" {
 			grid = true
 		}
-		if node.kind == "resource.meter" && strings.HasSuffix(node.slot, "/meter") {
+		if node.kind == "resource.meter" && w.nodes[strings.TrimSuffix(node.slot, "/meter")].kind == "resource.grid_connection" {
 			derivedMeter = true
 		}
 		if node.kind != "resource.phase" {
@@ -426,7 +496,7 @@ func (w *world) identityChoice(device string) (placedNode, bool) {
 	bestRank := 0
 	for _, node := range w.nodes {
 		order, ok := rank[node.kind]
-		if !ok || node.device != device || node.incomplete || node.retired {
+		if !ok || node.device != device || node.entityType == "meter" || node.incomplete || node.retired {
 			continue
 		}
 		if bestRank == 0 || order < bestRank || (order == bestRank && node.slot < best.slot) {
@@ -447,6 +517,12 @@ func (w *world) identitySlot(device string) string {
 
 func electricalLinks(nodes map[string]placedNode) []builtLink {
 	basis := string(semreg.RelationGateRule)
+	connectors := map[string]int{}
+	for _, node := range nodes {
+		if node.kind == "resource.connector" && !node.incomplete {
+			connectors[node.device]++
+		}
+	}
 	var out []builtLink
 	for _, node := range nodes {
 		if node.incomplete {
@@ -463,6 +539,10 @@ func electricalLinks(nodes map[string]placedNode) []builtLink {
 			out = append(out, builtLink{relation: "pv.relation.inverter_phase", from: parent.slot, to: node.slot, basis: basis})
 		case node.kind == "resource.charging_session" && !node.retired && parent.kind == "resource.connector":
 			out = append(out, builtLink{relation: "evse.relation.connector_session", from: parent.slot, to: node.slot, basis: basis})
+			vehicle := nodes[node.vehicleSlot]
+			if connectors[node.device] > 1 && vehicle.kind == "resource.vehicle" && !vehicle.incomplete {
+				out = append(out, builtLink{relation: "evse.relation.connector_vehicle", from: parent.slot, to: vehicle.slot, basis: basis})
+			}
 		}
 	}
 	return out

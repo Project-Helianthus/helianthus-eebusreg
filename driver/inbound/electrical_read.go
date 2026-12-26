@@ -123,7 +123,8 @@ func (w *world) applyRow(remote Remote, entity Entity, row elecRow, reading Read
 }
 
 func (w *world) electricalSubject(remote Remote, entity Entity, row elecRow, reading Reading) (placedNode, string, bool) {
-	self, selfOK := w.liveNode(entitySlot(remote.Device, entityText(entity.Address)))
+	address := entityText(entity.Address)
+	self, selfOK := w.liveNode(w.selfSlot(remote.Device, entity))
 	switch row.target {
 	case "self":
 		return self, "", selfOK
@@ -146,10 +147,10 @@ func (w *world) electricalSubject(remote Remote, entity Entity, row elecRow, rea
 		node, ok := w.oneKind(remote.Device, "resource.vehicle")
 		return node, "", ok
 	case "connector":
-		node, ok := w.oneKind(remote.Device, "resource.connector")
+		node, ok := w.connectorOf(remote, address)
 		return node, "", ok
 	case "session":
-		node, ok := w.oneKind(remote.Device, "resource.charging_session")
+		node, ok := w.sessionOf(remote, address)
 		return node, "", ok
 	default:
 		return placedNode{}, "", false
@@ -157,7 +158,7 @@ func (w *world) electricalSubject(remote Remote, entity Entity, row elecRow, rea
 }
 
 func (w *world) storeMember(remote Remote, entity Entity, row elecRow, reading Reading) {
-	node, ok := w.liveNode(entitySlot(remote.Device, entityText(entity.Address)))
+	node, ok := w.liveNode(w.selfSlot(remote.Device, entity))
 	if !ok {
 		w.note(remote.Device, "subject:"+reading.Field)
 		return
@@ -403,12 +404,12 @@ func (w *world) projectSleep(remote Remote, entity Entity, reading Reading, upda
 	return nil
 }
 
-func (w *world) applyConnected(remote Remote, _ Entity, reading Reading, updated map[string]struct{}) error {
+func (w *world) applyConnected(remote Remote, entity Entity, reading Reading, updated map[string]struct{}) error {
 	generation, priority, ok, err := w.readyReading(remote, reading)
 	if err != nil || !ok {
 		return err
 	}
-	node, ok := w.oneKind(remote.Device, "resource.connector")
+	node, ok := w.connectorOf(remote, entityText(entity.Address))
 	if !ok {
 		w.note(remote.Device, "subject:"+reading.Field)
 		return nil
@@ -445,7 +446,7 @@ func (w *world) applyManufacturer(remote Remote, entity Entity, reading Reading,
 		}
 		return nil
 	}
-	node, ok := w.oneKind(remote.Device, "resource.connector")
+	node, ok := w.connectorOf(remote, entityText(entity.Address))
 	if !ok {
 		w.note(remote.Device, "subject:"+reading.Field)
 		return nil

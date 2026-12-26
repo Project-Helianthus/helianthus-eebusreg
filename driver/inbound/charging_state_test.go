@@ -2,7 +2,9 @@ package inbound
 
 import (
 	"context"
+	"maps"
 	"slices"
+	"strings"
 	"testing"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
@@ -293,4 +295,87 @@ func stagedState(session *host) (semreg.FactCandidate, bool) {
 		}
 	}
 	return semreg.FactCandidate{}, false
+}
+
+func TestChargingStateIsDerivedOnEveryConnector(t *testing.T) {
+	remote := func(first, second string) Remote {
+		entity := func(address []uint64, operating string) Entity {
+			return Entity{Type: "EV", Address: address, Readings: []Reading{measure("connected", "true", "", ""), measure("chargeState", operating, "", "")}}
+		}
+		return Remote{
+			Device: "device.charger", SKI: "synthetic-ship-ski", Ready: true, Generation: 4,
+			Entities: []Entity{
+				{Type: "EVSE", Address: []uint64{1}}, entity([]uint64{1, 1}, first),
+				{Type: "EVSE", Address: []uint64{2}}, entity([]uint64{2, 1}, second),
+			},
+		}
+	}
+	for name, item := range map[string]struct {
+		first, second string
+		want          map[string]string
+		lost          string
+	}{
+		"both known": {
+			first: "normalOperation", second: "finished",
+			want: map[string]string{"1": "plugged_in_charging", "2": "plugged_in_no_demand"},
+		},
+		"first without a counterpart":  {first: "standby", second: "finished", want: map[string]string{"2": "plugged_in_no_demand"}, lost: "standby"},
+		"second without a counterpart": {first: "finished", second: "failure", want: map[string]string{"1": "plugged_in_no_demand"}, lost: "failure"},
+	} {
+		result, _ := publish(t, electricalScope("instance.charger"), remote(item.first, item.second))
+		got := map[string]string{}
+		for _, address := range []string{"1", "2"} {
+			if value, ok := factsOfSlot(result, "device/device.charger/entity/"+address+"/connector")["evse.status.state"]; ok {
+				got[address] = value
+			}
+		}
+		if !maps.Equal(got, item.want) {
+			t.Errorf("%s: states = %v, want %v", name, got, item.want)
+		}
+		var lost []string
+		for _, gap := range result.Gaps {
+			if value, ok := strings.CutPrefix(gap, "device.charger:projection_loss:evse.status.state:"); ok {
+				lost = append(lost, value)
+			}
+		}
+		if want := strings.Fields(item.lost); !slices.Equal(lost, want) {
+			t.Errorf("%s: losses = %v, want %v", name, lost, want)
+		}
+	}
+}
+
+func TestCoordinatedChargingNamesEveryCharger(t *testing.T) {
+	for name, connected := range map[string][2]string{
+		"no vehicle": {"false", "false"}, "first": {"true", "false"}, "second": {"false", "true"}, "both": {"true", "true"},
+	} {
+		remote := Remote{
+			Device: "device.charger", SKI: "synthetic-ship-ski", Ready: true, Generation: 4,
+			Commands: []string{"coordinated_charging"},
+		}
+		var want []string
+		for index, address := range []uint64{1, 2} {
+			remote.Entities = append(remote.Entities, Entity{Type: "EVSE", Address: []uint64{address}},
+				Entity{Type: "EV", Address: []uint64{address, 1}, Readings: []Reading{measure("connected", connected[index], "", "")}})
+			slot := "device/device.charger/entity/" + entityText([]uint64{address}) + "/connector"
+			if connected[index] == "true" {
+				slot += "/session/500"
+			}
+			want = append(want, slot)
+		}
+		result, _ := publish(t, electricalScope("instance.charger"), remote)
+		subjects := map[semreg.ResourceID]string{}
+		for _, node := range result.Nodes {
+			subjects[node.ID] = node.Key.Anchor.Slot
+		}
+		var got []string
+		for _, route := range result.Routes {
+			if route.Operation.ID == "energy.operation.write_incentive_slot" {
+				got = append(got, subjects[route.For.Subject.ID])
+			}
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: routes on %v, want %v", name, got, want)
+		}
+	}
 }

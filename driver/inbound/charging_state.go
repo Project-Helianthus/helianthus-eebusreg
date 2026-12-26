@@ -19,12 +19,12 @@ var connectedChargingStates = map[string]string{
 	"complete": "plugged_in_no_demand",
 }
 
-func (w *world) projectCharge(remote Remote, _ Entity, reading Reading, updated map[string]struct{}) error {
+func (w *world) projectCharge(remote Remote, entity Entity, reading Reading, updated map[string]struct{}) error {
 	generation, priority, ok, err := w.readyReading(remote, reading)
 	if err != nil || !ok {
 		return err
 	}
-	node, ok := w.oneKind(remote.Device, "resource.connector")
+	node, ok := w.connectorOf(remote, entityText(entity.Address))
 	if !ok {
 		w.note(remote.Device, "subject:"+reading.Field)
 		return nil
@@ -46,7 +46,7 @@ func (w *world) projectCharge(remote Remote, _ Entity, reading Reading, updated 
 }
 
 func (w *world) deriveChargingState(remote Remote, updated map[string]struct{}) error {
-	if connector, ok := w.oneKind(remote.Device, "resource.connector"); ok {
+	for _, connector := range w.kindNodes(remote.Device, "resource.connector") {
 		if err := w.projectChargingState(remote, connector, updated); err != nil {
 			return err
 		}
@@ -64,7 +64,7 @@ func (w *world) projectChargingState(remote Remote, connector placedNode, update
 	if connection.symbol.Token == "connected" {
 		charging, ok := w.observedSymbol(connector.slot, "evse.status.charging", updated)
 		if !ok {
-			return w.noteChargingStateLoss(remote)
+			return w.noteChargingStateLoss(remote, connector)
 		}
 		token, ok = connectedChargingStates[charging.symbol.Token]
 		if !ok || charging.generation != connection.generation {
@@ -106,8 +106,11 @@ func (w *world) observedSymbol(slot, element string, updated map[string]struct{}
 	return best, found
 }
 
-func (w *world) noteChargingStateLoss(remote Remote) error {
+func (w *world) noteChargingStateLoss(remote Remote, connector placedNode) error {
 	for _, entity := range remote.Entities {
+		if own, ok := w.connectorOf(remote, entityText(entity.Address)); !ok || own.slot != connector.slot {
+			continue
+		}
 		for _, reading := range entity.Readings {
 			if reading.Field != "chargeState" {
 				continue

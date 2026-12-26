@@ -163,7 +163,8 @@ type remoteRetainedRemote struct {
 	deviceAddress string
 	deviceType    string
 	entities      map[string]*remoteRetainedEntity
-	vehicleLeft   remoteRetainedValue
+	vehiclesLeft  map[string]remoteRetainedValue
+	chargers      map[string][]uint64
 }
 
 type remoteUseCases struct {
@@ -296,6 +297,7 @@ func (useCases *remoteUseCases) entityRemoved(payload spineapi.EventPayload) {
 			})
 		}
 		remote.removeEntity(key)
+		remote.readChargers(payload.Device)
 	}
 	if useCases.deferred.ski == ski {
 		useCases.deferred.remote.removeEntity(key)
@@ -410,7 +412,9 @@ func (entity *remoteRetainedEntity) recordElectricalAndText(data any, value remo
 	case *spinemodel.ElectricalConnectionDescriptionListDataType:
 		for _, item := range data.ElectricalConnectionDescriptionData {
 			if item.AcConnectedPhases != nil {
-				entity.named["phasesConnected"] = value.asNumber(float64(*item.AcConnectedPhases))
+				connectedPhases := value.asNumber(float64(*item.AcConnectedPhases))
+				connectedPhases.decimal = fmt.Sprintf("%de0", *item.AcConnectedPhases)
+				entity.named["phasesConnected"] = connectedPhases
 			}
 		}
 	case *spinemodel.ElectricalConnectionCharacteristicListDataType:
@@ -537,7 +541,21 @@ func (useCases *remoteUseCases) remoteLocked(ski string, device spineapi.DeviceR
 	return remote
 }
 
+func (remote *remoteRetainedRemote) readChargers(device spineapi.DeviceRemoteInterface) {
+	remote.chargers = make(map[string][]uint64)
+	for _, entity := range device.Entities() {
+		if isNilRawRuntimeValue(entity) || entity.EntityType() != spinemodel.EntityTypeTypeEVSE || entity.Address() == nil {
+			continue
+		}
+		address, key := remoteEntityKey(entity.Address().Entity)
+		if len(address) != 0 {
+			remote.chargers[key] = address
+		}
+	}
+}
+
 func (remote *remoteRetainedRemote) readDeviceIdentity(device spineapi.DeviceRemoteInterface) {
+	remote.readChargers(device)
 	if address := device.Address(); address != nil {
 		remote.deviceAddress = string(*address)
 	}

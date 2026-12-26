@@ -1,9 +1,11 @@
 package inbound
 
 import (
+	"cmp"
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 )
@@ -61,9 +63,28 @@ type placedNode struct {
 	missing       string
 	anchor        semreg.AnchorClass
 	parentSlot    string
+	anchorSlot    string
+	vehicleSlot   string
 	retired       bool
 	identity      bool
 	generation    uint64
+}
+
+func (node placedNode) publishedSlot() string {
+	if node.anchorSlot != "" {
+		return node.anchorSlot
+	}
+	return node.slot
+}
+
+func (w *world) compareSlots(a, b string) int {
+	published := func(slot string) string {
+		if node, ok := w.nodes[slot]; ok {
+			return node.publishedSlot()
+		}
+		return slot
+	}
+	return cmp.Or(strings.Compare(published(a), published(b)), strings.Compare(a, b))
 }
 
 type placedFact struct {
