@@ -281,7 +281,7 @@ func publishDetailedStates(entity spineapi.EntityLocalInterface, facts []fact, l
 		list.StateInformationData = slices.DeleteFunc(list.StateInformationData, func(entry model.StateInformationDataType) bool {
 			return entry.Category != nil && *entry.Category == group.category
 		})
-		known := fact.Value.Kind == semreg.ValueSymbols && len(fact.Value.Symbols) > 0
+		known := fact.Value.Kind == semreg.ValueSymbols && fact.Value.Symbols != nil
 		for _, symbol := range fact.Value.Symbols {
 			known = known && symbol.Known && symbol.Namespace == semreg.DefinitionID(group.element)
 		}
