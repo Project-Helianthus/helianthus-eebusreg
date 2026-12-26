@@ -729,6 +729,8 @@ type inboundCommandTarget struct {
 	feature inboundCommandFeature
 	limit   spinemodel.LoadControlLimitIdType
 	series  spinemodel.TimeSeriesIdType
+	// permitted is the device-reported current set; its envelope is Minimum and Maximum.
+	permitted []spinemodel.ScaledNumberSetType
 }
 
 func (useCases *remoteUseCases) inboundTargets(ski string, remote *remoteRetainedRemote, generation uint64) []inboundCommandTarget {
@@ -776,7 +778,7 @@ func (useCases *remoteUseCases) inboundTargets(ski string, remote *remoteRetaine
 				target := inboundCommandTarget{QualifiedInboundCommand: base, feature: feature, limit: id}
 				if limited {
 					var bounded bool
-					target.Minimum, target.Maximum, bounded = permittedCurrent(*permitted, matched)
+					target.Minimum, target.Maximum, target.permitted, bounded = permittedCurrent(*permitted, matched)
 					if !bounded {
 						continue
 					}
@@ -832,7 +834,7 @@ func (useCases *remoteUseCases) inboundTargets(ski string, remote *remoteRetaine
 
 func permittedCurrent(
 	permitted spinemodel.ElectricalConnectionPermittedValueSetListDataType, parameter spinemodel.ElectricalConnectionParameterDescriptionDataType,
-) (minimum, maximum *semreg.Quantity, ok bool) {
+) (minimum, maximum *semreg.Quantity, sets []spinemodel.ScaledNumberSetType, ok bool) {
 	var found []spinemodel.ScaledNumberSetType
 	entries := 0
 	for _, entry := range permitted.ElectricalConnectionPermittedValueSetData {
@@ -844,7 +846,7 @@ func permittedCurrent(
 		found = entry.PermittedValueSet
 	}
 	if entries > 1 {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 	var ranges []spinemodel.ScaledNumberRangeType
 	for _, set := range found {
@@ -865,7 +867,40 @@ func permittedCurrent(
 	}
 	minimum = envelope(func(entry spinemodel.ScaledNumberRangeType) *spinemodel.ScaledNumberType { return entry.Min }, -1)
 	maximum = envelope(func(entry spinemodel.ScaledNumberRangeType) *spinemodel.ScaledNumberType { return entry.Max }, 1)
-	return minimum, maximum, true
+	return minimum, maximum, found, true
+}
+
+// currentPermitted reports whether the number is a member of the device-reported
+// set, so that the gaps inside its envelope stay refused. An absent set permits it.
+func currentPermitted(sets []spinemodel.ScaledNumberSetType, number *spinemodel.ScaledNumberType) bool {
+	value := heatingNumber(nativeSetpointNumber(number))
+	listed := false
+	for _, set := range sets {
+		for _, entry := range set.Value {
+			if entry.Number == nil {
+				continue
+			}
+			listed = true
+			exact := heatingNumber(nativeSetpointNumber(&entry))
+			if withinSettingBounds(value, exact, exact) {
+				return true
+			}
+		}
+		for _, entry := range set.Range {
+			var minimum, maximum string
+			if entry.Min != nil && entry.Min.Number != nil {
+				minimum = heatingNumber(nativeSetpointNumber(entry.Min))
+			}
+			if entry.Max != nil && entry.Max.Number != nil {
+				maximum = heatingNumber(nativeSetpointNumber(entry.Max))
+			}
+			listed = true
+			if withinSettingBounds(value, minimum, maximum) {
+				return true
+			}
+		}
+	}
+	return !listed
 }
 
 func inboundQuantity(value *spinemodel.ScaledNumberType, unit semreg.DefinitionID) *semreg.Quantity {
@@ -960,7 +995,8 @@ func (target inboundCommandTarget) write(observed any, args []semreg.TypedField)
 			return rows.PhaseLimitWrite(target.limit, nil), true
 		}
 		number := inboundScaled(primary, "unit.ampere")
-		if number != nil {
+		if number != nil && withinSettingBounds(heatingNumber(nativeSetpointNumber(number)),
+			currentBoundText(target.Minimum), currentBoundText(target.Maximum)) && currentPermitted(target.permitted, number) {
 			return rows.PhaseLimitWrite(target.limit, number), true
 		}
 	case inboundCurve:
@@ -1006,6 +1042,13 @@ func (target inboundCommandTarget) write(observed any, args []semreg.TypedField)
 		}
 	}
 	return spinemodel.CmdType{}, false
+}
+
+func currentBoundText(bound *semreg.Quantity) string {
+	if bound == nil {
+		return ""
+	}
+	return bound.Number.Coefficient + "e" + strconv.Itoa(int(bound.Number.Exponent10))
 }
 
 func inboundCurveKey(value semreg.Value, id uint64) bool {

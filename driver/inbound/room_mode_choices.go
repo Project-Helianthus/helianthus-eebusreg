@@ -1,6 +1,7 @@
 package inbound
 
 import (
+	"strconv"
 	"strings"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
@@ -54,6 +55,7 @@ func modeChoiceSample(fact placedFact, sample driver.Sample, listed []string) (d
 	sample.Candidate.Key = sample.From.For.Key
 	sample.Candidate.CandidateID = roomChoiceCandidateID(sample.Candidate.CandidateID)
 	sample.Candidate.Value = &choice.Value
+	sample.Candidate.Revision = semreg.Uint64(strconv.FormatUint(fact.choiceRevision, 10))
 	if len(listed) != 0 && fact.freshness == semreg.FreshnessFresh && fact.availability == semreg.AvailabilityAvailable {
 		sample.Candidate.FreshnessPolicy = semreg.FreshnessPolicy{
 			PolicyID: "policy.declared_choices", Version: "1.0.0",

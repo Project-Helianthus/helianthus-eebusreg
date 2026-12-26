@@ -513,6 +513,8 @@ func configureSyntheticChargingConnector(t *testing.T, site *host.Site, session 
 }
 
 type chargingSeriesReadback struct {
+	phaseMaximum          int
+	useCases              *remoteUseCases
 	discard               bool
 	discarded             int
 	reply                 *spinemodel.TimeSeriesListDataType
@@ -613,6 +615,11 @@ func chargingCommandPeer(t *testing.T, ctx context.Context, now func() time.Time
 	ev := spine.NewEntityLocal(peer, spinemodel.EntityTypeTypeEV, address, 0)
 	local.AddEntity(cem)
 	seedChargingCommandFeatures(ev, selectedInverse)
+	if readback.phaseMaximum != 0 {
+		circuit := ev.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeElectricalConnection, spinemodel.RoleTypeServer)
+		circuit.AddFunctionType(inboundPermitted, true, false)
+		circuit.SetData(inboundPermitted, chargingPermittedCurrent(readback.phaseMaximum))
+	}
 	peer.AddEntity(ev)
 	peer.AddEntity(spine.NewEntityLocal(peer, spinemodel.EntityTypeTypeEVSE, connectorAddress, 0))
 	toPeer, toLocal := &powerLimitSink{}, &powerLimitSink{}
@@ -749,6 +756,7 @@ func chargingCommandPeer(t *testing.T, ctx context.Context, now func() time.Time
 	remote := inbound.Remote{Device: string(*device.Address()), SKI: ski, Ready: true, Generation: 1, Entities: []inbound.Entity{
 		{Type: "EVSE", Address: connectorEntity}, {Type: "EV", Address: vehicleEntity},
 	}}
+	readback.useCases = useCases
 	return remote, notice.Commands, entity, pump, sessions
 }
 

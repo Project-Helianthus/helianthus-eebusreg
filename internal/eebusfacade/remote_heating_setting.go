@@ -2,6 +2,7 @@ package eebusfacade
 
 import (
 	"context"
+	"math/big"
 	"slices"
 	"strconv"
 	"strings"
@@ -124,11 +125,17 @@ func (useCases *remoteUseCases) settingTargets(ski string, remote *remoteRetaine
 		qualification.oneTimeHotWater(circuits[0])
 	}
 	zones, rooms := entities[model.EntityTypeTypeHeatingZone], entities[model.EntityTypeTypeHvacRoom]
-	if len(zones) == len(rooms) {
-		for index := range zones {
-			qualification.mode(rooms[index], rooms[index], model.HvacSystemFunctionTypeTypeHeating, "room_mode", settingRoomMode)
-			qualification.mode(zones[index], rooms[index], model.HvacSystemFunctionTypeTypeHeating, "zone_mode", settingZoneMode)
-			qualification.zoneTemperature(zones[index], rooms[index])
+	for _, room := range rooms {
+		qualification.mode(room, room, model.HvacSystemFunctionTypeTypeHeating, "room_mode", settingRoomMode)
+	}
+	for _, zone := range zones {
+		room, ok := heatingRoomForZone(zone, rooms)
+		if !ok && len(zones) == 1 && len(rooms) == 1 && flatHeatingEntities(zones) && flatHeatingEntities(rooms) {
+			room, ok = rooms[0], true
+		}
+		if ok {
+			qualification.mode(zone, room, model.HvacSystemFunctionTypeTypeHeating, "zone_mode", settingZoneMode)
+			qualification.zoneTemperature(zone, room)
 		}
 	}
 	return qualification.targets
@@ -371,7 +378,7 @@ func (useCases *remoteUseCases) executeSetting(ctx context.Context, ski string, 
 		}
 		command, ok := live.write(value)
 		client, bound := useCases.boundClient(ski, generation, live.server)
-		if !ok || !bound {
+		if !ok || !bound || !withinSettingBounds(value, live.Minimum, live.Maximum) {
 			break
 		}
 		pending, err := useCases.sendWrite(ski, client, live.server, command)
@@ -446,4 +453,27 @@ func (useCases *remoteUseCases) noteWriteResult(message spineapi.ResponseMessage
 		pending <- uint(*result.ErrorNumber)
 		delete(useCases.writeResults, key)
 	}
+}
+
+func withinSettingBounds(value, minimum, maximum string) bool {
+	if minimum == "" && maximum == "" {
+		return true
+	}
+	number, ok := new(big.Rat).SetString(value)
+	if !ok {
+		return false
+	}
+	if minimum != "" {
+		bound, ok := new(big.Rat).SetString(minimum)
+		if !ok || number.Cmp(bound) < 0 {
+			return false
+		}
+	}
+	if maximum != "" {
+		bound, ok := new(big.Rat).SetString(maximum)
+		if !ok || number.Cmp(bound) > 0 {
+			return false
+		}
+	}
+	return true
 }
