@@ -24,7 +24,7 @@ func (w *world) projectCharge(remote Remote, entity Entity, reading Reading, upd
 	if err != nil || !ok {
 		return err
 	}
-	node, ok := w.connectorOf(remote.Device, entityText(entity.Address))
+	node, ok := w.connectorOf(remote, entityText(entity.Address))
 	if !ok {
 		w.note(remote.Device, "subject:"+reading.Field)
 		return nil
@@ -108,7 +108,7 @@ func (w *world) observedSymbol(slot, element string, updated map[string]struct{}
 
 func (w *world) noteChargingStateLoss(remote Remote, connector placedNode) error {
 	for _, entity := range remote.Entities {
-		if own, ok := w.connectorOf(remote.Device, entityText(entity.Address)); !ok || own.slot != connector.slot {
+		if own, ok := w.connectorOf(remote, entityText(entity.Address)); !ok || own.slot != connector.slot {
 			continue
 		}
 		for _, reading := range entity.Readings {

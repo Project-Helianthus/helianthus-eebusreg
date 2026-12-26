@@ -289,7 +289,7 @@ func (w *world) ensurePhase(remote Remote, parent placedNode, phase string) (pla
 		return placedNode{}, false
 	}
 	if parent.kind == "resource.evse" || parent.kind == "resource.vehicle" {
-		connector, ok := w.connectorOf(remote.Device, parent.entity)
+		connector, ok := w.connectorOf(remote, parent.entity)
 		if !ok {
 			w.note(remote.Device, "connector_ambiguous")
 			return placedNode{}, false
@@ -330,22 +330,25 @@ func (w *world) oneKind(device, kind string) (placedNode, bool) {
 	return found, true
 }
 
-func (w *world) connectorOf(device, entity string) (placedNode, bool) {
+func (w *world) connectorOf(remote Remote, entity string) (placedNode, bool) {
 	for address := entity; address != ""; address = address[:max(strings.LastIndex(address, "."), 0)] {
-		if node, ok := w.nodes[entitySlot(device, address)]; ok && node.kind == "resource.evse" {
+		if node, ok := w.nodes[entitySlot(remote.Device, address)]; ok && node.kind == "resource.evse" {
 			return w.liveNode(node.slot + "/connector")
 		}
 	}
-	return w.oneKind(device, "resource.connector")
+	if remote.MultipleChargers {
+		return placedNode{}, false
+	}
+	return w.oneKind(remote.Device, "resource.connector")
 }
 
-func (w *world) sessionOf(device, entity string) (placedNode, bool) {
-	connector, ok := w.connectorOf(device, entity)
+func (w *world) sessionOf(remote Remote, entity string) (placedNode, bool) {
+	connector, ok := w.connectorOf(remote, entity)
 	if !ok {
 		return placedNode{}, false
 	}
 	var sessions []placedNode
-	for _, node := range w.kindNodes(device, "resource.charging_session") {
+	for _, node := range w.kindNodes(remote.Device, "resource.charging_session") {
 		if node.parentSlot == connector.slot {
 			sessions = append(sessions, node)
 		}
@@ -393,7 +396,7 @@ func (w *world) openSeenSessions(remote Remote) map[string]struct{} {
 				continue
 			}
 			address := entityText(entity.Address)
-			connector, ok := w.connectorOf(remote.Device, address)
+			connector, ok := w.connectorOf(remote, address)
 			if !ok {
 				continue
 			}

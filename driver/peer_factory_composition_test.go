@@ -69,6 +69,13 @@ func compositionNotice(ski string, heating, electrical bool) eebusfacade.RemoteS
 	if !electrical {
 		return notice
 	}
+	if heating {
+		notice.Configuration = []eebusfacade.QualifiedConfigurationValue{{
+			Device: compositionDevice, Entity: []uint64{3}, Actor: "GridConnectionPoint",
+			EntityType: "GridConnectionPointOfPremises", Feature: 5, Key: 7, Field: "powerLimitationFactor",
+			Unit: "%", Generation: 4, ObservedAt: time.Unix(4, 0), Carrier: "reply", Coefficient: 70,
+		}}
+	}
 	notice.Monitored.Device, notice.Monitored.Generation = compositionDevice, 4
 	entities := make(map[string]int)
 	for _, value := range composedElectrical() {
@@ -157,27 +164,28 @@ func composedMonitoring(t *testing.T) (semdriver.Session, *peerMonitoring) {
 func TestManagedHeatingAndElectricalValuesStandSideBySide(t *testing.T) {
 	ski := strings.Repeat("a", 40)
 	want := map[string][]string{
-		"zone thermal.measurement.air_temperature":               {"29315e-2"},
-		"domestic_hot_water thermal.measurement.dhw_temperature": {"32115e-2"},
-		"grid_connection infrastructure.power.pcc":               {"15e2"},
-		"meter infrastructure.energy.import":                     {"396e2", "324e3"},
-		"meter infrastructure.energy.export":                     {"432e2"},
-		"evse evse.ac.total_active_power":                        {"37e2"},
-		"evse evse.status.fault":                                 {"clear"},
-		"evse evse.status.readiness":                             {"ready"},
-		"connector evse.status.connection":                       {"connected"},
-		"connector evse.status.charging":                         {"charging"},
-		"connector evse.status.state":                            {"plugged_in_charging"},
-		"connector evse.ac.connected_phases":                     {"3e0"},
-		"charging_session evse.energy.session":                   {"72e5"},
-		"vehicle evse.vehicle.state_of_charge":                   {"55e-2"},
-		"phase evse.ac.current":                                  {"16e0"},
-		"inverter pv.ac.frequency":                               {"5e1"},
-		"phase pv.ac.current":                                    {"4e0"},
-		"battery_pack storage.state.soc":                         {"67e-2"},
-		"phase infrastructure.ac.active_power":                   {"23e2"},
-		"phase infrastructure.ac.current":                        {"1e1", "6e0"},
-		"phase infrastructure.ac.voltage":                        {"231e0"},
+		"zone thermal.measurement.air_temperature":                   {"29315e-2"},
+		"domestic_hot_water thermal.measurement.dhw_temperature":     {"32115e-2"},
+		"grid_connection infrastructure.limit.pv_curtailment_factor": {"7e-1"},
+		"grid_connection infrastructure.power.pcc":                   {"15e2"},
+		"meter infrastructure.energy.import":                         {"396e2", "324e3"},
+		"meter infrastructure.energy.export":                         {"432e2"},
+		"evse evse.ac.total_active_power":                            {"37e2"},
+		"evse evse.status.fault":                                     {"clear"},
+		"evse evse.status.readiness":                                 {"ready"},
+		"connector evse.status.connection":                           {"connected"},
+		"connector evse.status.charging":                             {"charging"},
+		"connector evse.status.state":                                {"plugged_in_charging"},
+		"connector evse.ac.connected_phases":                         {"3e0"},
+		"charging_session evse.energy.session":                       {"72e5"},
+		"vehicle evse.vehicle.state_of_charge":                       {"55e-2"},
+		"phase evse.ac.current":                                      {"16e0"},
+		"inverter pv.ac.frequency":                                   {"5e1"},
+		"phase pv.ac.current":                                        {"4e0"},
+		"battery_pack storage.state.soc":                             {"67e-2"},
+		"phase infrastructure.ac.active_power":                       {"23e2"},
+		"phase infrastructure.ac.current":                            {"1e1", "6e0"},
+		"phase infrastructure.ac.voltage":                            {"231e0"},
 	}
 	_, alone := composedMonitoring(t)
 	if err := alone.source(compositionNotice(ski, false, true)); err != nil {

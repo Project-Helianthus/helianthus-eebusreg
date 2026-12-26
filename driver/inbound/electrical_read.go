@@ -147,10 +147,10 @@ func (w *world) electricalSubject(remote Remote, entity Entity, row elecRow, rea
 		node, ok := w.oneKind(remote.Device, "resource.vehicle")
 		return node, "", ok
 	case "connector":
-		node, ok := w.connectorOf(remote.Device, address)
+		node, ok := w.connectorOf(remote, address)
 		return node, "", ok
 	case "session":
-		node, ok := w.sessionOf(remote.Device, address)
+		node, ok := w.sessionOf(remote, address)
 		return node, "", ok
 	default:
 		return placedNode{}, "", false
@@ -409,7 +409,7 @@ func (w *world) applyConnected(remote Remote, entity Entity, reading Reading, up
 	if err != nil || !ok {
 		return err
 	}
-	node, ok := w.connectorOf(remote.Device, entityText(entity.Address))
+	node, ok := w.connectorOf(remote, entityText(entity.Address))
 	if !ok {
 		w.note(remote.Device, "subject:"+reading.Field)
 		return nil
@@ -446,7 +446,7 @@ func (w *world) applyManufacturer(remote Remote, entity Entity, reading Reading,
 		}
 		return nil
 	}
-	node, ok := w.connectorOf(remote.Device, entityText(entity.Address))
+	node, ok := w.connectorOf(remote, entityText(entity.Address))
 	if !ok {
 		w.note(remote.Device, "subject:"+reading.Field)
 		return nil

@@ -3,6 +3,7 @@ package inbound
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 )
@@ -105,7 +106,15 @@ func splitEntities(remote Remote) (Remote, Remote) {
 	heating.Entities, electrical.Entities = nil, nil
 	for _, entity := range remote.Entities {
 		switch electricalEntityType(entity) {
-		case "GridConnectionPointOfPremises", "HeatPumpAppliance", "Inverter", "PVSystem", "Battery", "BatterySystem", "EVSE", "EV":
+		case "GridConnectionPointOfPremises":
+			entity.Readings = slices.Clone(entity.Readings)
+			for index := range entity.Readings {
+				if entity.Readings[index].Field == "powerLimitationFactor" {
+					entity.Readings[index].WithdrawOnStop = true
+				}
+			}
+			electrical.Entities = append(electrical.Entities, entity)
+		case "HeatPumpAppliance", "Inverter", "PVSystem", "Battery", "BatterySystem", "EVSE", "EV":
 			electrical.Entities = append(electrical.Entities, entity)
 		default:
 			if monitoredUnit(entity) {

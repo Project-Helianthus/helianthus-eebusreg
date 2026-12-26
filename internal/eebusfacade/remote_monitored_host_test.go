@@ -19,6 +19,7 @@ import (
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/runtime/tree"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/operation"
 	model "github.com/Project-Helianthus/helianthus-spine-go/model"
 )
 
@@ -42,11 +43,28 @@ func (*monitoredRuntime) OutputNode() (*eebusfacade.OutputNode, error) { return 
 
 type monitoredFactory struct {
 	*eebusdriver.Factory
-	instance semdriver.Instance
+	runtime *monitoredRuntime
+	session semdriver.Session
 }
 
-func (factory *monitoredFactory) Construct(context.Context, semdriver.InstancePlan) (semdriver.Instance, error) {
-	return factory.instance, nil
+func (factory *monitoredFactory) Construct(ctx context.Context, plan semdriver.InstancePlan) (semdriver.Instance, error) {
+	instance, err := factory.Factory.Construct(ctx, plan)
+	if err != nil {
+		return nil, err
+	}
+	field := reflect.ValueOf(instance).Elem().FieldByName("runtime")
+	reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem().Set(reflect.ValueOf(factory.runtime))
+	return monitoredInstance{Instance: instance, factory: factory}, nil
+}
+
+type monitoredInstance struct {
+	semdriver.Instance
+	factory *monitoredFactory
+}
+
+func (instance monitoredInstance) Start(ctx context.Context, session semdriver.Session) error {
+	instance.factory.session = session
+	return instance.Instance.Start(ctx, session)
 }
 
 type monitoredSite struct {
@@ -55,6 +73,7 @@ type monitoredSite struct {
 	site    *host.Site
 	runtime *monitoredRuntime
 	peer    *eebusfacade.MonitoredPeerForTest
+	session semdriver.Session
 }
 
 func openMonitoredSite(t *testing.T) *monitoredSite {
@@ -69,17 +88,12 @@ func openMonitoredSite(t *testing.T) *monitoredSite {
 	if err != nil {
 		t.Fatal(err)
 	}
-	instance, err := eebusdriver.New("registered-peer", config)
-	if err != nil {
-		t.Fatal(err)
-	}
 	runtime := &monitoredRuntime{}
-	field := reflect.ValueOf(instance).Elem().FieldByName("runtime")
-	reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem().Set(reflect.ValueOf(runtime))
+	factory := &monitoredFactory{Factory: eebusdriver.NewFactory(), runtime: runtime}
 	site, err := host.Open(ctx, host.Config{
 		InstallationKey: "installation.monitor", BridgeID: "bridge.monitor", StateDir: t.TempDir(),
 		Instances: []host.InstanceConfig{{Kind: eebusdriver.Kind, Instance: "registered-peer", Enabled: true, Options: options}},
-	}, &monitoredFactory{Factory: eebusdriver.NewFactory(), instance: instance})
+	}, factory)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +113,7 @@ func openMonitoredSite(t *testing.T) *monitoredSite {
 	if runtime.notice == nil {
 		t.Fatal("native source callback is not installed")
 	}
-	got := &monitoredSite{t: t, ski: strings.Repeat("a", 40), site: site, runtime: runtime}
+	got := &monitoredSite{t: t, ski: strings.Repeat("a", 40), site: site, runtime: runtime, session: factory.session}
 	got.peer = eebusfacade.NewMonitoredPeerForTest(t, got.ski, func(notice eebusfacade.RemoteSourceNotice) {
 		runtime.notice(notice)
 	})
@@ -790,4 +804,301 @@ func TestPairedBatteryKeepsOnePackWithItsStateOfCharge(t *testing.T) {
 	if facts := got.read(); len(facts) != 2 {
 		t.Fatalf("semantic read = %q, want one pack and the current of its unit", facts)
 	}
+}
+
+func pairedCharger(got *monitoredSite, station, vehicle []uint, amps, watts, connectedPhases int64) {
+	stated := uint(connectedPhases)
+	connection := connected("")
+	connection.ElectricalConnectionDescriptionData[0].AcConnectedPhases = &stated
+	got.peer.Send(vehicle, reply, descriptions(current(1), power(2, model.ScopeTypeTypeACPower), energy(3, model.ScopeTypeTypeCharge)))
+	got.peer.Send(vehicle, reply, wired(model.ElectricalConnectionPhaseNameTypeA, 1, 2))
+	got.peer.Send(vehicle, reply, connection)
+	got.peer.Send(vehicle, reply, values(1, amps, 2, watts, 3, watts/2))
+	operating := model.DeviceDiagnosisOperatingStateTypeNormalOperation
+	got.peer.Send(vehicle, reply, &model.DeviceDiagnosisStateDataType{OperatingState: &operating})
+	identifier, kind := model.IdentificationIdType(1), model.IdentificationTypeTypeEui48
+	name := model.IdentificationValueType(fmt.Sprintf("synthetic-vehicle-%d", amps))
+	got.peer.Send(vehicle, reply, &model.IdentificationListDataType{IdentificationData: []model.IdentificationDataType{
+		{IdentificationId: &identifier, IdentificationType: &kind, IdentificationValue: &name},
+	}})
+	parameter, scope := model.ElectricalConnectionParameterIdType(7), model.ScopeTypeTypeACPowerTotal
+	link := model.ElectricalConnectionIdType(1)
+	got.peer.Send(vehicle, reply, &model.ElectricalConnectionParameterDescriptionListDataType{
+		ElectricalConnectionParameterDescriptionData: []model.ElectricalConnectionParameterDescriptionDataType{
+			{ElectricalConnectionId: &link, ParameterId: &parameter, ScopeType: &scope},
+		},
+	})
+	lowest, highest := model.NumberType(1400), model.NumberType(amps*1000)
+	got.peer.Send(vehicle, reply, &model.ElectricalConnectionPermittedValueSetListDataType{
+		ElectricalConnectionPermittedValueSetData: []model.ElectricalConnectionPermittedValueSetDataType{{
+			ElectricalConnectionId: &link, ParameterId: &parameter,
+			PermittedValueSet: []model.ScaledNumberSetType{{Range: []model.ScaledNumberRangeType{{
+				Min: &model.ScaledNumberType{Number: &lowest}, Max: &model.ScaledNumberType{Number: &highest},
+			}}}},
+		}},
+	})
+}
+
+func TestPairedTwoChargersKeepTheirOwnVehicle(t *testing.T) {
+	got := openMonitoredSite(t)
+	first, second := []uint{1}, []uint{2}
+	firstVehicle, secondVehicle := []uint{1, 1}, []uint{2, 1}
+	var supports []eebusfacade.MonitoredSupportForTest
+	for _, pair := range [][2][]uint{{first, firstVehicle}, {second, secondVehicle}} {
+		got.peer.Add(model.EntityTypeTypeEVSE, pair[0]...)
+		got.peer.Add(model.EntityTypeTypeEV, pair[1]...)
+		supports = append(supports,
+			eebusfacade.MonitoredSupportForTest{Entity: pair[0], Actor: model.UseCaseActorTypeEVSE,
+				UseCase: model.UseCaseNameTypeEVSECommissioningAndConfiguration, Scenarios: 2},
+			eebusfacade.MonitoredSupportForTest{Entity: pair[1], Actor: model.UseCaseActorTypeEV,
+				UseCase: model.UseCaseNameTypeEVCommissioningAndConfiguration, Scenarios: 8},
+			eebusfacade.MonitoredSupportForTest{Entity: pair[1], Actor: model.UseCaseActorTypeEV,
+				UseCase: model.UseCaseNameTypeMeasurementOfElectricityDuringEVCharging, Scenarios: 3},
+		)
+	}
+	got.peer.Announce(supports...)
+	pairedCharger(got, first, firstVehicle, 16, 3600, 3)
+	pairedCharger(got, second, secondVehicle, 10, 2300, 1)
+	got.require(map[string][]string{
+		"connector evse.status.connection":     {"connected", "connected"},
+		"connector evse.ac.connected_phases":   {"1 one", "3 one"},
+		"phase evse.ac.current":                {"16 ampere", "1e1 ampere"},
+		"phase evse.ac.active_power":           {"23e2 watt", "36e2 watt"},
+		"charging_session evse.energy.session": {"414e4 joule", "648e4 joule"},
+		"connector evse.status.charging":       {"charging", "charging"},
+		"connector evse.status.state":          {"plugged_in_charging", "plugged_in_charging"},
+		"vehicle evse.vehicle.identifier":      {"synthetic-vehicle-10", "synthetic-vehicle-16"},
+		"vehicle evse.vehicle.maximum_power":   {"16e3 watt", "1e4 watt"},
+	})
+
+	got.peer.Remove(secondVehicle...)
+	got.require(map[string][]string{
+		"connector evse.status.connection":     {"connected", "disconnected"},
+		"phase evse.ac.current":                {"16 ampere"},
+		"charging_session evse.energy.session": {"648e4 joule"},
+	})
+
+	got.peer.Remove(firstVehicle...)
+	got.require(map[string][]string{
+		"connector evse.status.connection": {"disconnected", "disconnected"},
+	})
+	got.disconnect()
+	if facts := got.read(); len(facts) != 0 {
+		t.Fatalf("facts after disconnect = %q", facts)
+	}
+}
+
+func TestFlatVehicleStaysAmbiguousWithAnUnqualifiedCharger(t *testing.T) {
+	got := openMonitoredSite(t)
+	publish := got.runtime.notice
+	publishCheckpoint := func(send func()) {
+		t.Helper()
+		var latest eebusfacade.RemoteSourceNotice
+		got.runtime.notice = func(notice eebusfacade.RemoteSourceNotice) { latest = notice }
+		send()
+		got.runtime.notice = publish
+		if latest.Generation == 0 {
+			t.Fatal("fixture did not qualify a source notice")
+		}
+		publish(latest)
+	}
+	first, other, vehicle := []uint{1}, []uint{2}, []uint{3}
+	got.peer.Add(model.EntityTypeTypeEVSE, first...)
+	got.peer.Add(model.EntityTypeTypeEVSE, other...)
+	got.peer.Add(model.EntityTypeTypeEV, vehicle...)
+	got.peer.Announce(
+		eebusfacade.MonitoredSupportForTest{Entity: first, Actor: model.UseCaseActorTypeEVSE,
+			UseCase: model.UseCaseNameTypeEVSECommissioningAndConfiguration, Scenarios: 2},
+		eebusfacade.MonitoredSupportForTest{Entity: vehicle, Actor: model.UseCaseActorTypeEV,
+			UseCase: model.UseCaseNameTypeEVCommissioningAndConfiguration, Scenarios: 8},
+		eebusfacade.MonitoredSupportForTest{Entity: vehicle, Actor: model.UseCaseActorTypeEV,
+			UseCase: model.UseCaseNameTypeMeasurementOfElectricityDuringEVCharging, Scenarios: 3},
+	)
+	publishCheckpoint(func() { pairedCharger(got, first, vehicle, 16, 3600, 3) })
+	got.require(map[string][]string{
+		"vehicle evse.vehicle.identifier":      {"synthetic-vehicle-16"},
+		"connector evse.status.connection":     nil,
+		"connector evse.status.charging":       nil,
+		"connector evse.ac.connected_phases":   nil,
+		"phase evse.ac.current":                nil,
+		"charging_session evse.energy.session": nil,
+	})
+
+	got.peer.Remove(other...)
+	got.require(map[string][]string{
+		"connector evse.status.connection":     {"connected"},
+		"connector evse.status.charging":       {"charging"},
+		"charging_session evse.energy.session": {"648e4 joule"},
+	})
+
+	got.peer.Remove(vehicle...)
+	got.peer.Add(model.EntityTypeTypeEVSE, other...)
+	nested := []uint{2, 1}
+	got.peer.Add(model.EntityTypeTypeEV, nested...)
+	got.peer.Announce(
+		eebusfacade.MonitoredSupportForTest{Entity: nested, Actor: model.UseCaseActorTypeEV,
+			UseCase: model.UseCaseNameTypeEVCommissioningAndConfiguration, Scenarios: 8},
+		eebusfacade.MonitoredSupportForTest{Entity: nested, Actor: model.UseCaseActorTypeEV,
+			UseCase: model.UseCaseNameTypeMeasurementOfElectricityDuringEVCharging, Scenarios: 3},
+	)
+	publishCheckpoint(func() { pairedCharger(got, other, nested, 10, 2000, 1) })
+	got.require(map[string][]string{
+		"connector evse.status.connection":     {"connected", "disconnected"},
+		"phase evse.ac.current":                {"1e1 ampere"},
+		"charging_session evse.energy.session": {"36e5 joule"},
+	})
+	got.peer.Remove(nested...)
+	got.require(map[string][]string{
+		"connector evse.status.connection":     {"disconnected", "disconnected"},
+		"charging_session evse.energy.session": nil,
+	})
+}
+
+func TestPairedMixedPeerPublishesAndWithdrawsItsQualifiedValues(t *testing.T) {
+	got := openMonitoredSite(t)
+	peer, pair, disconnect := eebusfacade.NewMonitoringPairingForTest(t, got.ski, got.runtime.notice)
+	got.peer = peer
+	zone, grid := []uint{1}, []uint{3}
+	station, vehicle, inverter, battery := []uint{4}, []uint{4, 1}, []uint{5}, []uint{6}
+	for _, entity := range []struct {
+		kind model.EntityTypeType
+		addr []uint
+	}{
+		{model.EntityTypeTypeHeatingZone, zone}, {model.EntityTypeTypeGridConnectionPointOfPremises, grid},
+		{model.EntityTypeTypeEVSE, station}, {model.EntityTypeTypeEV, vehicle},
+		{model.EntityTypeTypeInverter, inverter}, {model.EntityTypeTypeBattery, battery},
+	} {
+		got.peer.Add(entity.kind, entity.addr...)
+	}
+	got.peer.Announce(
+		eebusfacade.MonitoredSupportForTest{Entity: grid, Actor: model.UseCaseActorTypeGridConnectionPoint,
+			UseCase: model.UseCaseNameTypeMonitoringOfGridConnectionPoint, Scenarios: 7},
+		eebusfacade.MonitoredSupportForTest{Entity: station, Actor: model.UseCaseActorTypeEVSE,
+			UseCase: model.UseCaseNameTypeEVSECommissioningAndConfiguration, Scenarios: 2},
+		eebusfacade.MonitoredSupportForTest{Entity: vehicle, Actor: model.UseCaseActorTypeEV,
+			UseCase: model.UseCaseNameTypeEVCommissioningAndConfiguration, Scenarios: 8},
+		eebusfacade.MonitoredSupportForTest{Entity: vehicle, Actor: model.UseCaseActorTypeEV,
+			UseCase: model.UseCaseNameTypeMeasurementOfElectricityDuringEVCharging, Scenarios: 3},
+		eebusfacade.MonitoredSupportForTest{Entity: inverter, Actor: model.UseCaseActorTypeMonitoredUnit,
+			UseCase: model.UseCaseNameTypeMonitoringOfPowerConsumption, Scenarios: 5},
+		eebusfacade.MonitoredSupportForTest{Entity: battery, Actor: model.UseCaseActorTypeBattery,
+			UseCase: model.UseCaseNameTypeMonitoringOfBattery, Scenarios: 2},
+	)
+	eebusfacade.SendMonitoringTemperatureForTest(peer, 7, model.EntityTypeTypeHvacRoom,
+		model.CommodityTypeTypeAir, model.ScopeTypeTypeRoomAirTemperature, 200)
+	eebusfacade.SendMonitoringTemperatureForTest(peer, 2, model.EntityTypeTypeDHWCircuit,
+		model.CommodityTypeTypeDomestichotwater, model.ScopeTypeTypeDhwTemperature, 480)
+	got.peer.Send(grid, reply, descriptions(power(1, model.ScopeTypeTypeACPowerTotal)))
+	got.peer.Send(grid, reply, wired(model.ElectricalConnectionPhaseNameTypeA, 1))
+	got.peer.Send(grid, reply, connected(""))
+	got.peer.Send(grid, reply, values(1, 1500))
+	key, name, kind, unit := model.DeviceConfigurationKeyIdType(1), model.DeviceConfigurationKeyNameTypePvCurtailmentLimitFactor,
+		model.DeviceConfigurationKeyValueTypeTypeScaledNumber, model.UnitOfMeasurementTypepct
+	got.peer.Send(grid, reply, &model.DeviceConfigurationKeyValueDescriptionListDataType{
+		DeviceConfigurationKeyValueDescriptionData: []model.DeviceConfigurationKeyValueDescriptionDataType{{
+			KeyId: &key, KeyName: &name, ValueType: &kind, Unit: &unit,
+		}},
+	})
+	curtailment := func(percent float64) *model.DeviceConfigurationKeyValueListDataType {
+		return &model.DeviceConfigurationKeyValueListDataType{
+			DeviceConfigurationKeyValueData: []model.DeviceConfigurationKeyValueDataType{{
+				KeyId: &key, Value: &model.DeviceConfigurationKeyValueValueType{ScaledNumber: model.NewScaledNumberType(percent)},
+			}},
+		}
+	}
+	got.peer.Send(grid, reply, curtailment(70))
+	pairedCharger(got, station, vehicle, 16, 3600, 3)
+	got.peer.Send(inverter, reply, descriptions(frequency(1)))
+	got.peer.Send(inverter, reply, values(1, 50))
+	got.peer.Send(battery, reply, descriptions(measured(
+		1, model.MeasurementTypeTypePercentage, model.ScopeTypeTypeStateOfCharge, model.UnitOfMeasurementTypepct)))
+	got.peer.Send(battery, reply, values(1, 67))
+
+	if facts := got.read(); len(facts) != 0 {
+		t.Fatalf("facts before pairing = %q", facts)
+	}
+	pair()
+	got.require(map[string][]string{
+		"zone thermal.measurement.air_temperature":                   {"29315e-2 kelvin"},
+		"domestic_hot_water thermal.measurement.dhw_temperature":     {"32115e-2 kelvin"},
+		"grid_connection infrastructure.power.pcc":                   {"15e2 watt"},
+		"grid_connection infrastructure.limit.pv_curtailment_factor": {"7e-1 ratio"},
+		"connector evse.status.connection":                           {"connected"},
+		"connector evse.status.charging":                             {"charging"},
+		"charging_session evse.energy.session":                       {"648e4 joule"},
+		"inverter pv.ac.frequency":                                   {"5e1 hertz"},
+		"battery_pack storage.state.soc":                             {"67e-2 ratio"},
+	})
+	got.peer.Send(grid, notify, curtailment(60))
+	got.require(map[string][]string{
+		"grid_connection infrastructure.limit.pv_curtailment_factor": {"6e-1 ratio"},
+	})
+	disconnect()
+	if facts := got.read(); len(facts) != 0 {
+		t.Fatalf("facts after disconnect = %q", facts)
+	}
+}
+
+func TestPairedSecondConnectorWritesOnlyItsNativeLoadControl(t *testing.T) {
+	got := openMonitoredSite(t)
+	peer := eebusfacade.NewChargerLimitPeerForTest(t, got.ski, got.runtime.notice)
+	ctx := context.Background()
+	cut, err := got.site.Tree().SemanticInput(semdriver.Filter{}).Capture(ctx, semdriver.Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const operationID = "evse.operation.set_allocated_current_phase"
+	phaseIDs := make(map[semreg.ResourceID]string)
+	for _, snapshot := range cut.Snapshots {
+		for _, resource := range snapshot.Resources {
+			if resource.Anchor.Slot != nil && strings.HasSuffix(*resource.Anchor.Slot, "/connector/phase/a") {
+				phaseIDs[resource.ResourceID] = *resource.Anchor.Slot
+			}
+		}
+	}
+	if len(phaseIDs) != 2 {
+		t.Fatalf("connector phase subjects = %v", phaseIDs)
+	}
+	var target semdriver.SettingRoute
+	routes := 0
+	for _, route := range cut.SettingRoutes {
+		slot := phaseIDs[route.For.Subject.ID]
+		if route.Operation.ID != operationID || slot == "" {
+			continue
+		}
+		routes++
+		if strings.HasSuffix(slot, "/2/connector/phase/a") {
+			target = route
+		}
+	}
+	if routes != 2 || target.For.Subject.ID == "" {
+		t.Fatalf("want one allocation route per connector and a route for the second connector, got %+v", cut.SettingRoutes)
+	}
+	for _, snapshot := range cut.Snapshots {
+		for _, capability := range snapshot.Capabilities {
+			if capability.InstanceID != target.Route.CapabilityInstance {
+				continue
+			}
+			active := true
+			result, err := got.session.ScopedOperations().Invoke(ctx, semdriver.OperationRequest{
+				AssetID: snapshot.AssetID, BindingID: capability.BindingID, CapabilityInstanceID: capability.InstanceID,
+				Operation: target.Operation, ExpectedSemanticRevision: snapshot.Revisions.Semantic,
+				ExpectedCapabilityRevision: snapshot.Revisions.Capabilities, ExpectedCapabilityInstanceRevision: capability.Revision,
+				ExpectedDriverGeneration: capability.DriverGeneration, ExpectedSourceEpochID: capability.SourceEpochID,
+				Preconditions: []operation.Precondition{}, Timeout: time.Second,
+				Arguments: []semreg.TypedField{
+					{ID: "evse.limit.allocated_current_phase", Value: semreg.Value{Kind: semreg.ValueQuantity, Quantity: &semreg.Quantity{
+						Number: semreg.Decimal{Coefficient: "12"}, Unit: "unit.ampere",
+					}}},
+					{ID: "evse.limit.allocated_current_phase_active", Value: semreg.Value{Kind: semreg.ValueBoolean, Boolean: &active}},
+				},
+			})
+			if err != nil || result.Delivery != operation.DeliverySent {
+				t.Fatalf("second connector delivery = %+v, %v", result, err)
+			}
+			peer.RequireOnlyActive(2)
+			return
+		}
+	}
+	t.Fatal("second connector capability missing")
 }
