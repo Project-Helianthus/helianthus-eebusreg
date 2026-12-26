@@ -3,6 +3,7 @@ package inbound
 import (
 	"maps"
 	"slices"
+	"strconv"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 )
@@ -22,6 +23,9 @@ type world struct {
 	commands         []commandRoute
 	curveWithdrawals []semreg.CandidateID
 	targets          map[string]callTarget
+	// publishedAt maps the time of each held observation to the time under which
+	// it is published.
+	publishedAt map[int64]int64
 }
 
 type pairedGeneration struct {
@@ -138,6 +142,7 @@ func (w *world) clone() *world {
 	for path, target := range w.targets {
 		next.targets[path] = target
 	}
+	next.publishedAt = maps.Clone(w.publishedAt)
 	return next
 }
 
@@ -173,6 +178,43 @@ func (w *world) settleFactRevisions(previous *world) {
 		}
 		w.facts[path] = fact
 	}
+}
+
+// settleObservationTimes publishes a new observation no later than the host's
+// clock. The clock can be set back while the driver keeps earlier observation
+// times, and the host cannot read a cut that holds a later time. A held
+// observation keeps its publication time, because the host refuses a changed
+// record at the same revision.
+func (w *world) settleObservationTimes(previous *world, host semreg.TimePoint) {
+	now, err := strconv.ParseInt(string(host.UnixNanoseconds), 10, 64)
+	if err != nil {
+		return
+	}
+	publishedAt := map[int64]int64{}
+	settle := func(observed int64) {
+		at, held := previous.publishedAt[observed]
+		if !held {
+			at = min(observed, now)
+		}
+		publishedAt[observed] = at
+	}
+	for _, fact := range w.facts {
+		settle(fact.observed)
+	}
+	for _, command := range w.commands {
+		if command.scoped != nil {
+			settle(command.scoped.Observed)
+		}
+	}
+	w.publishedAt = publishedAt
+}
+
+// timed returns the fact with the observation time under which it is published.
+func (w *world) timed(fact placedFact) placedFact {
+	if at, ok := w.publishedAt[fact.observed]; ok {
+		fact.observed = at
+	}
+	return fact
 }
 
 func (w *world) extra(slot, local, value string) {

@@ -231,7 +231,9 @@ func (session *roomSetpointSession) Begin(context.Context) (semdriver.Publicatio
 }
 func (session *roomSetpointSession) Prepare(mutate func(*semreg.PublicationBatch)) (semreg.PublicationBatch, error) {
 	batch := semreg.PublicationBatch{}
-	mutate(&batch)
+	if mutate != nil {
+		mutate(&batch)
+	}
 	return batch, nil
 }
 func (session *roomSetpointSession) Stage(batch semreg.PublicationBatch) error {

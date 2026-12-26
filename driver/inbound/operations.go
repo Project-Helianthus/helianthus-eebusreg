@@ -423,7 +423,7 @@ func publicationRecords(scope Scope, current *world) (attachedBatch, error) {
 				return attachedBatch{}, err
 			}
 			if command.operation == withdrawCurveSlot {
-				fact, err := curveSlotCandidate(scope, command, ids[command.slot])
+				fact, err := curveSlotCandidate(scope, current, command, ids[command.slot])
 				if err != nil {
 					return attachedBatch{}, err
 				}
@@ -438,7 +438,7 @@ func publicationRecords(scope Scope, current *world) (attachedBatch, error) {
 	}, nil
 }
 
-func curveSlotCandidate(scope Scope, command commandRoute, vehicle semreg.ResourceID) (semreg.FactCandidate, error) {
+func curveSlotCandidate(scope Scope, current *world, command commandRoute, vehicle semreg.ResourceID) (semreg.FactCandidate, error) {
 	series, err := seriesIndexDimension(curveSeriesDim, command.scoped.Series)
 	if err != nil {
 		return semreg.FactCandidate{}, err
@@ -447,13 +447,13 @@ func curveSlotCandidate(scope Scope, command commandRoute, vehicle semreg.Resour
 	if err != nil {
 		return semreg.FactCandidate{}, err
 	}
-	sample, err := sampleOf(scope, placedFact{
+	sample, err := sampleOf(scope, current.timed(placedFact{
 		path: command.path, device: command.device, slot: command.slot, fact: curveSlotKey,
 		feature: command.feature, operation: command.operation, generation: command.generation,
 		native: strconv.FormatUint(*command.scoped.Slot, 10), unit: "unit.one", quantity: slot.Value.Quantity,
 		availability: semreg.AvailabilityAvailable, freshness: semreg.FreshnessFresh,
 		observed: command.scoped.Observed, revision: uint64(command.scoped.Observed), policy: "policy.eebus_aggregate",
-	}, driver.Source{}, vehicle)
+	}), driver.Source{}, vehicle)
 	sample.Candidate.Key.Dimensions = append([]semreg.Dimension{series, slot}, sample.Candidate.Key.Dimensions...)
 	return sample.Candidate, err
 }
@@ -475,7 +475,7 @@ func factRecords(scope Scope, current *world, ids map[string]semreg.ResourceID) 
 		if !admittedSample(fact) {
 			continue
 		}
-		sample, err := sampleOf(scope, fact, current.sourceOf(scope, fact, ids), ids[fact.slot])
+		sample, err := sampleOf(scope, current.timed(fact), current.sourceOf(scope, fact, ids), ids[fact.slot])
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -721,7 +721,7 @@ func (p *Publisher) remember(remotes []Remote) {
 	}
 }
 
-func (p *Publisher) stageWrites(native driver.NativeRegistry, current *world) error {
+func (p *Publisher) stageWrites(native driver.NativeRegistry, current *world, ids map[string]semreg.ResourceID) error {
 	if len(current.writes) == 0 {
 		return nil
 	}
@@ -730,7 +730,6 @@ func (p *Publisher) stageWrites(native driver.NativeRegistry, current *world) er
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
-	ids := current.ids
 	for _, key := range keys {
 		call := current.writes[key]
 		if call.limits != nil {

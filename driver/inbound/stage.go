@@ -13,7 +13,7 @@ type matchAdmission interface {
 	AdmitMatch(driver.MatchClaim) error
 }
 
-func stage(ctx context.Context, session driver.Session, publisher *Publisher, current *world, result *Result) error {
+func stage(ctx context.Context, session driver.Session, publisher *Publisher, full, current *world, result *Result) error {
 	if session == nil || session.Publisher() == nil || session.Native() == nil {
 		return errors.New("inbound: session publisher and namespace are required")
 	}
@@ -34,8 +34,21 @@ func stage(ctx context.Context, session driver.Session, publisher *Publisher, cu
 	if err != nil {
 		return fail(ctx, tx, err)
 	}
+	leaving, devices, err := publisher.kept.leaving(scope, full, current, publisher.linking.linkedUnits(session))
+	if err != nil {
+		return fail(ctx, tx, err)
+	}
+	clock, err := session.Prepare(nil)
+	if err != nil {
+		return fail(ctx, tx, err)
+	}
+	full.settleObservationTimes(publisher.world, clock.ObservedAt)
+	current.publishedAt = full.publishedAt
 	attached, err := publicationRecords(scope, current)
 	if err != nil {
+		return fail(ctx, tx, err)
+	}
+	if err := attached.keepDevices(scope, devices); err != nil {
 		return fail(ctx, tx, err)
 	}
 	source, err := sourceDescriptor()
@@ -43,6 +56,8 @@ func stage(ctx context.Context, session driver.Session, publisher *Publisher, cu
 		return fail(ctx, tx, err)
 	}
 	batch, err := session.Prepare(func(batch *semreg.PublicationBatch) {
+		resources = publisher.kept.resources(resources, leaving, batch.SourceEpochID)
+		withdrawals = append(withdrawals, publisher.kept.relationWithdrawals(leaving)...)
 		if len(resources) > 0 {
 			batch.ResourceUpserts = resources
 		}
@@ -53,8 +68,8 @@ func stage(ctx context.Context, session driver.Session, publisher *Publisher, cu
 			batch.RelationWithdrawals = withdrawals
 		}
 		attached.apply(batch)
-		batch.FactWithdrawals = append(batch.FactWithdrawals, current.factWithdrawals(scope, publisher.world)...)
-		if len(batch.ResourceUpserts) > 0 || len(batch.FactUpserts) > 0 || len(batch.BindingUpserts) > 0 || len(batch.RelationUpserts) > 0 {
+		batch.FactWithdrawals = append(batch.FactWithdrawals, current.factWithdrawals(scope, publisher.shown)...)
+		if current != full || len(batch.ResourceUpserts) > 0 || len(batch.FactUpserts) > 0 || len(batch.BindingUpserts) > 0 || len(batch.RelationUpserts) > 0 {
 			source.SourceID = batch.SourceID
 			source.SourceEpochID = batch.SourceEpochID
 			batch.SourceUpserts = []semreg.SourceDescriptor{source}
@@ -87,7 +102,7 @@ func stage(ctx context.Context, session driver.Session, publisher *Publisher, cu
 	if err := publisher.bindExecutors(session, tx, result.Routes); err != nil {
 		return fail(ctx, tx, err)
 	}
-	if err := publisher.stageMembers(session.Native(), current, result); err != nil {
+	if err := publisher.stageMembers(session.Native(), full, current, result); err != nil {
 		return fail(ctx, tx, err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -211,7 +226,7 @@ func (w *world) stageFacts(tx driver.PublicationTransaction, scope Scope) error 
 		if err := tx.DeclareSource(source); err != nil {
 			return err
 		}
-		sample, err := sampleOf(scope, fact, source, ids[fact.slot])
+		sample, err := sampleOf(scope, w.timed(fact), source, ids[fact.slot])
 		if err != nil {
 			return err
 		}
@@ -248,8 +263,8 @@ func (w *world) stageLinks(tx driver.PublicationTransaction, scope Scope) error 
 	return nil
 }
 
-func (p *Publisher) stageMembers(native driver.NativeRegistry, current *world, result *Result) error {
-	ids := current.ids
+func (p *Publisher) stageMembers(native driver.NativeRegistry, current, shown *world, result *Result) error {
+	ids := shown.ids
 	slots := make([]string, 0, len(current.extras))
 	for slot := range current.extras {
 		slots = append(slots, slot)
@@ -275,7 +290,7 @@ func (p *Publisher) stageMembers(native driver.NativeRegistry, current *world, r
 			}
 		}
 	}
-	if err := p.stageWrites(native, current); err != nil {
+	if err := p.stageWrites(native, current, ids); err != nil {
 		return err
 	}
 	p.stampMembers(result)
@@ -361,6 +376,9 @@ func (w *world) sourceOf(scope Scope, fact placedFact, ids map[string]semreg.Res
 	}
 	if producer == "" {
 		producer = ids[w.identitySlot(fact.device)]
+	}
+	if producer == "" {
+		producer = ids[fact.slot]
 	}
 	return driver.Source{
 		For:      driver.Element{Subject: scope.ref(ids[fact.slot]), Key: factKey(fact.fact, ids[fact.slot])},

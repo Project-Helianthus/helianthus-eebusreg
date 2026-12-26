@@ -18,6 +18,7 @@ import (
 	"time"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/inbound"
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/base"
 	"github.com/Project-Helianthus/helianthus-eebusreg/eebusraw"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
@@ -263,6 +264,7 @@ func (instance *peerInstance) Start(ctx context.Context, session semdriver.Sessi
 		if err := checkResourceScope(session, instance.key); err != nil {
 			return startFailure{instance.abortStart(err)}
 		}
+		monitoring.links = configuredPeerLinks(instance.config)
 		if err := monitoring.start(session); err != nil {
 			return startFailure{instance.abortStart(err)}
 		}
@@ -566,6 +568,10 @@ func detachRuntimeConfig(config eebusruntime.Config) eebusruntime.Config {
 	for index := range config.OutputVehiclePeers {
 		config.OutputVehiclePeers[index].RemoteEntity = append([]uint(nil), config.OutputVehiclePeers[index].RemoteEntity...)
 	}
+	config.RemoteLinks = slices.Clone(config.RemoteLinks)
+	for index := range config.RemoteLinks {
+		config.RemoteLinks[index].RemoteEntity = slices.Clone(config.RemoteLinks[index].RemoteEntity)
+	}
 	return config
 }
 
@@ -578,6 +584,7 @@ var runtimeOptionKeys = map[string]struct{}{
 	"MutationLabProfiles":       {},
 	"OutputPowerLimitFallbacks": {},
 	"OutputVehiclePeers":        {},
+	"RemoteLinks":               {},
 	"DiscoveryEnabled":          {},
 	"interfaces":                {},
 	"subnets":                   {},
@@ -602,7 +609,8 @@ func (instance *peerInstance) readPairingStatus(ctx context.Context) ([]byte, er
 		Status   string                        `json:"status"`
 		Reason   eebusruntime.AdminErrorCodeV1 `json:"reason,omitempty"`
 		Backoffs []backoff                     `json:"backoffs,omitempty"`
-	}{Status: snapshot.Status, Reason: snapshot.DegradedCode}
+		Links    []inbound.LinkStatus          `json:"remote_links,omitempty"`
+	}{Status: snapshot.Status, Reason: snapshot.DegradedCode, Links: instance.linkStatus()}
 	for _, partner := range snapshot.Trusted {
 		if partner.RetryState == "BACKOFF_ACTIVE" {
 			status.Backoffs = append(status.Backoffs, backoff{SKI: partner.SKI, Deadline: partner.RetryDeadline})
