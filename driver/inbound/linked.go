@@ -408,7 +408,7 @@ func (p *Publisher) linkCandidates(batch semreg.PublicationBatch, link entityLin
 			return nil, err
 		}
 		candidates := []semreg.FactCandidate{sample.Candidate}
-		if choices, ok := roomChoiceSample(fact, sample); ok {
+		if choices, ok := modeChoiceSample(fact, sample, p.world.settings[fact.path].modes); ok {
 			choices.Candidate.Key = factKey(string(choices.Candidate.Key.FactID), link.resource)
 			candidates = append(candidates, choices.Candidate)
 		}
