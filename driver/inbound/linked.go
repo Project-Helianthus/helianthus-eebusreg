@@ -81,8 +81,6 @@ type linkOwner struct {
 type linkedPublication struct {
 	owner     linkOwner
 	bound     bool
-	described bool
-	started   semreg.TimePoint
 	revisions map[semreg.CandidateID]uint64
 	// live holds the signature of each published candidate. It is empty when a
 	// commit failed and the host may or may not hold the candidate.
@@ -497,24 +495,13 @@ func (p *Publisher) publishLink(ctx context.Context, session driver.Session, pub
 			if !state.bound {
 				declare = &semreg.NativeBinding{BindingID: binding, NativeResource: proof}
 			}
-			if !state.described {
-				source, err := sourceDescriptor()
-				if err != nil {
-					return err
-				}
-				if state.started == (semreg.TimePoint{}) {
-					state.started = batch.ObservedAt
-				}
-				source.StartedAt = state.started
-				batch.SourceUpserts = []semreg.SourceDescriptor{source}
-			}
 		}
 		batch.FactWithdrawals = slices.Clone(withdrawals)
 		if err := plan.commit(ctx, publication, session.Native().Root(), link.resource, batch, declare); err != nil {
 			return err
 		}
 		if len(upserts) > 0 {
-			state.bound, state.described = true, true
+			state.bound = true
 		}
 		return nil
 	}

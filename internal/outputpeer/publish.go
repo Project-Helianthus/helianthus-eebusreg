@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 	"strconv"
@@ -43,7 +44,6 @@ type Value = struct {
 type Publisher struct {
 	mu      sync.Mutex
 	session semdriver.ObservationSession
-	sources map[peerPublicationSource]bool
 	peers   map[vehiclePeerRole]vehiclePeerSource
 }
 
@@ -67,16 +67,16 @@ type vehiclePeerSource struct {
 
 // NewPublisher creates the publisher for one managed observer session.
 func NewPublisher(session semdriver.ObservationSession) *Publisher {
-	return &Publisher{
-		session: session, sources: map[peerPublicationSource]bool{}, peers: map[vehiclePeerRole]vehiclePeerSource{},
-	}
+	return &Publisher{session: session, peers: map[vehiclePeerRole]vehiclePeerSource{}}
 }
 
 // Observe applies a diagnosis received on the selected native connection.
 func (p *Publisher) Observe(resource semreg.ResourceID, event Observation) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	_ = p.publish(context.Background(), resource, event)
+	if err := p.publish(context.Background(), resource, event); err != nil {
+		slog.Warn("eeBUS vehicle peer observation was not published", "resource", resource, "role", event.Role, "error", err)
+	}
 }
 
 // Current reports whether all requested fields belong to the selected live route.
@@ -142,16 +142,6 @@ func (p *Publisher) publish(ctx context.Context, resource semreg.ResourceID, eve
 		next.bound = true
 		declare = &semreg.NativeBinding{BindingID: binding, NativeResource: bindingProof}
 	}
-	if !p.sources[owner] {
-		sourceProof, err := peerDiagnosisEvidence("eebus vehicle peer diagnosis")
-		if err != nil {
-			return err
-		}
-		batch.SourceUpserts = []semreg.SourceDescriptor{{
-			ProtocolID: "protocol.eebus", ProfileID: "profile.eebus.vehicle_peer", ProfileVersion: "1.0.1",
-			RegistryEvidence: sourceProof, StartedAt: batch.ObservedAt, State: semreg.SourceCurrent, Revision: "1",
-		}}
-	}
 	evidence, err := peerDiagnosisEvidence(struct {
 		Route   string
 		Partial bool
@@ -194,7 +184,6 @@ func (p *Publisher) publish(ctx context.Context, resource semreg.ResourceID, eve
 	if err := eebusfacade.CommitObservation(ctx, publication, p.session.Native().Root(), resource, batch, declare); err != nil {
 		return err
 	}
-	p.sources[owner] = true
 	p.peers[role] = next
 	return nil
 }
