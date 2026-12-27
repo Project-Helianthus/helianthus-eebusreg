@@ -119,7 +119,7 @@ func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice) e
 	}
 	if notice.PairingLineage != ([32]byte{}) {
 		pairing := eebusfacade.InboundPairing{SKI: notice.SKI, Generation: notice.Generation, Lineage: notice.PairingLineage}
-		ctx := pairing.Context(context.Background(), notice.Commands)
+		ctx := pairing.Context(context.Background(), notice.Commands, notice.Settings...)
 		if err := monitoring.recordIdentity(monitoring.publisher.Apply(ctx, monitoring.session, []inbound.Remote{remote})); err != nil {
 			return err
 		}
@@ -131,7 +131,7 @@ func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice) e
 		}
 		return nil
 	}
-	ctx := eebusfacade.WithInboundCommands(context.Background(), notice.SKI, notice.Generation, notice.Commands)
+	ctx := eebusfacade.WithInboundCommands(context.Background(), notice.SKI, notice.Generation, notice.Commands, notice.Settings...)
 	if current.lineageRequired && (remote.Ready || notice.Generation != current.generation) {
 		return nil
 	}

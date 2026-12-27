@@ -404,7 +404,7 @@ func TestManagedChargingCommandDriverHandoff(t *testing.T) {
 	}
 	slot := uint64(3)
 	calls := 0
-	execute := func(context.Context, []semreg.TypedField) bool { calls++; return false }
+	execute := func(context.Context, []semreg.TypedField) (bool, *uint) { calls++; return false, nil }
 	notice := eebusfacade.RemoteSourceNotice{
 		Kind: eebusfacade.RemoteSourceQualifiedReadings, SKI: "synthetic-ev", Generation: 4,
 		Commands: []eebusfacade.QualifiedInboundCommand{

@@ -38,6 +38,8 @@ type remoteHeatingFeature struct {
 	relations               aggregateList[model.HvacSystemFunctionOperationModeRelationListDataType]
 	states                  aggregateList[model.HvacSystemFunctionListDataType]
 	overruns                aggregateList[model.HvacOverrunDescriptionListDataType]
+	overrunStates           aggregateList[model.HvacOverrunListDataType]
+	constraints             aggregateList[model.SetpointConstraintsListDataType]
 	labels                  aggregateList[model.DeviceClassificationUserDataType]
 	stamps                  map[uint]remoteRetainedValue
 }
@@ -67,9 +69,9 @@ func heatingFunctions(entityType model.EntityTypeType, featureType model.Feature
 	}
 	switch {
 	case entityType == model.EntityTypeTypeDHWCircuit && featureType == model.FeatureTypeTypeSetpoint:
-		return []model.FunctionType{model.FunctionTypeSetpointDescriptionListData, model.FunctionTypeSetpointListData}
+		return []model.FunctionType{model.FunctionTypeSetpointDescriptionListData, model.FunctionTypeSetpointConstraintsListData, model.FunctionTypeSetpointListData}
 	case entityType == model.EntityTypeTypeDHWCircuit && featureType == model.FeatureTypeTypeHvac:
-		return append(systemFunction, model.FunctionTypeHvacOverrunDescriptionListData)
+		return append(systemFunction, model.FunctionTypeHvacOverrunDescriptionListData, model.FunctionTypeHvacOverrunListData)
 	case entityType == model.EntityTypeTypeHvacRoom && featureType == model.FeatureTypeTypeHvac:
 		return systemFunction
 	case featureType == model.FeatureTypeTypeMeasurement && (entityType == model.EntityTypeTypeDHWCircuit ||
@@ -159,6 +161,10 @@ func (stored *remoteHeatingFeature) retain(payload spineapi.EventPayload, observ
 		}
 	case *model.HvacOverrunDescriptionListDataType:
 		stored.overruns.retain(payload, session)
+	case *model.HvacOverrunListDataType:
+		stored.overrunStates.retain(payload, session)
+	case *model.SetpointConstraintsListDataType:
+		stored.constraints.retain(payload, session)
 	case *model.DeviceClassificationUserDataType:
 		stored.labels.retain(payload, session)
 		stored.stamps[0] = observed
@@ -179,6 +185,39 @@ func (useCases *remoteUseCases) qualifiedHeating(ski string, remote *remoteRetai
 	if isNilRawRuntimeValue(device) || device.Address() == nil || string(*device.Address()) != remote.deviceAddress {
 		return nil
 	}
+	entities := heatingEntities(device)
+	qualification := &heatingQualification{remote: remote, session: session}
+	if circuits := entities[model.EntityTypeTypeDHWCircuit]; len(circuits) == 1 {
+		qualification.hotWater(circuits[0])
+	}
+	if sensors := entities[model.EntityTypeTypeTemperatureSensor]; len(sensors) == 1 {
+		qualification.temperature(sensors[0], sensors[0], "outdoor_air_temperature",
+			model.CommodityTypeTypeAir, model.ScopeTypeTypeOutsideAirTemperature)
+	}
+	zones, rooms := entities[model.EntityTypeTypeHeatingZone], entities[model.EntityTypeTypeHvacRoom]
+	for _, room := range rooms {
+		qualification.room(room)
+	}
+	for index, zone := range zones {
+		room, ok := heatingRoomForZone(zone, zones, rooms)
+		if !ok && len(zones) == len(rooms) {
+			// Preserve positional readings when the topology gives no unique room.
+			room, ok = rooms[index], true
+		}
+		if ok {
+			qualification.zone(zone, room, index+1)
+		}
+	}
+	if len(qualification.out) == 0 {
+		return nil
+	}
+	if information := entities[model.EntityTypeTypeDeviceInformation]; len(information) == 1 {
+		qualification.identity(information[0])
+	}
+	return qualification.out
+}
+
+func heatingEntities(device spineapi.DeviceRemoteInterface) map[model.EntityTypeType][]spineapi.EntityRemoteInterface {
 	entities := make(map[model.EntityTypeType][]spineapi.EntityRemoteInterface)
 	for _, entity := range device.Entities() {
 		if !isNilRawRuntimeValue(entity) && entity.Address() != nil {
@@ -190,27 +229,46 @@ func (useCases *remoteUseCases) qualifiedHeating(ski string, remote *remoteRetai
 			return slices.Compare(left.Address().Entity, right.Address().Entity)
 		})
 	}
-	qualification := &heatingQualification{remote: remote, session: session}
-	if circuits := entities[model.EntityTypeTypeDHWCircuit]; len(circuits) == 1 {
-		qualification.hotWater(circuits[0])
+	return entities
+}
+
+func heatingRoomForZone(
+	zone spineapi.EntityRemoteInterface, zones, rooms []spineapi.EntityRemoteInterface,
+) (spineapi.EntityRemoteInterface, bool) {
+	address := zone.Address().Entity
+	room, unique := onlyRow(rooms, func(room spineapi.EntityRemoteInterface) bool {
+		return heatingChildOf(room, address)
+	})
+	// An explicit child takes precedence. Multiple children leave the zone ambiguous.
+	if room != nil {
+		return room, unique
 	}
-	if sensors := entities[model.EntityTypeTypeTemperatureSensor]; len(sensors) == 1 {
-		qualification.temperature(sensors[0], sensors[0], "outdoor_air_temperature",
-			model.CommodityTypeTypeAir, model.ScopeTypeTypeOutsideAirTemperature)
+	if len(address) < 2 {
+		return nil, false
 	}
-	zones, rooms := entities[model.EntityTypeTypeHeatingZone], entities[model.EntityTypeTypeHvacRoom]
-	if len(zones) == len(rooms) {
-		for index := range zones {
-			qualification.zone(zones[index], rooms[index], index+1)
+	parent := address[:len(address)-1]
+	if entity := zone.Device().Entity(parent); !isNilRawRuntimeValue(entity) && entity.EntityType() == model.EntityTypeTypeHeatingZone {
+		return nil, false
+	}
+	sibling := func(entity spineapi.EntityRemoteInterface) bool { return heatingChildOf(entity, parent) }
+	if _, uniqueZone := onlyRow(zones, sibling); !uniqueZone {
+		return nil, false
+	}
+	return onlyRow(rooms, sibling)
+}
+
+func heatingChildOf(entity spineapi.EntityRemoteInterface, parent []model.AddressEntityType) bool {
+	address := entity.Address().Entity
+	return len(address) > 1 && slices.Equal(parent, address[:len(address)-1])
+}
+
+func flatHeatingEntities(entities []spineapi.EntityRemoteInterface) bool {
+	for _, entity := range entities {
+		if len(entity.Address().Entity) != 1 {
+			return false
 		}
 	}
-	if len(qualification.out) == 0 {
-		return nil
-	}
-	if information := entities[model.EntityTypeTypeDeviceInformation]; len(information) == 1 {
-		qualification.identity(information[0])
-	}
-	return qualification.out
+	return true
 }
 
 func (qualification *heatingQualification) retained(entity spineapi.EntityRemoteInterface) *remoteRetainedEntity {
@@ -293,15 +351,18 @@ func (qualification *heatingQualification) temperature(
 		uint64(*stored.feature.Address().Feature), uint64(id), stored.stamps[uint(id)])
 }
 
-func (qualification *heatingQualification) hotWaterSetpoint(circuit spineapi.EntityRemoteInterface) {
+func (qualification *heatingQualification) hotWaterScalar(
+	circuit spineapi.EntityRemoteInterface,
+) (*remoteHeatingFeature, model.SetpointIdType, model.SetpointDataType, bool) {
+	var none model.SetpointDataType
 	stored, ok := qualification.source(circuit, model.FeatureTypeTypeSetpoint)
 	if !ok || !roomSetpointReadable(stored.feature, model.FunctionTypeSetpointDescriptionListData) ||
 		!roomSetpointReadable(stored.feature, model.FunctionTypeSetpointListData) {
-		return
+		return nil, 0, none, false
 	}
 	descriptions, values := stored.setpointDescriptions.current(qualification.session), stored.setpoints.current(qualification.session)
 	if descriptions == nil || values == nil {
-		return
+		return nil, 0, none, false
 	}
 	description, ok := onlyRow(descriptions.SetpointDescriptionData, func(row model.SetpointDescriptionDataType) bool {
 		return remoteDeref(row.ScopeType) == model.ScopeTypeTypeDhwTemperature
@@ -309,41 +370,57 @@ func (qualification *heatingQualification) hotWaterSetpoint(circuit spineapi.Ent
 	if !ok || description.SetpointId == nil || description.TimeTableId != nil ||
 		remoteDeref(description.Unit) != model.UnitOfMeasurementTypedegC ||
 		remoteDeref(description.SetpointType) != model.SetpointTypeTypeValueAbsolute {
-		return
+		return nil, 0, none, false
 	}
 	id := *description.SetpointId
 	value, ok := onlyRow(values.SetpointData, func(row model.SetpointDataType) bool {
 		return row.SetpointId != nil && *row.SetpointId == id
 	})
 	if !ok || value.Value == nil || value.Value.Number == nil || value.ValueMin != nil || value.ValueMax != nil || value.TimePeriod != nil {
+		return nil, 0, none, false
+	}
+	return stored, id, value, true
+}
+
+func (qualification *heatingQualification) hotWaterSetpoint(circuit spineapi.EntityRemoteInterface) {
+	stored, id, value, ok := qualification.hotWaterScalar(circuit)
+	if !ok {
 		return
 	}
 	qualification.emit(circuit, "dhw_temperature_setpoint", heatingNumber(nativeSetpointNumber(value.Value)),
 		string(model.UnitOfMeasurementTypedegC), uint64(*stored.feature.Address().Feature), uint64(id), stored.stamps[uint(id)])
 }
 
-func (qualification *heatingQualification) systemFunction(
-	target, origin spineapi.EntityRemoteInterface, functionType model.HvacSystemFunctionTypeType, modeField, overrunField string,
-) {
+func (qualification *heatingQualification) systemFunctionState(
+	origin spineapi.EntityRemoteInterface, functionType model.HvacSystemFunctionTypeType,
+) (*remoteHeatingFeature, model.HvacSystemFunctionIdType, model.HvacSystemFunctionDataType, bool) {
+	var none model.HvacSystemFunctionDataType
 	stored, ok := qualification.source(origin, model.FeatureTypeTypeHvac)
 	if !ok || !roomSetpointReadable(stored.feature, model.FunctionTypeHvacSystemFunctionDescriptionListData) ||
 		!roomSetpointReadable(stored.feature, model.FunctionTypeHvacSystemFunctionListData) {
-		return
+		return nil, 0, none, false
 	}
 	functions, states := stored.functions.current(qualification.session), stored.states.current(qualification.session)
 	if functions == nil || states == nil {
-		return
+		return nil, 0, none, false
 	}
 	description, ok := onlyRow(functions.HvacSystemFunctionDescriptionData, func(row model.HvacSystemFunctionDescriptionDataType) bool {
 		return remoteDeref(row.SystemFunctionType) == functionType
 	})
 	if !ok || description.SystemFunctionId == nil {
-		return
+		return nil, 0, none, false
 	}
 	id := *description.SystemFunctionId
 	state, ok := onlyRow(states.HvacSystemFunctionData, func(row model.HvacSystemFunctionDataType) bool {
 		return row.SystemFunctionId != nil && *row.SystemFunctionId == id
 	})
+	return stored, id, state, ok
+}
+
+func (qualification *heatingQualification) systemFunction(
+	target, origin spineapi.EntityRemoteInterface, functionType model.HvacSystemFunctionTypeType, modeField, overrunField string,
+) {
+	stored, id, state, ok := qualification.systemFunctionState(origin, functionType)
 	if !ok {
 		return
 	}
@@ -403,10 +480,13 @@ func (qualification *heatingQualification) hotWater(circuit spineapi.EntityRemot
 	qualification.systemFunction(circuit, circuit, model.HvacSystemFunctionTypeTypeDhw, "dhw_mode", "one_time_dhw")
 }
 
-func (qualification *heatingQualification) zone(zone, room spineapi.EntityRemoteInterface, number int) {
+func (qualification *heatingQualification) room(room spineapi.EntityRemoteInterface) {
 	qualification.temperature(room, room, "room_air_temperature",
 		model.CommodityTypeTypeAir, model.ScopeTypeTypeRoomAirTemperature)
 	qualification.systemFunction(room, room, model.HvacSystemFunctionTypeTypeHeating, "room_mode", "")
+}
+
+func (qualification *heatingQualification) zone(zone, room spineapi.EntityRemoteInterface, number int) {
 	qualification.temperature(zone, room, "air_temperature",
 		model.CommodityTypeTypeAir, model.ScopeTypeTypeRoomAirTemperature)
 	qualification.systemFunction(zone, room, model.HvacSystemFunctionTypeTypeHeating, "zone_mode", "")

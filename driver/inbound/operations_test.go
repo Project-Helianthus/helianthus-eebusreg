@@ -53,7 +53,7 @@ func routeCount(result Result, operationID string) int {
 func executorFor(t *testing.T, session *host, route driver.SettingRoute) driver.Executor {
 	t.Helper()
 	var exec driver.Executor
-	for i, declared := range session.routes {
+	for i, declared := range session.registered {
 		if declared.Owner.PathKey == route.Owner.PathKey && declared.Operation.ID == route.Operation.ID {
 			exec = session.executors[i]
 		}
@@ -652,7 +652,7 @@ func TestRoomChoicePublicationWithdrawsWithNativeMode(t *testing.T) {
 		CandidateID: id, Value: factValue(fact),
 	}}
 	sample.From.PathKey = path
-	choice, ok := roomChoiceSample(fact, sample)
+	choice, ok := modeChoiceSample(fact, sample, nil)
 	if !ok || choice.Candidate.Value == nil || len(choice.Candidate.Value.Symbols) != 1 ||
 		choice.Candidate.Value.Symbols[0].Token != "auto" || choice.Candidate.Key.FactID != roomModeSupported {
 		t.Fatalf("choice publication: %+v", choice)
@@ -672,9 +672,9 @@ func TestQualifiedCommandKeys(t *testing.T) {
 	connector := remote.Entities[0].Address
 	commands := []eebusfacade.QualifiedInboundCommand{
 		{Device: remote.Device, Operation: "evse.operation.set_allocated_current_phase", Feature: "LoadControl/4/7", Entity: connector, Connector: connector, Phase: "a",
-			Current: quantityValue("12", 0, "unit.ampere").Quantity, Execute: func(context.Context, []semreg.TypedField) bool { return false }},
+			Current: quantityValue("12", 0, "unit.ampere").Quantity, Execute: func(context.Context, []semreg.TypedField) (bool, *uint) { return false, nil }},
 		{Device: remote.Device, Operation: "energy.operation.modify_series_slot", Feature: "TimeSeries/5/7/3", Entity: connector, Connector: connector, Slot: new(uint64),
-			Execute: func(context.Context, []semreg.TypedField) bool { return false }},
+			Execute: func(context.Context, []semreg.TypedField) (bool, *uint) { return false, nil }},
 	}
 	*commands[1].Slot = 3
 	publisher, err := New(electricalScope("instance.charger"))
