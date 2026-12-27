@@ -186,14 +186,6 @@ func copyConstraint(value semreg.Value) semreg.Value {
 	return value
 }
 
-func temperatureSetting(operation string) bool {
-	return operation == "thermal.operation.set_dhw_temperature" || operation == "thermal.operation.set_temperature"
-}
-
-func temperatureCapability(id semreg.DefinitionID) bool {
-	return id == "thermal.capability.set_dhw_temperature" || id == "thermal.capability.set_temperature"
-}
-
 func operationRecords(scope Scope, current *world, ids map[string]semreg.ResourceID) ([]semreg.ServiceInstance, []semreg.CapabilityInstance, map[semreg.NativeBindingID]semreg.NativeBinding, error) {
 	services := map[semreg.ServiceInstanceID]semreg.ServiceInstance{}
 	capabilities := map[semreg.CapabilityInstanceID]semreg.CapabilityInstance{}

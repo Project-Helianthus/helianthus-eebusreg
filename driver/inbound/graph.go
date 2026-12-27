@@ -394,8 +394,7 @@ func (w *world) routableFact(fact placedFact) bool {
 	if fact.withdrawn || fact.operation == "" || fact.feature == "" || fact.generation == 0 {
 		return false
 	}
-	if temperatureSetting(fact.operation) && (fact.availability != semreg.AvailabilityAvailable ||
-		fact.freshness != semreg.FreshnessFresh) {
+	if fact.availability != semreg.AvailabilityAvailable || fact.freshness != semreg.FreshnessFresh {
 		return false
 	}
 	// Addressed native Setpoints require limits for this exact observation.

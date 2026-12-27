@@ -14,6 +14,7 @@ import (
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
 	eebusdriver "github.com/Project-Helianthus/helianthus-eebusreg/driver"
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/host"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/runtime/tree"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
@@ -357,8 +358,6 @@ func (h *settingHost) invoke(t *testing.T, operationID string, arguments ...semr
 
 func (h *settingHost) invokeOnce(t *testing.T, operationID string, arguments ...semreg.TypedField) semdriver.OperationResult {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(h.ctx, 30*time.Second)
-	defer cancel()
 	captured := h.capture(t)
 	route, ok := availableSettingRouteOf(captured, operationID)
 	if !ok {
@@ -381,6 +380,14 @@ func (h *settingHost) invokeOnce(t *testing.T, operationID string, arguments ...
 	if request == nil {
 		t.Fatalf("no capability for %s", operationID)
 	}
+	return h.dispatch(t, *request)
+}
+
+// dispatch hands one request to the host's public method for its operation.
+func (h *settingHost) dispatch(t *testing.T, request semdriver.OperationRequest) semdriver.OperationResult {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(h.ctx, 30*time.Second)
+	defer cancel()
 	segment, err := tree.DefinitionSegment(request.Operation)
 	requireIdentity(t, err)
 	cut, err := h.site.Cut(ctx)
@@ -391,7 +398,7 @@ func (h *settingHost) invokeOnce(t *testing.T, operationID string, arguments ...
 			Node: tree.NodePath{Installation: "installation.synthetic"}, Facet: tree.KeywordMethods, Domain: tree.KeywordSem,
 			Segment: segment,
 		}.String()),
-		Input: tree.Input{Request: request},
+		Input: tree.Input{Request: &request},
 	})
 	requireIdentity(t, err)
 	receipt, err := h.site.Invoke(ctx, prepared)
@@ -399,7 +406,7 @@ func (h *settingHost) invokeOnce(t *testing.T, operationID string, arguments ...
 	outcome, err := h.site.WaitOutcome(ctx, receipt.ID)
 	requireIdentity(t, err)
 	if outcome.Operation == nil {
-		t.Fatalf("%s: outcome %+v", operationID, outcome)
+		t.Fatalf("%s: outcome %+v", request.Operation.ID, outcome)
 	}
 	return *outcome.Operation
 }
@@ -689,7 +696,8 @@ func TestPairedPeerTemperatureSettingsSurviveReconnect(t *testing.T) {
 	h := openSettingHost(t, ctx, func(peer *settingPeer) { features = peer.serveHeating(t, true) })
 	const water = "thermal.setpoint.dhw_temperature_setpoint"
 	const zone = "thermal.setpoint.temperature_setpoint"
-	h.awaitRoutes(t, setWaterTemperature, setZoneTemperature)
+	settings := []string{setWaterTemperature, setZoneTemperature, setWaterMode, setOneTimeWater, setZoneMode, setRoomMode}
+	h.awaitRoutes(t, settings...)
 	h.accepted(t, setWaterTemperature, settingQuantity(water, "32315", -2, "unit.kelvin"))
 	h.published(t, water, "32315e-2")
 	h.accepted(t, setZoneTemperature, settingQuantity(zone, "29465", -2, "unit.kelvin"))
@@ -697,7 +705,7 @@ func TestPairedPeerTemperatureSettingsSurviveReconnect(t *testing.T) {
 
 	before := h.capture(t)
 	old := map[string]semreg.CapabilityInstance{}
-	for _, id := range []string{setWaterTemperature, setZoneTemperature} {
+	for _, id := range settings {
 		route, ok := availableSettingRouteOf(before, id)
 		capability := settingCapabilityOf(before, route.Route.CapabilityInstance)
 		if !ok {
@@ -726,7 +734,7 @@ func TestPairedPeerTemperatureSettingsSurviveReconnect(t *testing.T) {
 		}
 	}
 	h.connect(t, hostSKI)
-	h.awaitRoutes(t, setWaterTemperature, setZoneTemperature)
+	h.awaitRoutes(t, settings...)
 	reconnected := h.capture(t)
 	for id, previous := range old {
 		route, ok := availableSettingRouteOf(reconnected, id)
@@ -752,6 +760,137 @@ func TestPairedPeerTemperatureSettingsSurviveReconnect(t *testing.T) {
 	const outside = "semantic.operation.reason.outside_limit "
 	h.notSent(t, setWaterTemperature, outside+"max=33315e-2 unit.kelvin", settingQuantity(water, "33415", -2, "unit.kelvin"))
 	h.notSent(t, setZoneTemperature, outside+"min=27815e-2 unit.kelvin", settingQuantity(zone, "27715", -2, "unit.kelvin"))
+
+	h.accepted(t, setWaterMode, settingSymbol("thermal.mode.dhw", "off"))
+	h.published(t, "thermal.mode.dhw", "off")
+	h.accepted(t, setZoneMode, settingSymbol("thermal.mode.zone", "on"))
+	h.published(t, "thermal.mode.zone", "on")
+	h.accepted(t, setOneTimeWater, settingSymbol("thermal.overrun.one_time_dhw", "active"))
+	h.published(t, "thermal.overrun.one_time_dhw", "active")
+	if functionMode(features.water) != 2 || functionMode(features.room) != 1 ||
+		overrunStatus(features.water) != model.HvacOverrunStatusTypeActive {
+		t.Fatal("the peer did not receive the new modes after reconnect")
+	}
+}
+
+// outputPort hands the requests of the eeBUS output relay to the host.
+type outputPort struct {
+	t *testing.T
+	h *settingHost
+}
+
+func (port outputPort) Invoke(_ context.Context, request semdriver.OperationRequest) (semdriver.OperationResult, error) {
+	return port.h.dispatch(port.t, request), nil
+}
+
+func (port outputPort) InvokeCallBound(ctx context.Context, request semdriver.OperationRequest) (semdriver.OperationResult, error) {
+	return port.Invoke(ctx, request)
+}
+
+// outputWrite sends one phase current as the eeBUS output does for a peer write.
+func (h *settingHost) outputWrite(t *testing.T, operationID, scenario string, arguments []semreg.TypedField) operations.Outcome {
+	t.Helper()
+	relay := operations.NewRelay()
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		cut := h.capture(t)
+		route, ok := availableSettingRouteOf(cut, operationID)
+		if !ok {
+			t.Fatalf("no setting route for %s", operationID)
+		}
+		var capture operations.Capture
+		for _, snapshot := range cut.Snapshots {
+			for _, capability := range snapshot.Capabilities {
+				if capability.InstanceID == route.Route.CapabilityInstance {
+					capture.Snapshot = snapshot
+				}
+			}
+		}
+		outcome, err := relay.PeerWrite(h.ctx, outputPort{t: t, h: h}, capture, route.Operation, arguments,
+			string(route.For.Subject.ID), operations.Budget{Timeout: 15 * time.Second}, "CEM", scenario)
+		requireIdentity(t, err)
+		if outcome.Delivery != operation.DeliveryNotSent || !strings.HasSuffix(outcome.Reason, "admission:revision_conflict") ||
+			time.Now().After(deadline) {
+			return outcome
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func availableSettingCapabilities(cut semdriver.SemanticCut, definition string) []semreg.CapabilityInstance {
+	var out []semreg.CapabilityInstance
+	for _, snapshot := range cut.Snapshots {
+		for _, capability := range snapshot.Capabilities {
+			if string(capability.Definition.ID) == definition && capability.Availability == semreg.AvailabilityAvailable {
+				out = append(out, capability)
+			}
+		}
+	}
+	return out
+}
+
+func TestPairedPeerPhaseCurrentSettingsSurviveReconnect(t *testing.T) {
+	if !runSettingProof(t, "TestPairedPeerPhaseCurrentSettingsSurviveReconnect") {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	var loadControl spineapi.FeatureLocalInterface
+	h := openSettingHost(t, ctx, func(peer *settingPeer) { loadControl = peer.serveCharger(t, true) })
+	const allocated, recommended = "evse.limit.allocated_current_phase", "evse.limit.recommended_current_phase"
+	definitions := map[string]string{
+		setAllocated:   "evse.capability.set_allocated_current_phase",
+		setRecommended: "evse.capability.set_recommended_current_phase",
+	}
+	h.awaitRoutes(t, setAllocated, setRecommended)
+	before := map[string]semreg.CapabilityInstance{}
+	for id, definition := range definitions {
+		found := availableSettingCapabilities(h.capture(t), definition)
+		if len(found) != 1 {
+			t.Fatalf("%s before disconnect = %+v, want one", definition, found)
+		}
+		before[id] = found[0]
+	}
+
+	hostSKI := h.disconnect(t)
+	disconnected := h.capture(t)
+	for id, definition := range definitions {
+		if found := availableSettingCapabilities(disconnected, definition); len(found) != 0 ||
+			settingCapabilityOf(disconnected, before[id].InstanceID).Availability != semreg.AvailabilityWithdrawn {
+			t.Fatalf("%s was not withdrawn on disconnect: %+v", definition, found)
+		}
+	}
+	h.connect(t, hostSKI)
+	h.awaitRoutes(t, setAllocated, setRecommended)
+	reconnected := h.capture(t)
+	for id, definition := range definitions {
+		found := availableSettingCapabilities(reconnected, definition)
+		if len(found) != 1 || found[0].InstanceID == before[id].InstanceID {
+			t.Fatalf("%s after reconnect = %+v, want one fresh capability", definition, found)
+		}
+	}
+
+	for _, write := range []struct {
+		operation, scenario, fact, amperes string
+		limit                              model.LoadControlLimitIdType
+		current                            float64
+	}{
+		{setAllocated, "OPEV-003", allocated, "13", 1, 13},
+		{setRecommended, "OSCEV-003", recommended, "7", 2, 7},
+	} {
+		sent := h.peer.writes.Load()
+		outcome := h.outputWrite(t, write.operation, write.scenario, settingPhase(write.fact, write.amperes))
+		if outcome.Reply != operations.ReplyACK || outcome.Delivery != operation.DeliverySent {
+			t.Fatalf("%s through the output = %+v, want an accepted write", write.operation, outcome)
+		}
+		if got := h.peer.writes.Load(); got != sent+1 {
+			t.Fatalf("%s: native writes = %d, want 1", write.operation, got-sent)
+		}
+		if got := phaseCurrent(loadControl, write.limit); got != write.current {
+			t.Fatalf("%s at the peer = %v, want %v", write.operation, got, write.current)
+		}
+		h.presentPublished(t, write.fact, write.amperes+"e0")
+	}
 }
 
 func TestPairedPeerWithoutLimitsReceivesHeatingSettings(t *testing.T) {

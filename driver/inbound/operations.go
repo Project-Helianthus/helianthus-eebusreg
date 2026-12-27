@@ -525,9 +525,9 @@ func entityOfPath(path string) string {
 }
 
 type publishedCapability struct {
-	content         string
-	revision        uint64
-	temperatureBase semreg.CapabilityInstanceID
+	content  string
+	revision uint64
+	base     semreg.CapabilityInstanceID
 }
 
 type routeDeclaration struct {
@@ -587,11 +587,12 @@ func (p *Publisher) declarations(routes []driver.SettingRoute, capabilities []se
 	for _, capability := range capabilities {
 		present[capability.InstanceID] = true
 	}
-	// Thermal upserts require available capabilities. Withdraw an unqualified
-	// temperature setting and reserve a new instance for its next qualification.
+	// Only qualified settings are upserted. Withdraw a setting that this
+	// publication no longer offers and reserve a new instance for its next
+	// qualification.
 	for _, previous := range p.published {
-		if base := previous.temperatureBase; base != "" && !present[base] {
-			changed[base] = true
+		if !present[previous.base] {
+			changed[previous.base] = true
 		}
 	}
 	for _, route := range routes {
@@ -646,9 +647,7 @@ func (p *Publisher) declarations(routes []driver.SettingRoute, capabilities []se
 		if !ok || published.content != string(content) {
 			published.content = string(content)
 			published.revision++
-			if temperatureCapability(revised.Definition.ID) {
-				published.temperatureBase = base
-			}
+			published.base = base
 			out.published[revised.InstanceID] = published
 		}
 		out.capabilities[i].Revision = semreg.Uint64(strconv.FormatUint(published.revision, 10))
