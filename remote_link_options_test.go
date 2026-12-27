@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -161,6 +162,20 @@ type linkFixtureSite struct {
 // not plugged in.
 func openLinkFixture(t *testing.T, stateDir string, links []inbound.Link, grants []runtime.ObservationGrant, observed ...inbound.Remote) *linkFixtureSite {
 	t.Helper()
+	return openLinkFixtureWithClock(t, stateDir, links, grants, nil, observed...)
+}
+
+type linkFixtureClock struct {
+	now atomic.Int64
+}
+
+func (c *linkFixtureClock) Now() time.Time                       { return time.Unix(0, c.now.Load()) }
+func (*linkFixtureClock) Sample() (uint64, error)                { return 1, nil }
+func (*linkFixtureClock) Anchor(uint64) ([]byte, error)          { return []byte{1}, nil }
+func (*linkFixtureClock) Elapsed([]byte, uint64) (uint64, error) { return 0, nil }
+
+func openLinkFixtureWithClock(t *testing.T, stateDir string, links []inbound.Link, grants []runtime.ObservationGrant, clock *linkFixtureClock, observed ...inbound.Remote) *linkFixtureSite {
+	t.Helper()
 	remote := linkFixtureRemote(linkFixtureUnit, linkFixtureSKI, "11")
 	if len(observed) > 0 {
 		remote = observed[0]
@@ -170,11 +185,15 @@ func openLinkFixture(t *testing.T, stateDir string, links []inbound.Link, grants
 	initial, recorder := new(sync.Mutex), &linkRecorder{}
 	native := linkFixtureFactory{kind: "fixture.charger", recorder: recorder, remote: linkFixtureRemote(linkFixtureNative, "synthetic-native", "10"), initial: initial, started: make(chan linkFixtureInstance, 1)}
 	unit := linkFixtureFactory{kind: "fixture.unit", recorder: recorder, remote: remote, links: links, initial: initial, started: make(chan linkFixtureInstance, 1)}
-	site, err := host.Open(ctx, host.Config{
+	config := host.Config{
 		InstallationKey: "remote-link-fixture", BridgeID: "bridge.link", StateDir: stateDir,
 		Instances:         []host.InstanceConfig{{Kind: native.kind, Instance: "wallbox", Enabled: true}, {Kind: unit.kind, Instance: "paired", Enabled: true}},
 		ObservationGrants: grants,
-	}, native, unit)
+	}
+	if clock != nil {
+		config.Clock = clock
+	}
+	site, err := host.Open(ctx, config, native, unit)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -655,6 +674,46 @@ func TestRemoteLinkObservationAheadOfTheHostClockIsPublished(t *testing.T) {
 			}
 			fixture.close()
 		}
+	}
+}
+
+func TestRemoteLinkCapturesHeldFactAfterHostClockRollback(t *testing.T) {
+	for _, mode := range []string{"linked", "own"} {
+		t.Run(mode, func(t *testing.T) {
+			world := newLinkWorld(t, 10)
+			now := time.Now()
+			clock := &linkFixtureClock{}
+			clock.now.Store(now.Add(3 * time.Minute).UnixNano())
+			remote := linkFixtureRemote(linkFixtureUnit, linkFixtureSKI, "11")
+			readings := remote.Entities[0].Readings
+			readings[2].ObservedUnix = now.Add(2 * time.Minute).UnixNano()
+			readings[3].ObservedUnix = readings[2].ObservedUnix
+			links, grants, device := world.links, world.grants, linkFixtureNative
+			wantCurrent, wantPower := []string{"12e0", "1e1"}, []string{"11e2", "1e3"}
+			if mode == "own" {
+				links, grants, device = nil, nil, linkFixtureUnit
+				wantCurrent, wantPower = []string{"12e0"}, []string{"11e2"}
+			}
+			fixture := openLinkFixtureWithClock(t, world.stateDir, links, grants, clock, remote)
+			initial := fixture.graph()
+			phase := initial.resource(t, device, "resource.phase")
+			requireCandidates(t, initial.on([]semreg.ResourceID{phase}), len(wantCurrent))
+
+			clock.now.Store(now.Add(time.Minute).UnixNano())
+			// The snapshot still reports power with its original value and time.
+			readings[2].Text = "12"
+			readings[2].ObservedUnix = clock.now.Load()
+			if _, err := fixture.unit.publisher.Apply(fixture.ctx, fixture.unit.session, []inbound.Remote{remote}); err != nil {
+				t.Fatal(err)
+			}
+			graph := fixture.graph()
+			if got := graph.values(phase, "evse.ac.current"); !slices.Equal(got, wantCurrent) {
+				t.Fatalf("phase current after rollback = %v, want %v", got, wantCurrent)
+			}
+			if got := graph.values(phase, "evse.ac.active_power"); !slices.Equal(got, wantPower) {
+				t.Fatalf("held phase power after rollback = %v, want %v", got, wantPower)
+			}
+		})
 	}
 }
 

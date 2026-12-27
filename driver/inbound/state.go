@@ -25,7 +25,8 @@ type world struct {
 	targets          map[string]callTarget
 	// publishedAt maps the time of each held observation to the time under which
 	// it is published.
-	publishedAt map[int64]int64
+	publishedAt      map[int64]int64
+	curvePublishedAt map[int64]int64
 }
 
 type pairedGeneration struct {
@@ -143,6 +144,7 @@ func (w *world) clone() *world {
 		next.targets[path] = target
 	}
 	next.publishedAt = maps.Clone(w.publishedAt)
+	next.curvePublishedAt = maps.Clone(w.curvePublishedAt)
 	return next
 }
 
@@ -180,33 +182,41 @@ func (w *world) settleFactRevisions(previous *world) {
 	}
 }
 
-// settleObservationTimes publishes a new observation no later than the host's
-// clock. The clock can be set back while the driver keeps earlier observation
-// times, and the host cannot read a cut that holds a later time. A held
-// observation keeps its publication time, because the host refuses a changed
-// record at the same revision.
+// settleObservationTimes keeps reading receipts at or before the host clock.
+// A correction to a held reading advances its revision so the host can replace
+// the candidate without a new reading from the remote.
 func (w *world) settleObservationTimes(previous *world, host semreg.TimePoint) {
 	now, err := strconv.ParseInt(string(host.UnixNanoseconds), 10, 64)
 	if err != nil {
 		return
 	}
 	publishedAt := map[int64]int64{}
-	settle := func(observed int64) {
-		at, held := previous.publishedAt[observed]
-		if !held {
-			at = min(observed, now)
+	for path, fact := range w.facts {
+		at := fact.observed
+		if held, ok := previous.publishedAt[fact.observed]; ok {
+			at = held
 		}
-		publishedAt[observed] = at
-	}
-	for _, fact := range w.facts {
-		settle(fact.observed)
-	}
-	for _, command := range w.commands {
-		if command.scoped != nil {
-			settle(command.scoped.Observed)
+		publishedAt[fact.observed] = min(at, now)
+		prior, ok := previous.facts[path]
+		if at > now && ok && fact.observed == prior.observed && fact.revision == prior.revision {
+			fact.revision++
+			w.facts[path] = fact
 		}
 	}
 	w.publishedAt = publishedAt
+	// Curve slot candidates use the command observation time as their revision.
+	curvePublishedAt := map[int64]int64{}
+	for _, command := range w.commands {
+		if command.scoped != nil {
+			observed := command.scoped.Observed
+			at, held := previous.curvePublishedAt[observed]
+			if !held {
+				at = min(observed, now)
+			}
+			curvePublishedAt[observed] = at
+		}
+	}
+	w.curvePublishedAt = curvePublishedAt
 }
 
 // timed returns the fact with the observation time under which it is published.

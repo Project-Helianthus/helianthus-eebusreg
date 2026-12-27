@@ -44,6 +44,12 @@ func stage(ctx context.Context, session driver.Session, publisher *Publisher, fu
 	}
 	full.settleObservationTimes(publisher.world, clock.ObservedAt)
 	current.publishedAt = full.publishedAt
+	current.curvePublishedAt = full.curvePublishedAt
+	if current != full {
+		for path := range current.facts {
+			current.facts[path] = full.facts[path]
+		}
+	}
 	attached, err := publicationRecords(scope, current)
 	if err != nil {
 		return fail(ctx, tx, err)
@@ -290,7 +296,7 @@ func (p *Publisher) stageMembers(native driver.NativeRegistry, current, shown *w
 			}
 		}
 	}
-	if err := p.stageWrites(native, current, ids); err != nil {
+	if err := p.stageWrites(native, shown, ids); err != nil {
 		return err
 	}
 	p.stampMembers(result)

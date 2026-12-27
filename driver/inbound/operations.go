@@ -447,13 +447,17 @@ func curveSlotCandidate(scope Scope, current *world, command commandRoute, vehic
 	if err != nil {
 		return semreg.FactCandidate{}, err
 	}
-	sample, err := sampleOf(scope, current.timed(placedFact{
+	observed := command.scoped.Observed
+	if at, ok := current.curvePublishedAt[observed]; ok {
+		observed = at
+	}
+	sample, err := sampleOf(scope, placedFact{
 		path: command.path, device: command.device, slot: command.slot, fact: curveSlotKey,
 		feature: command.feature, operation: command.operation, generation: command.generation,
 		native: strconv.FormatUint(*command.scoped.Slot, 10), unit: "unit.one", quantity: slot.Value.Quantity,
 		availability: semreg.AvailabilityAvailable, freshness: semreg.FreshnessFresh,
-		observed: command.scoped.Observed, revision: uint64(command.scoped.Observed), policy: "policy.eebus_aggregate",
-	}), driver.Source{}, vehicle)
+		observed: observed, revision: uint64(command.scoped.Observed), policy: "policy.eebus_aggregate",
+	}, driver.Source{}, vehicle)
 	sample.Candidate.Key.Dimensions = append([]semreg.Dimension{series, slot}, sample.Candidate.Key.Dimensions...)
 	return sample.Candidate, err
 }
@@ -767,8 +771,9 @@ func (p *Publisher) writeMethod(slot, local string) driver.NativeMethod {
 		}
 		p.pass <- struct{}{}
 		call, ok := p.world.writes[slot+"\n"+local]
+		_, shown := p.shown.nodes[slot]
 		command := p.commands[call.ski]
-		blocked := !ok || call.feature == "" || command == nil
+		blocked := !ok || !shown || call.feature == "" || command == nil
 		if ok {
 			if _, stopped := p.world.stopped[call.ski][call.generation]; stopped {
 				blocked = true
