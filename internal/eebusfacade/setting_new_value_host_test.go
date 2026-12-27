@@ -407,8 +407,15 @@ func (h *settingHost) invokeOnce(t *testing.T, operationID string, arguments ...
 // published waits until the fact carries the value the peer reads back.
 func (h *settingHost) published(t *testing.T, factID string, want string) {
 	t.Helper()
+	h.publishedRevision(t, factID, want, 0)
+}
+
+func (h *settingHost) publishedRevision(t *testing.T, factID string, want string, minimum uint64) uint64 {
+	t.Helper()
 	deadline, cancel := context.WithTimeout(h.ctx, 15*time.Second)
 	defer cancel()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
 	var seen []string
 	for {
 		seen = seen[:0]
@@ -418,26 +425,32 @@ func (h *settingHost) published(t *testing.T, factID string, want string) {
 					continue
 				}
 				for _, candidate := range envelope.Candidates {
+					var value string
 					switch {
 					case candidate.Value == nil:
+						continue
 					case candidate.Value.Quantity != nil:
 						number := candidate.Value.Quantity.Number
-						seen = append(seen, number.Coefficient+"e"+strconv.Itoa(int(number.Exponent10)))
+						value = number.Coefficient + "e" + strconv.Itoa(int(number.Exponent10))
 					case candidate.Value.Symbol != nil:
-						seen = append(seen, candidate.Value.Symbol.Token)
+						value = candidate.Value.Symbol.Token
+					default:
+						continue
 					}
+					revision, err := strconv.ParseUint(string(candidate.Revision), 10, 64)
+					requireIdentity(t, err)
+					if value == want && revision >= minimum {
+						return revision
+					}
+					seen = append(seen, value+" at revision "+string(candidate.Revision))
 				}
 			}
 		}
-		for _, value := range seen {
-			if value == want {
-				return
-			}
+		select {
+		case <-deadline.Done():
+			t.Fatalf("%s = %v, want %s at revision %d or later", factID, seen, want, minimum)
+		case <-ticker.C:
 		}
-		if deadline.Err() != nil {
-			t.Fatalf("%s = %v, want %s", factID, seen, want)
-		}
-		time.Sleep(100 * time.Millisecond)
 	}
 }
 
@@ -722,9 +735,13 @@ func TestPairedPeerTemperatureSettingsSurviveReconnect(t *testing.T) {
 			t.Fatalf("%s did not get a fresh capability in source epoch %s: %+v", id, previous.SourceEpochID, capability)
 		}
 	}
+	waterRevision := h.publishedRevision(t, water, "32315e-2", 0)
 	writes := h.peer.writes.Load()
 	h.requireAccepted(t, setWaterTemperature, writes, h.invokeOnce(t, setWaterTemperature, settingQuantity(water, "32415", -2, "unit.kelvin")))
-	h.published(t, water, "32415e-2")
+	// The subscribed peer notifies on approval and then answers the executor's
+	// follow-up read. Both observations advance the candidate even at the same
+	// temperature. Capture the zone request after the reply has been published.
+	h.publishedRevision(t, water, "32415e-2", waterRevision+2)
 	writes = h.peer.writes.Load()
 	h.requireAccepted(t, setZoneTemperature, writes, h.invokeOnce(t, setZoneTemperature, settingQuantity(zone, "29515", -2, "unit.kelvin")))
 	h.published(t, zone, "29515e-2")
