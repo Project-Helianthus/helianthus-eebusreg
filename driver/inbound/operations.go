@@ -525,9 +525,9 @@ func entityOfPath(path string) string {
 }
 
 type publishedCapability struct {
-	content     string
-	revision    uint64
-	temperature *semreg.CapabilityInstance
+	content         string
+	revision        uint64
+	temperatureBase semreg.CapabilityInstanceID
 }
 
 type routeDeclaration struct {
@@ -583,6 +583,17 @@ func (p *Publisher) declarations(routes []driver.SettingRoute, capabilities []se
 		out.revisions = map[semreg.CapabilityInstanceID]uint64{}
 	}
 	changed := map[semreg.CapabilityInstanceID]bool{}
+	present := make(map[semreg.CapabilityInstanceID]bool, len(capabilities))
+	for _, capability := range capabilities {
+		present[capability.InstanceID] = true
+	}
+	// Thermal upserts require available capabilities. Withdraw an unqualified
+	// temperature setting and reserve a new instance for its next qualification.
+	for _, previous := range p.published {
+		if base := previous.temperatureBase; base != "" && !present[base] {
+			changed[base] = true
+		}
+	}
 	for _, route := range routes {
 		base := route.Route.CapabilityInstance
 		key, content, err := declarationText(route, revisedInstance(base, p.revisions[base]))
@@ -621,12 +632,11 @@ func (p *Publisher) declarations(routes []driver.SettingRoute, capabilities []se
 		out.registrations = append(out.registrations, declaration.route)
 		out.known = append(out.known, known)
 	}
-	for i := range capabilities {
-		capabilities[i].InstanceID = revisedInstance(capabilities[i].InstanceID, out.revisions[capabilities[i].InstanceID])
-	}
-	out.capabilities = out.keepUnavailableTemperatures(capabilities)
+	out.capabilities = capabilities
 	for i := range out.capabilities {
 		revised := out.capabilities[i]
+		base := revised.InstanceID
+		revised.InstanceID = revisedInstance(base, out.revisions[base])
 		revised.Revision = "1"
 		content, err := semreg.CanonicalJSON(revised)
 		if err != nil {
@@ -637,11 +647,12 @@ func (p *Publisher) declarations(routes []driver.SettingRoute, capabilities []se
 			published.content = string(content)
 			published.revision++
 			if temperatureCapability(revised.Definition.ID) {
-				published.temperature = &revised
+				published.temperatureBase = base
 			}
 			out.published[revised.InstanceID] = published
 		}
 		out.capabilities[i].Revision = semreg.Uint64(strconv.FormatUint(published.revision, 10))
+		out.capabilities[i].InstanceID = revised.InstanceID
 	}
 	slices.SortFunc(out.capabilities, func(a, b semreg.CapabilityInstance) int {
 		return strings.Compare(string(a.InstanceID), string(b.InstanceID))

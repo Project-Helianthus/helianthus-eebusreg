@@ -270,10 +270,20 @@ func openSettingHost(t *testing.T, ctx context.Context, serve func(*settingPeer)
 
 func (h *settingHost) reconnect(t *testing.T) {
 	t.Helper()
+	h.connect(t, h.disconnect(t))
+}
+
+func (h *settingHost) disconnect(t *testing.T) string {
+	t.Helper()
 	h.peer.hub.SetAutoAccept(false)
 	hostSKI := <-h.peer.hosts
 	h.peer.hub.UnregisterRemoteSKI(hostSKI)
 	awaitPublishedIdentity(t, h.ctx, h.site, h.peer.identityPeer, "disconnect", false)
+	return hostSKI
+}
+
+func (h *settingHost) connect(t *testing.T, hostSKI string) {
+	t.Helper()
 	h.peer.hub.SetAutoAccept(true)
 	h.peer.hub.RegisterRemoteSKI(hostSKI)
 	awaitPublishedIdentity(t, h.ctx, h.site, h.peer.identityPeer, "reconnect", true)
@@ -286,9 +296,10 @@ func (h *settingHost) capture(t *testing.T) semdriver.SemanticCut {
 	return cut
 }
 
-func settingRouteOf(cut semdriver.SemanticCut, operationID string) (semdriver.SettingRoute, bool) {
+func availableSettingRouteOf(cut semdriver.SemanticCut, operationID string) (semdriver.SettingRoute, bool) {
 	for _, route := range cut.SettingRoutes {
-		if string(route.Operation.ID) == operationID {
+		if string(route.Operation.ID) == operationID &&
+			settingCapabilityOf(cut, route.Route.CapabilityInstance).Availability == semreg.AvailabilityAvailable {
 			return route, true
 		}
 	}
@@ -305,7 +316,7 @@ func (h *settingHost) awaitRoutes(t *testing.T, operations ...string) {
 		cut := h.capture(t)
 		missing = missing[:0]
 		for _, id := range operations {
-			if !availableSettingRoute(cut, id) {
+			if _, ok := availableSettingRouteOf(cut, id); !ok {
 				missing = append(missing, id)
 			}
 		}
@@ -319,19 +330,15 @@ func (h *settingHost) awaitRoutes(t *testing.T, operations ...string) {
 	}
 }
 
-func availableSettingRoute(cut semdriver.SemanticCut, operationID string) bool {
-	route, exists := settingRouteOf(cut, operationID)
-	if !exists {
-		return false
-	}
+func settingCapabilityOf(cut semdriver.SemanticCut, id semreg.CapabilityInstanceID) semreg.CapabilityInstance {
 	for _, snapshot := range cut.Snapshots {
 		for _, capability := range snapshot.Capabilities {
-			if capability.InstanceID == route.Route.CapabilityInstance {
-				return capability.Availability == semreg.AvailabilityAvailable
+			if capability.InstanceID == id {
+				return capability
 			}
 		}
 	}
-	return false
+	return semreg.CapabilityInstance{}
 }
 
 // invoke calls one setting through the host's public method tree. A call built
@@ -353,7 +360,7 @@ func (h *settingHost) invokeOnce(t *testing.T, operationID string, arguments ...
 	ctx, cancel := context.WithTimeout(h.ctx, 30*time.Second)
 	defer cancel()
 	captured := h.capture(t)
-	route, ok := settingRouteOf(captured, operationID)
+	route, ok := availableSettingRouteOf(captured, operationID)
 	if !ok {
 		t.Fatalf("no setting route for %s", operationID)
 	}
@@ -487,6 +494,11 @@ func (h *settingHost) accepted(t *testing.T, operationID string, arguments ...se
 	t.Helper()
 	before := h.peer.writes.Load()
 	result := h.invoke(t, operationID, arguments...)
+	h.requireAccepted(t, operationID, before, result)
+}
+
+func (h *settingHost) requireAccepted(t *testing.T, operationID string, before int64, result semdriver.OperationResult) {
+	t.Helper()
 	if result.Status != "protocol_ack" || result.Delivery != operation.DeliverySent || result.Acknowledgement != operation.AckAccepted {
 		t.Fatalf("%s = %+v, want an accepted write", operationID, result)
 	}
@@ -557,7 +569,7 @@ const (
 
 func settingLimitsText(t *testing.T, cut semdriver.SemanticCut, operationID string) string {
 	t.Helper()
-	route, ok := settingRouteOf(cut, operationID)
+	route, ok := availableSettingRouteOf(cut, operationID)
 	if !ok {
 		t.Fatalf("no setting route for %s", operationID)
 	}
@@ -670,11 +682,51 @@ func TestPairedPeerTemperatureSettingsSurviveReconnect(t *testing.T) {
 	h.accepted(t, setZoneTemperature, settingQuantity(zone, "29465", -2, "unit.kelvin"))
 	h.published(t, zone, "29465e-2")
 
-	h.reconnect(t)
+	before := h.capture(t)
+	old := map[string]semreg.CapabilityInstance{}
+	for _, id := range []string{setWaterTemperature, setZoneTemperature} {
+		route, ok := availableSettingRouteOf(before, id)
+		capability := settingCapabilityOf(before, route.Route.CapabilityInstance)
+		if !ok {
+			t.Fatalf("%s has no available capability before disconnect", id)
+		}
+		old[id] = capability
+	}
+	hostSKI := h.disconnect(t)
+	disconnected := h.capture(t)
+	for id, capability := range old {
+		if _, ok := availableSettingRouteOf(disconnected, id); ok ||
+			settingCapabilityOf(disconnected, capability.InstanceID).Availability != semreg.AvailabilityWithdrawn {
+			t.Fatalf("%s capability %s was not withdrawn on disconnect", id, capability.InstanceID)
+		}
+	}
+	for _, snapshot := range disconnected.Snapshots {
+		for _, fact := range snapshot.Facts {
+			if fact.Key.FactID != water && fact.Key.FactID != zone {
+				continue
+			}
+			for _, candidate := range fact.Candidates {
+				if candidate.Quality.Availability == semreg.AvailabilityAvailable {
+					t.Fatalf("%s still has an available observation after disconnect: %+v", fact.Key.FactID, candidate)
+				}
+			}
+		}
+	}
+	h.connect(t, hostSKI)
 	h.awaitRoutes(t, setWaterTemperature, setZoneTemperature)
-	h.accepted(t, setWaterTemperature, settingQuantity(water, "32415", -2, "unit.kelvin"))
+	reconnected := h.capture(t)
+	for id, previous := range old {
+		route, ok := availableSettingRouteOf(reconnected, id)
+		capability := settingCapabilityOf(reconnected, route.Route.CapabilityInstance)
+		if !ok || capability.InstanceID == previous.InstanceID || capability.SourceEpochID != previous.SourceEpochID {
+			t.Fatalf("%s did not get a fresh capability in source epoch %s: %+v", id, previous.SourceEpochID, capability)
+		}
+	}
+	writes := h.peer.writes.Load()
+	h.requireAccepted(t, setWaterTemperature, writes, h.invokeOnce(t, setWaterTemperature, settingQuantity(water, "32415", -2, "unit.kelvin")))
 	h.published(t, water, "32415e-2")
-	h.accepted(t, setZoneTemperature, settingQuantity(zone, "29515", -2, "unit.kelvin"))
+	writes = h.peer.writes.Load()
+	h.requireAccepted(t, setZoneTemperature, writes, h.invokeOnce(t, setZoneTemperature, settingQuantity(zone, "29515", -2, "unit.kelvin")))
 	h.published(t, zone, "29515e-2")
 	if setpointText(t, features.waterSetpoint) != 51 || setpointText(t, features.roomSetpoint) != 22 {
 		t.Fatal("the peer did not receive the new temperatures after reconnect")

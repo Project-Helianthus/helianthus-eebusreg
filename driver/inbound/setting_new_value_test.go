@@ -279,9 +279,13 @@ func declaredCapability(t *testing.T, instance semreg.CapabilityInstanceID) semr
 	}
 }
 
-func declare(t *testing.T, publisher *Publisher, route driver.SettingRoute) declarations {
+func declare(t *testing.T, publisher *Publisher, routes ...driver.SettingRoute) declarations {
 	t.Helper()
-	out, err := publisher.declarations([]driver.SettingRoute{route}, []semreg.CapabilityInstance{declaredCapability(t, route.Route.CapabilityInstance)})
+	capabilities := make([]semreg.CapabilityInstance, 0, len(routes))
+	for _, route := range routes {
+		capabilities = append(capabilities, declaredCapability(t, route.Route.CapabilityInstance))
+	}
+	out, err := publisher.declarations(routes, capabilities)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,7 +309,11 @@ func TestDeclaredRouteIdentity(t *testing.T) {
 			}
 			route := declaredRoute()
 			change(&route)
-			out := declare(t, publisher, route)
+			routes := []driver.SettingRoute{route}
+			if route.Route.CapabilityInstance != declaredRoute().Route.CapabilityInstance {
+				routes = append(routes, declaredRoute())
+			}
+			out := declare(t, publisher, routes...)
 			if out.known[0] || len(out.withdrawn) != 0 || out.routes[0].Route.CapabilityInstance != route.Route.CapabilityInstance {
 				t.Fatalf("another route: %+v", out)
 			}
@@ -370,35 +378,93 @@ func TestOfferedSettingKeepsDeclaredLimitsAcrossGenerations(t *testing.T) {
 }
 
 func TestTemperatureSettingWaitsForFreshQualificationAfterReconnect(t *testing.T) {
-	publisher, session := offeringPublisher(t), newHost()
-	offer := waterOffer(unusedWrite)
-	offer.minimum, offer.maximum = "35", "60"
-	remote := waterRemote("device.heat", offer.ski, "45", 4)
-	first := onlyRoute(t, offerPublish(t, publisher, session, []testOffer{offer}, remote), offeredWaterTemperature)
+	water := waterOffer(unusedWrite)
+	water.minimum, water.maximum = "35", "60"
+	zone := testOffer{ski: water.ski, operation: "thermal.operation.set_temperature", field: "temperature_setpoint",
+		entity: []uint64{5}, minimum: "5", maximum: "30", execute: unusedWrite}
+	for _, stopped := range []struct {
+		name           string
+		stopGeneration bool
+		availability   semreg.Availability
+		freshness      semreg.Freshness
+	}{
+		{"not ready", false, semreg.AvailabilityUnavailable, semreg.FreshnessFresh},
+		{"generation stopped", true, semreg.AvailabilityAvailable, semreg.FreshnessStale},
+	} {
+		t.Run(stopped.name, func(t *testing.T) {
+			checkTemperatureSettingWithdrawal(t, water, zone, stopped.stopGeneration, stopped.availability, stopped.freshness)
+		})
+	}
+}
 
-	remote.Ready = false
-	stopped := offerPublish(t, publisher, session, nil, remote)
-	capabilities := session.batches[len(session.batches)-1].CapabilityUpserts
-	if routeCount(stopped, offeredWaterTemperature) != 0 || len(capabilities) != 1 ||
-		capabilities[0].InstanceID != first.Route.CapabilityInstance ||
-		capabilities[0].Availability != semreg.AvailabilityUnavailable || capabilities[0].Revision != "2" {
-		t.Fatalf("without fresh qualification: routes = %v, capabilities = %v", stopped.Routes, capabilities)
+func checkTemperatureSettingWithdrawal(t *testing.T, water, zone testOffer, stopGeneration bool, availability semreg.Availability, freshness semreg.Freshness) {
+	t.Helper()
+	publisher, session := offeringPublisher(t), newHost()
+	remote := waterRemote("device.heat", water.ski, "45", 4)
+	zoneReading := heat(zone.field, "21")
+	zoneReading.Feature = "setpoint/3"
+	remote.Entities = append(remote.Entities, Entity{Type: "HeatingZone", Address: zone.entity, Readings: []Reading{zoneReading}})
+	offers := []testOffer{water, zone}
+	first := offerPublish(t, publisher, session, offers, remote)
+	former := map[semreg.DefinitionID]semreg.CapabilityInstanceID{}
+	var withdrawals []semreg.CapabilityInstanceID
+	for _, offer := range offers {
+		route := onlyRoute(t, first, offer.operation)
+		former[route.For.Key.FactID] = route.Route.CapabilityInstance
+		withdrawals = append(withdrawals, route.Route.CapabilityInstance)
+	}
+	slices.Sort(withdrawals)
+
+	var stopped Result
+	if stopGeneration {
+		var err error
+		stopped, err = publisher.StopGeneration(context.Background(), session, remote.SKI, remote.Generation)
+		if err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		remote.Ready = false
+		stopped = offerPublish(t, publisher, session, nil, remote)
+	}
+	batch := session.batches[len(session.batches)-1]
+	if len(stopped.Routes) != 0 || len(batch.CapabilityUpserts) != 0 || !slices.Equal(batch.CapabilityWithdrawals, withdrawals) {
+		t.Fatalf("without fresh qualification: routes = %v, upserts = %v, withdrawals = %v", stopped.Routes, batch.CapabilityUpserts, batch.CapabilityWithdrawals)
+	}
+	for id := range former {
+		index := slices.IndexFunc(batch.FactUpserts, func(candidate semreg.FactCandidate) bool { return candidate.Key.FactID == id })
+		if index == -1 {
+			t.Fatalf("%s observation was not retained", id)
+		}
+		if quality := batch.FactUpserts[index].Quality; quality.Availability != availability || quality.Freshness != freshness {
+			t.Fatalf("%s observation quality = %+v, want %s and %s", id, quality, availability, freshness)
+		}
 	}
 	remote.Ready = true
 	remote.Generation++
-	for i := range remote.Entities[0].Readings {
-		remote.Entities[0].Readings[i].Generation = remote.Generation
+	for _, entity := range remote.Entities {
+		for i := range entity.Readings {
+			entity.Readings[i].Generation = remote.Generation
+		}
 	}
 	unqualified := offerPublish(t, publisher, session, nil, remote)
-	if routeCount(unqualified, offeredWaterTemperature) != 0 || len(session.batches[len(session.batches)-1].CapabilityUpserts) != 0 {
-		t.Fatalf("reconnect before qualification published a route or capability: %v", unqualified.Routes)
+	batch = session.batches[len(session.batches)-1]
+	if len(unqualified.Routes) != 0 || len(batch.CapabilityUpserts) != 0 || len(batch.CapabilityWithdrawals) != 0 {
+		t.Fatalf("reconnect before qualification: routes = %v, upserts = %v, withdrawals = %v", unqualified.Routes, batch.CapabilityUpserts, batch.CapabilityWithdrawals)
 	}
 
-	next := onlyRoute(t, offerPublish(t, publisher, session, []testOffer{offer}, remote), offeredWaterTemperature)
-	capability := session.batches[len(session.batches)-1].CapabilityUpserts[0]
-	if next.Route.CapabilityInstance != first.Route.CapabilityInstance || len(session.routes) != 1 ||
-		capability.Availability != semreg.AvailabilityAvailable || capability.Revision != "3" {
-		t.Fatalf("requalified route = %+v, capability = %+v, declarations = %d", next, capability, len(session.routes))
+	next := offerPublish(t, publisher, session, offers, remote)
+	batch = session.batches[len(session.batches)-1]
+	if len(batch.CapabilityUpserts) != len(offers) || len(session.routes) != 2*len(offers) {
+		t.Fatalf("requalified upserts = %v, declarations = %d", batch.CapabilityUpserts, len(session.routes))
+	}
+	for _, offer := range offers {
+		route := onlyRoute(t, next, offer.operation)
+		id := route.Route.CapabilityInstance
+		if id == former[route.For.Key.FactID] || !slices.ContainsFunc(batch.CapabilityUpserts, func(capability semreg.CapabilityInstance) bool {
+			return capability.InstanceID == id && capability.Availability == semreg.AvailabilityAvailable && capability.Revision == "1"
+		}) {
+			t.Fatalf("requalified route = %+v, upserts = %v", route, batch.CapabilityUpserts)
+		}
 	}
 }
 
