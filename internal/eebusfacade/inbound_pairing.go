@@ -11,9 +11,9 @@ type InboundPairing struct {
 }
 
 // Context scopes the lineage and qualified commands to the same observation.
-func (p *InboundPairing) Context(ctx context.Context, commands []QualifiedInboundCommand) context.Context {
+func (p *InboundPairing) Context(ctx context.Context, commands []QualifiedInboundCommand, settings ...QualifiedSetting) context.Context {
 	return inboundPairingContext{
-		inboundCommandContext: inboundCommandContext{Context: ctx, ski: p.SKI, generation: p.Generation, commands: commands},
+		inboundCommandContext: inboundCommandContext{Context: ctx, ski: p.SKI, generation: p.Generation, commands: commands, settings: settings},
 		pairing:               p,
 	}
 }

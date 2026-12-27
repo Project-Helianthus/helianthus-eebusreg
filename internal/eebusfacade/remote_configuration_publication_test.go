@@ -157,25 +157,7 @@ func runManagedChargingCommands(t *testing.T, selectedInverse bool) {
 	if selectedInverse {
 		instanceKey = "alpha"
 	}
-	site, err := host.Open(ctx, host.Config{InstallationKey: "installation.charging", BridgeID: "bridge.charging", StateDir: t.TempDir(), Clock: clock,
-		Instances: []host.InstanceConfig{{Kind: gridFeedInDriverKind, Instance: semdriver.InstanceKey(instanceKey), Enabled: true}}}, gridFeedInFactory{instance})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		// Closing the host can withdraw its publications after the scenario ends.
-		closeCtx, cancelClose := context.WithTimeout(context.Background(), chargingStepTimeout)
-		defer cancelClose()
-		if err := site.Close(closeCtx); err != nil {
-			t.Errorf("close charging site: %v", err)
-		}
-	})
-	if err := site.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := site.WaitInitial(ctx); err != nil {
-		t.Fatal(err)
-	}
+	site := startManagedChargingSite(t, ctx, clock, instanceKey, instance)
 	cancel()
 	quantity := func(id, coef, unit string, exp int32) semreg.TypedField {
 		return semreg.TypedField{ID: semreg.DefinitionID(id), Value: semreg.Value{Kind: semreg.ValueQuantity, Quantity: &semreg.Quantity{
@@ -248,7 +230,11 @@ func runManagedChargingCommands(t *testing.T, selectedInverse bool) {
 	phaseData := func() *spinemodel.LoadControlLimitListDataType {
 		return entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeLoadControl, spinemodel.RoleTypeServer).DataCopy(limits).(*spinemodel.LoadControlLimitListDataType)
 	}
-	invoke(inboundAllocation, "/7/a", []semreg.TypedField{quantity("evse.limit.allocated_current_phase", "13", "unit.ampere", 0), active(true)}, operation.DeliveryNotSent)
+	changed := invoke(inboundAllocation, "/7/a", []semreg.TypedField{quantity("evse.limit.allocated_current_phase", "13", "unit.ampere", 0), active(true)}, operation.DeliverySent)
+	written, found := rows.ReadPhaseLimit(*phaseData(), 7)
+	if changed[0].LoadControlLimitListData == nil || !found || written.Value.GetValue() != 13 {
+		t.Fatalf("new phase current was not written: %+v, readback %+v", changed, written)
+	}
 	for _, on := range []bool{true, false} {
 		args := []semreg.TypedField{active(on)}
 		if on {
@@ -339,6 +325,30 @@ func runManagedChargingCommands(t *testing.T, selectedInverse bool) {
 	}
 	invoke(withdraw, "/7/4", remove, operation.DeliveryNotSent)
 
+}
+
+func startManagedChargingSite(t *testing.T, ctx context.Context, clock chargingSessionClock, instanceKey string, instance *gridFeedInInstance) *host.Site {
+	t.Helper()
+	site, err := host.Open(ctx, host.Config{InstallationKey: "installation.charging", BridgeID: "bridge.charging", StateDir: t.TempDir(), Clock: clock,
+		Instances: []host.InstanceConfig{{Kind: gridFeedInDriverKind, Instance: semdriver.InstanceKey(instanceKey), Enabled: true}}}, gridFeedInFactory{instance})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		// Closing the host can withdraw its publications after the scenario ends.
+		closeCtx, cancelClose := context.WithTimeout(context.Background(), chargingStepTimeout)
+		defer cancelClose()
+		if err := site.Close(closeCtx); err != nil {
+			t.Errorf("close charging site: %v", err)
+		}
+	})
+	if err := site.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := site.WaitInitial(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return site
 }
 
 func checkManagedChargingInverse(t *testing.T, instance string, request semdriver.OperationRequest, before *spinemodel.TimeSeriesListDataType, writes []spinemodel.CmdType, wire chargingSeriesReadback) {
@@ -509,6 +519,8 @@ func configureSyntheticChargingConnector(t *testing.T, site *host.Site, session 
 }
 
 type chargingSeriesReadback struct {
+	phaseMaximum          int
+	useCases              *remoteUseCases
 	discard               bool
 	discarded             int
 	reply                 *spinemodel.TimeSeriesListDataType
@@ -609,6 +621,11 @@ func chargingCommandPeer(t *testing.T, ctx context.Context, now func() time.Time
 	ev := spine.NewEntityLocal(peer, spinemodel.EntityTypeTypeEV, address, 0)
 	local.AddEntity(cem)
 	seedChargingCommandFeatures(ev, selectedInverse)
+	if readback.phaseMaximum != 0 {
+		circuit := ev.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeElectricalConnection, spinemodel.RoleTypeServer)
+		circuit.AddFunctionType(inboundPermitted, true, false)
+		circuit.SetData(inboundPermitted, chargingPermittedCurrent(readback.phaseMaximum))
+	}
 	peer.AddEntity(ev)
 	peer.AddEntity(spine.NewEntityLocal(peer, spinemodel.EntityTypeTypeEVSE, connectorAddress, 0))
 	toPeer, toLocal := &powerLimitSink{}, &powerLimitSink{}
@@ -745,6 +762,7 @@ func chargingCommandPeer(t *testing.T, ctx context.Context, now func() time.Time
 	remote := inbound.Remote{Device: string(*device.Address()), SKI: ski, Ready: true, Generation: 1, Entities: []inbound.Entity{
 		{Type: "EVSE", Address: connectorEntity}, {Type: "EV", Address: vehicleEntity},
 	}}
+	readback.useCases = useCases
 	return remote, notice.Commands, entity, pump, sessions
 }
 

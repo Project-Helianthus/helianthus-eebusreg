@@ -28,6 +28,7 @@ type host struct {
 	matches    []driver.MatchClaim
 	routes     []driver.SettingRoute
 	executors  []driver.Executor
+	registered []driver.SettingRoute
 	methodKeys map[string]struct{}
 	methods    []driver.MethodSpec
 	methodFns  map[string]driver.NativeMethod
@@ -88,7 +89,8 @@ func (h *host) Allocate(key driver.NodeKey) (semreg.ResourceID, error) {
 func (h *host) ScopedOperations() driver.ScopedOperations { return h }
 func (h *host) Calendar() driver.Calendar                 { return h }
 func (h *host) Publisher() driver.Publisher               { return h }
-func (h *host) RegisterExecutor(_ driver.SettingRoute, exec driver.Executor) (func(), error) {
+func (h *host) RegisterExecutor(route driver.SettingRoute, exec driver.Executor) (func(), error) {
+	h.registered = append(h.registered, route)
 	h.executors = append(h.executors, exec)
 	return func() {}, nil
 }

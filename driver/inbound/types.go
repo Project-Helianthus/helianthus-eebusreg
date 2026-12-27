@@ -54,7 +54,9 @@ type scopedCommand struct {
 	Observed  int64
 	Slot      *uint64
 	Current   *semreg.Quantity
-	Execute   func(context.Context, []semreg.TypedField) bool
+	Minimum   *semreg.Quantity
+	Maximum   *semreg.Quantity
+	Execute   func(context.Context, []semreg.TypedField) (bool, *uint)
 }
 
 // Entity is one native entity of a remote. Address is the native entity

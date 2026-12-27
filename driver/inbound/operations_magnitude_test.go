@@ -171,9 +171,9 @@ func TestScopedPowerSlotReachesTheExecutorTyped(t *testing.T) {
 	slot := uint64(3)
 	commands := []eebusfacade.QualifiedInboundCommand{{
 		Device: remote.Device, Operation: modifySeriesSlot, Feature: "TimeSeries/5/7/3", Entity: connector, Connector: connector, Slot: &slot,
-		Execute: func(_ context.Context, arguments []semreg.TypedField) bool {
+		Execute: func(_ context.Context, arguments []semreg.TypedField) (bool, *uint) {
 			received = arguments
-			return true
+			return true, nil
 		},
 	}}
 	publisher, err := New(electricalScope("instance.charger"))
