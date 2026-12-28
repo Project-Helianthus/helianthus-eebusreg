@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"math"
 	"slices"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
@@ -291,6 +293,94 @@ func TestPackObservationExpiryClearsTheValue(t *testing.T) {
 	run.advance(t, feed.commit(t, graph.CutPartial, shapes))
 	want[shapes[0].id][1] = packReading{scope: "dcVoltage", unit: "V", unknown: true}
 	requirePacks(t, run, peer, want)
+}
+
+// packReadFailure answers the energy lens of one pack with an error or a page.
+type packReadFailure struct {
+	*feedScript
+	pack string
+	page *graph.LensResult
+	err  error
+}
+
+func (input *packReadFailure) RetrieveLens(ctx context.Context, ref graph.CutRef, request graph.LensRequest) (graph.LensResult, error) {
+	if request.Lens != lensEnergy || string(request.Entry.Resource) != input.pack || (input.page == nil && input.err == nil) {
+		return input.feedScript.RetrieveLens(ctx, ref, request)
+	}
+	if input.err != nil {
+		return graph.LensResult{}, input.err
+	}
+	return *input.page, nil
+}
+
+// A pack whose lens cannot be read keeps its own values and leaves the settings
+// and values of every other resource to the new cut.
+func TestPackReadFailureKeepsUnrelatedSettings(t *testing.T) {
+	const failing, sibling, unread = "resource:pack-a", "resource:pack-b", "battery pack lens read failed"
+	thermal := semreg.PackRef{ID: "helianthus.pack.thermal", Version: "1.0.0"}
+	setTemperature := semreg.DefinitionRef{Pack: thermal, ID: "thermal.room.operation_set_temperature", Version: "1.0.0"}
+	setpoint := []semreg.TypedField{{ID: "thermal.room.setpoint_temperature_setpoint", Value: quantityValue("294", 0, "unit.kelvin")}}
+	snapshot := settingSnapshot("room", "11", "12", "13", "14", thermal)
+	input := &packReadFailure{feedScript: newFeedScript(graph.CutRef{}), pack: failing}
+	node, device := openFeedNodeAndDevice(t, 4711, feedTokenA)
+	output := New(newFeedBinding(t, t.TempDir(), node), true, nil)
+	t.Cleanup(output.dropState)
+	port := &settingPort{}
+	session := newOutputSession(port)
+	peer := newPackPeer(device)
+	otherCut := graph.LensResult{Cut: cutRef("pack-other", graph.CutComplete)}
+	for index, step := range []struct {
+		name, current, note string
+		page                *graph.LensResult
+		err                 error
+		failing, sibling    float64
+	}{
+		{name: "read", current: "4", failing: 4, sibling: 4},
+		{name: "read error", current: "5", err: errors.New("synthetic pack read failure"), note: unread, failing: 4, sibling: 5},
+		{name: "read again", current: "6", failing: 6, sibling: 6},
+		{name: "page of another cut", current: "7", page: &otherCut, note: unread, failing: 6, sibling: 7},
+		{name: "cancelled", current: "8", err: context.Canceled},
+	} {
+		ref := cutRef("pack-"+step.name, graph.CutComplete)
+		page := graph.LensResult{Cut: ref, Resources: []graph.LensResource{
+			lensResource("room", "resource.room", string(snapshot.AssetID)),
+			lensResource(failing, batteryPackKind, "asset-a"), lensResource(sibling, batteryPackKind, "asset-b"),
+		}}
+		input.setLens(ref, lensHierarchy, page)
+		input.setLens(ref, lensComposition, page)
+		page.Facts = []graph.LensFact{
+			packLensFact(failing, packCurrent, step.current, 0, "unit.ampere"), packLensFact(sibling, packCurrent, step.current, 0, "unit.ampere"),
+		}
+		input.setLens(ref, lensEnergy, page)
+		input.page, input.err = step.page, step.err
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		if errors.Is(step.err, context.Canceled) {
+			cancel()
+		}
+		err := output.applyCut(ctx, input, semdriver.SemanticCut{Ref: ref, Snapshots: []semreg.Snapshot{snapshot}}, session, true)
+		if !errors.Is(err, ctx.Err()) {
+			t.Fatalf("%s: applying the cut returned %v, want %v", step.name, err, ctx.Err())
+		}
+		if ctx.Err() != nil {
+			continue
+		}
+		_, _, write := session.settingFor("room")
+		if write == nil {
+			t.Fatalf("%s: the room has no admitted setting", step.name)
+		}
+		outcome, err := write(ctx, setTemperature, setpoint, operations.Budget{Timeout: time.Second}, "HVACController", "CRHT-sc1")
+		if err != nil || outcome.Reply != operations.ReplyACK || len(port.requests) != index+1 {
+			t.Fatalf("%s: room write %+v, error %v, %d requests", step.name, outcome, err, len(port.requests))
+		}
+		if got := output.Reason().Note; got != step.note {
+			t.Fatalf("%s: note %q, want %q", step.name, got, step.note)
+		}
+		for id, value := range map[string]float64{failing: step.failing, sibling: step.sibling} {
+			entity := publicationEntity(t, device, output.binding.EntityAddress(id))
+			requireReadings(t, step.name+" "+id, peer.readings(t, entity), []packReading{{scope: "dcCurrent", unit: "A", value: value}})
+		}
+	}
 }
 
 func TestPackObservationsKeepBatteryTopologySeparate(t *testing.T) {

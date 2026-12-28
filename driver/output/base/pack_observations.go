@@ -30,14 +30,16 @@ func (p *preparedCut) readPackObservations(ctx context.Context, input semdriver.
 		}
 		id := string(resource.Resource.ResourceID)
 		page, err := readLens(ctx, input, ref, lensRequest(lensEnergy, 0, graph.EntryPoint{Kind: graph.EntryResource, Resource: resource.Resource.ResourceID}))
-		if err != nil {
+		if err != nil && ctx.Err() != nil {
 			return err
 		}
-		omissions := omissionsOf(append(slices.Clone(cuts), page.Cut)...)
-		if !sameCut(ref, page.Cut) {
-			p.omissions = omissions
-			return errCutMismatch
+		if err != nil || !sameCut(ref, page.Cut) {
+			// Discarding the cut would leave unrelated devices without their
+			// settings. This pack alone keeps what it served before.
+			p.note, p.seen[id] = "battery pack lens read failed", struct{}{}
+			continue
 		}
+		omissions := omissionsOf(append(slices.Clone(cuts), page.Cut)...)
 		incomplete := p.partial || len(omissions) != 0
 		selected := selectPackFacts(page, id, facts, omissionSet(omissions))
 		if len(selected) == 0 {
