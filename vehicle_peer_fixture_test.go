@@ -181,10 +181,17 @@ func TestVehiclePeerFixtureOrdinaryFactory(t *testing.T) {
 	if err := replacement.Notify(replacement, replacementReads[diagnosisHeartbeat].Counter, vehicleFixtureHeartbeat(52, "PT3S")); err != nil {
 		t.Fatal(err)
 	}
-	feed.waitFacts(t,
-		vehicleFixtureWant{first.resource, first.role, "52", "3", "guard-replacement"},
-		vehicleFixtureWant{second.resource, second.role, "33", "58", "broker-first"},
-	)
+	held := []vehicleFixtureWant{
+		{first.resource, first.role, "52", "3", "guard-replacement"},
+		{second.resource, second.role, "33", "58", "broker-first"},
+	}
+	feed.waitFacts(t, held...)
+	// The broker's next value follows every earlier native event, so a late
+	// withdrawal of the replacement is seen before it.
+	if err := broker.Notify(broker, brokerReads[diagnosisHeartbeat].Counter, vehicleFixtureHeartbeat(34, "PT57S")); err != nil {
+		t.Fatal(err)
+	}
+	feed.holdFacts(t, held, []vehicleFixtureWant{held[0], {second.resource, second.role, "34", "57", "broker-first"}})
 	if got, _, _ := replacement.Traffic(); got != 1 {
 		t.Fatalf("replacement subscriptions = %d, want 1", got)
 	}
@@ -196,6 +203,65 @@ func TestVehiclePeerFixtureOrdinaryFactory(t *testing.T) {
 	if err := replacement.Notify(replacement, replacementReads[diagnosisState].Counter, vehicleFixtureState("after-close")); err == nil {
 		t.Fatal("fixture accepted traffic after its host stopped")
 	}
+}
+
+func TestVehiclePeerFixtureFeedRejectsLaterWithdrawal(t *testing.T) {
+	first := vehicleFixtureAssociation{resource: "resource:vehicle:first", role: "energy_guard"}
+	second := vehicleFixtureAssociation{resource: "resource:vehicle:second", role: "energy_broker"}
+	resources := vehicleFixtureOwnerBatch(t, []vehicleFixtureAssociation{first, second, {resource: "resource:vehicle:ungranted"}}).ResourceUpserts
+	replacement := vehicleFixtureWant{first.resource, first.role, "52", "3", "guard-replacement"}
+	held := []vehicleFixtureWant{replacement, {second.resource, second.role, "33", "58", "broker-first"}}
+	want := []vehicleFixtureWant{replacement, {second.resource, second.role, "34", "57", "broker-first"}}
+	cut := func(wants ...vehicleFixtureWant) semdriver.SemanticCut {
+		snapshot := semreg.Snapshot{Resources: resources}
+		for _, published := range wants {
+			snapshot.Facts = append(snapshot.Facts, vehicleFixturePublishedFacts(published)...)
+		}
+		return semdriver.SemanticCut{Snapshots: []semreg.Snapshot{snapshot}}
+	}
+	for name, tc := range map[string]struct {
+		commits []semdriver.SemanticCut
+		holds   bool
+	}{
+		"retained":                       {[]semdriver.SemanticCut{cut(held...), cut(held...), cut(want...)}, true},
+		"withdrawn":                      {[]semdriver.SemanticCut{cut(held...), cut(held[1]), cut(want[1])}, false},
+		"withdrawn and restored":         {[]semdriver.SemanticCut{cut(held...), cut(held[1]), cut(want...)}, false},
+		"withdrawn after the last value": {[]semdriver.SemanticCut{cut(held...), cut(want...), cut(want[1])}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			feed := &vehicleFixtureFeed{cut: vehicleFixtureCutOf(cut()), pending: tc.commits}
+			feed.before = feed.cut.resources
+			feed.waitFacts(t, held...)
+			ctx, cancel := context.WithTimeout(context.Background(), vehicleFixtureStep)
+			defer cancel()
+			if err := feed.followHeldFacts(t, ctx, held, want); (err == nil) != tc.holds {
+				t.Fatalf("held facts accepted = %t, want %t: %v", err == nil, tc.holds, err)
+			}
+		})
+	}
+}
+
+// vehicleFixturePublishedFacts builds the five diagnosis facts of one association.
+func vehicleFixturePublishedFacts(want vehicleFixtureWant) []semreg.FactEnvelope {
+	binding := semreg.NativeBindingID("binding:" + string(want.vehicle))
+	quantity := func(value, unit string) semreg.Value {
+		return semreg.Value{Quantity: &semreg.Quantity{Number: fixtureDecimal(value), Unit: semreg.DefinitionID(unit)}}
+	}
+	values := []semreg.Value{
+		quantity(want.counter, "unit.one"), quantity(want.timeout, "unit.second"),
+		{Time: &semreg.TimePoint{ClockID: "clock.utc", UnixNanoseconds: "946684821000000000"}},
+		{Symbol: &semreg.Symbol{Token: "failure"}}, {Text: &want.code},
+	}
+	var facts []semreg.FactEnvelope
+	for i, key := range (vehicleFixtureAssociation{resource: want.vehicle, role: want.role}).keys() {
+		facts = append(facts, semreg.FactEnvelope{Key: key, Candidates: []semreg.FactCandidate{{
+			Key: key, Value: &values[i], BindingID: &binding, Evidence: []semreg.EvidenceRef{{}},
+			Quality: semreg.Quality{
+				Assertion: semreg.AssertionObserved, Qualification: semreg.QualificationQualified, Promotion: semreg.PromotionPromoted,
+			},
+		}}})
+	}
+	return facts
 }
 
 type vehicleFixtureAssociation struct {
@@ -526,9 +592,7 @@ func (feed *vehicleFixtureFeed) waitFacts(t *testing.T, want ...vehicleFixtureWa
 	defer cancel()
 	last := began
 	for commits := 0; ; commits++ {
-		if !reflect.DeepEqual(feed.cut.resources, feed.before) || len(feed.before) != 10 {
-			t.Fatalf("diagnosis changed resource ownership: before %d, after %d", len(feed.before), len(feed.cut.resources))
-		}
+		feed.assertOwnership(t)
 		if vehicleFixtureFactsMatch(t, feed.cut, want) {
 			t.Logf("diagnosis cut %v after %d commits in %v", want, commits, time.Since(began))
 			return
@@ -538,6 +602,43 @@ func (feed *vehicleFixtureFeed) waitFacts(t *testing.T, want ...vehicleFixtureWa
 				want, err, commits, time.Since(began), time.Since(last), feed.cut)
 		}
 		last = time.Now()
+	}
+}
+
+func (feed *vehicleFixtureFeed) assertOwnership(t *testing.T) {
+	t.Helper()
+	if !reflect.DeepEqual(feed.cut.resources, feed.before) || len(feed.before) != 10 {
+		t.Fatalf("diagnosis changed resource ownership: before %d, after %d", len(feed.before), len(feed.cut.resources))
+	}
+}
+
+func (feed *vehicleFixtureFeed) holdFacts(t *testing.T, held, want []vehicleFixtureWant) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), vehicleFixtureStep)
+	defer cancel()
+	if err := feed.followHeldFacts(t, ctx, held, want); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// followHeldFacts requires the held facts in every commit until the wanted ones
+// replace them, and the wanted ones in every commit already received after that.
+func (feed *vehicleFixtureFeed) followHeldFacts(t *testing.T, ctx context.Context, held, want []vehicleFixtureWant) error {
+	t.Helper()
+	reached := false
+	for commits := 0; ; commits++ {
+		feed.assertOwnership(t)
+		if vehicleFixtureFactsMatch(t, feed.cut, want) {
+			reached = true
+		} else if reached || !vehicleFixtureFactsMatch(t, feed.cut, held) {
+			return fmt.Errorf("diagnosis did not hold %v until %v after %d commits: got %s", held, want, commits, feed.cut)
+		}
+		if reached && len(feed.pending) == 0 {
+			return nil
+		}
+		if err := feed.next(t, ctx); err != nil {
+			return fmt.Errorf("diagnosis cut did not reach %v: %w after %d commits; got %s", want, err, commits, feed.cut)
+		}
 	}
 }
 
