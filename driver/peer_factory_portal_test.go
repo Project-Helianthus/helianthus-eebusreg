@@ -139,43 +139,49 @@ func TestPeerPageStatesOnePagePerPlannedInstance(t *testing.T) {
 	}
 }
 
-// A host registers a page under its contributor, and other drivers use their own
-// instance keys there. Only the exact key is therefore a safe identity: a key the
-// contribution format can hold is kept as it is, and any other key, although it
-// is a valid plan, has no page.
-func TestPeerPageIdentityIsTheExactInstanceKey(t *testing.T) {
+// Every planned instance has a page under its own contributor ID. A key the
+// contribution format can hold is that ID. Any other key, and a key that looks
+// like a derived ID, has a derived one; the instance itself keeps its key.
+func TestPeerPageIdentityCoversEveryPlannedKey(t *testing.T) {
 	long := strings.Repeat("k", 128)
-	factory, seen := NewFactory(), map[string]semdriver.InstanceKey{}
-	for _, test := range []struct {
-		key       semdriver.InstanceKey
-		described bool
-	}{
-		{semdriver.InstanceKey(long), true},
-		{semdriver.InstanceKey(strings.Repeat("\u0103", 128)), true},
-		{semdriver.InstanceKey(long + "a"), false},
-		{semdriver.InstanceKey(long + "b"), false},
-		{semdriver.InstanceKey(strings.Repeat("\u0103", 129)), false},
-		{semdriver.InstanceKey(fmt.Sprintf("eebusreg.sha256.%x", sha256.Sum256([]byte(long+"a")))), true},
-		{"eebusreg.sha256", true},
-		{"eebus.\xfe", false},
-		{"eebus.\xff", false},
-		{"eebus.\ufffd", true},
-		{"eebus.<&>\u2028\x00", true},
+	derived := func(key string) string { return fmt.Sprintf("eebusreg.sha256.%x", sha256.Sum256([]byte(key))) }
+	first := derived(long + "a")
+	factory, seen := NewFactory(), map[string]string{}
+	for _, test := range []struct{ key, id string }{
+		{long, long},
+		{strings.Repeat("\u0103", 128), strings.Repeat("\u0103", 128)},
+		{long + "a", first},
+		{long + "b", derived(long + "b")},
+		{strings.Repeat("\u0103", 129), derived(strings.Repeat("\u0103", 129))},
+		{first, derived(first)},
+		{derived(first), derived(derived(first))},
+		{"eebusreg.sha256", "eebusreg.sha256"},
+		{"eebusreg.sha256.east", "eebusreg.sha256.east"},
+		{first[:len(first)-1], first[:len(first)-1]},
+		{first + "0", first + "0"},
+		{first[:len(first)-1] + "g", first[:len(first)-1] + "g"},
+		{"eebus.\xfe", derived("eebus.\xfe")},
+		{"eebus.\xff", derived("eebus.\xff")},
+		{"eebus.\ufffd", "eebus.\ufffd"},
+		{"eebus.<&>\u2028\x00", "eebus.<&>\u2028\x00"},
 	} {
+		key := semdriver.InstanceKey(test.key)
 		config := runtimeConfig(filepath.Join(t.TempDir(), "state"), "lo0", "192.0.2.10:4711", nil)
-		if plans, err := factory.Plan(driverConfig(string(test.key), config)); err != nil || len(plans) != 1 || plans[0].Instance != test.key {
+		plans, err := factory.Plan(driverConfig(test.key, config))
+		if err != nil || len(plans) != 1 || plans[0].Instance != key {
 			t.Fatalf("plan %q = %v, %v", test.key, plans, err)
 		}
-		if !test.described {
-			if document, err := factory.PortalContribution(test.key); err == nil || document != nil {
-				t.Errorf("%q is not a contributor ID but has a page: %s, %v", test.key, document, err)
-			}
-			continue
+		created, err := factory.Construct(context.Background(), plans[0])
+		if err != nil {
+			t.Fatalf("construct %q: %v", test.key, err)
 		}
-		document, page := portalPage(t, factory, test.key)
+		if own := created.(*peerInstance).key; own != key {
+			t.Errorf("instance %q has key %q", test.key, own)
+		}
+		document, page := portalPage(t, factory, key)
 		id := page.Contributor.DriverID
-		if id != string(test.key) {
-			t.Errorf("driver_id of %q = %q", test.key, id)
+		if id != test.id {
+			t.Errorf("driver_id of %q = %q, want %q", test.key, id, test.id)
 		}
 		if count := utf8.RuneCountInString(id); count == 0 || count > 128 {
 			t.Errorf("driver_id %q has %d code points", id, count)
@@ -184,11 +190,11 @@ func TestPeerPageIdentityIsTheExactInstanceKey(t *testing.T) {
 			t.Errorf("%q and %q share driver_id %q", other, test.key, id)
 		}
 		seen[id] = test.key
-		if again, _ := portalPage(t, factory, test.key); again != document {
+		if again, _ := portalPage(t, factory, key); again != document {
 			t.Errorf("the page of %q is not stable", test.key)
 		}
 		// The rest of the page does not depend on the key.
-		quoted, err := json.Marshal(string(test.key))
+		quoted, err := json.Marshal(test.id)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -343,6 +349,32 @@ func requirePortalValues(t *testing.T, when string, rows map[string]map[semreg.R
 	}
 }
 
+// requirePortalStations compares the connected phases of each connector with the
+// power of the charging point the connector is a component of.
+func requirePortalStations(t *testing.T, session semdriver.Session, rows map[string]map[semreg.ResourceID]string, want map[string]string) {
+	t.Helper()
+	cut, err := session.SemanticInput().Capture(context.Background(), semdriver.Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, snapshot := range cut.Snapshots {
+		for _, resource := range snapshot.Resources {
+			phases, shown := rows["evse.ac.connected_phases"][resource.ResourceID]
+			if !shown {
+				continue
+			}
+			if resource.Anchor.Parent == nil {
+				t.Fatalf("connector %s states no charging point", resource.ResourceID)
+			}
+			got[rows["evse.ac.total_active_power"][*resource.Anchor.Parent]] = phases
+		}
+	}
+	if !maps.Equal(got, want) {
+		t.Fatalf("connected phases by charging point power = %v, want %v", got, want)
+	}
+}
+
 // startPortalPeer constructs the planned instance, replaces its runtime with a
 // synthetic one and starts it on a real host session.
 func startPortalPeer(t *testing.T, factory *Factory, key semdriver.InstanceKey) (*peerInstance, *declarationSession, *pairingRuntime) {
@@ -424,6 +456,7 @@ func TestPeerPageKeepsConnectorsAndInstancesApart(t *testing.T) {
 		"evse.ac.current":            {"16e0", "1e1"},
 		"evse.energy.session":        {"36e5", "72e5"},
 	})
+	requirePortalStations(t, east, eastRows, map[string]string{"37e2": "3e0", "23e2": "1e0"})
 	requirePortalValues(t, "other instance", westRows, map[string][]string{
 		"evse.ac.total_active_power": {"11e2"},
 		"evse.ac.connected_phases":   {"2e0"},

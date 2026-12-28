@@ -1,8 +1,11 @@
 package driver
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strings"
 	"unicode/utf8"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
@@ -19,6 +22,8 @@ const (
 	portalLens                 = "lens.energy_flow"
 	// portalIDLimit is the contribution format's limit of an ID, in code points.
 	portalIDLimit = 128
+	// portalDerivedID starts the contributor ID of a key that is not used as it is.
+	portalDerivedID = string(Kind) + ".sha256."
 )
 
 type portalManifest struct {
@@ -129,10 +134,12 @@ func portalResources() []portalResource {
 // value: the host selects both. The call reads no instance or peer state. An
 // instance this factory did not plan has no page and returns an error.
 //
-// The page names the instance key itself as its contributor. A key the format
-// cannot hold as an ID, because it is too long or is not valid UTF-8, returns an
-// error: a replacement ID could equal the key of another driver's instance, which
-// this factory does not know. That instance still plans and runs.
+// The page names the instance key itself as its contributor. For a key the format
+// cannot hold as an ID, because it is too long or is not valid UTF-8, and for a
+// key that itself looks like such a digest, it names a digest of the key. The
+// contributor is only the identity of the page: the instance keeps its key
+// everywhere else. The IDs differ within this factory; a host that serves several
+// drivers resolves a contributor that two of them state.
 //
 // A group's resource_context is a resource kind, not a resource identifier. States
 // and texts are not on the page, because the format requires a unit on each field.
@@ -145,9 +152,6 @@ func (f *Factory) PortalContribution(key semdriver.InstanceKey) ([]byte, error) 
 	f.unlock()
 	if !planned {
 		return nil, errors.New("instance was not planned by this factory")
-	}
-	if !utf8.ValidString(string(key)) || utf8.RuneCountInString(string(key)) > portalIDLimit {
-		return nil, errors.New("instance key is not a valid contributor ID: it must be UTF-8 of at most 128 code points")
 	}
 	catalog, err := graph.Embedded()
 	if err != nil {
@@ -162,7 +166,7 @@ func (f *Factory) PortalContribution(key semdriver.InstanceKey) ([]byte, error) 
 	manifest := portalManifest{
 		Contract: portalContributionContract, ManifestID: portalManifestID, ManifestVersion: portalManifestVersion,
 		Contributor: portalContributor{
-			DriverID:       string(key),
+			DriverID:       portalContributorID(key),
 			NativeContract: portalNativeContract{Owner: string(Kind), Contract: portalNativeContractID, Version: "1.0.0"},
 		},
 		Requires: portalRequirements{SemanticKernel: portalSemanticKernel, Packs: []semreg.PackRef{portalEVSEPack}},
@@ -196,6 +200,23 @@ func (f *Factory) PortalContribution(key semdriver.InstanceKey) ([]byte, error) 
 		manifest.Views = append(manifest.Views, view)
 	}
 	return json.Marshal(manifest)
+}
+
+// portalContributorID returns the instance key, or a digest of its bytes when the
+// contribution format cannot hold the key as an ID. A key that has the form of
+// such a digest is digested too, so two keys never have the same ID.
+func portalContributorID(key semdriver.InstanceKey) string {
+	text := string(key)
+	if utf8.ValidString(text) && utf8.RuneCountInString(text) <= portalIDLimit && !isPortalDerivedID(text) {
+		return text
+	}
+	digest := sha256.Sum256([]byte(text))
+	return portalDerivedID + hex.EncodeToString(digest[:])
+}
+
+func isPortalDerivedID(text string) bool {
+	digits, found := strings.CutPrefix(text, portalDerivedID)
+	return found && len(digits) == hex.EncodedLen(sha256.Size) && strings.Trim(digits, "0123456789abcdef") == ""
 }
 
 func portalDefinition(id string) semreg.DefinitionRef {
