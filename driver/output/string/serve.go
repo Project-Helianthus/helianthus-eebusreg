@@ -35,7 +35,8 @@ type fact = struct {
 // facts with an empty Phase. Calls update supplied values and retain omitted
 // measurements. Loss strings identify unsupported elements and supplied
 // measurements whose values are published as unknown. An error can leave
-// earlier updates from the same call in place.
+// earlier updates from the same call in place; the first call announces the
+// use case only after its facts are published.
 func Serve(surface any, address, resourceKind string, facts []fact) ([]string, error) {
 	if resourceKind != "resource.pv_string" {
 		return nil, errors.New("resource is not a PV string")
@@ -56,12 +57,20 @@ func Serve(surface any, address, resourceKind string, facts []fact) ([]string, e
 	for _, scenario := range scenarios {
 		support.Scenarios = append(support.Scenarios, scenario.number)
 	}
-	if !entity.HasUseCaseSupport(support.Actor, support.Name) {
-		if _, err := node.RegisterUseCase(address, support); err != nil {
-			return nil, err
-		}
+	if entity.HasUseCaseSupport(support.Actor, support.Name) {
+		return publishMeasurements(entity, facts)
 	}
-	return publishMeasurements(entity, facts)
+	// Peers are notified of the use case but not of added functions, so the
+	// features are filled before the use case is announced.
+	if _, err := node.AddServerFeatures(address, support.Features); err != nil {
+		return nil, err
+	}
+	losses, err := publishMeasurements(entity, facts)
+	if err != nil {
+		return losses, err
+	}
+	_, err = node.RegisterUseCase(address, support)
+	return losses, err
 }
 
 func hasStringHierarchy(entity spineapi.EntityLocalInterface) bool {

@@ -1,6 +1,7 @@
 package string
 
 import (
+	"bytes"
 	"maps"
 	"reflect"
 	"slices"
@@ -8,6 +9,8 @@ import (
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/outputpeer"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	shipapi "github.com/Project-Helianthus/helianthus-ship-go/api"
+	shipmocks "github.com/Project-Helianthus/helianthus-ship-go/mocks"
 	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	model "github.com/Project-Helianthus/helianthus-spine-go/model"
 	"github.com/Project-Helianthus/helianthus-spine-go/spine"
@@ -94,6 +97,61 @@ func TestStringAdvertisesFunctionsAsTheyAreFilled(t *testing.T) {
 	}
 }
 
+// A connected client that reads discovery again on the availability
+// notification must find every function filled.
+func TestStringAnnouncesAfterItsFunctionsAreFilled(t *testing.T) {
+	node, entity := preparedString(t, "PV", "Inverter")
+	path := entity.Address().Entity
+	pair := pairStringClient(t, entity.Device())
+	management := pair.device.FeatureByEntityTypeAndRole(pair.device.Entity([]model.AddressEntityType{0}), model.FeatureTypeTypeNodeManagement, model.RoleTypeSpecial)
+	client := pair.entity.Device().NodeManagement()
+	if _, err := client.SubscribeToRemote(management.Address()); err != nil {
+		t.Fatal(err)
+	}
+	pair.pump()
+
+	announcements := 0
+	pair.frames.observe = func(payload []byte) {
+		if !bytes.Contains(payload, []byte(model.UseCaseNameTypeMonitoringOfPvString)) {
+			return
+		}
+		pair.frames.observe = nil
+		announcements++
+		if _, err := client.RequestRemoteData(model.FunctionTypeNodeManagementDetailedDiscoveryData, nil, nil, management); err != nil {
+			t.Error(err)
+			return
+		}
+		pair.pump()
+		if got, want := pair.values(t, path), (map[stringScope]float64{{"dcPower", "W"}: -613, {"dcCurrent", "A"}: -13, {"dcVoltage", "V"}: 47}); !maps.Equal(got, want) {
+			t.Errorf("string reads %v when announced, want %v", got, want)
+		}
+	}
+	serve := func() {
+		t.Helper()
+		if _, err := Serve(node, "c", "resource.pv_string", []fact{
+			stringQuantity("pv.string.power", "-613", "unit.watt"),
+			stringQuantity("pv.string.current", "-13", "unit.ampere"),
+			stringQuantity("pv.string.voltage", "47", "unit.volt"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	observe := pair.frames.observe
+	serve()
+	if announcements != 1 {
+		t.Fatalf("client saw %d announcements, want 1", announcements)
+	}
+	if err := node.WithdrawUseCase("c", model.UseCaseActorTypePVString, model.UseCaseNameTypeMonitoringOfPvString); err != nil {
+		t.Fatal(err)
+	}
+	pair.pump()
+	pair.frames.observe = observe
+	serve()
+	if announcements != 2 {
+		t.Fatalf("client saw %d announcements after a withdrawal, want 2", announcements)
+	}
+}
+
 func TestStringPairedClientReadsAdvertisedFunctions(t *testing.T) {
 	node, entity := preparedString(t, "PVESHybrid", "Inverter")
 	for address, facts := range map[string][]fact{
@@ -174,7 +232,26 @@ type stringScope struct {
 	unit  model.UnitOfMeasurementType
 }
 
+// observedFrames shows each frame to observe while its sender still waits.
+type observedFrames struct {
+	outputpeer.FrameCapture
+	observe func(payload []byte)
+}
+
+func (f *observedFrames) writer(t *testing.T) shipapi.ShipConnectionDataWriterInterface {
+	t.Helper()
+	writer := shipmocks.NewShipConnectionDataWriterInterface(t)
+	writer.EXPECT().WriteShipMessageWithPayload("mock.Anything").Run(func(payload []byte) {
+		f.WriteShipMessageWithPayload(payload)
+		if f.observe != nil {
+			f.observe(payload)
+		}
+	}).Return().Maybe()
+	return writer
+}
+
 type stringClient struct {
+	frames *observedFrames
 	device spineapi.DeviceRemoteInterface
 	entity *spine.EntityLocal
 	pump   func()
@@ -189,9 +266,9 @@ func pairStringClient(t *testing.T, server spineapi.DeviceLocalInterface) *strin
 		entity.AddFeature(spine.NewFeatureLocal(uint(index+1), entity, feature, model.RoleTypeClient))
 	}
 	client.AddEntity(entity)
-	toServer, toClient := &outputpeer.FrameCapture{}, &outputpeer.FrameCapture{}
+	toServer, toClient := &outputpeer.FrameCapture{}, &observedFrames{}
 	clientReader := client.SetupRemoteDevice(serverKey, toServer)
-	serverReader := server.SetupRemoteDevice(clientKey, toClient)
+	serverReader := server.SetupRemoteDevice(clientKey, toClient.writer(t))
 	t.Cleanup(func() {
 		client.RemoveRemoteDevice(serverKey)
 		server.RemoveRemoteDevice(clientKey)
@@ -215,7 +292,7 @@ func pairStringClient(t *testing.T, server spineapi.DeviceLocalInterface) *strin
 	if device == nil {
 		t.Fatal("string device missing from discovery")
 	}
-	return &stringClient{device: device, entity: entity, pump: pump}
+	return &stringClient{frames: toClient, device: device, entity: entity, pump: pump}
 }
 
 func (pair *stringClient) client(server spineapi.FeatureRemoteInterface) spineapi.FeatureLocalInterface {
