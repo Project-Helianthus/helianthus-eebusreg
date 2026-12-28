@@ -10,10 +10,8 @@ import (
 
 type phaseRecord struct {
 	id              string
-	voltagePresent  bool
-	voltage         *big.Rat
-	voltageChoices  int
-	currentPresent  bool
+	voltages        map[semreg.SourceID]*big.Rat
+	published       bool // the capture holds a voltage or a current of the phase
 	currentMeasured bool
 	carrying        bool
 	currentChoices  int
@@ -85,37 +83,24 @@ func connectionState(snapshot semreg.Snapshot, view map[semreg.CandidateID]semre
 }
 
 func phaseRecords(snapshot semreg.Snapshot, view map[semreg.CandidateID]semreg.EvaluatedFact, connector string) []phaseRecord {
-	allowed := connectorPhases(snapshot, connector)
 	byID := map[string]*phaseRecord{}
+	for id := range connectorPhases(snapshot, connector) {
+		byID[id] = &phaseRecord{id: id, voltages: map[semreg.SourceID]*big.Rat{}}
+	}
 	for _, envelope := range snapshot.Facts {
 		phaseID, kind, ok := phaseFact(envelope.Key)
 		if !ok {
 			continue
 		}
-		if _, keep := allowed[phaseID]; !keep {
-			continue
-		}
 		phase := byID[phaseID]
 		if phase == nil {
-			phase = &phaseRecord{id: phaseID}
-			byID[phaseID] = phase
+			continue
 		}
+		phase.published = phase.published || kind == factVoltage || kind == factCurrent
 		switch kind {
 		case factVoltage:
-			phase.voltagePresent = true
-			voltage, usable := oneQuantity(envelope, view, factVoltage, unitVolt)
-			// A non-positive reading is present, but it is not a usable measurement.
-			if !usable || voltage.Sign() <= 0 {
-				break
-			}
-			phase.voltageChoices++
-			if phase.voltageChoices == 1 {
-				phase.voltage = voltage
-			} else {
-				phase.voltage = nil
-			}
+			phase.measureVoltage(envelope, view)
 		case factCurrent:
-			phase.currentPresent = true
 			current, usable := oneQuantity(envelope, view, factCurrent, unitAmpere)
 			phase.currentMeasured = phase.currentMeasured || usable
 			if !usable || current.Sign() <= 0 {
@@ -135,6 +120,40 @@ func phaseRecords(snapshot semreg.Snapshot, view map[semreg.CandidateID]semreg.E
 	}
 	sort.Slice(records, func(i, j int) bool { return records[i].id < records[j].id })
 	return records
+}
+
+func (phase *phaseRecord) measureVoltage(envelope semreg.FactEnvelope, view map[semreg.CandidateID]semreg.EvaluatedFact) {
+	for _, candidate := range envelope.Candidates {
+		value, ok := usableValue(candidate, view, factVoltage)
+		if !ok || candidate.Origin.Kind == semreg.OriginDeclared {
+			continue
+		}
+		voltage, ok := quantityRat(value, unitVolt)
+		if !ok || voltage.Sign() <= 0 {
+			continue
+		}
+		var source semreg.SourceID
+		if candidate.Origin.SourceID != nil {
+			source = *candidate.Origin.SourceID
+		}
+		if _, again := phase.voltages[source]; again {
+			voltage = nil
+		}
+		phase.voltages[source] = voltage
+	}
+}
+
+func stationSource(snapshot semreg.Snapshot, connector string) semreg.SourceID {
+	capability, ok := admittedCapability(snapshot, definitionRef(packEVSE, capabilityAllocatedCurrent), connector)
+	if !ok {
+		return ""
+	}
+	for _, binding := range snapshot.Bindings {
+		if binding.BindingID == capability.BindingID {
+			return binding.SourceID
+		}
+	}
+	return ""
 }
 
 func phaseFact(key semreg.FactKey) (string, string, bool) {

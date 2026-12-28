@@ -8,6 +8,7 @@ import (
 	"io"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
@@ -142,5 +143,53 @@ func TestRemoteLinkStatusIsPartOfTheDriverStatus(t *testing.T) {
 		if len(status.Links) != 1 || status.Links[0].State != "not_granted" || status.Links[0].Entity != "3" || status.Links[0].SKI != ski {
 			t.Fatalf("%s = %s", name, raw)
 		}
+	}
+}
+
+type withdrawalStartSession struct {
+	*pairingSession
+	exposed, resume, fenced chan struct{}
+	firstRoot               sync.Once
+	identityReads           int
+}
+
+func (session *withdrawalStartSession) Root() semdriver.NodeRef {
+	session.firstRoot.Do(func() {
+		close(session.exposed)
+		<-session.resume
+	})
+	return session.pairingSession.Root()
+}
+
+func (session *withdrawalStartSession) ResourceIdentity() semdriver.ResourceIdentity {
+	session.identityReads++
+	if session.identityReads == 2 {
+		// Hold monitoring.start before it can synchronize with close.
+		<-session.fenced
+	}
+	return nil
+}
+
+func TestRemoteLinkStartRacesWithWithdrawal(t *testing.T) {
+	world := newStartWorld(t)
+	world.operator.startErr = nil
+	session := &withdrawalStartSession{
+		pairingSession: world.session,
+		exposed:        make(chan struct{}),
+		resume:         make(chan struct{}),
+		fenced:         make(chan struct{}),
+	}
+	session.PairingSessionSurface = eebusservicebridge.NewPairingSessionSurface(session)
+	world.instance.config.RemoteLinks = []eebusruntime.RemoteLink{{
+		Resource: "resource.native", RemoteSKI: strings.Repeat("a", 40), RemoteEntity: []uint{1},
+	}}
+	finished := make(chan error, 1)
+	go func() { finished <- world.instance.Start(context.Background(), session) }()
+	<-session.exposed
+	close(session.resume)
+	world.instance.FenceWithdrawal()
+	close(session.fenced)
+	if err := <-finished; err == nil || !strings.Contains(err.Error(), "instance withdrawn") {
+		t.Fatalf("start after withdrawal returned %v", err)
 	}
 }

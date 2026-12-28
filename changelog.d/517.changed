@@ -1,0 +1,1 @@
+The check `validate` runs in four parts side by side and reports the result of all of them; `./scripts/ci_local.sh <part>` runs one part, and without an argument it runs every step as before.

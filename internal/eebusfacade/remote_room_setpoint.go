@@ -368,6 +368,8 @@ func (number NativeSetpointNumber) exact() *big.Rat {
 func (bridge *rawFeatureRuntimeBridge) readRoomSetpoint(entry *remoteSubscriptionEntry, client spineapi.FeatureLocalInterface) {
 	bridge.mu.Lock()
 	active := bridge.remoteSubscriptions.active[entry.key] == entry && !entry.lease.retired
+	// A refresh replaces the remote of the lease under this lock.
+	remote := entry.lease.remote
 	bridge.mu.Unlock()
 	if !active {
 		return
@@ -377,7 +379,7 @@ func (bridge *rawFeatureRuntimeBridge) readRoomSetpoint(entry *remoteSubscriptio
 	// requests for functions that are still readable on this refresh.
 	previous := entry.roomSetpointReads
 	entry.roomSetpointReads = nil
-	feature := entry.lease.remote.FeatureByAddress(&entry.address)
+	feature := remote.FeatureByAddress(&entry.address)
 	if isNilRawRuntimeValue(feature) {
 		return
 	}

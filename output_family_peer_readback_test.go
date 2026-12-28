@@ -627,10 +627,17 @@ func assertFamilyRoomSettings(t *testing.T, ctx context.Context, peer *vehicleRe
 				t.Fatalf("%s changed scalar result %v, owner calls = %d, want %d, scoped results %v", room.id, reply, len(calls), before+1, scoped()[invokes:])
 			}
 			assertFamilyRoomDispatch(t, cut, calls[before].Dispatch, room.id, "set_temperature", "thermal.room.setpoint_temperature_setpoint", "thermal.room.effect_set_temperature", room.changed, "")
+			before, invokes = len(calls), len(scoped())
+			reply = write(id, room.writeTemp+1)
+			calls = owners.PeerDispatches("rooms")
+			if reply != nil || len(calls) != before+1 {
+				t.Fatalf("%s off-step scalar result %v, owner calls = %d, want %d, scoped results %v", room.id, reply, len(calls), before+1, scoped()[invokes:])
+			}
+			assertFamilyRoomDispatch(t, cut, calls[before].Dispatch, room.id, "set_temperature", "thermal.room.setpoint_temperature_setpoint", "thermal.room.effect_set_temperature", strconv.Itoa((room.writeTemp+1)*100+27315), "")
 			for _, rejected := range []struct {
 				celsius int
 				reason  string
-			}{{room.writeTemp + 1, "step"}, {31, "max"}, {9, "min"}} {
+			}{{31, "max"}, {9, "min"}} {
 				invokes = len(scoped())
 				reply := write(id, rejected.celsius)
 				results := scoped()[invokes:]

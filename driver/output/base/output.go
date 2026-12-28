@@ -390,6 +390,23 @@ func (s retainedOutputSession) PowerLimitFor(resource string, use operations.Use
 	}
 }
 
+// ObservePowerLimitSession lets the relay follow the charging session of
+// resource in the current cut when no limit can be written.
+func (s retainedOutputSession) ObservePowerLimitSession(resource string) {
+	cut := s.current.Load()
+	if cut == nil {
+		return
+	}
+	capture, ok := cut.byResource[resource]
+	if !ok {
+		return
+	}
+	// An inactive inputs-only check follows the session and sends nothing.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, _ = s.relay.CallBoundLimit(ctx, nil, capture, resource, operations.UseCaseConsumption, operations.LimitWrite{InputsOnly: true})
+}
+
 // PowerLimitOwnerFor binds a local timer write to the owner in the current cut.
 // The binding chooses the lifespan of the individual in-process call.
 func (s retainedOutputSession) PowerLimitOwnerFor(resource string, use operations.UseCase) (context.Context, string, func(context.Context, operations.LimitWrite) (operations.Outcome, error)) {

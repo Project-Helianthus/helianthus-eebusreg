@@ -45,6 +45,12 @@ func stage(ctx context.Context, session driver.Session, publisher *Publisher, fu
 	}
 	full.settleObservationTimes(publisher.world, clock.ObservedAt)
 	current.publishedAt = full.publishedAt
+	current.curvePublishedAt = full.curvePublishedAt
+	if current != full {
+		for path := range current.facts {
+			current.facts[path] = full.facts[path]
+		}
+	}
 	attached, err := publicationRecords(scope, current)
 	if err != nil {
 		return fail(ctx, tx, err)
@@ -52,6 +58,12 @@ func stage(ctx context.Context, session driver.Session, publisher *Publisher, fu
 	if err := attached.keepDevices(scope, devices); err != nil {
 		return fail(ctx, tx, err)
 	}
+	declared, err := publisher.declarations(result.Routes, attached.capabilities)
+	if err != nil {
+		return fail(ctx, tx, err)
+	}
+	result.Routes = declared.routes
+	attached.capabilities = declared.capabilities
 	source, err := sourceDescriptor()
 	if err != nil {
 		return fail(ctx, tx, err)
@@ -69,6 +81,9 @@ func stage(ctx context.Context, session driver.Session, publisher *Publisher, fu
 			batch.RelationWithdrawals = withdrawals
 		}
 		attached.apply(batch)
+		if len(declared.withdrawn) > 0 {
+			batch.CapabilityWithdrawals = append(batch.CapabilityWithdrawals, declared.withdrawn...)
+		}
 		batch.FactWithdrawals = append(batch.FactWithdrawals, current.factWithdrawals(scope, publisher.shown)...)
 		if current != full || len(batch.ResourceUpserts) > 0 || len(batch.FactUpserts) > 0 || len(batch.BindingUpserts) > 0 || len(batch.RelationUpserts) > 0 {
 			source.SourceID = batch.SourceID
@@ -100,7 +115,7 @@ func stage(ctx context.Context, session driver.Session, publisher *Publisher, fu
 			}
 		}
 	}
-	if err := publisher.bindExecutors(session, tx, result.Routes); err != nil {
+	if err := publisher.bindExecutors(session, tx, declared); err != nil {
 		return fail(ctx, tx, err)
 	}
 	if err := publisher.stageMembers(session.Native(), full, current, result); err != nil {
@@ -109,6 +124,7 @@ func stage(ctx context.Context, session driver.Session, publisher *Publisher, fu
 	if err := tx.Commit(ctx); err != nil {
 		return fail(ctx, tx, err)
 	}
+	publisher.recordDeclarations(declared)
 	return nil
 }
 
@@ -196,13 +212,16 @@ func (w *world) factWithdrawals(scope Scope, previous *world) []semreg.Candidate
 	var ids []semreg.CandidateID
 	for path, fact := range w.facts {
 		old, published := previous.facts[path]
-		if !fact.withdrawn || !published || !admittedSample(old) {
+		if !published || !admittedSample(old) {
 			continue
 		}
 		id := factCandidateID(scope, path)
-		ids = append(ids, id)
-		if old.operation == roomModeOperation {
-			if _, ok := observedRoomChoice(factValue(old)); ok {
+		if fact.withdrawn {
+			ids = append(ids, id)
+		}
+		if _, had := modeChoice(old.operation, factValue(old), previous.settings[path].modes); had {
+			_, kept := modeChoice(fact.operation, factValue(fact), w.settings[path].modes)
+			if fact.withdrawn || (!kept && admittedSample(fact)) {
 				ids = append(ids, roomChoiceCandidateID(id))
 			}
 		}
@@ -234,7 +253,7 @@ func (w *world) stageFacts(tx driver.PublicationTransaction, scope Scope) error 
 		if err := tx.StageSample(sample); err != nil {
 			return err
 		}
-		if choices, ok := roomChoiceSample(fact, sample); ok {
+		if choices, ok := modeChoiceSample(fact, sample, w.settings[path].modes); ok {
 			if err := tx.DeclareSource(choices.From); err != nil {
 				return err
 			}
@@ -291,7 +310,7 @@ func (p *Publisher) stageMembers(native driver.NativeRegistry, current, shown *w
 			}
 		}
 	}
-	if err := p.stageWrites(native, current, ids); err != nil {
+	if err := p.stageWrites(native, shown, ids); err != nil {
 		return err
 	}
 	p.stampMembers(result)

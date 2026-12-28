@@ -8,6 +8,7 @@ import (
 	"go/token"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -106,6 +107,27 @@ func TestManagedRoomSetpointReadsFollowFunctionAccess(t *testing.T) {
 	refresh()
 	allow(values, constraints, descriptions)
 	refresh(descriptions)
+}
+
+// Run with -race: a refresh replaces the remote of the lease while the
+// subscription actions of an earlier one request its setpoint data.
+func TestManagedRoomSetpointReadRunsBesideRemoteRefresh(t *testing.T) {
+	fixture := newRemoteSubscriptionFixture(t, strings.Repeat("a", 40), remoteSubscriptionMeasurementSpec())
+	fixture.admit(t, 4)
+	var refreshes sync.WaitGroup
+	for range 4 {
+		refreshes.Add(1)
+		go func() {
+			defer refreshes.Done()
+			for range 50 {
+				if err := fixture.bridge.refreshRemote(fixture.remoteSKI, fixture.shipID, 4, fixture.remote); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}()
+	}
+	refreshes.Wait()
 }
 
 func TestManagedRoomSetpointHasNoEvidenceBeforeObservation(t *testing.T) {
@@ -431,7 +453,7 @@ func TestManagedRoomSetpointOrdinarySession(t *testing.T) {
 	}{
 		{name: "changed in range", coefficient: "29465", want: operation.DeliverySent},
 		{name: "above maximum", coefficient: "29865", bound: "max", want: operation.DeliveryNotSent},
-		{name: "off step", coefficient: "29441", bound: "step", want: operation.DeliveryNotSent},
+		{name: "off step is rounded by the room", coefficient: "29441", want: operation.DeliverySent},
 		{name: "stale owner", coefficient: "29465", stale: true, want: operation.DeliveryNotSent},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -471,7 +493,8 @@ func TestManagedRoomSetpointOrdinarySession(t *testing.T) {
 			}
 			var want []string
 			if tc.want == operation.DeliverySent {
-				want = []string{"semreg thermal.room.operation_set_temperature setpoint/9/key/11 7.3 294.65"}
+				sent := map[string]string{"29465": "294.65", "29441": "294.41"}[tc.coefficient]
+				want = []string{"semreg thermal.room.operation_set_temperature setpoint/9/key/11 7.3 " + sent}
 			}
 			if !slices.Equal(i.sends, want) {
 				t.Fatalf("native sends = %v, want %v", i.sends, want)

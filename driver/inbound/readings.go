@@ -92,6 +92,7 @@ func (w *world) observation(remote Remote, row heatingRow, reading Reading, slot
 	} else if reading.Writable {
 		w.addWrite(slot, remote, reading, entity)
 	}
+	w.admitSetting(remote, row, reading, entity, &fact)
 	return fact, nil
 }
 

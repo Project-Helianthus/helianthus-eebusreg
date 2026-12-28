@@ -250,6 +250,9 @@ func (instance *peerInstance) Start(ctx context.Context, session semdriver.Sessi
 		monitoring.close()
 		return errors.New("instance already started")
 	}
+	if session != nil && instance.config.Enabled {
+		monitoring.links = configuredPeerLinks(instance.config)
+	}
 	instance.monitoring = monitoring
 	instance.session = session
 	instance.started = true
@@ -264,7 +267,6 @@ func (instance *peerInstance) Start(ctx context.Context, session semdriver.Sessi
 		if err := checkResourceScope(session, instance.key); err != nil {
 			return startFailure{instance.abortStart(err)}
 		}
-		monitoring.links = configuredPeerLinks(instance.config)
 		if err := monitoring.start(session); err != nil {
 			return startFailure{instance.abortStart(err)}
 		}

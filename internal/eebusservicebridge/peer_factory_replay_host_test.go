@@ -651,14 +651,66 @@ func requireReplayOmission(t *testing.T, ref graph.CutRef, asset semreg.AssetID)
 	}
 }
 
-func resumeReplayCut(t *testing.T, ctx context.Context, input semdriver.SemanticInput) graph.CutRef {
+func resumeReplayCut(t *testing.T, ctx context.Context, input semdriver.SemanticInput, baseline graph.CutRef, source semdriver.Session) graph.CutRef {
 	t.Helper()
+	stamp, err := source.Prepare(nil)
+	requireReplay(t, err)
 	changes, err := input.Resume(ctx, semdriver.Cursor{}, semdriver.Filter{})
 	requireReplay(t, err)
-	if changes.Resync || len(changes.Commits) != 1 {
-		t.Fatalf("resume did not return the omitted cut: resync=%t commits=%d", changes.Resync, len(changes.Commits))
+	ref, err := singleReplaySourceCommit(changes, baseline, stamp.AssetID)
+	requireReplay(t, err)
+	return ref
+}
+
+func singleReplaySourceCommit(changes semdriver.Changes, baseline graph.CutRef, sourceAsset semreg.AssetID) (graph.CutRef, error) {
+	var match graph.CutRef
+	var count int
+	previous := replayCutSnapshot(baseline, sourceAsset)
+	for _, commit := range changes.Commits {
+		ref := commit.Ref
+		snapshot := replayCutSnapshot(ref, sourceAsset)
+		// The publishing session's member changes when it introduces the
+		// conflict. The omitted asset can stay excluded across other commits.
+		if snapshot != previous || (count > 0 && ref.CutID == match.CutID) {
+			match = ref
+			count++
+		}
+		previous = snapshot
 	}
-	return changes.Commits[0].Ref
+	if changes.Resync || count != 1 {
+		return graph.CutRef{}, fmt.Errorf("resume did not return exactly one commit for source asset %q: resync=%t source commits=%d total commits=%d", sourceAsset, changes.Resync, count, len(changes.Commits))
+	}
+	return match, nil
+}
+
+func replayCutSnapshot(ref graph.CutRef, asset semreg.AssetID) semreg.SnapshotID {
+	for _, member := range ref.Members {
+		if member.AssetID == asset {
+			return member.SnapshotID
+		}
+	}
+	return ""
+}
+
+func TestReplayPartialCutRejectsDuplicateCommit(t *testing.T) {
+	shadow := graph.CutMember{AssetID: "asset:replay:shadow", SnapshotID: "snapshot:before"}
+	inverter := graph.CutMember{AssetID: "asset:replay:inverter", SnapshotID: "snapshot:inverter"}
+	other := graph.CutMember{AssetID: "asset:replay:other", SnapshotID: "snapshot:other"}
+	baseline := graph.CutRef{Members: []graph.CutMember{shadow, inverter, other}}
+	shadow.SnapshotID = "snapshot:conflict"
+	omission := graph.CutRef{
+		CutID: "cut:omission", Completeness: graph.CutPartial, Members: []graph.CutMember{shadow, inverter, other},
+		NotIncluded: []graph.NotIncludedAsset{{AssetID: inverter.AssetID, Reason: graph.NotIncludedExcluded}},
+	}
+	other.SnapshotID = "snapshot:after"
+	unrelated := graph.CutRef{
+		CutID: "cut:unrelated", Completeness: graph.CutPartial, Members: []graph.CutMember{shadow, inverter, other}, NotIncluded: omission.NotIncluded,
+	}
+	changes := semdriver.Changes{Commits: []semdriver.SemanticCut{{Ref: omission}, {Ref: unrelated}, {Ref: omission}}}
+	_, err := singleReplaySourceCommit(changes, baseline, shadow.AssetID)
+	if err == nil || !strings.Contains(err.Error(), "source commits=2") {
+		t.Fatalf("duplicate replay separated by a peer update returned %v", err)
+	}
 }
 
 func replayRoot(t *testing.T) string {

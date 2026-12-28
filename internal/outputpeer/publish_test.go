@@ -152,7 +152,11 @@ func fixtureDiagnosisKeys(resource semreg.ResourceID, role string, fields ...str
 	return keys
 }
 
-func openGrantedFixtureObserver(t *testing.T, ctx context.Context, keys map[semreg.ResourceID][]semreg.FactKey) semdriver.Session {
+// openGrantedFixtureObserver can replace the observer's first publication of
+// its own source.
+func openGrantedFixtureObserver(t *testing.T, ctx context.Context, keys map[semreg.ResourceID][]semreg.FactKey,
+	announce ...func(context.Context, semdriver.Session) error,
+) semdriver.Session {
 	t.Helper()
 	resources := make([]semreg.ResourceID, 0, len(keys))
 	var grants []runtime.ObservationGrant
@@ -169,7 +173,13 @@ func openGrantedFixtureObserver(t *testing.T, ctx context.Context, keys map[semr
 	}}
 	sessions := make(chan semdriver.Session, 1)
 	observer := peerFixtureFactory{kind: "fixture.observer", start: func(ctx context.Context, session semdriver.Session) error {
-		if err := publishInitial(ctx, session); err != nil {
+		if len(announce) > 0 {
+			initial.Lock()
+			defer initial.Unlock()
+			if err := announce[0](ctx, session); err != nil {
+				return err
+			}
+		} else if err := publishInitial(ctx, session); err != nil {
 			return err
 		}
 		sessions <- session

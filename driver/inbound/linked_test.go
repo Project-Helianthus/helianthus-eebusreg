@@ -135,6 +135,42 @@ func (r linkedRun) requireLink(state, reason string, values ...string) {
 
 const notAccepted = "the host did not accept the observation"
 
+func TestLinkedEntityDoesNotRegisterNativeWrites(t *testing.T) {
+	run := newLinkedRun(t)
+	remote := linkedRemote("11")
+	reading := &remote.Entities[0].Readings[0]
+	reading.Writable = true
+	reading.Feature = "feature.current"
+	calls := 0
+	remote.Command = func(string, string, string, string, string) error {
+		calls++
+		return nil
+	}
+	ctx := context.Background()
+	if _, err := run.publisher.Apply(ctx, run.host, []Remote{remote}); err != nil {
+		t.Fatal(err)
+	}
+	run.requireLink(linkStateLinked, "", "11", "11")
+	for key, method := range run.host.methodFns {
+		_, err := method(ctx, []byte("12"))
+		t.Errorf("linked entity registered %q, call error = %v", key, err)
+	}
+	// A registry can retain a handler that was registered before the grant
+	// took effect, so check the handler against the linked publication too.
+	if len(run.publisher.world.writes) != 1 {
+		t.Fatal("expected one writable native reading")
+	}
+	for _, call := range run.publisher.world.writes {
+		method := run.publisher.writeMethod(call.slot, "write."+call.field)
+		if _, err := method(ctx, []byte("12")); err == nil {
+			t.Error("retained method accepted a write")
+		}
+	}
+	if calls != 0 {
+		t.Fatalf("linked entity sent %d native commands", calls)
+	}
+}
+
 func TestLinkedWithdrawalThatFailedIsRetried(t *testing.T) {
 	for name, applied := range map[string]bool{"not applied": false, "applied": true} {
 		t.Run(name, func(t *testing.T) {
@@ -179,13 +215,11 @@ func TestLinkedUpsertThatFailedIsRetried(t *testing.T) {
 	})
 }
 
-// The host's clock can be set back while the driver runs. The host refuses a
-// changed record at the same revision, so a published observation keeps its time.
-func TestRemoteLinkObservationKeepsItsPublicationTimeWhenTheClockIsSetBack(t *testing.T) {
+func TestRemoteLinkObservationRevisesItsPublicationTimeWhenTheClockIsSetBack(t *testing.T) {
 	observed := func(at int64) *world {
 		next := freshWorld()
-		next.facts["kept"] = placedFact{observed: 100}
-		next.facts["late"] = placedFact{observed: at}
+		next.facts["kept"] = placedFact{observed: 100, revision: 1}
+		next.facts["late"] = placedFact{observed: at, revision: 1}
 		return next
 	}
 	first := observed(300)
@@ -193,10 +227,13 @@ func TestRemoteLinkObservationKeepsItsPublicationTimeWhenTheClockIsSetBack(t *te
 	// The clock is set back to before both times; one reading is new.
 	second := observed(400)
 	second.settleObservationTimes(first, timePoint(50))
-	for path, want := range map[string]int64{"kept": 100, "late": 50} {
+	for path, want := range map[string]int64{"kept": 50, "late": 50} {
 		if got := second.timed(second.facts[path]).observed; got != want {
 			t.Fatalf("%s is published at %d, want %d", path, got, want)
 		}
+	}
+	if kept := second.facts["kept"]; kept.observed != 100 || kept.revision != 2 {
+		t.Fatalf("held observation changed to %d at revision %d", kept.observed, kept.revision)
 	}
 	// A repeated reading keeps its replaced time after the clock advances.
 	third := observed(300)
