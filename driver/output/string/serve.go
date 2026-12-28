@@ -105,10 +105,6 @@ func publishMeasurements(entity spineapi.EntityLocalInterface, facts []fact) ([]
 	}
 	electrical := entity.FeatureOfTypeAndRole(model.FeatureTypeTypeElectricalConnection, model.RoleTypeServer)
 	measurement := entity.FeatureOfTypeAndRole(model.FeatureTypeTypeMeasurement, model.RoleTypeServer)
-	measurement.AddFunctionType(model.FunctionTypeMeasurementDescriptionListData, true, false)
-	measurement.AddFunctionType(model.FunctionTypeMeasurementListData, true, false)
-	electrical.AddFunctionType(model.FunctionTypeElectricalConnectionDescriptionListData, true, false)
-	electrical.AddFunctionType(model.FunctionTypeElectricalConnectionParameterDescriptionListData, true, false)
 	connectionID := model.ElectricalConnectionIdType(1)
 	connection := &model.ElectricalConnectionDescriptionListDataType{
 		ElectricalConnectionDescriptionData: []model.ElectricalConnectionDescriptionDataType{{
@@ -243,6 +239,8 @@ func scaledNumber(value semreg.Value, unit string, wireUnit model.UnitOfMeasurem
 	return nil
 }
 
+// writeData stores data and then declares its function readable, so discovery
+// lists only functions that hold data.
 func writeData[T any](feature spineapi.FeatureLocalInterface, function model.FunctionType, data *T, filter *model.FilterType) error {
 	current, _ := spine.LocalFeatureDataCopyOfType[*T](feature, function)
 	if filter == nil && reflect.DeepEqual(current, data) {
@@ -254,6 +252,7 @@ func writeData[T any](feature spineapi.FeatureLocalInterface, function model.Fun
 	if err := feature.UpdateData(function, data, filter, nil); err != nil {
 		return fmt.Errorf("%s: %s", function, err.String())
 	}
+	feature.AddFunctionType(function, true, false)
 	return nil
 }
 

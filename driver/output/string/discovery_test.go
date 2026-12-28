@@ -47,6 +47,53 @@ func TestStringDeclaresExactlyTheFunctionsHoldingData(t *testing.T) {
 	}
 }
 
+func TestStringAdvertisesFunctionsAsTheyAreFilled(t *testing.T) {
+	node, entity := preparedString(t, "PV", "Inverter")
+	for _, step := range []struct {
+		name  string
+		facts []fact
+		want  []model.FunctionType
+	}{
+		{"no facts", nil, []model.FunctionType{model.FunctionTypeElectricalConnectionDescriptionListData}},
+		{"temperature", []fact{stringQuantity("pv.string.temperature", "300", "unit.kelvin")}, []model.FunctionType{
+			model.FunctionTypeElectricalConnectionDescriptionListData,
+			model.FunctionTypeMeasurementDescriptionListData, model.FunctionTypeMeasurementListData,
+		}},
+		{"voltage", []fact{stringQuantity("pv.string.voltage", "45", "unit.volt")}, []model.FunctionType{
+			model.FunctionTypeElectricalConnectionDescriptionListData, model.FunctionTypeElectricalConnectionParameterDescriptionListData,
+			model.FunctionTypeMeasurementDescriptionListData, model.FunctionTypeMeasurementListData,
+		}},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			if _, err := Serve(node, "c", "resource.pv_string", step.facts); err != nil {
+				t.Fatal(err)
+			}
+			pair := pairStringClient(t, entity.Device())
+			var advertised []model.FunctionType
+			for _, server := range pair.device.Entity(entity.Address().Entity).Features() {
+				for function, operations := range server.Operations() {
+					advertised = append(advertised, function)
+					if !operations.Read() || operations.Write() {
+						t.Errorf("%s is not advertised as read only", function)
+					}
+					if _, err := pair.client(server).RequestRemoteData(function, nil, nil, server); err != nil {
+						t.Fatal(err)
+					}
+					pair.pump()
+					data := reflect.ValueOf(server.DataCopy(function))
+					if !data.IsValid() || data.IsNil() || data.Elem().IsZero() {
+						t.Errorf("advertised %s returned no data", function)
+					}
+				}
+			}
+			slices.Sort(advertised)
+			if !slices.Equal(advertised, step.want) {
+				t.Errorf("advertised %v, want %v", advertised, step.want)
+			}
+		})
+	}
+}
+
 func TestStringPairedClientReadsAdvertisedFunctions(t *testing.T) {
 	node, entity := preparedString(t, "PVESHybrid", "Inverter")
 	for address, facts := range map[string][]fact{
