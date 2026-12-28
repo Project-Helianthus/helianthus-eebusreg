@@ -105,6 +105,10 @@ func publishMeasurements(entity spineapi.EntityLocalInterface, facts []fact) ([]
 	}
 	electrical := entity.FeatureOfTypeAndRole(model.FeatureTypeTypeElectricalConnection, model.RoleTypeServer)
 	measurement := entity.FeatureOfTypeAndRole(model.FeatureTypeTypeMeasurement, model.RoleTypeServer)
+	measurement.AddFunctionType(model.FunctionTypeMeasurementDescriptionListData, true, false)
+	measurement.AddFunctionType(model.FunctionTypeMeasurementListData, true, false)
+	electrical.AddFunctionType(model.FunctionTypeElectricalConnectionDescriptionListData, true, false)
+	electrical.AddFunctionType(model.FunctionTypeElectricalConnectionParameterDescriptionListData, true, false)
 	connectionID := model.ElectricalConnectionIdType(1)
 	connection := &model.ElectricalConnectionDescriptionListDataType{
 		ElectricalConnectionDescriptionData: []model.ElectricalConnectionDescriptionDataType{{
@@ -124,6 +128,7 @@ func publishMeasurements(entity spineapi.EntityLocalInterface, facts []fact) ([]
 		values = &model.MeasurementListDataType{}
 	}
 	values.MeasurementData = slices.Clone(values.MeasurementData)
+	withdrawn := false
 	for index, row := range measurements {
 		fact, present := selected(facts, row.element)
 		if !present {
@@ -155,6 +160,8 @@ func publishMeasurements(entity spineapi.EntityLocalInterface, facts []fact) ([]
 		if slot < 0 {
 			values.MeasurementData = append(values.MeasurementData, entry)
 		} else {
+			old := values.MeasurementData[slot]
+			withdrawn = withdrawn || old.Value != nil && entry.Value == nil || old.ValueSource != nil && entry.ValueSource == nil
 			values.MeasurementData[slot] = entry
 		}
 	}
@@ -170,6 +177,10 @@ func publishMeasurements(entity spineapi.EntityLocalInterface, facts []fact) ([]
 	}
 	slices.Sort(losses)
 	losses = slices.Compact(losses)
+	if withdrawn {
+		measurement.SetData(model.FunctionTypeMeasurementListData, values)
+		return losses, nil
+	}
 	if len(descriptions.MeasurementDescriptionData) > 0 {
 		return losses, writeData(measurement, model.FunctionTypeMeasurementListData, values, nil)
 	}
