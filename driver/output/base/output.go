@@ -11,6 +11,7 @@ import (
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
 )
@@ -32,6 +33,16 @@ type feedState struct {
 type appliedResource struct {
 	asset       string
 	arrayAssets []string
+	family      string
+	parent      string
+	captured    bool
+	readings    map[readingScope][]string
+}
+
+type readingScope struct {
+	element   string
+	phase     string
+	connector string
 }
 
 var (
@@ -187,7 +198,8 @@ func (o *Output) StartOutput(ctx context.Context, input semdriver.SemanticInput,
 
 func (o *Output) applyCut(ctx context.Context, input semdriver.SemanticInput, cut semdriver.SemanticCut, session *outputSession, live bool) error {
 	session.current.Store(nil)
-	prepared, err := prepareCut(ctx, input, cut.Ref, o.enabled)
+	unavailable := map[resourceReading]struct{}{}
+	prepared, err := prepareCut(ctx, lensAvailability{input, unavailable}, cut.Ref, o.enabled)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -195,6 +207,7 @@ func (o *Output) applyCut(ctx context.Context, input semdriver.SemanticInput, cu
 		o.noteReadFailure(prepared.omissions)
 		return nil
 	}
+	o.retireReadings(&prepared, captureFacts(cut, prepared.omissions, unavailable))
 	// Record the prepared lines before Apply. Apply is the long section that
 	// makes entity addresses visible, and a reader of those addresses must
 	// already see this cut's member sum. The second record settles losses
@@ -245,7 +258,13 @@ func (o *Output) record(prepared preparedCut, losses [][]string, settle bool) {
 				line.Announced = true
 				applied := state.applied[result.ResourceID]
 				applied.asset = prepared.assets[result.ResourceID]
+				if settle {
+					applied.family = result.Family
+					applied.readings = prepared.readings[result.ResourceID]
+					_, applied.captured = prepared.captured[result.ResourceID]
+				}
 				if settle && !result.RetainParent {
+					applied.parent = result.ParentResourceID
 					applied.arrayAssets = nil
 					if result.ContainsCited {
 						applied.arrayAssets = prepared.stringArrayAssets[result.ResourceID]
@@ -263,14 +282,15 @@ func (o *Output) record(prepared preparedCut, losses [][]string, settle bool) {
 			}
 			lines = append(lines, line)
 		}
-		if settle && !prepared.partial {
+		if settle {
 			for id, applied := range state.applied {
 				if _, present := prepared.seen[id]; present {
 					continue
 				}
-				if omissionHas(prepared.omissions, applied.asset) || slices.ContainsFunc(applied.arrayAssets, func(asset string) bool {
+				_, ended := prepared.ended[id]
+				if !ended && (prepared.partial || omissionHas(prepared.omissions, applied.asset) || slices.ContainsFunc(applied.arrayAssets, func(asset string) bool {
 					return omissionHas(prepared.omissions, asset)
-				}) {
+				})) {
 					continue
 				}
 				if o.binding != nil {
@@ -356,6 +376,180 @@ type preparedCut struct {
 	omissions         []AssetGap
 	partial           bool
 	note              string
+	readings          map[string]map[readingScope][]string
+	captured          map[string]struct{}
+	ended             map[string]struct{}
+}
+
+type resourceReading struct {
+	resource string
+	scope    readingScope
+}
+
+type heldFact struct {
+	asset string
+	fact  graph.LensFact
+}
+
+type capturedFacts struct {
+	snapshots   map[string]*semreg.Snapshot
+	held        map[resourceReading][]heldFact
+	unavailable map[resourceReading]struct{}
+}
+
+type lensAvailability struct {
+	semdriver.SemanticInput
+	unavailable map[resourceReading]struct{}
+}
+
+func (input lensAvailability) RetrieveLens(ctx context.Context, ref graph.CutRef, request graph.LensRequest) (graph.LensResult, error) {
+	page, err := input.SemanticInput.RetrieveLens(ctx, ref, request)
+	if err != nil {
+		return page, err
+	}
+	for _, fact := range page.Facts {
+		if promotedCandidate(fact) == nil {
+			input.unavailable[resourceReading{string(fact.Subject), scopeOf(elementID(fact), fact.Key)}] = struct{}{}
+		}
+	}
+	return page, nil
+}
+
+func scopeOf(element string, key semreg.FactKey) readingScope {
+	return readingScope{element: element, phase: dimensionText(key, dimensionPhase), connector: dimensionText(key, dimensionConnector)}
+}
+
+func captureFacts(cut semdriver.SemanticCut, omissions []AssetGap, unavailable map[resourceReading]struct{}) *capturedFacts {
+	captured := &capturedFacts{
+		snapshots:   map[string]*semreg.Snapshot{},
+		held:        map[resourceReading][]heldFact{},
+		unavailable: unavailable,
+	}
+	for index := range cut.Snapshots {
+		snapshot := &cut.Snapshots[index]
+		asset := string(snapshot.AssetID)
+		if asset == "" || omissionHas(omissions, asset) {
+			continue
+		}
+		captured.snapshots[asset] = snapshot
+		for _, envelope := range snapshot.Facts {
+			scope := scopeOf(string(envelope.Key.FactID), envelope.Key)
+			held := heldFact{asset: asset, fact: graph.LensFact{Candidates: envelope.Candidates, Conflicts: envelope.Conflicts}}
+			for _, dimension := range envelope.Key.Dimensions {
+				if dimension.Value.Kind == semreg.ValueText && dimension.Value.Text != nil {
+					key := resourceReading{*dimension.Value.Text, scope}
+					captured.held[key] = append(captured.held[key], held)
+				}
+			}
+		}
+	}
+	return captured
+}
+
+func (c *capturedFacts) assetsOf(resource string, scope readingScope) []string {
+	var assets []string
+	for _, held := range c.held[resourceReading{resource, scope}] {
+		if !slices.Contains(assets, held.asset) {
+			assets = append(assets, held.asset)
+		}
+	}
+	return assets
+}
+
+func (c *capturedFacts) holdsResource(asset, resource string) bool {
+	snapshot := c.snapshots[asset]
+	return snapshot != nil && slices.ContainsFunc(snapshot.Resources, func(item semreg.Resource) bool {
+		return string(item.ResourceID) == resource && item.State == semreg.ResourceCurrent
+	})
+}
+
+func (c *capturedFacts) holdsReading(resource string, scope readingScope) bool {
+	return slices.ContainsFunc(c.held[resourceReading{resource, scope}], func(held heldFact) bool {
+		return promotedCandidate(held.fact) != nil
+	})
+}
+
+func (c *capturedFacts) endedReading(resource string, scope readingScope, assets []string) bool {
+	if _, unavailable := c.unavailable[resourceReading{resource, scope}]; unavailable {
+		return true
+	}
+	return len(assets) != 0 && !slices.ContainsFunc(assets, func(asset string) bool {
+		return c.snapshots[asset] == nil
+	}) && !c.holdsReading(resource, scope)
+}
+
+func (o *Output) retireReadings(prepared *preparedCut, captured *capturedFacts) {
+	complete := !prepared.partial && len(prepared.omissions) == 0
+	prepared.readings = map[string]map[readingScope][]string{}
+	prepared.captured = map[string]struct{}{}
+	prepared.ended = map[string]struct{}{}
+	o.withState(func(state *feedState) {
+		present := map[string]struct{}{}
+		for index := range prepared.results {
+			result := &prepared.results[index]
+			present[result.ResourceID] = struct{}{}
+			if captured.holdsResource(prepared.assets[result.ResourceID], result.ResourceID) {
+				prepared.captured[result.ResourceID] = struct{}{}
+			}
+			prepared.readings[result.ResourceID] = retireResult(result, state.applied[result.ResourceID].readings, captured, complete)
+		}
+		absent := make([]string, 0, len(state.applied))
+		for id := range state.applied {
+			if _, applied := present[id]; !applied {
+				absent = append(absent, id)
+			}
+		}
+		slices.Sort(absent)
+		for _, id := range absent {
+			applied := state.applied[id]
+			if _, retained := prepared.seen[id]; !retained {
+				if applied.captured && captured.snapshots[applied.asset] != nil && !captured.holdsResource(applied.asset, id) {
+					prepared.ended[id] = struct{}{}
+				}
+				continue
+			}
+			result := eebusruntime.LensResult{
+				Family: applied.family, ResourceID: id, ParentResourceID: applied.parent, ContainsCited: applied.parent != "",
+				RetainParent: true, LensAdmitted: true, RuntimeEnabled: o.enabled,
+			}
+			readings := retireResult(&result, applied.readings, captured, complete)
+			if len(result.Facts) == 0 {
+				continue
+			}
+			prepared.readings[id] = readings
+			prepared.assets[id] = applied.asset
+			if applied.captured {
+				prepared.captured[id] = struct{}{}
+			}
+			prepared.results = append(prepared.results, result)
+		}
+	})
+}
+
+func retireResult(result *eebusruntime.LensResult, served map[readingScope][]string, captured *capturedFacts, complete bool) map[readingScope][]string {
+	readings := make(map[readingScope][]string, len(result.Facts))
+	unavailable := map[readingScope]struct{}{}
+	for _, fact := range result.Facts {
+		scope := readingScope{fact.Element, fact.Phase, fact.Connector}
+		if fact.Value.Kind == "" {
+			unavailable[scope] = struct{}{}
+			continue
+		}
+		readings[scope] = captured.assetsOf(result.ResourceID, scope)
+	}
+	for scope, assets := range served {
+		if _, current := readings[scope]; current {
+			continue
+		}
+		readings[scope] = assets
+		if _, cleared := unavailable[scope]; cleared {
+			continue
+		}
+		if complete || slices.Contains(result.MissingElements, scope.element) || captured.endedReading(result.ResourceID, scope, assets) {
+			result.Facts = append(result.Facts, eebusruntime.LensFact{Element: scope.element, Phase: scope.phase, Connector: scope.connector})
+		}
+	}
+	return readings
 }
 
 type retainedSettingSession struct {
