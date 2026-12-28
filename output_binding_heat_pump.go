@@ -22,6 +22,9 @@ func (b *OutputBinding) serveHeatPump(resource string, overlapping bool) error {
 	if !ok {
 		return nil
 	}
+	if err := b.presentTerminalUnit(resource); err != nil {
+		return err
+	}
 	entity := b.byResource[resource]
 	entity.render = func() error {
 		owner := struct {
@@ -77,26 +80,51 @@ const (
 	terminalUnitAirElement         = "thermal.measurement.terminal_unit_air_temperature"
 )
 
+// sensorFamilyElements names the reading of each family on a temperature sensor.
+var sensorFamilyElements = map[string]string{
+	"outdoor temperature":          "thermal.measurement.outdoor_air_temperature",
+	familyTerminalUnitTemperature:  terminalUnitAirElement,
+	familyHeatGeneratorTemperature: "thermal.measurement.heat_generator_flow_temperature",
+}
+
 // admitTerminalUnit lets a terminal unit change between its heat pump and its
-// sensor entity when its classification changes. The entity of the other kind
-// is removed and the stored address stays. A result that does not know the
-// classification leaves an existing heat pump in place. A prohibited replacement
-// changes nothing, and Apply reports the prohibition. An entity of any other
-// resource stays, and ensureEntity reports the merge.
+// sensor entity when its classification changes. It changes only the wanted kind:
+// Apply has not checked the live node yet, and presentTerminalUnit replaces the
+// entity after that check. A result that does not know the classification leaves
+// an existing heat pump in place. A prohibited replacement changes nothing, and
+// Apply reports the prohibition. An entity of any other resource stays, and
+// ensureEntity reports the merge.
 func (b *OutputBinding) admitTerminalUnit(result LensResult) bool {
 	entity, known := b.byResource[result.ResourceID]
-	if !known || entity.kind == outputEntityKinds[result.Family] || !entity.presentsTerminalUnit() ||
-		b.prohibitedDeviceType(result) != nil {
+	kind := outputEntityKinds[result.Family]
+	if !known || entity.kind == kind || !entity.presentsTerminalUnit() || b.prohibitedDeviceType(result) != nil {
 		return true
 	}
-	if !entity.withdrawn {
-		if slices.Contains(result.MissingElements, terminalUnitTypeElement) || b.removeEntity(b.node, result.ResourceID) != nil {
-			return false
-		}
+	if !entity.withdrawn && slices.Contains(result.MissingElements, terminalUnitTypeElement) {
+		return false
 	}
-	delete(b.byResource, result.ResourceID)
-	b.order = slices.DeleteFunc(b.order, func(id string) bool { return id == result.ResourceID })
+	entity.kind, entity.render = kind, nil
+	if result.Family == familyTerminalUnitTemperature {
+		// The sensor stays known as the one of a terminal unit until it is served.
+		entity.heatingFacts = []LensFact{{Element: terminalUnitAirElement}}
+	}
+	b.byResource[result.ResourceID] = entity
 	return true
+}
+
+// presentTerminalUnit replaces the entity on the node when it is not of the
+// wanted kind. The stored address stays. The node accepts an entity that it has
+// already and refuses another kind at the same address.
+func (b *OutputBinding) presentTerminalUnit(resource string) error {
+	entity := b.byResource[resource]
+	if b.node.AddEntity(entity.kind, entity.address, b.byResource[entity.parent].address) == nil {
+		return nil
+	}
+	if b.removeEntity(b.node, resource) != nil {
+		return errExistingNode
+	}
+	entity.heatingFacts = nil
+	return b.addEntity(resource, entity)
 }
 
 // presentsTerminalUnit reports whether the entity is the heat pump or the sensor
@@ -107,9 +135,25 @@ func (entity boundEntity) presentsTerminalUnit() bool {
 	case outputEntityKinds[familyHeatPump]:
 		return true
 	case outputEntityKinds[familyTerminalUnitTemperature]:
-		return entity.withdrawn || slices.ContainsFunc(entity.heatingFacts, func(fact LensFact) bool {
-			return fact.Element == terminalUnitAirElement
-		})
+		return entity.withdrawn || entity.holdsReading(terminalUnitAirElement)
+	}
+	return false
+}
+
+func (entity boundEntity) holdsReading(element string) bool {
+	return slices.ContainsFunc(entity.heatingFacts, func(fact LensFact) bool { return fact.Element == element })
+}
+
+// presentsOtherSensor reports whether the entity is the temperature sensor of
+// another family than the given one.
+func (entity boundEntity) presentsOtherSensor(family string) bool {
+	if sensorFamilyElements[family] == "" {
+		return false
+	}
+	for other, element := range sensorFamilyElements {
+		if other != family && entity.holdsReading(element) {
+			return true
+		}
 	}
 	return false
 }
@@ -129,6 +173,14 @@ func publishesHeatingTemperature(family string) bool {
 }
 
 func (b *OutputBinding) serveHeatingTemperature(result LensResult) error {
+	if b.byResource[result.ResourceID].presentsOtherSensor(result.Family) {
+		return errMergedResources
+	}
+	if result.Family == familyTerminalUnitTemperature {
+		if err := b.presentTerminalUnit(result.ResourceID); err != nil {
+			return err
+		}
+	}
 	update := slices.Clone(result.Facts)
 	for _, element := range result.MissingElements {
 		update = append(update, LensFact{Element: element})

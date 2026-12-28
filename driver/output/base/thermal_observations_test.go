@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -546,6 +547,74 @@ func TestProhibitedReplacementKeepsTerminalUnitEntity(t *testing.T) {
 	}
 }
 
+// interruptedRuntime fails the next node lookups.
+type interruptedRuntime struct {
+	feedRuntime
+	failures int
+}
+
+func (runtime *interruptedRuntime) OutputNode() (*openedNode, error) {
+	if runtime.failures > 0 {
+		runtime.failures--
+		return nil, errors.New("synthetic lookup failure")
+	}
+	return runtime.feedRuntime.OutputNode()
+}
+
+func TestFailedNodeLookupKeepsTerminalUnitEntity(t *testing.T) {
+	unit := eebusruntime.LensResult{Family: "terminal unit temperature", ResourceID: "north", LensAdmitted: true, RuntimeEnabled: true,
+		Facts: []eebusruntime.LensFact{{Element: terminalAir, Unit: "unit.kelvin",
+			Value:   eebusruntime.LensValue{Kind: "quantity", Coefficient: "29515", Exponent: -2},
+			Quality: eebusruntime.LensQuality{Assertion: "observed"}}}}
+	heatPump := eebusruntime.LensResult{Family: familyHeatPump, ResourceID: "north", LensAdmitted: true, RuntimeEnabled: true}
+	for _, tc := range []struct {
+		name                     string
+		first, replacement, next eebusruntime.LensResult
+		kind, want               string
+	}{
+		{"heat pump for a sensor, repeated", unit, heatPump, heatPump, "TemperatureSensor", "HeatPumpAppliance"},
+		{"heat pump for a sensor, taken back", unit, heatPump, unit, "TemperatureSensor", "TemperatureSensor"},
+		{"sensor for a heat pump, repeated", heatPump, unit, unit, "HeatPumpAppliance", "TemperatureSensor"},
+		{"sensor for a heat pump, taken back", heatPump, unit, heatPump, "HeatPumpAppliance", "HeatPumpAppliance"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node, device := openFeedNodeAndDevice(t, 4783, feedTokenB)
+			runtime := &interruptedRuntime{feedRuntime: feedRuntime{node: node}}
+			binding, err := eebusruntime.NewOutputBinding(runtime, t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			binding.Apply(tc.first)
+			address := binding.EntityAddress("north")
+			entity := publicationEntity(t, device, address)
+			expect := func(step, kind string, kept bool) {
+				t.Helper()
+				if types := binding.EntityTypes(); !slices.Equal(types, []string{"CEM", kind}) || binding.EntityAddress("north") != address {
+					t.Fatalf("%s: entities %v at %q", step, types, binding.EntityAddress("north"))
+				}
+				if (publicationEntity(t, device, address) == entity) != kept {
+					t.Fatalf("%s: the original entity stays = %t, want %t", step, !kept, kept)
+				}
+				if value := servedValue(device); kind == "TemperatureSensor" && !reflect.DeepEqual(value, celsius(22)) {
+					t.Fatalf("%s: reading %v", step, value)
+				}
+			}
+
+			runtime.failures = 1
+			if loss := binding.Apply(tc.replacement); !slices.Equal(loss, []string{"existing_node"}) || runtime.failures != 0 {
+				t.Fatalf("loss %v with %d lookup failures left", loss, runtime.failures)
+			}
+			expect("failed lookup", tc.kind, true)
+			for _, code := range binding.Apply(tc.next) {
+				if code == "existing_node" || code == "merged_resources" {
+					t.Fatalf("the next result was refused: %s", code)
+				}
+			}
+			expect("next result", tc.want, tc.want == tc.kind)
+		})
+	}
+}
+
 func TestTerminalUnitResultKeepsEntityOfAnotherResource(t *testing.T) {
 	observed := func(family, element string) eebusruntime.LensResult {
 		result := eebusruntime.LensResult{Family: family, ResourceID: "north", LensAdmitted: true, RuntimeEnabled: true}
@@ -558,6 +627,8 @@ func TestTerminalUnitResultKeepsEntityOfAnotherResource(t *testing.T) {
 	}
 	heatPump := observed(familyHeatPump, "")
 	unit := observed("terminal unit temperature", terminalAir)
+	outdoor := observed("outdoor temperature", "thermal.measurement.outdoor_air_temperature")
+	generator := observed("heat generator temperature", generatorFlow)
 	unclassified := unit
 	unclassified.MissingElements = []string{terminalType}
 	for _, tc := range []struct {
@@ -570,11 +641,30 @@ func TestTerminalUnitResultKeepsEntityOfAnotherResource(t *testing.T) {
 		{"unclassified unit reading on an inverter", observed("inverter", ""), unclassified, "Inverter"},
 		{"heat pump on an outdoor sensor", observed("outdoor temperature", "thermal.measurement.outdoor_air_temperature"), heatPump, "TemperatureSensor"},
 		{"heat pump on a heat generator sensor", observed("heat generator temperature", generatorFlow), heatPump, "TemperatureSensor"},
+		{"unit reading on an outdoor sensor", outdoor, unit, "TemperatureSensor"},
+		{"unclassified unit reading on an outdoor sensor", outdoor, unclassified, "TemperatureSensor"},
+		{"unit reading on a heat generator sensor", generator, unit, "TemperatureSensor"},
+		{"outdoor reading on a unit sensor", unit, outdoor, "TemperatureSensor"},
+		{"heat generator reading on an outdoor sensor", outdoor, generator, "TemperatureSensor"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stage := newThermalStage(t)
 			stage.binding.Apply(tc.first)
-			entity := publicationEntity(t, stage.device, stage.binding.EntityAddress("north"))
+			address := stage.binding.EntityAddress("north")
+			entity := publicationEntity(t, stage.device, address)
+			if tc.kind == "TemperatureSensor" {
+				description, value := sensorRow(t, stage.device, address)
+				defer func() {
+					keptDescription, keptValue := sensorRow(t, stage.device, address)
+					if !reflect.DeepEqual(keptDescription, description) || !reflect.DeepEqual(keptValue, value) {
+						t.Errorf("merge changed the measurement to %+v, %+v", keptDescription, keptValue)
+					}
+				}()
+			}
+			if len(tc.conflict.Facts) != 0 {
+				tc.conflict.Facts = slices.Clone(tc.conflict.Facts)
+				tc.conflict.Facts[0].Value.Coefficient = "30015"
+			}
 			if loss := stage.binding.Apply(tc.conflict); !slices.Equal(loss, []string{"merged_resources"}) {
 				t.Fatalf("loss %v", loss)
 			}

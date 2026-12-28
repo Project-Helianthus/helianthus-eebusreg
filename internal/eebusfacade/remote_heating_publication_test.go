@@ -445,5 +445,59 @@ func TestQualifiedHeatingTakesOutdoorEvidenceOfThisConnection(t *testing.T) {
 	rig.sensor(t, 60, sensorAir, noScope, 220, nil)
 	rig.requireOutdoor(t, "equipment described on the new connection", 0, "")
 	rig.sensor(t, 70, sensorAir, outsideAir, 65, nil)
+	rig.requireOutdoor(t, "two sensors not yet described on the new connection", 0, "")
+	rig.removeSensor(t, 40)
+	rig.requireOutdoor(t, "one sensor not yet described on the new connection", 0, "")
+	rig.removeSensor(t, 50)
 	rig.requireOutdoor(t, "one outdoor sensor described on the new connection", 70, "65e-1")
+}
+
+func TestQualifiedHeatingWaitsForEverySensorDescription(t *testing.T) {
+	for name, test := range map[string]struct {
+		scope   spinemodel.ScopeTypeType
+		address uint64
+		text    string
+	}{
+		"second outdoor sensor": {outsideAir, 0, ""},
+		"equipment sensor":      {spinemodel.ScopeTypeTypeFlowTemperature, 40, "75e-1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rig := newHeatingRig(t, heatingDevicePlan{})
+			rig.requireOutdoor(t, "outdoor sensor alone", 40, "75e-1")
+			data := heatingTestMeasurement(sensorAir, test.scope, 95)
+			entity := spine.NewEntityRemote(rig.peer, spinemodel.EntityTypeTypeTemperatureSensor, []spinemodel.AddressEntityType{50})
+			feature := spine.NewFeatureRemote(10, entity, spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeServer)
+			var operations []spinemodel.FunctionPropertyType
+			for function := range data {
+				operations = append(operations, spinemodel.FunctionPropertyType{
+					Function:           util.Ptr(function),
+					PossibleOperations: &spinemodel.PossibleOperationsType{Read: &spinemodel.PossibleOperationsReadType{}},
+				})
+			}
+			feature.SetOperations(operations)
+			entity.AddFeature(feature)
+			rig.peer.AddEntity(entity)
+			reply := func(function spinemodel.FunctionType) {
+				event := addressedUseCaseEvent(rig.ski, rig.peer, entity, function, data[function], spinemodel.CmdClassifierTypeReply)
+				event.Feature = feature
+				rig.useCases.HandleEvent(event)
+			}
+			rig.requireOutdoor(t, "no reply of the second sensor", 0, "")
+			reply(spinemodel.FunctionTypeMeasurementListData)
+			rig.requireOutdoor(t, "value of the second sensor without its description", 0, "")
+			reply(spinemodel.FunctionTypeMeasurementDescriptionListData)
+			rig.requireOutdoor(t, "description of the second sensor", test.address, test.text)
+			rig.removeSensor(t, 50)
+			rig.requireOutdoor(t, "second sensor removed", 40, "75e-1")
+		})
+	}
+}
+
+func TestQualifiedHeatingIgnoresSensorsWithoutReadableDescription(t *testing.T) {
+	rig := newHeatingRig(t, heatingDevicePlan{})
+	bare := spine.NewEntityRemote(rig.peer, spinemodel.EntityTypeTypeTemperatureSensor, []spinemodel.AddressEntityType{50})
+	rig.peer.AddEntity(bare)
+	rig.requireOutdoor(t, "sensor without a feature", 40, "75e-1")
+	bare.AddFeature(spine.NewFeatureRemote(10, bare, spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeServer))
+	rig.requireOutdoor(t, "sensor without a readable description", 40, "75e-1")
 }

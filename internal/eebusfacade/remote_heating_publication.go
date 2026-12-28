@@ -321,27 +321,31 @@ func (qualification *heatingQualification) emit(
 // outdoorSensor returns the sensor whose description on this connection states
 // the outside air scope. Sensors of equipment use the same entity type. More than
 // one such description leaves the outdoor sensor unknown, whether or not each has
-// a value: the reading must not move to another sensor when a value is lost.
+// a value: the reading must not move to another sensor when a value is lost. A
+// sensor whose readable description has not arrived on this connection may state
+// that scope too, so it also leaves the outdoor sensor unknown.
 func (qualification *heatingQualification) outdoorSensor(
 	sensors []spineapi.EntityRemoteInterface,
 ) (outdoor spineapi.EntityRemoteInterface, ok bool) {
 	stated := 0
 	for _, sensor := range sensors {
 		retained := qualification.retained(sensor)
-		if retained == nil {
-			continue
-		}
 		for _, feature := range sensor.Features() {
-			if isNilRawRuntimeValue(feature) || feature.Address() == nil || feature.Address().Feature == nil {
+			if isNilRawRuntimeValue(feature) || feature.Address() == nil || feature.Address().Feature == nil ||
+				!slices.Contains(heatingReadFunctions(feature), model.FunctionTypeMeasurementDescriptionListData) ||
+				!roomSetpointReadable(feature, model.FunctionTypeMeasurementDescriptionListData) {
 				continue
 			}
-			stored := retained.heating[*feature.Address().Feature]
+			var stored *remoteHeatingFeature
+			if retained != nil {
+				stored = retained.heating[*feature.Address().Feature]
+			}
 			if stored == nil || !sameRawRuntimeValue(stored.feature, feature) {
-				continue
+				return nil, false
 			}
 			descriptions := stored.measurementDescriptions.current(qualification.session)
 			if descriptions == nil {
-				continue
+				return nil, false
 			}
 			for _, row := range descriptions.MeasurementDescriptionData {
 				if remoteDeref(row.ScopeType) == model.ScopeTypeTypeOutsideAirTemperature {
