@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -449,6 +450,9 @@ func (reads *lensReads) RetrieveLens(ctx context.Context, ref graph.CutRef, requ
 	}
 	for _, fact := range page.Facts {
 		element := elementID(fact)
+		if (request.Lens == lensEnergy || element == batteryCharge) && !readsEnergyFact(element, fact.Definition, fact.Key) {
+			continue
+		}
 		candidate := promotedCandidate(fact)
 		if candidate == nil || element == "thermal.dhw.one_time_overrun" &&
 			(candidate.Quality.Assertion != semreg.AssertionObserved || effectiveFreshness(fact, candidate) != semreg.FreshnessFresh) {
@@ -456,6 +460,21 @@ func (reads *lensReads) RetrieveLens(ctx context.Context, ref graph.CutRef, requ
 		}
 	}
 	return page, nil
+}
+
+// batteryCharge is read from the pack of a battery and only in the energy lens.
+var batteryCharge = string(outputEnergyFacts["resource.battery"].element)
+
+// readsEnergyFact reports whether the energy reader of this element accepts
+// the definition and the key. Other elements have no such reader.
+func readsEnergyFact(element string, definition semreg.DefinitionRef, key semreg.FactKey) bool {
+	for _, row := range outputEnergyFacts {
+		if string(row.element) == element {
+			return definition == (semreg.DefinitionRef{Pack: row.pack, ID: row.element, Version: row.pack.Version}) &&
+				key.PackID == row.pack.ID && key.PackVersion == row.pack.Version && key.FactID == row.element
+		}
+	}
+	return true
 }
 
 // batteryPacks names the pack that supplies each battery, selected as for the
@@ -522,7 +541,13 @@ func captureFacts(cut semdriver.SemanticCut, omissions []AssetGap, unavailable m
 		}
 		captured.snapshots[asset] = snapshot
 		for _, envelope := range snapshot.Facts {
-			scope := scopeOf(string(envelope.Key.FactID), envelope.Key)
+			element := string(envelope.Key.FactID)
+			if element == batteryCharge && !readsEnergyFact(element, semreg.DefinitionRef{
+				Pack: semreg.PackRef{ID: envelope.Key.PackID, Version: envelope.Key.PackVersion}, ID: envelope.Key.FactID, Version: envelope.Key.PackVersion,
+			}, envelope.Key) {
+				continue
+			}
+			scope := scopeOf(element, envelope.Key)
 			held := heldFact{asset: asset, fact: graph.LensFact{Candidates: envelope.Candidates, Conflicts: envelope.Conflicts}}
 			for _, dimension := range envelope.Key.Dimensions {
 				if dimension.Value.Kind == semreg.ValueText && dimension.Value.Text != nil {
@@ -537,18 +562,23 @@ func captureFacts(cut semdriver.SemanticCut, omissions []AssetGap, unavailable m
 
 func (c *capturedFacts) sourceOf(resource string, scope readingScope) servedReading {
 	source := servedReading{resource: resource}
-	if pack := c.packs[resource]; pack != "" && scope.element == string(outputEnergyFacts["resource.battery"].element) {
+	if pack := c.packs[resource]; pack != "" && scope.element == batteryCharge {
 		source.resource = pack
 	}
 	for _, held := range c.held[resourceReading{source.resource, scope}] {
-		if !slices.Contains(source.assets, held.asset) {
+		if promotedCandidate(held.fact) != nil && !slices.Contains(source.assets, held.asset) {
 			source.assets = append(source.assets, held.asset)
 		}
 	}
 	return source
 }
 
+// hybridPrefix starts the ID of the entity above a hybrid inverter. No snapshot
+// holds this entity, so it is present for as long as its inverter is.
+const hybridPrefix = "~pves-hybrid:"
+
 func (c *capturedFacts) holdsResource(asset, resource string) bool {
+	resource = strings.TrimPrefix(resource, hybridPrefix)
 	snapshot := c.snapshots[asset]
 	return snapshot != nil && slices.ContainsFunc(snapshot.Resources, func(item semreg.Resource) bool {
 		return string(item.ResourceID) == resource && item.State == semreg.ResourceCurrent

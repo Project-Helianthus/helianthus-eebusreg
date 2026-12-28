@@ -1,6 +1,11 @@
 package eebusruntime
 
-import "github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+import (
+	"slices"
+
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/heating"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+)
 
 // outputNode returns the node owned by this runtime instance.
 func (runtime *runtimeImplementation) outputNode() (*eebusfacade.OutputNode, error) {
@@ -37,4 +42,27 @@ func (b *OutputBinding) reconcileOutputSubscriptions() {
 	if node != nil {
 		node.ReconcileOutputSubscriptions()
 	}
+}
+
+const roomTemperatureElement = "thermal.room.measurement_air_temperature"
+
+// endsOnlyRoomTemperature reports a room whose cut omits its parent and holds
+// nothing about it except that its temperature ended.
+func endsOnlyRoomTemperature(result LensResult) bool {
+	return result.Family == "room" && result.RetainParent && !result.Overlapping &&
+		len(result.Facts) == 1 && result.Facts[0].Element == roomTemperatureElement && result.Facts[0].Value.Kind == "" &&
+		!slices.ContainsFunc(result.MissingElements, func(element string) bool { return element != roomTemperatureElement })
+}
+
+// endRoomTemperature clears the temperature and leaves the modes and setpoints
+// of the room as they are. A later rebuild of the entity renders all of it
+// without the ended temperature.
+func (b *OutputBinding) endRoomTemperature(result LensResult) error {
+	entity := b.byResource[result.ResourceID]
+	entity.heatingFacts = retainScopedFacts(entity.heatingFacts, result.Facts)
+	entity.render = func() error { return b.serveHeatingTemperature(result) }
+	b.byResource[result.ResourceID] = entity
+	loss, err := heating.ServeTemperature(b.node, entity.address, []heatingTemperatureFact{{Element: roomTemperatureElement}})
+	b.recordGaps(result.ResourceID, loss)
+	return err
 }

@@ -1,11 +1,15 @@
 package eebusruntime_test
 
 import (
+	"context"
 	"encoding/json"
 	"math"
+	"reflect"
 	"slices"
 	"testing"
+	"time"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/offlinepeer"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
@@ -280,6 +284,125 @@ func TestEndedChargerTakesItsVehicleWithIt(t *testing.T) {
 		t.Fatalf("returned vehicle entities %v, want %v", got, vehicle)
 	}
 	assertVehiclePeerValues(t, peer, vehicle, 7)
+}
+
+func TestEndedRoomTemperatureKeepsTheManagedSetpoints(t *testing.T) {
+	t.Run("fact gone", func(t *testing.T) { endRoomTemperatureWithManagedSetpoints(t, false) })
+	t.Run("fact reported unavailable", func(t *testing.T) { endRoomTemperatureWithManagedSetpoints(t, true) })
+}
+
+func endRoomTemperatureWithManagedSetpoints(t *testing.T, reported bool) {
+	t.Helper()
+	const temperature, monitoring = "thermal.room.measurement_air_temperature", "monitoringOfRoomTemperature"
+	input := roomHeatingSetpointInput()
+	page, cut := input.pages["bare"], input.commits["bare"]
+	for index := range page.Facts {
+		if page.Facts[index].Subject == "room-a" {
+			page.Facts[index].AssetID = "asset:settings-a"
+		}
+	}
+	page.Relations[0].AssetID = "asset:link-a"
+	for _, snapshot := range cut.Snapshots {
+		// The setpoint fixture reports the mode "auto", so the capability declares it.
+		choices := &snapshot.Capabilities[0].Constraints[0].Value
+		choices.Symbols = append([]semreg.Symbol{{Namespace: fixtureRoomMode + "_supported", Token: "auto", Known: true}}, choices.Symbols...)
+	}
+	stopped := graph.LensResult{Resources: page.Resources, Relations: page.Relations[1:], Facts: slices.Clone(page.Facts),
+		Cut: graph.CutRef{CutID: "stopped", Completeness: graph.CutPartial, NotIncluded: []graph.NotIncludedAsset{
+			{AssetID: "asset:link-a", Reason: graph.NotIncludedSourceUnavailable}, {AssetID: "asset:settings-a", Reason: graph.NotIncludedSourceUnavailable},
+		}}}
+	stopped.Facts = slices.DeleteFunc(stopped.Facts, func(fact graph.LensFact) bool { return fact.Subject == "room-a" })
+	stoppedCut := semdriver.SemanticCut{Ref: stopped.Cut, Snapshots: slices.Clone(cut.Snapshots)}
+	for _, route := range cut.SettingRoutes {
+		if route.For.Subject.ID != "room-a" {
+			stoppedCut.SettingRoutes = append(stoppedCut.SettingRoutes, route)
+		}
+	}
+	for index, room := range []string{"room-a", "room-b"} {
+		fact := retirementFact(temperature, "thermal.dimension.room", room, roomSetpointQuantity("29415", -2, "unit.kelvin"))
+		fact.AssetID = semreg.AssetID("asset:" + room)
+		envelope := semreg.FactEnvelope{AssetID: fact.AssetID, Key: fact.Key, Candidates: fact.Candidates}
+		page.Facts = append(page.Facts, fact)
+		cut.Snapshots[index].Facts = append(cut.Snapshots[index].Facts, envelope)
+		if room == "room-b" {
+			stopped.Facts = append(stopped.Facts, fact)
+			stoppedCut.Snapshots[index].Facts = append(stoppedCut.Snapshots[index].Facts, envelope)
+		} else if reported {
+			fact.Candidates = nil
+			stopped.Facts = append(stopped.Facts, fact)
+		}
+	}
+	input.pages["bare"], input.commits["bare"] = page, cut
+	input.pages["stopped"], input.commits["stopped"] = stopped, stoppedCut
+	owner := roomModeOwner{requests: make(chan roomModeRequest, 1)}
+	service, _ := startOutputWithOperations(t, input, owner)
+	input.settled(t)
+	peer := newVehicleReader(t, service)
+	rooms := peer.discover(t)["HVACRoom"]
+	if len(rooms) != 2 {
+		t.Fatalf("managed output rooms: %v", rooms)
+	}
+	setpoint := peer.discovery(t).server(t, rooms[0], "Setpoint")
+	hvac := peer.discovery(t).server(t, rooms[0], "HVAC")
+	measurements := []vehicleWireAddress{
+		peer.discovery(t).server(t, rooms[0], "Measurement"), peer.discovery(t).server(t, rooms[1], "Measurement"),
+	}
+	type served struct{ setpoints, relations, modes json.RawMessage }
+	read := func() (result served) {
+		t.Helper()
+		for _, row := range []struct {
+			address  vehicleWireAddress
+			function string
+			into     *json.RawMessage
+		}{
+			{setpoint, "setpointListData", &result.setpoints},
+			{hvac, "hvacSystemFunctionSetpointRelationListData", &result.relations},
+			{hvac, "hvacSystemFunctionListData", &result.modes},
+		} {
+			raw, err := peerReadResult(t, peer, row.address, row.function)
+			if err != nil || len(raw) == 0 {
+				t.Fatalf("read %s: %s, %v", row.function, raw, err)
+			}
+			*row.into = raw
+		}
+		return result
+	}
+	require := func(step string, want *float64) {
+		t.Helper()
+		for index, value := range []*float64{want, ptrTo(21)} {
+			if value == nil {
+				// The Measurement server leaves with its only use case.
+				if raw, err := peerReadResult(t, peer, measurements[index], "measurementListData"); err == nil {
+					t.Errorf("%s: room %d still answers %s", step, index, raw)
+				}
+			} else if got := readMeasurement(t, peer, peer.discovery(t).server(t, rooms[index], "Measurement"), "roomAirTemperature"); !sameReading(got, value) {
+				t.Errorf("%s: room %d temperature %s, want %s", step, index, readingText(got), readingText(value))
+			}
+			if announced := heatingUseCaseAvailable(t, peer, rooms[index], "HVACRoom", monitoring); announced != (value != nil) {
+				t.Errorf("%s: room %d announces its temperature: %v", step, index, announced)
+			}
+			for _, name := range []string{fixtureHeatingConfig, "monitoringOfRoomHeatingSystemFunction", "configurationOfRoomHeatingSystemFunction"} {
+				if !heatingUseCaseAvailable(t, peer, rooms[index], "HVACRoom", name) {
+					t.Errorf("%s: room %d no longer announces %s", step, index, name)
+				}
+			}
+		}
+	}
+	require("published", ptrTo(21))
+	before := read()
+	input.advance(t, "stopped")
+	require("stopped", nil)
+	if after := read(); !reflect.DeepEqual(after, before) {
+		t.Errorf("room settings changed from %s to %s", before, after)
+	}
+	write := offlinepeer.RoomSetpointClient(t, service.LocalDevice(), setpoint.Entity, setpoint.Feature, func(time.Time) {})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if result := write(ctx, 2, 22, true); result == offlinepeer.Accepted || len(owner.requests) != 0 {
+		t.Errorf("write without a current setpoint source answered %d and reached %d owners", result, len(owner.requests))
+	}
+	input.advance(t, "bare")
+	require("measured again", ptrTo(21))
 }
 
 type retirementCut struct {

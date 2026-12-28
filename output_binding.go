@@ -337,6 +337,8 @@ func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay, or
 	switch {
 	case result.Family == "heat pump":
 		return b.serveHeatPump(result.ResourceID, result.Overlapping)
+	case native && endsOnlyRoomTemperature(result):
+		return b.endRoomTemperature(result)
 	case publishesHeatingTemperature(result.Family):
 		return b.serveHeatingTemperature(result)
 	case result.Overlapping:

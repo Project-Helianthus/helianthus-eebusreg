@@ -16,14 +16,17 @@ import (
 )
 
 func TestReadingRetiresOnlyWhenItsOwnSourceEndedIt(t *testing.T) {
-	type held struct{ asset, resource, element, phase, connector string }
-	own := held{"asset-a", "inverter", "pv.ac.current", "a", "left"}
+	type held struct {
+		asset, resource, element, phase, connector string
+		unqualified                                bool
+	}
+	own := held{asset: "asset-a", resource: "inverter", element: "pv.ac.current", phase: "a", connector: "left"}
 	vary := func(change func(*held)) held {
 		row := own
 		change(&row)
 		return row
 	}
-	other := held{"asset-b", "elsewhere", "pv.ac.current", "a", "left"}
+	other := vary(func(r *held) { r.asset, r.resource = "asset-b", "elsewhere" })
 	for _, tc := range []struct {
 		name        string
 		sources     []held
@@ -46,6 +49,8 @@ func TestReadingRetiresOnlyWhenItsOwnSourceEndedIt(t *testing.T) {
 		{name: "source omitted", captured: []string{"asset-a"}, omitted: []AssetGap{{Asset: "asset-a"}}},
 		{name: "one of two sources not captured", sources: []held{own, vary(func(r *held) { r.asset = "asset-b" })}, captured: []string{"asset-a"}},
 		{name: "both sources ended it", sources: []held{own, vary(func(r *held) { r.asset = "asset-b" })}, captured: []string{"asset-a", "asset-b"}, retired: true},
+		{name: "omitted asset held only an unqualified envelope", sources: []held{own, vary(func(r *held) { r.asset, r.unqualified = "asset-b", true })},
+			captured: []string{"asset-a"}, omitted: []AssetGap{{Asset: "asset-b"}}, retired: true},
 		{name: "source never identified", sources: []held{other}, captured: []string{"asset-a", "asset-b"}},
 		{name: "lens reports it unavailable", unavailable: []held{own}, retired: true},
 		{name: "lens reports another element unavailable", unavailable: []held{vary(func(r *held) { r.element = "pv.ac.voltage" })}},
@@ -68,12 +73,16 @@ func TestReadingRetiresOnlyWhenItsOwnSourceEndedIt(t *testing.T) {
 						if row.asset != asset {
 							continue
 						}
+						quality := promotedQuality()
+						if row.unqualified {
+							quality.Qualification = semreg.QualificationCandidate
+						}
 						snapshot.Facts = append(snapshot.Facts, semreg.FactEnvelope{
 							Key: semreg.FactKey{FactID: semreg.DefinitionID(row.element), Dimensions: []semreg.Dimension{
 								{ID: "pv.dimension.inverter", Value: textValue(row.resource)},
 								{ID: dimensionPhase, Value: textValue(row.phase)}, {ID: dimensionConnector, Value: textValue(row.connector)},
 							}},
-							Candidates: []semreg.FactCandidate{{Value: quantityPointer("7", 0, "unit.ampere"), Quality: promotedQuality()}},
+							Candidates: []semreg.FactCandidate{{Value: quantityPointer("7", 0, "unit.ampere"), Quality: quality}},
 						})
 					}
 					cut.Snapshots = append(cut.Snapshots, snapshot)
@@ -368,6 +377,14 @@ func TestBatteryChargeRetiresWithTheFactOfItsPack(t *testing.T) {
 		fact.Candidates[0].Value = quantityPointer(coefficient, -1, "unit.ratio")
 		return fact
 	}
+	otherVersion := func(asset string, measured bool) *graph.LensFact {
+		fact := charge("pack", "9")
+		fact.AssetID, fact.Definition.Version, fact.Definition.Pack.Version, fact.Key.PackVersion = semreg.AssetID(asset), "1.0.0", "1.0.0", "1.0.0"
+		if !measured {
+			fact.Candidates = nil
+		}
+		return &fact
+	}
 	link := func(battery, pack string) graph.LensRelation {
 		relation := containsRelation(battery, pack, "asset-link-"+pack)
 		relation.Definition, relation.Orientation = batteryPack, graph.OrientationAsCore
@@ -384,12 +401,16 @@ func TestBatteryChargeRetiresWithTheFactOfItsPack(t *testing.T) {
 			omitted  string
 			captured bool
 			held     bool
+			other    *graph.LensFact
 			want     *float64
 		}{
-			{"pack captured without its charge", "asset-unrelated", true, false, nil},
-			{"pack captured without its charge and link omitted", "asset-link-pack", true, false, nil},
-			{"pack still holds its charge and link omitted", "asset-link-pack", true, true, valuePointer(50)},
-			{"pack not captured", "asset-pack", false, false, valuePointer(50)},
+			{"pack captured without its charge", "asset-unrelated", true, false, nil, nil},
+			{"pack captured without its charge and link omitted", "asset-link-pack", true, false, nil, nil},
+			{"pack still holds its charge and link omitted", "asset-link-pack", true, true, nil, valuePointer(50)},
+			{"pack not captured", "asset-pack", false, false, nil, valuePointer(50)},
+			{"pack not captured and another version unavailable", "asset-pack", false, false, otherVersion("asset-battery", false), valuePointer(50)},
+			{"link omitted and another version unavailable", "asset-link-pack", true, true, otherVersion("asset-pack", false), valuePointer(50)},
+			{"pack holds only another version", "asset-link-pack", true, false, otherVersion("asset-pack", true), nil},
 		} {
 			t.Run(string(completeness)+"/"+tc.name, func(t *testing.T) {
 				node, device := openFeedNodeAndDevice(t, 4711, feedTokenA)
@@ -444,6 +465,9 @@ func TestBatteryChargeRetiresWithTheFactOfItsPack(t *testing.T) {
 				if tc.held {
 					facts = append(facts, charge("pack", "5"))
 				}
+				if tc.other != nil {
+					facts = append(facts, *tc.other)
+				}
 				apply(ref, tc.captured, facts...)
 				require("changed", "battery", tc.want)
 				require("changed", "sibling", valuePointer(70))
@@ -455,6 +479,121 @@ func TestBatteryChargeRetiresWithTheFactOfItsPack(t *testing.T) {
 				require("measured again", "sibling", valuePointer(70))
 			})
 		}
+	}
+}
+
+func TestEndedHybridInverterTakesItsParentWithIt(t *testing.T) {
+	coupling := func(definition semreg.ElementRef, to string, orientation graph.Orientation) graph.LensRelation {
+		relation := qualifiedRelation(string(definition.ID), "inverter", to, "asset-inverter", graph.CoreSupplies)
+		relation.Definition, relation.Orientation = definition, orientation
+		return relation
+	}
+	sibling := lensResource("sibling", "resource.inverter", "asset-sibling")
+	hybrid := []graph.LensResource{lensResource("inverter", "resource.inverter", "asset-inverter"),
+		lensResource("array", "resource.pv_array", "asset-inverter"), lensResource("battery", "resource.battery", "asset-battery"), sibling}
+	for _, tc := range []struct {
+		name     string
+		captured bool
+	}{{"inverter ended", true}, {"inverter not captured", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			node, device := openFeedNodeAndDevice(t, 4711, feedTokenA)
+			binding := newFeedBinding(t, t.TempDir(), node)
+			output := New(binding, true, nil)
+			session := newOutputSession(nil)
+			apply := func(ref graph.CutRef, resources []graph.LensResource, relations []graph.LensRelation, snapshots ...semreg.Snapshot) {
+				t.Helper()
+				script := newFeedScript(ref)
+				script.setLens(ref, lensHierarchy, graph.LensResult{Cut: ref, Resources: resources})
+				script.setLens(ref, lensEnergy, graph.LensResult{Cut: ref, Resources: resources, Relations: relations})
+				if err := output.applyCut(context.Background(), script, semdriver.SemanticCut{Ref: ref, Snapshots: snapshots}, session, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			apply(cutRef("published", graph.CutComplete), hybrid, []graph.LensRelation{
+				coupling(inverterArray, "array", graph.OrientationInverse), coupling(storageCoupling, "battery", graph.OrientationAsCore),
+			}, semreg.Snapshot{AssetID: "asset-inverter", Resources: []semreg.Resource{hybrid[0].Resource, hybrid[1].Resource}})
+			inverter := publicationEntity(t, device, binding.EntityAddress("inverter")).Address().Entity
+			parent := publicationEntity(t, device, binding.EntityAddress(hybridPrefix+"inverter"))
+			if parent.EntityType() != model.EntityTypeTypePVESHybrid || binding.ParentAddress("inverter") != binding.EntityAddress(hybridPrefix+"inverter") {
+				t.Fatalf("inverter is not below a hybrid: %v", parent.EntityType())
+			}
+
+			ref := cutRef("ended", graph.CutPartial)
+			var snapshots []semreg.Snapshot
+			if tc.captured {
+				ref.NotIncluded = oneGap("asset-battery", graph.NotIncludedSourceUnavailable)
+				snapshots = []semreg.Snapshot{{AssetID: "asset-inverter"}}
+			} else {
+				ref.NotIncluded = oneGap("asset-inverter", graph.NotIncludedSourceUnavailable)
+			}
+			apply(ref, []graph.LensResource{sibling}, nil, snapshots...)
+			for name, address := range map[string][]model.AddressEntityType{"inverter": inverter, "hybrid": parent.Address().Entity} {
+				if served := device.Entity(address) != nil; served == tc.captured {
+					t.Errorf("%s address served %v", name, served)
+				}
+			}
+			if !binding.EntityPresent("sibling") {
+				t.Error("sibling inverter left the output")
+			}
+		})
+	}
+}
+
+func TestEndedRoomTemperatureStaysEndedWhenItsZoneMoves(t *testing.T) {
+	const element = "thermal.room.measurement_air_temperature"
+	node, device := openFeedNodeAndDevice(t, 4711, feedTokenA)
+	binding := newFeedBinding(t, t.TempDir(), node)
+	output := New(binding, true, nil)
+	session := newOutputSession(nil)
+	fact := powerFact("room", "", "1", "1.0.0")
+	fact.Definition.ID, fact.Key.FactID = element, element
+	fact.Key.Dimensions = []semreg.Dimension{{ID: "thermal.dimension.room", Value: textValue("room")}}
+	fact.Candidates[0].Value = quantityPointer("29315", -2, "unit.kelvin")
+	room := lensResource("room", "resource.room", "asset-room")
+	apply := func(name, circuit string, measured bool, omitted ...semreg.AssetID) {
+		t.Helper()
+		ref := cutRef(name, graph.CutComplete)
+		page := graph.LensResult{Cut: ref, Resources: []graph.LensResource{room, lensResource("zone", "resource.zone", "asset-zone"),
+			lensResource("first", "resource.thermal_circuit", "asset-first"), lensResource("second", "resource.thermal_circuit", "asset-second")},
+			Relations: []graph.LensRelation{namedRelation(relationCircuitZone, circuit, "zone", "asset-zone")}}
+		snapshot := semreg.Snapshot{AssetID: "asset-room", Resources: []semreg.Resource{room.Resource}}
+		if measured {
+			page.Facts = []graph.LensFact{fact}
+			page.Relations = append(page.Relations, namedRelation(relationZoneRoom, "zone", "room", "asset-link"))
+			snapshot.Facts = []semreg.FactEnvelope{{AssetID: "asset-room", Key: fact.Key, Candidates: fact.Candidates}}
+		} else {
+			for _, asset := range omitted {
+				page.Cut.NotIncluded = append(page.Cut.NotIncluded, graph.NotIncludedAsset{AssetID: asset, Reason: graph.NotIncludedSourceUnavailable})
+			}
+		}
+		script := newFeedScript(ref)
+		script.setLens(ref, lensHierarchy, page)
+		if err := output.applyCut(context.Background(), script, semdriver.SemanticCut{Ref: page.Cut, Snapshots: []semreg.Snapshot{snapshot}}, session, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	served := func() bool {
+		server := publicationEntity(t, device, binding.EntityAddress("room")).FeatureOfTypeAndRole(model.FeatureTypeTypeMeasurement, model.RoleTypeServer)
+		if server == nil {
+			return false
+		}
+		values, _ := spine.LocalFeatureDataCopyOfType[*model.MeasurementListDataType](server, model.FunctionTypeMeasurementListData)
+		return values != nil && len(values.MeasurementData) != 0 && values.MeasurementData[0].Value != nil
+	}
+	apply("published", "first", true)
+	if !served() {
+		t.Fatal("room temperature is not served")
+	}
+	apply("ended", "first", false, "asset-link")
+	if served() {
+		t.Fatal("ended room temperature is still served")
+	}
+	apply("moved while the room is not captured", "second", false, "asset-link", "asset-room")
+	if binding.ParentAddress("zone") != binding.EntityAddress("second") || !binding.EntityPresent("room") {
+		t.Fatal("zone did not move with its room")
+	}
+	if served() {
+		t.Fatal("moving the zone served the ended room temperature again")
 	}
 }
 
