@@ -1,0 +1,663 @@
+package base
+
+import (
+	"cmp"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"math"
+	"slices"
+	"strconv"
+	"testing"
+	"time"
+
+	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
+	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
+	model "github.com/Project-Helianthus/helianthus-spine-go/model"
+	"github.com/Project-Helianthus/helianthus-spine-go/spine"
+)
+
+type packValue struct {
+	element, unit string
+	coefficient   string
+	exponent      int32
+	unstated      bool
+	expired       bool
+}
+
+type packShape struct {
+	asset  string
+	id     string
+	values []packValue
+}
+
+type packReading struct {
+	scope, unit string
+	value       float64
+	unknown     bool
+}
+
+const (
+	packCurrent = "storage.pack.current"
+	packVoltage = "storage.pack.voltage"
+	packPower   = "storage.pack.power"
+	packSOC     = "storage.state.soc"
+)
+
+// packTransports has one synthetic source for each storage transport. The
+// linked source reports two modules, each with a pack of its own, and states no
+// direction for the current of the second.
+func packTransports() []packShape {
+	amps, volts := "unit.ampere", "unit.volt"
+	return []packShape{
+		{asset: "asset:rs485", id: "resource:pack-rs485", values: []packValue{
+			{element: packCurrent, unit: amps, coefficient: "-1"},
+			{element: packVoltage, unit: volts, coefficient: "52"},
+			{element: packSOC, unit: "unit.ratio", coefficient: "75", exponent: -2},
+			{element: "storage.temperature.pack", unit: "unit.kelvin", coefficient: "29815", exponent: -2},
+		}},
+		{asset: "asset:can", id: "resource:pack-can", values: []packValue{
+			{element: packCurrent, unit: amps, coefficient: "7"},
+			{element: packVoltage, unit: volts, coefficient: "512", exponent: -1},
+			{element: packPower, unit: "unit.watt", coefficient: "3584", exponent: -1},
+			{element: "storage.state.soh", unit: "unit.ratio", coefficient: "97", exponent: -2},
+		}},
+		{asset: "asset:pcs-can", id: "resource:pack-pcs-can", values: []packValue{
+			{element: packCurrent, unit: amps, coefficient: "-125", exponent: -1},
+			{element: packVoltage, unit: volts, coefficient: "531", exponent: -1},
+			{element: "storage.state.cycle_count", unit: "unit.one", coefficient: "41"},
+		}},
+		{asset: "asset:linked-can", id: "resource:pack-linked-can-a", values: []packValue{
+			{element: packCurrent, unit: amps, coefficient: "32", exponent: -1},
+			{element: packVoltage, unit: volts, coefficient: "505", exponent: -1},
+		}},
+		{asset: "asset:linked-can", id: "resource:pack-linked-can-b", values: []packValue{
+			{element: packCurrent, unit: amps, coefficient: "-9", unstated: true},
+			{element: packVoltage, unit: volts, coefficient: "497", exponent: -1},
+		}},
+	}
+}
+
+func TestPackObservationsReachPairedPeer(t *testing.T) {
+	feed := newPackFeed(t)
+	shapes := packTransports()
+	run := feed.start(t, feed.commit(t, graph.CutComplete, shapes))
+	peer := newPackPeer(run.device)
+
+	want := map[string][]packReading{
+		"resource:pack-rs485": {
+			{scope: "stateOfCharge", unit: "pct", value: 75}, {scope: "dcCurrent", unit: "A", value: -1},
+			{scope: "dcVoltage", unit: "V", value: 52}, {scope: "componentTemperature", unit: "degC", value: 25},
+		},
+		"resource:pack-can": {
+			{scope: "stateOfHealth", unit: "pct", value: 97}, {scope: "dcPower", unit: "W", value: 358.4},
+			{scope: "dcCurrent", unit: "A", value: 7}, {scope: "dcVoltage", unit: "V", value: 51.2},
+		},
+		"resource:pack-pcs-can": {
+			{scope: "dcCurrent", unit: "A", value: -12.5}, {scope: "dcVoltage", unit: "V", value: 53.1},
+			{scope: "loadCycleCount", unit: "1", value: 41},
+		},
+		"resource:pack-linked-can-a": {
+			{scope: "dcCurrent", unit: "A", value: 3.2}, {scope: "dcVoltage", unit: "V", value: 50.5},
+		},
+		"resource:pack-linked-can-b": {
+			{scope: "dcCurrent", unit: "A", unknown: true}, {scope: "dcVoltage", unit: "V", value: 49.7},
+		},
+	}
+	requirePacks(t, run, peer, want)
+	line, _ := lineByID(run.output.Reason(), "resource:pack-linked-can-b")
+	if !slices.Equal(line.Losses, []string{packCurrent}) {
+		t.Fatalf("pack without a stated direction lost %v", line.Losses)
+	}
+	first := run.binding.EntityAddress("resource:pack-can")
+	server := publicationEntity(t, run.device, first).FeatureOfTypeAndRole(model.FeatureTypeTypeMeasurement, model.RoleTypeServer)
+	wire := subscribePublication(t, run.device, server)
+
+	shapes[1].values[0].coefficient = "-8"
+	run.advance(t, feed.commit(t, graph.CutComplete, shapes))
+	want["resource:pack-can"][2].value = -8
+	requirePacks(t, run, peer, want)
+	wire.requireFunctions(t, model.FunctionTypeMeasurementListData)
+	requirePublishedValue(t, wire.commands[0].MeasurementListData, -8)
+
+	shapes[1].values = shapes[1].values[1:]
+	run.advance(t, feed.commit(t, graph.CutPartial, shapes))
+	requirePacks(t, run, peer, want)
+	run.advance(t, feed.commit(t, graph.CutComplete, shapes))
+	want["resource:pack-can"][2] = packReading{scope: "dcCurrent", unit: "A", unknown: true}
+	requirePacks(t, run, peer, want)
+	line, _ = lineByID(run.output.Reason(), "resource:pack-can")
+	if !slices.Equal(line.Losses, []string{packCurrent}) {
+		t.Fatalf("withdrawn current lost %v", line.Losses)
+	}
+
+	remaining := slices.Delete(slices.Clone(shapes), 1, 2)
+	run.advance(t, feed.commit(t, graph.CutPartial, remaining))
+	requirePacks(t, run, peer, want)
+	run.advance(t, feed.commit(t, graph.CutComplete, remaining, "asset:can"))
+	requirePacks(t, run, peer, want)
+	for _, held := range [][]packValue{shapes[1].values[:1], nil} {
+		silent := slices.Clone(shapes)
+		silent[1].values = held
+		run.advance(t, feed.commit(t, graph.CutComplete, silent, "asset:unread"))
+		requirePacks(t, run, peer, want)
+	}
+	run.advance(t, feed.commit(t, graph.CutComplete, remaining))
+	withdrawnPack := want["resource:pack-can"]
+	delete(want, "resource:pack-can")
+	requirePacks(t, run, peer, want)
+	if !withdrawn(run.output.Reason(), "resource:pack-can") {
+		t.Fatalf("withdrawal reason %+v", run.output.Reason())
+	}
+
+	run.advance(t, feed.commit(t, graph.CutComplete, shapes))
+	want["resource:pack-can"] = slices.Delete(withdrawnPack, 2, 3)
+	requirePacks(t, run, peer, want)
+	if got := run.binding.EntityAddress("resource:pack-can"); got != first {
+		t.Fatalf("readmitted pack moved from %s to %s", first, got)
+	}
+	shapes[1].values = nil
+	run.advance(t, feed.commit(t, graph.CutComplete, shapes))
+	delete(want, "resource:pack-can")
+	requirePacks(t, run, peer, want)
+}
+
+func TestPackObservationExpiryClearsTheValue(t *testing.T) {
+	feed := newPackFeed(t)
+	shapes := packTransports()[2:3]
+	run := feed.start(t, feed.commit(t, graph.CutComplete, shapes))
+	peer := newPackPeer(run.device)
+	want := map[string][]packReading{shapes[0].id: {
+		{scope: "dcCurrent", unit: "A", value: -12.5}, {scope: "dcVoltage", unit: "V", value: 53.1},
+		{scope: "loadCycleCount", unit: "1", value: 41},
+	}}
+	requirePacks(t, run, peer, want)
+	shapes[0].values[1].expired = true
+	run.advance(t, feed.commit(t, graph.CutPartial, shapes))
+	want[shapes[0].id][1] = packReading{scope: "dcVoltage", unit: "V", unknown: true}
+	requirePacks(t, run, peer, want)
+}
+
+func TestPackObservationsKeepBatteryTopologySeparate(t *testing.T) {
+	const battery, other, first, second = "resource:battery", "resource:battery-other", "resource:pack-a", "resource:pack-b"
+	for _, tc := range []struct {
+		name  string
+		links [][2]string
+		state semreg.LinkState
+		soc   map[string]float64
+	}{
+		{name: "no relation", soc: map[string]float64{}},
+		{name: "one pack each", links: [][2]string{{battery, first}, {other, second}}, soc: map[string]float64{battery: 61, other: 83}},
+		{name: "two packs of one battery", links: [][2]string{{battery, first}, {battery, second}}, soc: map[string]float64{}},
+		{name: "one pack of two batteries", links: [][2]string{{battery, first}, {other, first}}, soc: map[string]float64{}},
+		{name: "unqualified relation", links: [][2]string{{battery, first}}, state: semreg.LinkCandidate, soc: map[string]float64{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ref := cutRef("pack-topology", graph.CutComplete)
+			page := graph.LensResult{Cut: ref, Resources: []graph.LensResource{
+				lensResource("storage", "resource.storage_system", "asset-storage"),
+				lensResource("inverter", "resource.inverter", "asset-storage"),
+				lensResource(battery, "resource.battery", "asset-storage"),
+				lensResource(other, "resource.battery", "asset-storage"),
+				lensResource(first, "resource.battery_pack", "asset-a"),
+				lensResource(second, "resource.battery_pack", "asset-b"),
+			}, Relations: []graph.LensRelation{
+				containsRelation("storage", "inverter", "asset-storage"),
+				containsRelation("inverter", battery, "asset-storage"),
+				containsRelation("inverter", other, "asset-storage"),
+			}}
+			for _, link := range tc.links {
+				relation := qualifiedRelation("", link[0], link[1], "asset-storage", graph.CoreContains)
+				relation.Definition, relation.Orientation = batteryPack, graph.OrientationAsCore
+				if tc.state != "" {
+					relation.State = tc.state
+				}
+				page.Relations = append(page.Relations, relation)
+			}
+			energy := page
+			energy.Facts = []graph.LensFact{
+				packLensFact(first, packSOC, "61", -2, "unit.ratio"), packLensFact(first, packCurrent, "4", 0, "unit.ampere"),
+				packLensFact(second, packSOC, "83", -2, "unit.ratio"), packLensFact(second, packCurrent, "-6", 0, "unit.ampere"),
+			}
+			script := &publicationFeed{feedScript: newFeedScript(ref), entered: make(chan struct{}), next: make(chan semdriver.Changes)}
+			script.setLens(ref, lensHierarchy, page)
+			script.setLens(ref, lensComposition, page)
+			script.setLens(ref, lensEnergy, energy)
+			run := startPacks(t, script, script)
+			peer := newPackPeer(run.device)
+			for id, value := range map[string][2]float64{first: {61, 4}, second: {83, -6}} {
+				entity := publicationEntity(t, run.device, run.binding.EntityAddress(id))
+				if len(entity.Address().Entity) != 1 || peer.monitorsBattery(t, entity) {
+					t.Fatalf("%s is presented at %v as a monitored battery", id, entity.Address().Entity)
+				}
+				requireReadings(t, id, peer.readings(t, entity), []packReading{
+					{scope: "stateOfCharge", unit: "pct", value: value[0]}, {scope: "dcCurrent", unit: "A", value: value[1]},
+				})
+			}
+			for _, id := range []string{battery, other} {
+				entity := publicationEntity(t, run.device, run.binding.EntityAddress(id))
+				if len(entity.Address().Entity) != 3 || !peer.monitorsBattery(t, entity) {
+					t.Fatalf("%s lost its battery monitoring at %v", id, entity.Address().Entity)
+				}
+				var want []packReading
+				if value, bound := tc.soc[id]; bound {
+					want = []packReading{{scope: "stateOfCharge", unit: "pct", value: value}}
+				}
+				requireReadings(t, id, peer.readings(t, entity), want)
+			}
+		})
+	}
+}
+
+// Each case changes one part of the identity of the only observation. None of
+// them may serve a value or an entity for the pack.
+func TestPackObservationRequiresExactIdentity(t *testing.T) {
+	const pack = "resource:pack-a"
+	for _, tc := range []struct {
+		name   string
+		mutate func(*graph.LensResource, *graph.LensFact)
+		served bool
+	}{
+		{name: "exact", served: true},
+		{name: "resource kind", mutate: func(r *graph.LensResource, _ *graph.LensFact) { r.Resource.Kind = "resource.battery_module" }},
+		{name: "resource state", mutate: func(r *graph.LensResource, _ *graph.LensFact) { r.Resource.State = "superseded" }},
+		{name: "resource asset", mutate: func(r *graph.LensResource, _ *graph.LensFact) { r.AssetID = "asset-omitted" }},
+		{name: "fact asset", mutate: func(_ *graph.LensResource, f *graph.LensFact) { f.AssetID = "asset-omitted" }},
+		{name: "subject", mutate: func(_ *graph.LensResource, f *graph.LensFact) { f.Subject = "resource:pack-b" }},
+		{name: "definition pack", mutate: func(_ *graph.LensResource, f *graph.LensFact) { f.Definition.Pack.ID = "helianthus.pack.pv" }},
+		{name: "definition pack version", mutate: func(_ *graph.LensResource, f *graph.LensFact) { f.Definition.Pack.Version = "1.0.0" }},
+		{name: "definition element", mutate: func(_ *graph.LensResource, f *graph.LensFact) { f.Definition.ID = "storage.capacity.remaining" }},
+		{name: "definition version", mutate: func(_ *graph.LensResource, f *graph.LensFact) { f.Definition.Version = "1.0.0" }},
+		{name: "key pack", mutate: func(_ *graph.LensResource, f *graph.LensFact) { f.Key.PackID = "helianthus.pack.pv" }},
+		{name: "key pack version", mutate: func(_ *graph.LensResource, f *graph.LensFact) { f.Key.PackVersion = "1.0.0" }},
+		{name: "key element", mutate: func(_ *graph.LensResource, f *graph.LensFact) { f.Key.FactID = packVoltage }},
+		{name: "dimension", mutate: func(_ *graph.LensResource, f *graph.LensFact) { f.Key.Dimensions[0].ID = "storage.dimension.module" }},
+		{name: "dimension value", mutate: func(_ *graph.LensResource, f *graph.LensFact) {
+			f.Key.Dimensions[0].Value = textValue("resource:pack-b")
+		}},
+		{name: "dimension kind", mutate: func(_ *graph.LensResource, f *graph.LensFact) { f.Key.Dimensions[0].Value.Kind = semreg.ValueSymbol }},
+		{name: "no dimension", mutate: func(_ *graph.LensResource, f *graph.LensFact) { f.Key.Dimensions = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ref := cutRef("pack-identity", graph.CutComplete)
+			ref.NotIncluded = oneGap("asset-omitted", graph.NotIncludedSourceUnavailable)
+			resource := lensResource(pack, "resource.battery_pack", "asset-a")
+			fact := packLensFact(pack, packCurrent, "4", 0, "unit.ampere")
+			if tc.mutate != nil {
+				tc.mutate(&resource, &fact)
+			}
+			page := graph.LensResult{Cut: ref, Resources: []graph.LensResource{resource}}
+			script := newFeedScript(ref)
+			script.setLens(ref, lensHierarchy, page)
+			script.setLens(ref, lensComposition, page)
+			page.Facts = []graph.LensFact{fact}
+			script.setLens(ref, lensEnergy, page)
+			prepared := mustPrepare(t, script, ref, true)
+			result, served := resultByID(prepared.results, pack)
+			if served != tc.served {
+				t.Fatalf("results = %+v, want served %t", prepared.results, tc.served)
+			}
+			if !tc.served {
+				return
+			}
+			if result.Family != "battery" || result.ParentResourceID != "" || result.ContainsCited || len(result.Facts) != 1 {
+				t.Fatalf("pack result %+v", result)
+			}
+			got := result.Facts[0]
+			if got.Element != packCurrent || got.Pack != pack || got.Unit != "unit.ampere" || got.Value.Coefficient != "4" {
+				t.Fatalf("pack observation %+v", got)
+			}
+			if prepared.assets[pack] != "asset-a" {
+				t.Fatalf("pack source %q", prepared.assets[pack])
+			}
+		})
+	}
+}
+
+func packLensFact(pack, element, coefficient string, exponent int32, unit string) graph.LensFact {
+	fact := powerFact(pack, "", coefficient, "1.1.0")
+	fact.AssetID = "asset-source"
+	fact.Definition = semreg.DefinitionRef{Pack: storagePack, ID: semreg.DefinitionID(element), Version: storagePack.Version}
+	fact.Key = semreg.FactKey{PackID: storagePack.ID, PackVersion: storagePack.Version, FactID: semreg.DefinitionID(element),
+		Dimensions: []semreg.Dimension{{ID: "storage.dimension.pack", Value: textValue(pack)}}}
+	fact.Candidates[0].Value = quantityPointer(coefficient, exponent, unit)
+	return fact
+}
+
+// packFeed publishes through the SemReg kernel and answers from its own graph
+// lenses, so relations, planes and freshness are the ones SemReg derives.
+type packFeed struct {
+	*publicationFeed
+	store   *graph.CutStore
+	catalog *graph.Catalog
+	storage semreg.PackValidator
+	members map[semreg.Digest][]semreg.Snapshot
+}
+
+type packRun struct {
+	binding *eebusruntime.OutputBinding
+	output  *Output
+	device  spineapi.DeviceLocalInterface
+	feed    *publicationFeed
+}
+
+func newPackFeed(t *testing.T) *packFeed {
+	t.Helper()
+	catalog, err := graph.Embedded()
+	if err != nil {
+		t.Fatal(err)
+	}
+	feed := &packFeed{
+		publicationFeed: &publicationFeed{
+			feedScript: newFeedScript(graph.CutRef{}), entered: make(chan struct{}), next: make(chan semdriver.Changes),
+		},
+		store: graph.NewCutStore(nil), catalog: catalog, members: map[semreg.Digest][]semreg.Snapshot{},
+	}
+	for _, source := range graph.AcceptedPackMetadata() {
+		if source.Validator.Pack() == storagePack {
+			feed.storage = source.Validator
+		}
+	}
+	if feed.storage == nil {
+		t.Fatal("SemReg has no storage pack at the pinned version")
+	}
+	return feed
+}
+
+func (feed *packFeed) RetrieveLens(_ context.Context, ref graph.CutRef, request graph.LensRequest) (graph.LensResult, error) {
+	request.CutID, request.Members, request.NotIncluded = &ref.CutID, feed.members[ref.CutID], ref.NotIncluded
+	return graph.RetrieveLens(feed.store, feed.catalog, request, semreg.EvaluationContext{EvaluatedAt: packTime(2000), EvaluateMonotonic: packTick(2000)})
+}
+
+// commit publishes every shape from its own source and assembles one cut.
+func (feed *packFeed) commit(t *testing.T, completeness graph.Completeness, shapes []packShape, omitted ...string) semdriver.SemanticCut {
+	t.Helper()
+	assets := map[string][]packShape{}
+	for _, shape := range shapes {
+		assets[shape.asset] = append(assets[shape.asset], shape)
+	}
+	var members []semreg.Snapshot
+	for asset, owned := range assets {
+		members = append(members, feed.publish(t, asset, owned))
+	}
+	slices.SortFunc(members, func(a, b semreg.Snapshot) int { return cmp.Compare(a.AssetID, b.AssetID) })
+	cut, err := graph.AssembleCut(members, feed.catalog, completeness)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := feed.store.Retain(cut, members, feed.catalog); err != nil {
+		t.Fatal(err)
+	}
+	feed.members[cut.ID()] = members
+	ref := graph.CutRef{CutID: cut.ID(), Completeness: completeness}
+	for _, asset := range omitted {
+		ref.NotIncluded = append(ref.NotIncluded, oneGap(asset, graph.NotIncludedSourceUnavailable)...)
+	}
+	return semdriver.SemanticCut{Ref: ref}
+}
+
+func (feed *packFeed) publish(t *testing.T, asset string, packs []packShape) semreg.Snapshot {
+	t.Helper()
+	source, epoch, generation := semreg.SourceID("source:"+asset), semreg.SourceEpochID("epoch:"+asset), semreg.Uint64("1")
+	batch := semreg.PublicationBatch{
+		Contract: semreg.ContractKernelV1, BatchID: semreg.BatchID("batch:" + asset), AssetID: semreg.AssetID(asset),
+		SourceID: source, SourceEpochID: epoch, DriverGeneration: generation, Sequence: "1", ExpectedSemanticRevision: "0",
+		ObservedAt: packTime(1000),
+		SourceUpserts: []semreg.SourceDescriptor{{
+			SourceID: source, SourceEpochID: epoch, ProtocolID: "protocol.test", ProfileID: "profile.test", ProfileVersion: "1",
+			RegistryEvidence: packEvidence(asset), StartedAt: packTime(0), State: semreg.SourceCurrent, Revision: "1",
+		}},
+		SourceRetirements: []semreg.SourceEpochID{}, FactWithdrawals: []semreg.CandidateID{},
+		ServiceUpserts: []semreg.ServiceInstance{}, ServiceWithdrawals: []semreg.ServiceInstanceID{},
+		CapabilityUpserts: []semreg.CapabilityInstance{}, CapabilityWithdrawals: []semreg.CapabilityInstanceID{},
+		GenerationFences: []semreg.GenerationFence{}, FactUpserts: []semreg.FactCandidate{},
+	}
+	class, _ := feed.catalog.ResourceKindClass("resource.battery_pack")
+	for _, pack := range packs {
+		id, slot, binding := semreg.ResourceID(pack.id), pack.id, semreg.NativeBindingID("binding:"+pack.id)
+		batch.ResourceUpserts = append(batch.ResourceUpserts, semreg.Resource{
+			ResourceID: id, Kind: "resource.battery_pack", State: semreg.ResourceCurrent, Revision: "1",
+			Anchor: semreg.ResourceAnchor{Class: class, Basis: semreg.AnchorOperatorSlot, Slot: &slot, Evidence: []semreg.EvidenceRef{packEvidence(pack.id)}},
+			Origin: semreg.OriginRef{OriginID: semreg.OriginID("origin:" + pack.id), Kind: semreg.OriginOperator, Evidence: []semreg.EvidenceRef{packEvidence(pack.id)}},
+		})
+		batch.BindingUpserts = append(batch.BindingUpserts, semreg.NativeBinding{
+			BindingID: binding, AssetID: batch.AssetID, SourceID: source, SourceEpochID: epoch, DriverGeneration: generation,
+			NativeResource: packEvidence("native:" + pack.id), State: semreg.BindingCurrent, Revision: "1",
+		})
+		batch.IdentityLinkUpserts = append(batch.IdentityLinkUpserts, semreg.IdentityLink{
+			AssetID: batch.AssetID, BindingID: binding, State: semreg.LinkQualified,
+			Basis: []semreg.EvidenceRef{packEvidence("link:" + pack.id)}, Revision: "1", Resource: &id,
+		})
+		for _, value := range pack.values {
+			candidate := semreg.CandidateID("candidate:" + pack.id + ":" + value.element)
+			lens := packLensFact(pack.id, value.element, value.coefficient, value.exponent, value.unit)
+			quality := promotedQuality()
+			quality.Reasons = []semreg.DefinitionID{}
+			if value.unstated {
+				quality.Reasons = append(quality.Reasons, semreg.ReasonDirectionUnstated)
+			}
+			policy := semreg.FreshnessPolicy{PolicyID: "policy:fresh", Version: "1.0.0", FreshForNS: "30000", RetainForNS: "100000", MaxWallUncertaintyNS: "0"}
+			if value.expired {
+				policy.FreshForNS, policy.RetainForNS = "100", "200"
+			}
+			batch.FactUpserts = append(batch.FactUpserts, semreg.FactCandidate{
+				CandidateID: candidate, Key: lens.Key, Value: lens.Candidates[0].Value, Quality: quality, FreshnessPolicy: policy,
+				Times:     semreg.Times{ReceivedAt: packTime(1000), ReceiptMonotonic: packTick(1000), EvaluatedAt: packTime(1000), EvaluateMonotonic: packTick(1000)},
+				BindingID: &binding, SourceEpochID: &epoch, DriverGeneration: &generation, Revision: "1",
+				Origin: semreg.OriginRef{OriginID: semreg.OriginID("origin:" + string(candidate)), Kind: semreg.OriginNativeObservation,
+					SourceID: &source, SourceEpochID: &epoch, BindingID: &binding, Evidence: []semreg.EvidenceRef{packEvidence("origin:" + string(candidate))}},
+				Evidence: []semreg.EvidenceRef{packEvidence(string(candidate))},
+			})
+		}
+	}
+	slices.SortFunc(batch.FactUpserts, func(a, b semreg.FactCandidate) int { return cmp.Compare(a.CandidateID, b.CandidateID) })
+	kernel, err := semreg.NewGraphPublicationKernel(batch.AssetID, feed.catalog, feed.storage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if batch.BatchDigest, err = batch.ComputedDigest(); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, _, err := kernel.Apply(batch, packTick(1000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snapshot
+}
+
+func packTime(offset int64) semreg.TimePoint {
+	return semreg.TimePoint{UnixNanoseconds: semreg.Int64(strconv.FormatInt(1700000000000000000+offset, 10)), ClockID: "clock.utc", UncertaintyNS: "0"}
+}
+
+func packTick(offset int64) semreg.MonotonicPoint {
+	return semreg.MonotonicPoint{ClockEpochID: "clock-epoch:synthetic", Nanoseconds: semreg.Uint64(strconv.FormatInt(offset, 10))}
+}
+
+func packEvidence(label string) semreg.EvidenceRef {
+	sum := sha256.Sum256([]byte("pack-observation:" + label))
+	return semreg.EvidenceRef{Owner: "owner.test", Kind: "evidence.test", Digest: semreg.Digest("sha256:" + hex.EncodeToString(sum[:])),
+		Contract: "test.evidence/v1", Access: semreg.EvidenceAccessPublic, Redaction: semreg.RedactionNone}
+}
+
+func (feed *packFeed) start(t *testing.T, cut semdriver.SemanticCut) *packRun {
+	t.Helper()
+	feed.current = cut
+	return startPacks(t, feed, feed.publicationFeed)
+}
+
+func startPacks(t *testing.T, input semdriver.SemanticInput, feed *publicationFeed) *packRun {
+	t.Helper()
+	node, device := openFeedNodeAndDevice(t, 4711, feedTokenA)
+	binding := newFeedBinding(t, t.TempDir(), node)
+	run := &packRun{binding: binding, output: New(binding, true, nil), device: device, feed: feed}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- run.output.StartOutput(ctx, input, nil) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	run.settled(t)
+	return run
+}
+
+func (run *packRun) settled(t *testing.T) {
+	t.Helper()
+	select {
+	case <-run.feed.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("output did not settle the cut")
+	}
+	if note := run.output.Reason().Note; note != "" {
+		t.Fatalf("output note %q", note)
+	}
+}
+
+func (run *packRun) advance(t *testing.T, cut semdriver.SemanticCut) {
+	t.Helper()
+	select {
+	case run.feed.next <- semdriver.Changes{Commits: []semdriver.SemanticCut{cut}}:
+	case <-time.After(10 * time.Second):
+		t.Fatal("output did not take the cut")
+	}
+	run.settled(t)
+}
+
+// packPeer reads the node with SPINE datagrams.
+type packPeer struct {
+	spineapi.SenderInterface
+	device  spineapi.DeviceLocalInterface
+	remote  spineapi.DeviceRemoteInterface
+	entity  spineapi.EntityRemoteInterface
+	clients map[model.FeatureTypeType]spineapi.FeatureRemoteInterface
+	reply   model.CmdType
+	counter model.MsgCounterType
+}
+
+func newPackPeer(device spineapi.DeviceLocalInterface) *packPeer {
+	peer := &packPeer{device: device, clients: map[model.FeatureTypeType]spineapi.FeatureRemoteInterface{}}
+	peer.remote = spine.NewDeviceRemote(device, "synthetic-pack-reader", peer)
+	address := model.AddressDeviceType("synthetic-pack-reader")
+	peer.remote.UpdateDevice(&model.NetworkManagementDeviceDescriptionDataType{DeviceAddress: &model.DeviceAddressType{Device: &address}})
+	peer.entity = spine.NewEntityRemote(peer.remote, model.EntityTypeTypeCEM, []model.AddressEntityType{1})
+	peer.remote.AddEntity(peer.entity)
+	return peer
+}
+
+func (peer *packPeer) Reply(_ *model.HeaderType, _ *model.FeatureAddressType, data model.CmdType) error {
+	peer.reply = data
+	return nil
+}
+
+func (peer *packPeer) read(t *testing.T, server spineapi.FeatureLocalInterface, command model.CmdType) model.CmdType {
+	t.Helper()
+	client := peer.clients[server.Type()]
+	if client == nil {
+		client = spine.NewFeatureRemote(peer.entity.NextFeatureId(), peer.entity, server.Type(), model.RoleTypeClient)
+		peer.entity.AddFeature(client)
+		peer.clients[server.Type()] = client
+	}
+	peer.counter++
+	counter, classifier := peer.counter, model.CmdClassifierTypeRead
+	peer.reply = model.CmdType{}
+	if err := peer.device.ProcessCmd(model.DatagramType{
+		Header:  model.HeaderType{AddressDestination: server.Address(), AddressSource: client.Address(), CmdClassifier: &classifier, MsgCounter: &counter},
+		Payload: model.PayloadType{Cmd: []model.CmdType{command}},
+	}, peer.remote); err != nil {
+		t.Fatal(err)
+	}
+	return peer.reply
+}
+
+func (peer *packPeer) discover(t *testing.T) map[model.EntityTypeType][][]model.AddressEntityType {
+	t.Helper()
+	reply := peer.read(t, peer.device.NodeManagement(), model.CmdType{NodeManagementDetailedDiscoveryData: &model.NodeManagementDetailedDiscoveryDataType{}})
+	if reply.NodeManagementDetailedDiscoveryData == nil {
+		t.Fatal("peer received no discovery")
+	}
+	found := map[model.EntityTypeType][][]model.AddressEntityType{}
+	for _, row := range reply.NodeManagementDetailedDiscoveryData.EntityInformation {
+		found[*row.Description.EntityType] = append(found[*row.Description.EntityType], row.Description.EntityAddress.Entity)
+	}
+	return found
+}
+
+func (peer *packPeer) monitorsBattery(t *testing.T, entity spineapi.EntityLocalInterface) bool {
+	t.Helper()
+	reply := peer.read(t, peer.device.NodeManagement(), model.CmdType{NodeManagementUseCaseData: &model.NodeManagementUseCaseDataType{}})
+	if reply.NodeManagementUseCaseData == nil {
+		return false
+	}
+	return slices.ContainsFunc(reply.NodeManagementUseCaseData.UseCaseInformation, func(row model.UseCaseInformationDataType) bool {
+		return row.Address != nil && slices.Equal(row.Address.Entity, entity.Address().Entity) &&
+			slices.ContainsFunc(row.UseCaseSupport, func(support model.UseCaseSupportType) bool {
+				return support.UseCaseName != nil && *support.UseCaseName == model.UseCaseNameTypeMonitoringOfBattery
+			})
+	})
+}
+
+func (peer *packPeer) readings(t *testing.T, entity spineapi.EntityLocalInterface) []packReading {
+	t.Helper()
+	server := entity.FeatureOfTypeAndRole(model.FeatureTypeTypeMeasurement, model.RoleTypeServer)
+	if server == nil {
+		t.Fatalf("entity %v serves no measurement", entity.Address().Entity)
+	}
+	descriptions := peer.read(t, server, model.CmdType{MeasurementDescriptionListData: &model.MeasurementDescriptionListDataType{}}).MeasurementDescriptionListData
+	values := peer.read(t, server, model.CmdType{MeasurementListData: &model.MeasurementListDataType{}}).MeasurementListData
+	if descriptions == nil || values == nil {
+		return nil
+	}
+	var readings []packReading
+	for _, description := range descriptions.MeasurementDescriptionData {
+		for _, row := range values.MeasurementData {
+			if *row.MeasurementId != *description.MeasurementId {
+				continue
+			}
+			reading := packReading{scope: string(*description.ScopeType), unit: string(*description.Unit), unknown: row.Value == nil}
+			if row.Value != nil {
+				reading.value = row.Value.GetValue()
+			} else if row.ValueState == nil || *row.ValueState != model.MeasurementValueStateTypeError {
+				t.Fatalf("missing value has state %v", row.ValueState)
+			}
+			readings = append(readings, reading)
+		}
+	}
+	return readings
+}
+
+func requireReadings(t *testing.T, id string, got, want []packReading) {
+	t.Helper()
+	if !slices.EqualFunc(got, want, func(a, b packReading) bool {
+		return a.scope == b.scope && a.unit == b.unit && a.unknown == b.unknown && math.Abs(a.value-b.value) < 1e-9
+	}) {
+		t.Fatalf("%s reads %+v, want %+v", id, got, want)
+	}
+}
+
+func requirePacks(t *testing.T, run *packRun, peer *packPeer, want map[string][]packReading) {
+	t.Helper()
+	found := peer.discover(t)
+	if len(found[model.EntityTypeTypeBattery]) != len(want) {
+		t.Fatalf("peer discovers %v, want %d battery packs", found, len(want))
+	}
+	for _, kind := range []model.EntityTypeType{model.EntityTypeTypeInverter, model.EntityTypeTypeElectricalStorage, model.EntityTypeTypePVESHybrid} {
+		if len(found[kind]) != 0 {
+			t.Fatalf("packs without topology created %s at %v", kind, found[kind])
+		}
+	}
+	for id, readings := range want {
+		entity := publicationEntity(t, run.device, run.binding.EntityAddress(id))
+		if !slices.ContainsFunc(found[model.EntityTypeTypeBattery], func(path []model.AddressEntityType) bool {
+			return len(path) == 1 && slices.Equal(path, entity.Address().Entity)
+		}) {
+			t.Fatalf("%s at %v is not discovered: %v", id, entity.Address().Entity, found)
+		}
+		if peer.monitorsBattery(t, entity) {
+			t.Fatalf("%s announces Monitoring of Battery", id)
+		}
+		requireReadings(t, id, peer.readings(t, entity), readings)
+	}
+}

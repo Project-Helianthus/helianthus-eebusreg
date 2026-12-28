@@ -10,7 +10,7 @@ import (
 
 const connection = model.ElectricalConnectionIdType(1)
 
-func publishMeasurements(entity spineapi.EntityLocalInterface, facts []fact, losses *[]string) error {
+func publishMeasurements(entity spineapi.EntityLocalInterface, point model.DescriptionType, facts []fact, losses *[]string) error {
 	measurement := serverFeature(entity, model.FeatureTypeTypeMeasurement)
 	electrical := serverFeature(entity, model.FeatureTypeTypeElectricalConnection)
 	measurement.AddFunctionType(model.FunctionTypeMeasurementDescriptionListData, true, false)
@@ -28,6 +28,9 @@ func publishMeasurements(entity spineapi.EntityLocalInterface, facts []fact, los
 		}
 		id := model.MeasurementIdType(index + 1)
 		description := model.MeasurementDescriptionDataType{MeasurementId: &id, ScopeType: ptr(row.scope), MeasurementType: ptr(row.kind), Unit: ptr(row.wireUnit)}
+		if point != "" {
+			description.Description = &point
+		}
 		if row.electricity {
 			description.CommodityType = ptr(model.CommodityTypeTypeElectricity)
 		}

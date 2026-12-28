@@ -30,8 +30,15 @@ type fact = struct {
 // supplied as unknown replaces its previous value with an unknown, using the
 // error state for measurements. The returned losses are SemReg element IDs for
 // supplied facts that could not be published as known values.
+//
+// For resource.battery_pack it publishes the measurements alone, on a Battery
+// entity without a parent. It announces no use case, because a pack is not the
+// battery that Monitoring of Battery describes.
 func Serve(surface any, address, resourceKind string, facts []fact) ([]string, error) {
 	node, entity := resolveEntity(surface, address)
+	if resourceKind == "resource.battery_pack" {
+		return servePack(node, entity, address, facts)
+	}
 	if resourceKind != "resource.battery" || entity == nil || entity.EntityType() != model.EntityTypeTypeBattery || inverterVariant(parentOf(entity)) == "" {
 		return nil, errors.New("existing battery hierarchy is unavailable")
 	}
@@ -46,13 +53,25 @@ func Serve(surface any, address, resourceKind string, facts []fact) ([]string, e
 		return nil, err
 	}
 	var losses []string
-	if err := publishMeasurements(entity, facts, &losses); err != nil {
+	if err := publishMeasurements(entity, "", facts, &losses); err != nil {
 		return losses, err
 	}
 	if err := publishMetadata(entity, facts, &losses); err != nil {
 		return losses, err
 	}
 	return losses, nil
+}
+
+func servePack(node *eebusfacade.OutputNode, entity spineapi.EntityLocalInterface, address string, facts []fact) ([]string, error) {
+	if entity == nil || entity.EntityType() != model.EntityTypeTypeBattery || parentOf(entity) != nil {
+		return nil, errors.New("existing battery pack entity is unavailable")
+	}
+	if _, err := node.AddServerFeatures(address, []string{"measurement", "electrical connection"}); err != nil {
+		return nil, err
+	}
+	var losses []string
+	err := publishMeasurements(entity, "battery pack", facts, &losses)
+	return losses, err
 }
 
 func resolveEntity(surface any, address string) (*eebusfacade.OutputNode, spineapi.EntityLocalInterface) {
