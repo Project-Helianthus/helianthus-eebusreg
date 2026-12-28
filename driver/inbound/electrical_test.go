@@ -324,7 +324,10 @@ func TestALimitReachesTheChargerOfItsConnectorOnly(t *testing.T) {
 			Device: "device.first", Entity: []uint64{address, 1}, EntityType: "EV", Connector: []uint64{address},
 			Operation: phaseAllocation, Feature: "LoadControl/" + entity, Phase: "a",
 			Current: &semreg.Quantity{Number: semreg.Decimal{Coefficient: "1" + entity}, Unit: "unit.ampere"},
-			Execute: func(context.Context, []semreg.TypedField) bool { sent[entity]++; return true },
+			Execute: func(context.Context, []semreg.TypedField) (bool, *uint) {
+				sent[entity]++
+				return true, nil
+			},
 		})
 	}
 	ctx := eebusfacade.WithInboundCommands(context.Background(), "synthetic-first-ski", 4, commands)
