@@ -1,12 +1,14 @@
 package battery
 
 import (
+	"errors"
 	"slices"
 	"testing"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	model "github.com/Project-Helianthus/helianthus-spine-go/model"
+	"github.com/Project-Helianthus/helianthus-spine-go/spine"
 )
 
 func TestServePackObservations(t *testing.T) {
@@ -128,6 +130,15 @@ func (feature refusingFeature) UpdateData(function model.FunctionType, data any,
 	return feature.FeatureLocalInterface.UpdateData(function, data, partial, deleted)
 }
 
+func (feature refusingFeature) StoreData(function model.FunctionType, data any) *model.ErrorType {
+	if function == feature.function {
+		return model.NewErrorTypeFromString("synthetic write failure")
+	}
+	return feature.FeatureLocalInterface.(interface {
+		StoreData(model.FunctionType, any) *model.ErrorType
+	}).StoreData(function, data)
+}
+
 // A prepared pack holds its readings before the node knows it, and a reading
 // that cannot be stored leaves neither an entity nor a value behind.
 func TestServePreparedPack(t *testing.T) {
@@ -168,6 +179,94 @@ func TestServePreparedPack(t *testing.T) {
 	got := localData[model.MeasurementListDataType](server, model.FunctionTypeMeasurementListData).MeasurementData
 	if len(got) != 1 || got[0].Value == nil || got[0].Value.GetValue() != 3 {
 		t.Fatalf("prepared readings %+v", got)
+	}
+}
+
+// notifiedCopy merges each notification into the peer's own copy of the server,
+// as the receiving stack does, and never reads again.
+type notifiedCopy struct {
+	spineapi.SenderInterface
+	server   spineapi.FeatureRemoteInterface
+	received []*model.CmdData
+}
+
+func (peer *notifiedCopy) Notify(_, _ *model.FeatureAddressType, command model.CmdType) (*model.MsgCounterType, error) {
+	data, err := command.Data()
+	if err != nil {
+		return nil, err
+	}
+	peer.received = append(peer.received, data)
+	partial, deleted := command.ExtractFilter()
+	if _, failure := peer.server.UpdateData(true, *data.Function, data.Value, partial, deleted); failure != nil {
+		return nil, errors.New(failure.String())
+	}
+	return nil, nil
+}
+
+// The copy of a subscribed peer follows a current that is withdrawn and then
+// restored, and keeps the voltage that did not change.
+func TestServeWithdrawalAndRecoveryReachSubscribedCopy(t *testing.T) {
+	const function = model.FunctionTypeMeasurementListData
+	for _, tc := range []struct{ kind, address string }{{"resource.battery_pack", "d"}, {"resource.battery", "c"}} {
+		t.Run(tc.kind, func(t *testing.T) {
+			node := preparedBattery(t, "ElectricalStorage")
+			pack, err := node.PrepareBatteryPack("d")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := node.AddBatteryPack("d", pack); err != nil {
+				t.Fatal(err)
+			}
+			known := fact{Element: "storage.pack.current", Value: quantity("7", 0, "unit.ampere"), Assertion: semreg.AssertionObserved}
+			voltage := fact{Element: "storage.pack.voltage", Value: quantity("51", 0, "unit.volt"), Assertion: semreg.AssertionObserved}
+			if _, err := Serve(node, tc.address, tc.kind, []fact{known, voltage}); err != nil {
+				t.Fatal(err)
+			}
+			_, entity := resolveEntity(node, tc.address)
+			server := serverFeature(entity, model.FeatureTypeTypeMeasurement)
+
+			peer := &notifiedCopy{}
+			device := spine.NewDeviceRemote(server.Device(), "synthetic-subscriber", peer)
+			remote := spine.NewEntityRemote(device, model.EntityTypeTypeCEM, []model.AddressEntityType{1})
+			device.AddEntity(remote)
+			client := spine.NewFeatureRemote(1, remote, server.Type(), model.RoleTypeClient)
+			remote.AddFeature(client)
+			peer.server = spine.NewFeatureRemote(2, remote, server.Type(), model.RoleTypeServer)
+			if _, failure := peer.server.UpdateData(true, function, server.DataCopy(function), nil, nil); failure != nil {
+				t.Fatal(failure)
+			}
+			manager := server.Device().SubscriptionManager()
+			if err := manager.AddSubscription(device, model.SubscriptionManagementRequestCallType{
+				ClientAddress: client.Address(), ServerAddress: server.Address(), ServerFeatureType: ptr(server.Type()),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { manager.RemoveSubscriptionsForDevice(device) })
+
+			for index, step := range []struct {
+				name    string
+				current fact
+			}{{"withdrawn", fact{Element: known.Element}}, {"restored", known}} {
+				if _, err := Serve(node, tc.address, tc.kind, []fact{step.current, voltage}); err != nil {
+					t.Fatal(err)
+				}
+				if len(peer.received) != index+1 || *peer.received[index].Function != function {
+					t.Fatalf("%s: %d notifications, want %d of the measurements", step.name, len(peer.received), index+1)
+				}
+				rows := peer.server.DataCopy(function).(*model.MeasurementListDataType).MeasurementData
+				if len(rows) != 2 || rows[1].Value == nil || rows[1].Value.GetValue() != 51 || rows[1].ValueState != nil {
+					t.Fatalf("%s: the voltage did not survive in %+v", step.name, rows)
+				}
+				current := rows[0]
+				if step.name == "withdrawn" {
+					if current.Value != nil || current.ValueState == nil || *current.ValueState != model.MeasurementValueStateTypeError {
+						t.Fatalf("withdrawn current is held as value %v, state %v", current.Value, current.ValueState)
+					}
+				} else if current.Value == nil || current.Value.GetValue() != 7 || current.ValueState != nil {
+					t.Fatalf("restored current is held as value %v, state %v", current.Value, current.ValueState)
+				}
+			}
+		})
 	}
 }
 

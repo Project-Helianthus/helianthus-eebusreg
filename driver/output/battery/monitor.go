@@ -1,6 +1,9 @@
 package battery
 
 import (
+	"errors"
+	"fmt"
+	"reflect"
 	"slices"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
@@ -74,11 +77,32 @@ func publishMeasurements(entity spineapi.EntityLocalInterface, point model.Descr
 		if err := writeData(measurement, model.FunctionTypeMeasurementDescriptionListData, descriptions, partial); err != nil {
 			return err
 		}
-		if err := writeData(measurement, model.FunctionTypeMeasurementListData, values, nil); err != nil {
+		if err := replaceMeasurements(measurement, values); err != nil {
 			return err
 		}
 	}
 	return publishCharacteristics(electrical, facts, losses)
+}
+
+// replaceMeasurements stores the complete list and notifies it without a filter.
+// UpdateData marks each notification as partial, and a subscriber merging that
+// would keep the value of a withdrawn reading and the error state of a restored one.
+func replaceMeasurements(feature spineapi.FeatureLocalInterface, values *model.MeasurementListDataType) error {
+	function := model.FunctionTypeMeasurementListData
+	if reflect.DeepEqual(localData[model.MeasurementListDataType](feature, function), values) {
+		return nil
+	}
+	store, ok := feature.(interface {
+		StoreData(model.FunctionType, any) *model.ErrorType
+	})
+	if !ok {
+		return errors.New("measurement feature cannot store a complete list")
+	}
+	if err := store.StoreData(function, values); err != nil {
+		return fmt.Errorf("%s: %s", function, err.String())
+	}
+	feature.Device().NotifySubscribers(feature.Address(), model.CmdType{Function: &function, MeasurementListData: values})
+	return nil
 }
 
 func publishCharacteristics(feature spineapi.FeatureLocalInterface, facts []fact, losses *[]string) error {
