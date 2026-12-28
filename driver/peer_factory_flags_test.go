@@ -31,6 +31,7 @@ func TestBindFlagsRegistersHelpAndKeepsInvocationsIndependent(t *testing.T) {
 	want := []string{
 		"eebus-certificate-path", "eebus-discovery-enabled", "eebus-enabled", "eebus-interfaces",
 		"eebus-listen-port", "eebus-operator-socket-dir", "eebus-pairing-window-mode", "eebus-power-limit-fallbacks", "eebus-private-key-path",
+		"eebus-remote-links",
 		"eebus-remote-ski-allowlist", "eebus-state-root", "eebus-subnets", "eebus-trust-store-path",
 	}
 	var names []string

@@ -711,7 +711,7 @@ func (p *Publisher) remember(remotes []Remote) {
 	}
 }
 
-func (p *Publisher) stageWrites(native driver.NativeRegistry, current *world) error {
+func (p *Publisher) stageWrites(native driver.NativeRegistry, current *world, ids map[string]semreg.ResourceID) error {
 	if len(current.writes) == 0 {
 		return nil
 	}
@@ -720,7 +720,6 @@ func (p *Publisher) stageWrites(native driver.NativeRegistry, current *world) er
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
-	ids := current.ids
 	for _, key := range keys {
 		call := current.writes[key]
 		if call.limits != nil {
@@ -758,8 +757,9 @@ func (p *Publisher) writeMethod(slot, local string) driver.NativeMethod {
 		}
 		p.pass <- struct{}{}
 		call, ok := p.world.writes[slot+"\n"+local]
+		_, shown := p.shown.nodes[slot]
 		command := p.commands[call.ski]
-		blocked := !ok || call.feature == "" || command == nil
+		blocked := !ok || !shown || call.feature == "" || command == nil
 		if ok {
 			if _, stopped := p.world.stopped[call.ski][call.generation]; stopped {
 				blocked = true

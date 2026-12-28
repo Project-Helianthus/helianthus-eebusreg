@@ -19,6 +19,7 @@ type peerMonitoring struct {
 	active    map[string]peerMonitoringGeneration
 	pending   []eebusfacade.RemoteSourceNotice
 	closed    bool
+	links     peerLinks
 
 	identityFailed atomic.Bool
 }
@@ -51,6 +52,7 @@ func (monitoring *peerMonitoring) start(session semdriver.Session) error {
 	monitoring.publisher = publisher
 	monitoring.session = session
 	monitoring.active = make(map[string]peerMonitoringGeneration)
+	monitoring.startLinks(session)
 	pending := monitoring.pending
 	monitoring.pending = nil
 	for _, notice := range pending {
@@ -67,6 +69,7 @@ func (monitoring *peerMonitoring) close() {
 	}
 	monitoring.mu.Lock()
 	defer monitoring.mu.Unlock()
+	monitoring.stopLinks()
 	monitoring.session = nil
 	monitoring.publisher = nil
 	monitoring.active = nil
