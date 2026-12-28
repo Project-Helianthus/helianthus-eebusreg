@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"path/filepath"
@@ -239,6 +240,48 @@ func TestVehiclePeerFixtureFeedRejectsLaterWithdrawal(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A withdrawal and its restoration can both lie in commits the replay no longer
+// has. The latest capture then shows the wanted facts and proves nothing about them.
+func TestVehiclePeerFixtureFeedRejectsReplayGap(t *testing.T) {
+	first := vehicleFixtureAssociation{resource: "resource:vehicle:first", role: "energy_guard"}
+	second := vehicleFixtureAssociation{resource: "resource:vehicle:second", role: "energy_broker"}
+	resources := vehicleFixtureOwnerBatch(t, []vehicleFixtureAssociation{first, second, {resource: "resource:vehicle:ungranted"}}).ResourceUpserts
+	held := []vehicleFixtureWant{{first.resource, first.role, "52", "3", "guard-replacement"}}
+	want := []vehicleFixtureWant{{first.resource, first.role, "53", "3", "guard-replacement"}}
+	cut := func(wants ...vehicleFixtureWant) semdriver.SemanticCut {
+		snapshot := semreg.Snapshot{Resources: resources}
+		for _, published := range wants {
+			snapshot.Facts = append(snapshot.Facts, vehicleFixturePublishedFacts(published)...)
+		}
+		return semdriver.SemanticCut{Snapshots: []semreg.Snapshot{snapshot}}
+	}
+	input := &vehicleFixtureGapInput{latest: cut(held...)}
+	feed := &vehicleFixtureFeed{input: input, cut: vehicleFixtureCutOf(cut())}
+	feed.before = feed.cut.resources
+	// A wait for convergence needs only the latest facts.
+	feed.waitFacts(t, held...)
+	input.latest = cut(want...)
+	ctx, cancel := context.WithTimeout(context.Background(), vehicleFixtureStep)
+	defer cancel()
+	if err := feed.followHeldFacts(t, ctx, held, want); !errors.Is(err, errVehicleFixtureReplayGap) {
+		t.Fatalf("held facts across a replay gap = %v, want %v", err, errVehicleFixtureReplayGap)
+	}
+}
+
+// vehicleFixtureGapInput has lost every commit before its latest capture.
+type vehicleFixtureGapInput struct {
+	semdriver.SemanticInput
+	latest semdriver.SemanticCut
+}
+
+func (input *vehicleFixtureGapInput) Capture(context.Context, semdriver.Filter) (hostCut, error) {
+	return input.latest, nil
+}
+
+func (*vehicleFixtureGapInput) Resume(context.Context, semdriver.Cursor, semdriver.Filter) (semdriver.Changes, error) {
+	return semdriver.Changes{Resync: true}, nil
 }
 
 // vehicleFixturePublishedFacts builds the five diagnosis facts of one association.
@@ -541,7 +584,10 @@ func (feed *vehicleFixtureFeed) capture(t *testing.T, ctx context.Context) {
 	feed.cursor, feed.pending, feed.cut = semdriver.Cursor{}, nil, vehicleFixtureCutOf(cut)
 }
 
-// next waits for the following commit. Only the end of ctx is returned.
+var errVehicleFixtureReplayGap = errors.New("commits are missing from the replay")
+
+// next waits for the following commit. It returns the end of ctx, or
+// errVehicleFixtureReplayGap when the commits after the cursor are not available.
 func (feed *vehicleFixtureFeed) next(t *testing.T, ctx context.Context) error {
 	t.Helper()
 	if len(feed.pending) == 0 {
@@ -553,8 +599,7 @@ func (feed *vehicleFixtureFeed) next(t *testing.T, ctx context.Context) error {
 			t.Fatal(err)
 		}
 		if changes.Resync {
-			feed.capture(t, ctx)
-			return nil
+			return errVehicleFixtureReplayGap
 		}
 		feed.cursor, feed.pending = changes.Cursor, changes.Commits
 	}
@@ -597,7 +642,13 @@ func (feed *vehicleFixtureFeed) waitFacts(t *testing.T, want ...vehicleFixtureWa
 			t.Logf("diagnosis cut %v after %d commits in %v", want, commits, time.Since(began))
 			return
 		}
-		if err := feed.next(t, ctx); err != nil {
+		err := feed.next(t, ctx)
+		if errors.Is(err, errVehicleFixtureReplayGap) {
+			// Convergence needs only the latest facts, not each step to them.
+			feed.capture(t, ctx)
+			err = nil
+		}
+		if err != nil {
 			t.Fatalf("diagnosis cut did not converge to %v: %v after %d commits in %v, the last one %v ago; got %s",
 				want, err, commits, time.Since(began), time.Since(last), feed.cut)
 		}
@@ -623,6 +674,7 @@ func (feed *vehicleFixtureFeed) holdFacts(t *testing.T, held, want []vehicleFixt
 
 // followHeldFacts requires the held facts in every commit until the wanted ones
 // replace them, and the wanted ones in every commit already received after that.
+// A replay gap is an error: a withdrawal in the missing commits would go unseen.
 func (feed *vehicleFixtureFeed) followHeldFacts(t *testing.T, ctx context.Context, held, want []vehicleFixtureWant) error {
 	t.Helper()
 	reached := false
