@@ -299,7 +299,8 @@ reconciliation and physical effects remain implementation/integration gates.
 returns the read-only Portal page of one planned instance in the gateway's
 [contribution format v1](https://github.com/Project-Helianthus/helianthus-gateway/blob/main/docs/architecture/portal-driver-contribution-contract-v1.md).
 The instance key is the contributing driver's identity, so two instances have
-two pages. The page declares the charger quantities this driver can publish,
+two pages. The format permits 128 code points for an identity; a longer key is
+represented by its SHA-256 digest. The page declares the charger quantities this driver can publish,
 grouped by charging point, connector, phase, charging session and vehicle. Each
 field names its SemReg definition, service, read capability and unit. A group's
 `resource_context` is a resource kind, not a resource identifier.

@@ -1,8 +1,11 @@
 package driver
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"unicode/utf8"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
@@ -16,6 +19,8 @@ const (
 	portalManifestVersion      = "1.0.0"
 	portalNativeContractID     = "eebusreg.native"
 	portalLens                 = "lens.energy_flow"
+	// portalIDLimit is the contribution format's limit of an ID, in code points.
+	portalIDLimit = 128
 )
 
 type portalManifest struct {
@@ -145,7 +150,7 @@ func (f *Factory) PortalContribution(key semdriver.InstanceKey) ([]byte, error) 
 	manifest := portalManifest{
 		Contract: portalContributionContract, ManifestID: portalManifestID, ManifestVersion: portalManifestVersion,
 		Contributor: portalContributor{
-			DriverID:       string(key),
+			DriverID:       portalDriverID(key),
 			NativeContract: portalNativeContract{Owner: string(Kind), Contract: portalNativeContractID, Version: "1.0.0"},
 		},
 		Requires: portalRequirements{SemanticKernel: portalSemanticKernel, Packs: []semreg.PackRef{portalEVSEPack}},
@@ -179,6 +184,16 @@ func (f *Factory) PortalContribution(key semdriver.InstanceKey) ([]byte, error) 
 		manifest.Views = append(manifest.Views, view)
 	}
 	return json.Marshal(manifest)
+}
+
+// portalDriverID returns the instance key, or a digest of it when the key is
+// longer than the contribution format permits for an ID.
+func portalDriverID(key semdriver.InstanceKey) string {
+	if utf8.RuneCountInString(string(key)) <= portalIDLimit {
+		return string(key)
+	}
+	digest := sha256.Sum256([]byte(key))
+	return string(Kind) + ".sha256." + hex.EncodeToString(digest[:])
 }
 
 func portalDefinition(id string) semreg.DefinitionRef {
