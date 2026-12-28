@@ -482,11 +482,26 @@ func TestQualifiedHeatingWaitsForEverySensorDescription(t *testing.T) {
 				event.Feature = feature
 				rig.useCases.HandleEvent(event)
 			}
+			// describe notifies one row and leaves the other rows of the list open.
+			describe := func(id spinemodel.MeasurementIdType, scope spinemodel.ScopeTypeType) {
+				row := spinemodel.MeasurementDescriptionDataType{MeasurementId: &id, ScopeType: &scope}
+				event := addressedUseCaseEvent(rig.ski, rig.peer, entity, spinemodel.FunctionTypeMeasurementDescriptionListData,
+					&spinemodel.MeasurementDescriptionListDataType{MeasurementDescriptionData: []spinemodel.MeasurementDescriptionDataType{row}},
+					spinemodel.CmdClassifierTypeNotify)
+				event.Feature, event.FilterPartial = feature, spinemodel.NewFilterTypePartial()
+				rig.useCases.HandleEvent(event)
+			}
 			rig.requireOutdoor(t, "no reply of the second sensor", 0, "")
 			reply(spinemodel.FunctionTypeMeasurementListData)
 			rig.requireOutdoor(t, "value of the second sensor without its description", 0, "")
+			describe(7, spinemodel.ScopeTypeTypeReturnTemperature)
+			rig.requireOutdoor(t, "one description row of the second sensor", 0, "")
 			reply(spinemodel.FunctionTypeMeasurementDescriptionListData)
 			rig.requireOutdoor(t, "description of the second sensor", test.address, test.text)
+			describe(7, spinemodel.ScopeTypeTypeReturnTemperature)
+			rig.requireOutdoor(t, "row added to the full description", test.address, test.text)
+			describe(8, outsideAir)
+			rig.requireOutdoor(t, "outside air row added to the full description", 0, "")
 			rig.removeSensor(t, 50)
 			rig.requireOutdoor(t, "second sensor removed", 40, "75e-1")
 		})

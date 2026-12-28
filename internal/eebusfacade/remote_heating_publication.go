@@ -42,6 +42,9 @@ type remoteHeatingFeature struct {
 	constraints             aggregateList[model.SetpointConstraintsListDataType]
 	labels                  aggregateList[model.DeviceClassificationUserDataType]
 	stamps                  map[uint]remoteRetainedValue
+	// described reports that the measurement descriptions include a whole list.
+	// Partial updates alone leave the other rows of the feature unknown.
+	described bool
 }
 
 func heatingEntityType(entityType model.EntityTypeType) bool {
@@ -124,6 +127,8 @@ func (stored *remoteHeatingFeature) retain(payload spineapi.EventPayload, observ
 	switch data := payload.Data.(type) {
 	case *model.MeasurementDescriptionListDataType:
 		stored.measurementDescriptions.retain(payload, session)
+		whole := data != nil && payload.FilterPartial == nil && payload.FilterDelete == nil
+		stored.described = stored.measurementDescriptions.current(session) != nil && (whole || stored.described)
 	case *model.MeasurementListDataType:
 		stored.measurements.retain(payload, session)
 		if data != nil {
@@ -322,8 +327,8 @@ func (qualification *heatingQualification) emit(
 // the outside air scope. Sensors of equipment use the same entity type. More than
 // one such description leaves the outdoor sensor unknown, whether or not each has
 // a value: the reading must not move to another sensor when a value is lost. A
-// sensor whose readable description has not arrived on this connection may state
-// that scope too, so it also leaves the outdoor sensor unknown.
+// sensor whose whole readable description has not arrived on this connection may
+// state that scope too, so it also leaves the outdoor sensor unknown.
 func (qualification *heatingQualification) outdoorSensor(
 	sensors []spineapi.EntityRemoteInterface,
 ) (outdoor spineapi.EntityRemoteInterface, ok bool) {
@@ -344,7 +349,7 @@ func (qualification *heatingQualification) outdoorSensor(
 				return nil, false
 			}
 			descriptions := stored.measurementDescriptions.current(qualification.session)
-			if descriptions == nil {
+			if descriptions == nil || !stored.described {
 				return nil, false
 			}
 			for _, row := range descriptions.MeasurementDescriptionData {

@@ -1,16 +1,19 @@
 package base
 
 import (
+	"slices"
 	"strings"
 
+	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
 )
 
 const (
-	familyHeatPump    = "heat pump"
-	terminalUnitType  = "thermal.configuration.ac_type"
-	terminalDimension = "thermal.dimension.terminal_unit"
+	familyHeatPump     = "heat pump"
+	familyTerminalUnit = "terminal unit temperature"
+	terminalUnitType   = "thermal.configuration.ac_type"
+	terminalDimension  = "thermal.dimension.terminal_unit"
 )
 
 // thermalObservation names the temperature served for one resource kind on a
@@ -22,7 +25,7 @@ type thermalObservation struct {
 
 var thermalObservations = map[string]thermalObservation{
 	"resource.terminal_unit": {
-		"terminal unit temperature", lensThermal,
+		familyTerminalUnit, lensThermal,
 		"thermal.measurement.terminal_unit_air_temperature", terminalDimension,
 	},
 	"resource.heat_generator": {
@@ -63,6 +66,21 @@ func familyFacts(kind, id string, facts, observed []graph.LensFact, complete boo
 		facts = observationFacts(kind, id, observed, complete)
 	}
 	return family, facts
+}
+
+// noteReclassification tells the binding that an incomplete cut classifies a
+// terminal unit without a reading as another type than a heat pump. The unit is
+// no output resource then, so the result names it only as the parent. It ends an
+// earlier heat pump and leaves a sensor with its last reading.
+func (p *preparedCut) noteReclassification(id string, observed []graph.LensFact, enabled bool) {
+	if slices.ContainsFunc(observed, func(fact graph.LensFact) bool {
+		_, known := terminalClassification(fact, id)
+		return known
+	}) {
+		p.results = append(p.results, eebusruntime.LensResult{
+			Family: familyTerminalUnit, ParentResourceID: id, LensAdmitted: true, RuntimeEnabled: enabled,
+		})
+	}
 }
 
 // observationFacts returns the served reading of a resource. In an incomplete

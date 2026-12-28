@@ -402,6 +402,12 @@ func TestIncompleteCutKeepsThermalObservation(t *testing.T) {
 				if stage.binding.EntityAddress(tc.subject.id) != "" {
 					t.Fatal("a cut without a reading announced a sensor")
 				}
+				if tc.subject == terminalSubject {
+					stage.apply(t, state.completeness, state.gaps, tc.subject, token(terminalType, "cooling_inverter"))
+					if stage.binding.EntityAddress(tc.subject.id) != "" {
+						t.Fatal("a classification without a reading announced a sensor")
+					}
+				}
 				stage.apply(t, graph.CutComplete, nil, tc.subject, reading(tc.element, "29515", -2, "unit.kelvin"))
 				stage.apply(t, state.completeness, state.gaps, tc.subject)
 				if _, value := sensorRow(t, stage.device, stage.binding.EntityAddress(tc.subject.id)); value.Value == nil || value.Value.GetValue() != 22 {
@@ -453,6 +459,25 @@ func TestTerminalUnitFollowsItsHeatPumpClassification(t *testing.T) {
 	stage.apply(t, graph.CutPartial, gap, terminalSubject, air, token(terminalType, "cooling_inverter"))
 	expect("reclassified", "TemperatureSensor")
 	sensorRow(t, stage.device, "a")
+	coolingUnit := token(terminalType, "cooling_inverter")
+	for _, incomplete := range []struct {
+		completeness graph.Completeness
+		gaps         []graph.NotIncludedAsset
+	}{{graph.CutPartial, nil}, {graph.CutComplete, gap}} {
+		stage.apply(t, incomplete.completeness, incomplete.gaps, terminalSubject, coolingUnit)
+		expect("classification of a sensor repeated without a reading", "TemperatureSensor")
+		if value := servedValue(stage.device); !reflect.DeepEqual(value, celsius(22)) {
+			t.Fatalf("classification without a reading left the value %v", value)
+		}
+		stage.apply(t, graph.CutComplete, nil, terminalSubject, air, heatPump)
+		expect("classified again", "HeatPumpAppliance")
+		stage.apply(t, incomplete.completeness, incomplete.gaps, terminalSubject, coolingUnit)
+		expect("reclassified without a reading", "")
+		stage.apply(t, incomplete.completeness, incomplete.gaps, terminalSubject, coolingUnit)
+		expect("reclassified without a reading again", "")
+		stage.apply(t, incomplete.completeness, incomplete.gaps, terminalSubject, air)
+		expect("reading after the reclassification", "TemperatureSensor")
+	}
 	stage.apply(t, graph.CutComplete, nil, terminalSubject)
 	expect("no reading", "")
 	stage.apply(t, graph.CutComplete, nil, terminalSubject, heatPump)
@@ -567,6 +592,8 @@ func TestFailedNodeLookupKeepsTerminalUnitEntity(t *testing.T) {
 			Value:   eebusruntime.LensValue{Kind: "quantity", Coefficient: "29515", Exponent: -2},
 			Quality: eebusruntime.LensQuality{Assertion: "observed"}}}}
 	heatPump := eebusruntime.LensResult{Family: familyHeatPump, ResourceID: "north", LensAdmitted: true, RuntimeEnabled: true}
+	unclassified := unit
+	unclassified.MissingElements = []string{terminalType}
 	for _, tc := range []struct {
 		name                     string
 		first, replacement, next eebusruntime.LensResult
@@ -576,6 +603,8 @@ func TestFailedNodeLookupKeepsTerminalUnitEntity(t *testing.T) {
 		{"heat pump for a sensor, taken back", unit, heatPump, unit, "TemperatureSensor", "TemperatureSensor"},
 		{"sensor for a heat pump, repeated", heatPump, unit, unit, "HeatPumpAppliance", "TemperatureSensor"},
 		{"sensor for a heat pump, taken back", heatPump, unit, heatPump, "HeatPumpAppliance", "HeatPumpAppliance"},
+		{"sensor for a heat pump, then unclassified", heatPump, unit, unclassified, "HeatPumpAppliance", "HeatPumpAppliance"},
+		{"heat pump for a sensor, then unclassified", unit, heatPump, unclassified, "TemperatureSensor", "TemperatureSensor"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			node, device := openFeedNodeAndDevice(t, 4783, feedTokenB)
@@ -673,6 +702,58 @@ func TestTerminalUnitResultKeepsEntityOfAnotherResource(t *testing.T) {
 			}
 			if publicationEntity(t, stage.device, stage.binding.EntityAddress("north")) != entity {
 				t.Fatal("merge replaced the entity")
+			}
+		})
+	}
+}
+
+func TestWithdrawnSensorKeepsItsAddressForItsSubject(t *testing.T) {
+	observed := func(family, element string) eebusruntime.LensResult {
+		return eebusruntime.LensResult{Family: family, ResourceID: "north", LensAdmitted: true, RuntimeEnabled: true,
+			Facts: []eebusruntime.LensFact{{Element: element, Unit: "unit.kelvin",
+				Value:   eebusruntime.LensValue{Kind: "quantity", Coefficient: "29515", Exponent: -2},
+				Quality: eebusruntime.LensQuality{Assertion: "observed"}}}}
+	}
+	outdoor := observed("outdoor temperature", "thermal.measurement.outdoor_air_temperature")
+	generator := observed("heat generator temperature", generatorFlow)
+	unit := observed("terminal unit temperature", terminalAir)
+	unclassified := unit
+	unclassified.MissingElements = []string{terminalType}
+	heatPump := eebusruntime.LensResult{Family: familyHeatPump, ResourceID: "north", LensAdmitted: true, RuntimeEnabled: true}
+	for _, tc := range []struct {
+		name            string
+		first, conflict eebusruntime.LensResult
+	}{
+		{"heat pump on an outdoor sensor", outdoor, heatPump},
+		{"unit reading on an outdoor sensor", outdoor, unit},
+		{"unclassified unit reading on an outdoor sensor", outdoor, unclassified},
+		{"heat pump on a heat generator sensor", generator, heatPump},
+		{"unit reading on a heat generator sensor", generator, unit},
+		{"outdoor reading on a heat generator sensor", generator, outdoor},
+		{"outdoor reading on a unit sensor", unit, outdoor},
+		{"heat generator reading on a heat pump", heatPump, generator},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stage := newThermalStage(t)
+			stage.binding.Apply(tc.first)
+			address, types := stage.binding.EntityAddress("north"), stage.binding.EntityTypes()
+			if err := stage.binding.Withdraw("north"); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if loss := stage.binding.Apply(tc.conflict); !slices.Equal(loss, []string{"merged_resources"}) {
+					t.Fatalf("loss %v", loss)
+				}
+				if left := stage.binding.EntityTypes(); !slices.Equal(left, []string{"CEM"}) || stage.binding.EntityPresent("north") {
+					t.Fatalf("the refused result left entities %v", left)
+				}
+			}
+			stage.binding.Apply(tc.first)
+			if again := stage.binding.EntityTypes(); !slices.Equal(again, types) || stage.binding.EntityAddress("north") != address {
+				t.Fatalf("the subject returned as %v at %q, want %v at %q", again, stage.binding.EntityAddress("north"), types, address)
+			}
+			if value := servedValue(stage.device); types[1] == "TemperatureSensor" && !reflect.DeepEqual(value, celsius(22)) {
+				t.Fatalf("the subject returned with reading %v", value)
 			}
 		})
 	}

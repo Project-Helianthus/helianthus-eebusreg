@@ -18,12 +18,12 @@ type heatPumpLimitFeed interface {
 }
 
 func (b *OutputBinding) serveHeatPump(resource string, overlapping bool) error {
+	if err := b.installThermalEntity(resource, familyHeatPump); err != nil {
+		return err
+	}
 	node, ok := b.node.(*eebusfacade.OutputNode)
 	if !ok {
 		return nil
-	}
-	if err := b.presentTerminalUnit(resource); err != nil {
-		return err
 	}
 	entity := b.byResource[resource]
 	entity.render = func() error {
@@ -74,42 +74,89 @@ func (b *OutputBinding) recordGaps(resourceID string, loss []string) {
 
 const (
 	familyHeatPump                 = "heat pump"
+	familyOutdoorTemperature       = "outdoor temperature"
 	familyTerminalUnitTemperature  = "terminal unit temperature"
 	familyHeatGeneratorTemperature = "heat generator temperature"
 	terminalUnitTypeElement        = "thermal.configuration.ac_type"
-	terminalUnitAirElement         = "thermal.measurement.terminal_unit_air_temperature"
 )
 
-// sensorFamilyElements names the reading of each family on a temperature sensor.
-var sensorFamilyElements = map[string]string{
-	"outdoor temperature":          "thermal.measurement.outdoor_air_temperature",
-	familyTerminalUnitTemperature:  terminalUnitAirElement,
-	familyHeatGeneratorTemperature: "thermal.measurement.heat_generator_flow_temperature",
+// thermalSubjectKey addresses the family whose entity was last installed for a
+// resource. A resource identifier holds no space, so the key names no resource.
+// The record outlives a withdrawal, as the stored address does.
+func thermalSubjectKey(resource string) string { return "subject of " + resource }
+
+func (b *OutputBinding) installedFamily(resource string) string {
+	return b.byResource[thermalSubjectKey(resource)].kind
 }
 
-// admitTerminalUnit lets a terminal unit change between its heat pump and its
-// sensor entity when its classification changes. It changes only the wanted kind:
-// Apply has not checked the live node yet, and presentTerminalUnit replaces the
-// entity after that check. A result that does not know the classification leaves
-// an existing heat pump in place. A prohibited replacement changes nothing, and
-// Apply reports the prohibition. An entity of any other resource stays, and
-// ensureEntity reports the merge.
-func (b *OutputBinding) admitTerminalUnit(result LensResult) bool {
-	entity, known := b.byResource[result.ResourceID]
-	kind := outputEntityKinds[result.Family]
-	if !known || entity.kind == kind || !entity.presentsTerminalUnit() || b.prohibitedDeviceType(result) != nil {
+func terminalUnitFamily(family string) bool {
+	return family == familyHeatPump || family == familyTerminalUnitTemperature
+}
+
+// admitThermalEntity prepares the entity of a resource for a result of a sensor
+// or heat pump family. A terminal unit may change between its heat pump and its
+// sensor. A result that does not know the classification leaves an existing heat
+// pump in place. An outdoor, heat generator or terminal unit entity stays with its
+// subject, also after a withdrawal, and ensureEntity reports the merge. A
+// prohibited result changes nothing, and Apply reports the prohibition.
+func (b *OutputBinding) admitThermalEntity(result LensResult) bool {
+	installed := b.installedFamily(result.ResourceID)
+	if installed == "" || installed == result.Family || b.prohibitedDeviceType(result) != nil {
 		return true
 	}
-	if !entity.withdrawn && slices.Contains(result.MissingElements, terminalUnitTypeElement) {
+	if !terminalUnitFamily(installed) || !terminalUnitFamily(result.Family) {
+		// ensureEntity refuses an entity without a kind before it changes the node.
+		b.requestKind(result.ResourceID, "")
+		return true
+	}
+	if !b.byResource[result.ResourceID].withdrawn && slices.Contains(result.MissingElements, terminalUnitTypeElement) {
 		return false
 	}
-	entity.kind, entity.render = kind, nil
-	if result.Family == familyTerminalUnitTemperature {
-		// The sensor stays known as the one of a terminal unit until it is served.
-		entity.heatingFacts = []LensFact{{Element: terminalUnitAirElement}}
-	}
-	b.byResource[result.ResourceID] = entity
+	b.requestKind(result.ResourceID, outputEntityKinds[result.Family])
 	return true
+}
+
+// requestKind sets the kind that ensureEntity compares for the current result.
+// The node still has the installed entity, so its render stays with the record.
+func (b *OutputBinding) requestKind(resource, kind string) {
+	entity, record := b.byResource[resource], b.byResource[thermalSubjectKey(resource)]
+	record.render = entity.render
+	entity.kind, entity.render = kind, nil
+	b.byResource[resource], b.byResource[thermalSubjectKey(resource)] = entity, record
+}
+
+// settleThermalEntities returns every entity to its installed kind when the
+// result that requested another one did not install it.
+func (b *OutputBinding) settleThermalEntities() {
+	for _, resource := range b.order {
+		record, installed := b.byResource[thermalSubjectKey(resource)]
+		entity := b.byResource[resource]
+		if !installed || entity.kind == outputEntityKinds[record.kind] {
+			continue
+		}
+		entity.kind = outputEntityKinds[record.kind]
+		if !entity.withdrawn {
+			entity.render = record.render
+		}
+		b.byResource[resource] = entity
+	}
+}
+
+// installThermalEntity puts the entity of the family on the node and records the
+// family. Readings of another family do not pass to the new entity.
+func (b *OutputBinding) installThermalEntity(resource, family string) error {
+	if terminalUnitFamily(family) {
+		if err := b.presentTerminalUnit(resource); err != nil {
+			return err
+		}
+	}
+	if b.installedFamily(resource) != family {
+		entity := b.byResource[resource]
+		entity.heatingFacts = nil
+		b.byResource[resource] = entity
+		b.byResource[thermalSubjectKey(resource)] = boundEntity{kind: family, withdrawn: true}
+	}
+	return nil
 }
 
 // presentTerminalUnit replaces the entity on the node when it is not of the
@@ -123,39 +170,24 @@ func (b *OutputBinding) presentTerminalUnit(resource string) error {
 	if b.removeEntity(b.node, resource) != nil {
 		return errExistingNode
 	}
-	entity.heatingFacts = nil
 	return b.addEntity(resource, entity)
 }
 
-// presentsTerminalUnit reports whether the entity is the heat pump or the sensor
-// of a terminal unit. Outdoor and heat generator readings use the same sensor
-// kind, so a served sensor is known by its element. A withdrawn one has no facts.
-func (entity boundEntity) presentsTerminalUnit() bool {
-	switch entity.kind {
-	case outputEntityKinds[familyHeatPump]:
-		return true
-	case outputEntityKinds[familyTerminalUnitTemperature]:
-		return entity.withdrawn || entity.holdsReading(terminalUnitAirElement)
+// endReclassifiedHeatPump removes the heat pump of a terminal unit that is
+// classified as another type while its temperature is unknown. Such a result
+// names the unit only as the parent. The address stays reserved. A failed lookup
+// or removal keeps the heat pump for the next result.
+func (b *OutputBinding) endReclassifiedHeatPump(result LensResult) {
+	if result.Family != familyTerminalUnitTemperature || result.ResourceID != "" || !publishedFamily(result) || b.liveNodeLocked() == nil {
+		return
 	}
-	return false
-}
-
-func (entity boundEntity) holdsReading(element string) bool {
-	return slices.ContainsFunc(entity.heatingFacts, func(fact LensFact) bool { return fact.Element == element })
-}
-
-// presentsOtherSensor reports whether the entity is the temperature sensor of
-// another family than the given one.
-func (entity boundEntity) presentsOtherSensor(family string) bool {
-	if sensorFamilyElements[family] == "" {
-		return false
+	resource := result.ParentResourceID
+	entity := b.byResource[resource]
+	if b.installedFamily(resource) != familyHeatPump || entity.withdrawn || b.removeEntity(b.node, resource) != nil {
+		return
 	}
-	for other, element := range sensorFamilyElements {
-		if other != family && entity.holdsReading(element) {
-			return true
-		}
-	}
-	return false
+	b.byResource[resource] = boundEntity{kind: entity.kind, address: entity.address, parent: entity.parent, withdrawn: true}
+	delete(b.gaps, resource)
 }
 
 type heatingTemperatureFact = struct {
@@ -166,20 +198,15 @@ type heatingTemperatureFact = struct {
 
 func publishesHeatingTemperature(family string) bool {
 	switch family {
-	case "room", "dhw", "outdoor temperature", familyTerminalUnitTemperature, familyHeatGeneratorTemperature:
+	case "room", "dhw", familyOutdoorTemperature, familyTerminalUnitTemperature, familyHeatGeneratorTemperature:
 		return true
 	}
 	return false
 }
 
 func (b *OutputBinding) serveHeatingTemperature(result LensResult) error {
-	if b.byResource[result.ResourceID].presentsOtherSensor(result.Family) {
-		return errMergedResources
-	}
-	if result.Family == familyTerminalUnitTemperature {
-		if err := b.presentTerminalUnit(result.ResourceID); err != nil {
-			return err
-		}
+	if err := b.installThermalEntity(result.ResourceID, result.Family); err != nil {
+		return err
 	}
 	update := slices.Clone(result.Facts)
 	for _, element := range result.MissingElements {

@@ -104,6 +104,7 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 			if _, thermal := thermalObservations[kind]; (thermal || kind == "resource.thermal_system") && !observationsComplete {
 				// The reading may belong to a source omitted from the cut.
 				prepared.seen[id] = struct{}{}
+				prepared.noteReclassification(id, observed, enabled)
 			}
 			continue
 		}
