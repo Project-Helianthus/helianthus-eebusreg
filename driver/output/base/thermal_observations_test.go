@@ -494,6 +494,48 @@ func TestThermalObservationMatchesElementAndSubject(t *testing.T) {
 	}
 }
 
+func TestProhibitedReplacementKeepsTerminalUnitEntity(t *testing.T) {
+	unit := eebusruntime.LensResult{Family: "terminal unit temperature", ResourceID: "north", LensAdmitted: true, RuntimeEnabled: true,
+		Facts: []eebusruntime.LensFact{{Element: terminalAir, Unit: "unit.kelvin",
+			Value:   eebusruntime.LensValue{Kind: "quantity", Coefficient: "29515", Exponent: -2},
+			Quality: eebusruntime.LensQuality{Assertion: "observed"}}}}
+	heatPump := eebusruntime.LensResult{Family: familyHeatPump, ResourceID: "north", LensAdmitted: true, RuntimeEnabled: true}
+	for _, tc := range []struct {
+		name               string
+		first, replacement eebusruntime.LensResult
+		kind               string
+	}{
+		{"heat pump for a sensor", unit, heatPump, "TemperatureSensor"},
+		{"sensor for a heat pump", heatPump, unit, "HeatPumpAppliance"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stage := newThermalStage(t)
+			stage.binding.Apply(tc.first)
+			address := stage.binding.EntityAddress("north")
+			entity := publicationEntity(t, stage.device, address)
+			prohibited := tc.replacement
+			prohibited.Actor = "Unit"
+			prohibited.UseCaseText = "The actor Unit forbids device type EnergyManagementSystem"
+			if loss := stage.binding.Apply(prohibited); !slices.Equal(loss, []string{"device_type_prohibition", "EnergyManagementSystem"}) {
+				t.Fatalf("loss %v", loss)
+			}
+			if types := stage.binding.EntityTypes(); !slices.Equal(types, []string{"CEM", tc.kind}) || !stage.binding.EntityPresent("north") {
+				t.Fatalf("prohibited replacement left entities %v", types)
+			}
+			if publicationEntity(t, stage.device, address) != entity {
+				t.Fatal("prohibited replacement changed the entity")
+			}
+			if value := servedValue(stage.device); tc.kind == "TemperatureSensor" && !reflect.DeepEqual(value, celsius(22)) {
+				t.Fatalf("prohibited replacement left the reading %v", value)
+			}
+			stage.binding.Apply(tc.replacement)
+			if types := stage.binding.EntityTypes(); len(types) != 2 || types[1] == tc.kind || stage.binding.EntityAddress("north") != address {
+				t.Fatalf("permitted replacement left entities %v", types)
+			}
+		})
+	}
+}
+
 func TestTerminalUnitResultKeepsEntityOfAnotherResource(t *testing.T) {
 	observed := func(family, element string) eebusruntime.LensResult {
 		result := eebusruntime.LensResult{Family: family, ResourceID: "north", LensAdmitted: true, RuntimeEnabled: true}

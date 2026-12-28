@@ -80,11 +80,13 @@ const (
 // admitTerminalUnit lets a terminal unit change between its heat pump and its
 // sensor entity when its classification changes. The entity of the other kind
 // is removed and the stored address stays. A result that does not know the
-// classification leaves an existing heat pump in place. An entity of any other
+// classification leaves an existing heat pump in place. A prohibited replacement
+// changes nothing, and Apply reports the prohibition. An entity of any other
 // resource stays, and ensureEntity reports the merge.
 func (b *OutputBinding) admitTerminalUnit(result LensResult) bool {
 	entity, known := b.byResource[result.ResourceID]
-	if !known || entity.kind == outputEntityKinds[result.Family] || !entity.presentsTerminalUnit() {
+	if !known || entity.kind == outputEntityKinds[result.Family] || !entity.presentsTerminalUnit() ||
+		b.prohibitedDeviceType(result) != nil {
 		return true
 	}
 	if !entity.withdrawn {
