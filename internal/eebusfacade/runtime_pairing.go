@@ -15,7 +15,8 @@ const (
 	// RemoteTransportConnected is the notice kind sent from RemoteSKIConnected.
 	RemoteTransportConnected = "connected"
 	// RemoteTransportDisconnected is the notice kind sent from RemoteSKIDisconnected.
-	RemoteTransportDisconnected   = "disconnected"
+	RemoteTransportDisconnected = "disconnected"
+	// RemoteTransportRemotesChanged is emitted after publishing discovery or trust changes to the remote snapshot.
 	RemoteTransportRemotesChanged = "remotes_changed"
 	// RemoteSourceValue is a qualified remote read or notify for one connection generation.
 	RemoteSourceValue = "value"
