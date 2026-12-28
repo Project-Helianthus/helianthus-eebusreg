@@ -132,7 +132,13 @@ func portalResources() []portalResource {
 // The page names the instance key itself as its contributor. A key the format
 // cannot hold as an ID, because it is too long or is not valid UTF-8, returns an
 // error: a replacement ID could equal the key of another driver's instance, which
-// this factory does not know.
+// this factory does not know. That instance still plans and runs.
+//
+// A group's resource_context is a resource kind, not a resource identifier. States
+// and texts are not on the page, because the format requires a unit on each field.
+// The page alone does not make a value appear in a host: the driver publishes no
+// read service or read capability instance, and no relation from a charging station
+// to its charging points or connectors, because a peer does not state that relation.
 func (f *Factory) PortalContribution(key semdriver.InstanceKey) ([]byte, error) {
 	f.lock()
 	_, planned := f.planned[key]
