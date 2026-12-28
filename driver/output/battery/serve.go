@@ -66,11 +66,19 @@ func servePack(node *eebusfacade.OutputNode, entity spineapi.EntityLocalInterfac
 	if entity == nil || entity.EntityType() != model.EntityTypeTypeBattery || parentOf(entity) != nil {
 		return nil, errors.New("existing battery pack entity is unavailable")
 	}
+	unserved := serverFeature(entity, model.FeatureTypeTypeMeasurement) == nil
 	if _, err := node.AddServerFeatures(address, []string{"measurement", "electrical connection"}); err != nil {
 		return nil, err
 	}
 	var losses []string
 	err := publishMeasurements(entity, "battery pack", facts, &losses)
+	if unserved {
+		// The node announced the entity before it had servers, and announces no
+		// later feature. A peer acts only on an entity it does not know, so the
+		// entity is removed and added again with its servers.
+		entity.Device().RemoveEntity(entity)
+		entity.Device().AddEntity(entity)
+	}
 	return losses, err
 }
 
