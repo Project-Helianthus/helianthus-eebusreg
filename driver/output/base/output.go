@@ -36,7 +36,15 @@ type appliedResource struct {
 	family      string
 	parent      string
 	captured    bool
-	readings    map[readingScope][]string
+	readings    map[readingScope]servedReading
+}
+
+// servedReading names the resource whose fact supplied a reading, and the
+// assets that held this fact. The state of charge of a battery is a fact of
+// its pack.
+type servedReading struct {
+	resource string
+	assets   []string
 }
 
 type readingScope struct {
@@ -399,7 +407,8 @@ type preparedCut struct {
 	omissions         []AssetGap
 	partial           bool
 	note              string
-	readings          map[string]map[readingScope][]string
+	readings          map[string]map[readingScope]servedReading
+	packs             map[string]string
 	captured          map[string]struct{}
 	ended             map[string]struct{}
 }
@@ -418,12 +427,14 @@ type capturedFacts struct {
 	snapshots   map[string]*semreg.Snapshot
 	held        map[resourceReading][]heldFact
 	unavailable map[resourceReading]struct{}
+	packs       map[string]string
 }
 
 // lensReads notes what every lens read of one cut left out or could not give.
 type lensReads struct {
 	semdriver.SemanticInput
 	cuts        []graph.CutRef
+	topology    []graph.LensResult
 	unavailable map[resourceReading]struct{}
 }
 
@@ -433,6 +444,9 @@ func (reads *lensReads) RetrieveLens(ctx context.Context, ref graph.CutRef, requ
 		return page, err
 	}
 	reads.cuts = append(reads.cuts, page.Cut)
+	if request.Lens == lensHierarchy || request.Lens == lensComposition {
+		reads.topology = append(reads.topology, page)
+	}
 	for _, fact := range page.Facts {
 		element := elementID(fact)
 		candidate := promotedCandidate(fact)
@@ -444,11 +458,28 @@ func (reads *lensReads) RetrieveLens(ctx context.Context, ref graph.CutRef, requ
 	return page, nil
 }
 
+// batteryPacks names the pack that supplies each battery, selected as for the
+// served state of charge.
+func (reads *lensReads) batteryPacks(omissions []AssetGap) map[string]string {
+	omitted := omissionSet(omissions)
+	body := unionBodies(reads.topology...)
+	kinds := resourceKinds(currentResources(body.resources, omitted))
+	relations := currentRelations(body.relations, kinds, omitted)
+	packs := map[string]string{}
+	for id, kind := range kinds {
+		if kind == "resource.battery" {
+			packs[id] = batteryPackSubject(id, relations, kinds)
+		}
+	}
+	return packs
+}
+
 // include adds the omissions of every lens read to the cut, and names each
 // unavailable phase reading as its vehicle serves it: by the phase letter
 // instead of the native phase resource.
 func (prepared *preparedCut) include(reads *lensReads, ref graph.CutRef) {
 	complete := !prepared.partial && len(prepared.omissions) == 0
+	prepared.packs = reads.batteryPacks(prepared.omissions)
 	prepared.omissions = omissionsOf(append([]graph.CutRef{ref}, reads.cuts...)...)
 	if complete && len(prepared.omissions) != 0 {
 		// The elements were called absent before the omission was known.
@@ -504,14 +535,17 @@ func captureFacts(cut semdriver.SemanticCut, omissions []AssetGap, unavailable m
 	return captured
 }
 
-func (c *capturedFacts) assetsOf(resource string, scope readingScope) []string {
-	var assets []string
-	for _, held := range c.held[resourceReading{resource, scope}] {
-		if !slices.Contains(assets, held.asset) {
-			assets = append(assets, held.asset)
+func (c *capturedFacts) sourceOf(resource string, scope readingScope) servedReading {
+	source := servedReading{resource: resource}
+	if pack := c.packs[resource]; pack != "" && scope.element == string(outputEnergyFacts["resource.battery"].element) {
+		source.resource = pack
+	}
+	for _, held := range c.held[resourceReading{source.resource, scope}] {
+		if !slices.Contains(source.assets, held.asset) {
+			source.assets = append(source.assets, held.asset)
 		}
 	}
-	return assets
+	return source
 }
 
 func (c *capturedFacts) holdsResource(asset, resource string) bool {
@@ -527,13 +561,13 @@ func (c *capturedFacts) holdsReading(resource string, scope readingScope) bool {
 	})
 }
 
-func (c *capturedFacts) endedReading(resource string, scope readingScope, assets []string) bool {
-	if _, unavailable := c.unavailable[resourceReading{resource, scope}]; unavailable {
+func (c *capturedFacts) endedReading(source servedReading, scope readingScope) bool {
+	if _, unavailable := c.unavailable[resourceReading{source.resource, scope}]; unavailable {
 		return true
 	}
-	return len(assets) != 0 && !slices.ContainsFunc(assets, func(asset string) bool {
+	return len(source.assets) != 0 && !slices.ContainsFunc(source.assets, func(asset string) bool {
 		return c.snapshots[asset] == nil
-	}) && !c.holdsReading(resource, scope)
+	}) && !c.holdsReading(source.resource, scope)
 }
 
 // missingReading reports an unphased reading that the lens holds on another
@@ -552,7 +586,8 @@ func (c *capturedFacts) missingReading(missing []string, scope readingScope) boo
 
 func (o *Output) retireReadings(prepared *preparedCut, captured *capturedFacts) {
 	complete := !prepared.partial && len(prepared.omissions) == 0
-	prepared.readings = map[string]map[readingScope][]string{}
+	captured.packs = prepared.packs
+	prepared.readings = map[string]map[readingScope]servedReading{}
 	prepared.captured = map[string]struct{}{}
 	prepared.ended = map[string]struct{}{}
 	o.withState(func(state *feedState) {
@@ -598,8 +633,8 @@ func (o *Output) retireReadings(prepared *preparedCut, captured *capturedFacts) 
 	})
 }
 
-func retireResult(result *eebusruntime.LensResult, served map[readingScope][]string, captured *capturedFacts, complete bool) map[readingScope][]string {
-	readings := make(map[readingScope][]string, len(result.Facts))
+func retireResult(result *eebusruntime.LensResult, served map[readingScope]servedReading, captured *capturedFacts, complete bool) map[readingScope]servedReading {
+	readings := make(map[readingScope]servedReading, len(result.Facts))
 	unavailable := map[readingScope]struct{}{}
 	for _, fact := range result.Facts {
 		scope := readingScope{fact.Element, fact.Phase, fact.Connector}
@@ -607,17 +642,17 @@ func retireResult(result *eebusruntime.LensResult, served map[readingScope][]str
 			unavailable[scope] = struct{}{}
 			continue
 		}
-		readings[scope] = captured.assetsOf(result.ResourceID, scope)
+		readings[scope] = captured.sourceOf(result.ResourceID, scope)
 	}
-	for scope, assets := range served {
+	for scope, source := range served {
 		if _, current := readings[scope]; current {
 			continue
 		}
-		readings[scope] = assets
+		readings[scope] = source
 		if _, cleared := unavailable[scope]; cleared {
 			continue
 		}
-		if complete || captured.missingReading(result.MissingElements, scope) || captured.endedReading(result.ResourceID, scope, assets) {
+		if complete || captured.missingReading(result.MissingElements, scope) || captured.endedReading(source, scope) {
 			result.Facts = append(result.Facts, eebusruntime.LensFact{Element: scope.element, Phase: scope.phase, Connector: scope.connector})
 		}
 	}

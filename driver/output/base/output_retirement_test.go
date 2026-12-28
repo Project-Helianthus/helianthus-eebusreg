@@ -358,3 +358,104 @@ func TestEndedCircuitTakesOnlyTheRoomStillBelowIt(t *testing.T) {
 		}
 	}
 }
+
+func TestBatteryChargeRetiresWithTheFactOfItsPack(t *testing.T) {
+	charge := func(pack, coefficient string) graph.LensFact {
+		fact := powerFact(pack, "", "1", "1.1.0")
+		fact.Definition = semreg.DefinitionRef{Pack: storagePack, ID: "storage.state.soc", Version: storagePack.Version}
+		fact.Key = semreg.FactKey{PackID: storagePack.ID, PackVersion: storagePack.Version, FactID: fact.Definition.ID,
+			Dimensions: []semreg.Dimension{{ID: "storage.dimension.pack", Value: textValue(pack)}}}
+		fact.Candidates[0].Value = quantityPointer(coefficient, -1, "unit.ratio")
+		return fact
+	}
+	link := func(battery, pack string) graph.LensRelation {
+		relation := containsRelation(battery, pack, "asset-link-"+pack)
+		relation.Definition, relation.Orientation = batteryPack, graph.OrientationAsCore
+		return relation
+	}
+	resources := []graph.LensResource{
+		lensResource("storage", "resource.storage_system", "asset-storage"), lensResource("inverter", "resource.inverter", "asset-inverter"),
+		lensResource("battery", "resource.battery", "asset-battery"), lensResource("sibling", "resource.battery", "asset-sibling"),
+		lensResource("pack", "resource.battery_pack", "asset-pack"), lensResource("sibling-pack", "resource.battery_pack", "asset-sibling-pack"),
+	}
+	for _, completeness := range []graph.Completeness{graph.CutComplete, graph.CutPartial} {
+		for _, tc := range []struct {
+			name     string
+			omitted  string
+			captured bool
+			held     bool
+			want     *float64
+		}{
+			{"pack captured without its charge", "asset-unrelated", true, false, nil},
+			{"pack captured without its charge and link omitted", "asset-link-pack", true, false, nil},
+			{"pack still holds its charge and link omitted", "asset-link-pack", true, true, valuePointer(50)},
+			{"pack not captured", "asset-pack", false, false, valuePointer(50)},
+		} {
+			t.Run(string(completeness)+"/"+tc.name, func(t *testing.T) {
+				node, device := openFeedNodeAndDevice(t, 4711, feedTokenA)
+				binding := newFeedBinding(t, t.TempDir(), node)
+				output := New(binding, true, nil)
+				session := newOutputSession(nil)
+				apply := func(ref graph.CutRef, packCaptured bool, facts ...graph.LensFact) {
+					t.Helper()
+					script := newFeedScript(ref)
+					script.setLens(ref, lensHierarchy, graph.LensResult{Cut: ref, Resources: resources, Relations: []graph.LensRelation{
+						containsRelation("storage", "inverter", "asset-storage"), containsRelation("inverter", "battery", "asset-inverter"),
+						containsRelation("inverter", "sibling", "asset-inverter"), link("battery", "pack"), link("sibling", "sibling-pack"),
+					}})
+					script.setLens(ref, lensEnergy, graph.LensResult{Cut: ref, Resources: resources, Facts: facts})
+					cut := semdriver.SemanticCut{Ref: ref}
+					for _, resource := range resources {
+						if resource.AssetID == "asset-pack" && !packCaptured {
+							continue
+						}
+						snapshot := semreg.Snapshot{AssetID: resource.AssetID, Resources: []semreg.Resource{resource.Resource}}
+						for _, fact := range facts {
+							if fact.AssetID == resource.AssetID {
+								snapshot.Facts = append(snapshot.Facts, semreg.FactEnvelope{AssetID: fact.AssetID, Key: fact.Key, Candidates: fact.Candidates})
+							}
+						}
+						cut.Snapshots = append(cut.Snapshots, snapshot)
+					}
+					if err := output.applyCut(context.Background(), script, cut, session, true); err != nil {
+						t.Fatal(err)
+					}
+				}
+				require := func(step, battery string, want *float64) {
+					t.Helper()
+					server := publicationEntity(t, device, binding.EntityAddress(battery)).FeatureOfTypeAndRole(model.FeatureTypeTypeMeasurement, model.RoleTypeServer)
+					values, _ := spine.LocalFeatureDataCopyOfType[*model.MeasurementListDataType](server, model.FunctionTypeMeasurementListData)
+					if values == nil || len(values.MeasurementData) != 1 {
+						t.Fatalf("%s: measurements of %s %+v", step, battery, values)
+					}
+					if want != nil {
+						requirePublishedValue(t, values, *want)
+					} else if got := values.MeasurementData[0].Value; got != nil {
+						t.Fatalf("%s: %s still serves %g", step, battery, got.GetValue())
+					}
+				}
+				apply(cutRef("published", graph.CutComplete), true, charge("pack", "5"), charge("sibling-pack", "7"))
+				require("published", "battery", valuePointer(50))
+				require("published", "sibling", valuePointer(70))
+
+				ref := cutRef("changed", completeness)
+				ref.NotIncluded = oneGap(tc.omitted, graph.NotIncludedSourceUnavailable)
+				facts := []graph.LensFact{charge("sibling-pack", "7")}
+				if tc.held {
+					facts = append(facts, charge("pack", "5"))
+				}
+				apply(ref, tc.captured, facts...)
+				require("changed", "battery", tc.want)
+				require("changed", "sibling", valuePointer(70))
+
+				ref = cutRef("measured again", completeness)
+				ref.NotIncluded = oneGap("asset-unrelated", graph.NotIncludedSourceUnavailable)
+				apply(ref, true, charge("sibling-pack", "7"), charge("pack", "6"))
+				require("measured again", "battery", valuePointer(60))
+				require("measured again", "sibling", valuePointer(70))
+			})
+		}
+	}
+}
+
+func valuePointer(value float64) *float64 { return &value }
