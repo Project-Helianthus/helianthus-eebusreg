@@ -36,7 +36,8 @@ func (o thermalObservation) reads(fact graph.LensFact, id string) bool {
 }
 
 // terminalClassification returns the local token of the unit type. The pack
-// admits a token with and without its namespace.
+// admits a token with and without its namespace. Its unknown symbol states no
+// classification.
 func terminalClassification(fact graph.LensFact, id string) (token string, known bool) {
 	if elementID(fact) != terminalUnitType || dimensionText(fact.Key, terminalDimension) != id {
 		return "", false
@@ -46,7 +47,8 @@ func terminalClassification(fact graph.LensFact, id string) (token string, known
 		value.Symbol.Namespace != fact.Definition.ID {
 		return "", false
 	}
-	return strings.TrimPrefix(value.Symbol.Token, terminalUnitType+"."), true
+	token = strings.TrimPrefix(value.Symbol.Token, terminalUnitType+".")
+	return token, token != "unknown"
 }
 
 // familyFacts returns the output family of a resource and the facts it carries.

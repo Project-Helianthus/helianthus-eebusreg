@@ -190,8 +190,8 @@ func (useCases *remoteUseCases) qualifiedHeating(ski string, remote *remoteRetai
 	if circuits := entities[model.EntityTypeTypeDHWCircuit]; len(circuits) == 1 {
 		qualification.hotWater(circuits[0])
 	}
-	if sensors := entities[model.EntityTypeTypeTemperatureSensor]; len(sensors) == 1 {
-		qualification.temperature(sensors[0], sensors[0], "outdoor_air_temperature",
+	if sensor, ok := qualification.outdoorSensor(entities[model.EntityTypeTypeTemperatureSensor]); ok {
+		qualification.temperature(sensor, sensor, "outdoor_air_temperature",
 			model.CommodityTypeTypeAir, model.ScopeTypeTypeOutsideAirTemperature)
 	}
 	zones, rooms := entities[model.EntityTypeTypeHeatingZone], entities[model.EntityTypeTypeHvacRoom]
@@ -316,6 +316,42 @@ func (qualification *heatingQualification) emit(
 		Field: field, Text: text, Unit: unit, Feature: feature, Selector: selector,
 		Generation: qualification.session, ObservedAt: stamp.at, Carrier: stamp.source,
 	})
+}
+
+// outdoorSensor returns the sensor whose description on this connection states
+// the outside air scope. Sensors of equipment use the same entity type. More than
+// one such description leaves the outdoor sensor unknown, whether or not each has
+// a value: the reading must not move to another sensor when a value is lost.
+func (qualification *heatingQualification) outdoorSensor(
+	sensors []spineapi.EntityRemoteInterface,
+) (outdoor spineapi.EntityRemoteInterface, ok bool) {
+	stated := 0
+	for _, sensor := range sensors {
+		retained := qualification.retained(sensor)
+		if retained == nil {
+			continue
+		}
+		for _, feature := range sensor.Features() {
+			if isNilRawRuntimeValue(feature) || feature.Address() == nil || feature.Address().Feature == nil {
+				continue
+			}
+			stored := retained.heating[*feature.Address().Feature]
+			if stored == nil || !sameRawRuntimeValue(stored.feature, feature) {
+				continue
+			}
+			descriptions := stored.measurementDescriptions.current(qualification.session)
+			if descriptions == nil {
+				continue
+			}
+			for _, row := range descriptions.MeasurementDescriptionData {
+				if remoteDeref(row.ScopeType) == model.ScopeTypeTypeOutsideAirTemperature {
+					outdoor = sensor
+					stated++
+				}
+			}
+		}
+	}
+	return outdoor, stated == 1
 }
 
 func (qualification *heatingQualification) temperature(

@@ -3,6 +3,7 @@ package eebusfacade
 import (
 	"fmt"
 	"maps"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -301,4 +302,148 @@ func TestQualifiedHeatingDoesNotCrossConnections(t *testing.T) {
 	if got := rig.values(); len(got) != 0 {
 		t.Fatalf("a new connection published values of the previous one: %q", got)
 	}
+}
+
+// sensor serves one temperature sensor. An empty scope or commodity is left out
+// of the description, as an equipment sensor does.
+func (rig heatingRig) sensor(t *testing.T, address uint, commodity spinemodel.CommodityTypeType, scope spinemodel.ScopeTypeType,
+	tenths int64, change func(any),
+) {
+	t.Helper()
+	data := heatingTestMeasurement(commodity, scope, tenths)
+	row := &data[spinemodel.FunctionTypeMeasurementDescriptionListData].(*spinemodel.MeasurementDescriptionListDataType).MeasurementDescriptionData[0]
+	if commodity == "" {
+		row.CommodityType = nil
+	}
+	if scope == "" {
+		row.ScopeType = nil
+	}
+	rig.serve(t, address, spinemodel.EntityTypeTypeTemperatureSensor,
+		map[spinemodel.FeatureTypeType]map[spinemodel.FunctionType]any{spinemodel.FeatureTypeTypeMeasurement: data},
+		func(_ uint, data any) {
+			if change != nil {
+				change(data)
+			}
+		})
+}
+
+func (rig heatingRig) removeSensor(t *testing.T, address uint) {
+	t.Helper()
+	entity := rig.peer.RemoveEntityByAddress([]spinemodel.AddressEntityType{spinemodel.AddressEntityType(address)})
+	if entity == nil {
+		t.Fatalf("no sensor %d to remove", address)
+	}
+	rig.useCases.HandleEvent(spineapi.EventPayload{
+		Ski: rig.ski, EventType: spineapi.EventTypeEntityChange, ChangeType: spineapi.ElementChangeRemove,
+		Device: rig.peer, Entity: entity,
+	})
+}
+
+func (rig heatingRig) sensorValues() []heatingValue {
+	var found []heatingValue
+	for _, value := range rig.useCases.qualifiedReadings(rig.observation(true)).Heating {
+		if value.EntityType == string(spinemodel.EntityTypeTypeTemperatureSensor) || value.Field == "outdoor_air_temperature" {
+			found = append(found, value)
+		}
+	}
+	return found
+}
+
+func (rig heatingRig) requireOutdoor(t *testing.T, label string, address uint64, text string) {
+	t.Helper()
+	got := rig.sensorValues()
+	if text == "" {
+		if len(got) != 0 {
+			t.Fatalf("%s: sensor values %+v, want none", label, got)
+		}
+		return
+	}
+	index, _ := rig.sessions.get(rig.ski)
+	want := heatingValue{
+		Device: rig.address, Entity: []uint64{address}, EntityType: "TemperatureSensor", Field: "outdoor_air_temperature",
+		Text: text, Unit: "degC", Feature: 10, Selector: 2, Generation: index, ObservedAt: rig.clock.Now(), Carrier: "reply",
+	}
+	if len(got) != 1 || !reflect.DeepEqual(got[0], want) {
+		t.Fatalf("%s: sensor values\n got %+v\nwant %+v", label, got, want)
+	}
+}
+
+const (
+	noScope     = spinemodel.ScopeTypeType("")
+	noCommodity = spinemodel.CommodityTypeType("")
+	outsideAir  = spinemodel.ScopeTypeTypeOutsideAirTemperature
+	sensorAir   = spinemodel.CommodityTypeTypeAir
+)
+
+func TestQualifiedHeatingReadsTheOutdoorSensorBesideEquipmentSensors(t *testing.T) {
+	rig := newHeatingRig(t, heatingDevicePlan{})
+	rig.requireOutdoor(t, "outdoor sensor alone", 40, "75e-1")
+	rig.sensor(t, 20, sensorAir, noScope, 220, nil)
+	rig.requireOutdoor(t, "beside a terminal unit", 40, "75e-1")
+	rig.sensor(t, 50, noCommodity, spinemodel.ScopeTypeTypeFlowTemperature, 400, nil)
+	rig.requireOutdoor(t, "beside a terminal unit and a heat generator", 40, "75e-1")
+	rig.removeSensor(t, 40)
+	rig.requireOutdoor(t, "equipment sensors alone", 0, "")
+	rig.sensor(t, 60, sensorAir, outsideAir, 85, nil)
+	rig.requireOutdoor(t, "outdoor sensor at another address", 60, "85e-1")
+	rig.removeSensor(t, 20)
+	rig.removeSensor(t, 50)
+	rig.requireOutdoor(t, "equipment sensors withdrawn", 60, "85e-1")
+}
+
+func TestQualifiedHeatingWithholdsAmbiguousOutdoorSensors(t *testing.T) {
+	withoutValue := func(data any) {
+		if list, ok := data.(*spinemodel.MeasurementListDataType); ok {
+			list.MeasurementData[0].Value = nil
+		}
+	}
+	inWatts := func(data any) {
+		if list, ok := data.(*spinemodel.MeasurementDescriptionListDataType); ok {
+			list.MeasurementDescriptionData[0].Unit = util.Ptr(spinemodel.UnitOfMeasurementTypeW)
+		}
+	}
+	describedTwice := func(data any) {
+		if list, ok := data.(*spinemodel.MeasurementDescriptionListDataType); ok {
+			second := list.MeasurementDescriptionData[0]
+			second.MeasurementId = util.Ptr(spinemodel.MeasurementIdType(9))
+			list.MeasurementDescriptionData = append(list.MeasurementDescriptionData, second)
+		}
+	}
+	for name, change := range map[string]func(any){
+		"with a value": nil, "without a value": withoutValue, "in another unit": inWatts, "described twice": describedTwice,
+	} {
+		t.Run("second outdoor sensor "+name, func(t *testing.T) {
+			rig := newHeatingRig(t, heatingDevicePlan{})
+			rig.sensor(t, 20, sensorAir, noScope, 220, nil)
+			rig.sensor(t, 50, sensorAir, outsideAir, 95, change)
+			rig.requireOutdoor(t, "two outdoor sensors", 0, "")
+			rig.removeSensor(t, 50)
+			rig.requireOutdoor(t, "second outdoor sensor removed", 40, "75e-1")
+		})
+	}
+	for name, change := range map[string]func(any){
+		"without a value": withoutValue, "in another unit": inWatts, "described twice": describedTwice,
+	} {
+		t.Run("outdoor sensor "+name, func(t *testing.T) {
+			rig := newHeatingRig(t, heatingDevicePlan{change: func(entity uint, data any) {
+				if entity == 40 {
+					change(data)
+				}
+			}})
+			rig.sensor(t, 20, sensorAir, noScope, 220, nil)
+			rig.sensor(t, 50, noCommodity, spinemodel.ScopeTypeTypeFlowTemperature, 400, nil)
+			rig.requireOutdoor(t, "equipment values remain", 0, "")
+		})
+	}
+}
+
+func TestQualifiedHeatingTakesOutdoorEvidenceOfThisConnection(t *testing.T) {
+	rig := newHeatingRig(t, heatingDevicePlan{})
+	rig.sensor(t, 50, sensorAir, outsideAir, 95, nil)
+	rig.sessions.set(2, true)
+	rig.requireOutdoor(t, "new connection", 0, "")
+	rig.sensor(t, 60, sensorAir, noScope, 220, nil)
+	rig.requireOutdoor(t, "equipment described on the new connection", 0, "")
+	rig.sensor(t, 70, sensorAir, outsideAir, 65, nil)
+	rig.requireOutdoor(t, "one outdoor sensor described on the new connection", 70, "65e-1")
 }

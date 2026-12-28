@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	model "github.com/Project-Helianthus/helianthus-spine-go/model"
 	"github.com/Project-Helianthus/helianthus-spine-go/spine"
 )
@@ -191,6 +192,7 @@ func TestSubscribedPeerLearnsEquipmentSensorMeasurement(t *testing.T) {
 			if measurement == nil {
 				t.Fatal("subscribed peer did not learn the measurement")
 			}
+			requireReadableMeasurement(t, measurement.Operations())
 			reader := remotePeer(local.FeatureByAddress(measurement.Address()), model.EntityTypeTypeCEM)
 			reader.read(t, model.CmdType{MeasurementListData: &model.MeasurementListDataType{}})
 			if rows := reader.reply.MeasurementListData.MeasurementData; len(rows) != 1 || rows[0].Value == nil || rows[0].Value.GetValue() != 40 {
@@ -203,6 +205,36 @@ func TestSubscribedPeerLearnsEquipmentSensorMeasurement(t *testing.T) {
 					t.Fatalf("a later reading sent %d discovery updates", updates)
 				}
 			}
+		})
+	}
+}
+
+func requireReadableMeasurement(t *testing.T, operations map[model.FunctionType]spineapi.OperationsInterface) {
+	t.Helper()
+	for _, function := range []model.FunctionType{
+		model.FunctionTypeMeasurementDescriptionListData, model.FunctionTypeMeasurementListData,
+	} {
+		if access := operations[function]; access == nil || !access.Read() || access.Write() {
+			t.Fatalf("%s is declared as %+v, want read only", function, access)
+		}
+	}
+}
+
+func TestServedTemperatureDeclaresItsReadableFunctions(t *testing.T) {
+	for _, tc := range []struct{ address, element string }{
+		{"e", "thermal.measurement.dhw_temperature"},
+		{"f", "thermal.measurement.outdoor_air_temperature"},
+		{"f", "thermal.measurement.terminal_unit_air_temperature"},
+		{"f", "thermal.measurement.heat_generator_flow_temperature"},
+	} {
+		t.Run(tc.element, func(t *testing.T) {
+			node := preparedNode(t)
+			if _, err := ServeTemperature(node, tc.address, []fact{{
+				Element: tc.element, Value: temperature("29515", -2), Assertion: semreg.AssertionObserved,
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			requireReadableMeasurement(t, serverFeature(outputEntity(node, tc.address), model.FeatureTypeTypeMeasurement).Operations())
 		})
 	}
 }

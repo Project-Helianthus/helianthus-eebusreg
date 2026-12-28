@@ -439,6 +439,16 @@ func TestTerminalUnitFollowsItsHeatPumpClassification(t *testing.T) {
 		stage.apply(t, completeness, gap, terminalSubject)
 		expect("classification and reading in an omitted source", "HeatPumpAppliance")
 	}
+	for _, spelling := range []string{terminalType + ".unknown", "unknown"} {
+		unknown := token(terminalType, "unknown")
+		unknown.value.Symbol.Token = spelling
+		for _, readings := range [][]thermalReading{{air, unknown}, {unknown}} {
+			stage.apply(t, graph.CutPartial, nil, terminalSubject, readings...)
+			expect("partial cut with symbol "+spelling, "HeatPumpAppliance")
+			stage.apply(t, graph.CutComplete, gap, terminalSubject, readings...)
+			expect("omitted source with symbol "+spelling, "HeatPumpAppliance")
+		}
+	}
 	stage.apply(t, graph.CutPartial, gap, terminalSubject, air, token(terminalType, "cooling_inverter"))
 	expect("reclassified", "TemperatureSensor")
 	sensorRow(t, stage.device, "a")
