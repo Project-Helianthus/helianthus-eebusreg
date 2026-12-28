@@ -3,6 +3,7 @@ package inbound
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 )
@@ -77,25 +78,13 @@ func (w *world) ingestRemote(remote Remote) error {
 		return nil
 	}
 	w.identityMembers(system)
-	heating, grid := splitGridEntities(remote)
+	w.clearElectricalIdentity(remote.Device, system.slot)
+	heating, electrical := splitEntities(remote)
 	updated := map[string]struct{}{}
 	if err := w.ingestHeating(heating, updated); err != nil {
 		return err
 	}
-	for _, entity := range grid.Entities {
-		if entity.Type == "Battery" && entity.Actor == "Battery" {
-			if err := w.ingestBatterySOC(grid, entity, updated); err != nil {
-				return err
-			}
-			continue
-		}
-		w.placeElectricalEntity(grid, entity)
-		if err := w.ingestElectricalEntity(grid, entity, updated); err != nil {
-			return err
-		}
-	}
-	w.noteConfigurationGaps(grid)
-	if err := w.deriveChargingState(grid, updated); err != nil {
+	if err := w.ingestElectricalEntities(electrical, updated); err != nil {
 		return err
 	}
 	w.omitAbsent(remote.SKI, updated)
@@ -103,22 +92,39 @@ func (w *world) ingestRemote(remote Remote) error {
 	return nil
 }
 
-func splitGridEntities(remote Remote) (Remote, Remote) {
-	heating, grid := remote, remote
-	heating.Entities, grid.Entities = nil, nil
+func (w *world) clearElectricalIdentity(device, system string) {
+	for slot, node := range w.nodes {
+		if node.device == device && slot != system && node.identity {
+			node.identity = false
+			w.nodes[slot] = node
+		}
+	}
+}
+
+func splitEntities(remote Remote) (Remote, Remote) {
+	heating, electrical := remote, remote
+	heating.Entities, electrical.Entities = nil, nil
 	for _, entity := range remote.Entities {
 		switch electricalEntityType(entity) {
-		case "GridConnectionPointOfPremises", "HeatPumpAppliance", "Inverter", "PVSystem", "Battery", "BatterySystem":
-			grid.Entities = append(grid.Entities, entity)
+		case "GridConnectionPointOfPremises":
+			entity.Readings = slices.Clone(entity.Readings)
+			for index := range entity.Readings {
+				if entity.Readings[index].Field == "powerLimitationFactor" {
+					entity.Readings[index].WithdrawOnStop = true
+				}
+			}
+			electrical.Entities = append(electrical.Entities, entity)
+		case "HeatPumpAppliance", "Inverter", "PVSystem", "Battery", "BatterySystem", "EVSE", "EV":
+			electrical.Entities = append(electrical.Entities, entity)
 		default:
 			if monitoredUnit(entity) {
-				grid.Entities = append(grid.Entities, entity)
+				electrical.Entities = append(electrical.Entities, entity)
 			} else {
 				heating.Entities = append(heating.Entities, entity)
 			}
 		}
 	}
-	return heating, grid
+	return heating, electrical
 }
 
 func monitoredUnit(entity Entity) bool {

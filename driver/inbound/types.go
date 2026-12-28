@@ -33,8 +33,10 @@ type Remote struct {
 	Vendor        string
 	Ready         bool
 	Generation    uint64
-	Entities      []Entity
-	Readings      []Reading
+	// MultipleChargers reports native topology even when a charger has no qualified values.
+	MultipleChargers bool
+	Entities         []Entity
+	Readings         []Reading
 	// Commands names CEM use cases this trusted remote offers:
 	// overload_protection, self_consumption, coordinated_charging.
 	Commands []string

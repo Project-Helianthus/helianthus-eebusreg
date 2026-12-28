@@ -121,6 +121,7 @@ func chargerElectricalRows() []elecRow {
 		{entity: ev, field: "currentPerPhase", target: "phase", fact: "evse.ac.current", mode: "number", unit: "unit.ampere", native: "A", nonnegative: true, phase: true},
 		{entity: ev, field: "voltagePerPhase", target: "phase", fact: "evse.ac.voltage", mode: "number", unit: "unit.volt", native: "V", nonnegative: true, phase: true},
 		{entity: ev, field: "energyCharged", target: "session", fact: "evse.energy.session", mode: "watt_hour", unit: "unit.joule", native: "Wh", nonnegative: true},
+		{entity: ev, field: "phasesConnected", target: "connector", fact: "evse.ac.connected_phases", mode: "number", unit: "unit.one", nonnegative: true},
 		{entity: ev, field: "stateOfCharge", target: "vehicle", fact: "evse.vehicle.state_of_charge", mode: "percent", unit: "unit.ratio", native: "%", ratio: true},
 		{entity: ev, field: "nominalCapacity", target: "vehicle", fact: "evse.vehicle.battery_capacity", mode: "watt_hour", unit: "unit.joule", native: "Wh", nonnegative: true},
 		{entity: ev, field: "stateOfHealth", target: "vehicle", fact: "evse.vehicle.state_of_health", mode: "percent", unit: "unit.ratio", native: "%", ratio: true},

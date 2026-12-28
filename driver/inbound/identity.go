@@ -123,6 +123,10 @@ func deviceSlot(device string) string {
 	return "device/" + device
 }
 
+func stationSlot(device string) string {
+	return deviceSlot(device) + "/station"
+}
+
 func entitySlot(device, entity string) string {
 	return "device/" + device + "/entity/" + entity
 }

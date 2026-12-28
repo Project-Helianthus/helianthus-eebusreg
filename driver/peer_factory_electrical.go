@@ -14,6 +14,7 @@ func appendMonitored(remote *inbound.Remote, notice eebusfacade.RemoteSourceNoti
 		(remote.Device != "" && remote.Device != device.Device) {
 		return
 	}
+	remote.MultipleChargers = device.MultipleChargers
 	for _, source := range device.Entities {
 		if len(source.Entity) == 0 {
 			continue
