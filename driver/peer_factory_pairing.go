@@ -22,10 +22,13 @@ type pairingState struct {
 	mu         sync.Mutex
 	records    []pairingSource
 	selections map[string]eebusruntime.SelectionHandleV1
-	nodes      map[string]semdriver.NodeRef
 	stopped    map[string]struct{}
 	seq        uint64
 	terminal   *eebusruntime.ActiveActionV1
+
+	nodesMu        sync.Mutex
+	nodeActivation *peerMonitoring
+	nodes          map[string]struct{}
 }
 
 const producerPriority int32 = 3
@@ -87,10 +90,27 @@ func (instance *peerInstance) onSource(ctx context.Context, notice eebusfacade.R
 }
 
 func (instance *peerInstance) onTransport(kind, ski string) {
+	if kind == eebusfacade.RemoteTransportRemotesChanged {
+		instance.publishTransportReady()
+		return
+	}
 	ski = normalizeSKI(ski)
 	if ski == "" {
 		return
 	}
+	instance.updateTransportAvailability(kind, ski)
+	if kind == eebusfacade.RemoteTransportConnected {
+		instance.publishTransportReady()
+	}
+}
+
+func (instance *peerInstance) publishTransportReady() {
+	if err := instance.publishReady(context.Background()); err != nil {
+		slog.Warn("eeBUS paired source declaration failed")
+	}
+}
+
+func (instance *peerInstance) updateTransportAvailability(kind, ski string) {
 	instance.pairing.mu.Lock()
 	defer instance.pairing.mu.Unlock()
 	for index := range instance.pairing.records {
@@ -218,13 +238,10 @@ func (instance *peerInstance) recordRead(ctx context.Context, data eebusraw.Feat
 	}
 }
 
-func (instance *peerInstance) readRemotes(ctx context.Context) ([]byte, error) {
+func (instance *peerInstance) readRemotes(context.Context) ([]byte, error) {
 	rows, err := instance.remoteRows()
 	if err != nil {
 		return nil, err
-	}
-	if err := instance.publishReady(ctx); err != nil {
-		slog.Warn("eeBUS paired source declaration failed")
 	}
 	if rows == nil {
 		rows = []pairingRemote{}
@@ -281,15 +298,22 @@ func (instance *peerInstance) ensureRemoteNode(ski string) error {
 	if ski == "" {
 		return nil
 	}
-	instance.pairing.mu.Lock()
-	if instance.pairing.nodes != nil {
-		if _, ok := instance.pairing.nodes[ski]; ok {
-			instance.pairing.mu.Unlock()
-			return nil
-		}
+	instance.pairing.nodesMu.Lock()
+	defer instance.pairing.nodesMu.Unlock()
+	instance.mu.Lock()
+	session, activation := instance.session, instance.monitoring
+	instance.mu.Unlock()
+	if session == nil {
+		return errors.New("native registry is unavailable")
 	}
-	instance.pairing.mu.Unlock()
-	native := instance.currentNative()
+	if instance.pairing.nodeActivation != activation {
+		instance.pairing.nodeActivation = activation
+		instance.pairing.nodes = nil
+	}
+	if _, ok := instance.pairing.nodes[ski]; ok {
+		return nil
+	}
+	native := session.Native()
 	if native == nil {
 		return errors.New("native registry is unavailable")
 	}
@@ -308,12 +332,10 @@ func (instance *peerInstance) ensureRemoteNode(ski string) error {
 			return err
 		}
 	}
-	instance.pairing.mu.Lock()
 	if instance.pairing.nodes == nil {
-		instance.pairing.nodes = map[string]semdriver.NodeRef{}
+		instance.pairing.nodes = map[string]struct{}{}
 	}
-	instance.pairing.nodes[ski] = ref
-	instance.pairing.mu.Unlock()
+	instance.pairing.nodes[ski] = struct{}{}
 	return nil
 }
 
@@ -459,12 +481,17 @@ func (instance *peerInstance) pairingRowsWithNodes() ([]pairingRemote, error) {
 	if err != nil {
 		return nil, err
 	}
+	registered := rows[:0]
 	for _, row := range rows {
-		if err := instance.ensureRemoteNode(row.SKI); err != nil {
-			return nil, err
+		if nodeErr := instance.ensureRemoteNode(row.SKI); nodeErr != nil {
+			if err == nil {
+				err = nodeErr
+			}
+			continue
 		}
+		registered = append(registered, row)
 	}
-	return rows, nil
+	return registered, err
 }
 
 func (instance *peerInstance) publishReady(ctx context.Context) error {
@@ -475,9 +502,7 @@ func (instance *peerInstance) publishReady(ctx context.Context) error {
 		return nil
 	}
 	rows, err := instance.pairingRowsWithNodes()
-	if err != nil {
-		return err
-	}
+	firstErr := err
 	paired := map[string]bool{}
 	for _, row := range rows {
 		paired[row.SKI] = row.PairingState == string(eebusraw.PairingStatePaired)
@@ -500,11 +525,11 @@ func (instance *peerInstance) publishReady(ctx context.Context) error {
 		instance.pairing.records[index].declaring = false
 		instance.pairing.records[index].declared = err == nil
 		instance.pairing.mu.Unlock()
-		if err != nil {
-			return &pairingSourceDeclarationError{cause: err}
+		if err != nil && firstErr == nil {
+			firstErr = &pairingSourceDeclarationError{cause: err}
 		}
 	}
-	return nil
+	return firstErr
 }
 
 func (instance *peerInstance) remoteRows() ([]pairingRemote, error) {
@@ -562,16 +587,6 @@ func rowsFromSnapshot(snapshot eebusruntime.SnapshotV1) []pairingRemote {
 		rows[at].PairingState = string(pairing.State)
 	}
 	return rows
-}
-
-func (instance *peerInstance) currentNative() semdriver.NativeRegistry {
-	instance.mu.Lock()
-	session := instance.session
-	instance.mu.Unlock()
-	if session == nil {
-		return nil
-	}
-	return session.Native()
 }
 
 func (instance *peerInstance) adminSnapshot(ctx context.Context, view eebusruntime.AdminViewV1) (eebusruntime.AdminSnapshotV1, error) {

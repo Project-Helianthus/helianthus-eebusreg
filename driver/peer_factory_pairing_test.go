@@ -26,12 +26,13 @@ type pairingWorld struct {
 }
 
 type pairingRuntime struct {
-	snapshot     eebusruntime.SnapshotV1
-	snapshotErr  error
-	reads        int
-	readData     eebusraw.FeatureDataGetDataV1
-	sourceNotice eebusfacade.RemoteSourceFunc
-	node         *eebusfacade.OutputNode
+	snapshot        eebusruntime.SnapshotV1
+	snapshotErr     error
+	reads           int
+	readData        eebusraw.FeatureDataGetDataV1
+	sourceNotice    eebusfacade.RemoteSourceFunc
+	transportNotice eebusfacade.RemoteTransportFunc
+	node            *eebusfacade.OutputNode
 }
 
 type pairingAdmin struct {
@@ -48,14 +49,16 @@ type pairingAdmin struct {
 
 type pairingSession struct {
 	eebusservicebridge.PairingSessionSurface
-	root     semdriver.NodeRef
-	methods  map[string]semdriver.NativeMethod
-	members  []semdriver.MemberSpec
-	nodes    []semdriver.NodeSpec
-	view     semdriver.ViewSpec
-	sources  []semdriver.Source
-	readers  map[string]semdriver.NativeReader
-	beginErr error
+	root         semdriver.NodeRef
+	methods      map[string]semdriver.NativeMethod
+	members      []semdriver.MemberSpec
+	nodes        []semdriver.NodeSpec
+	view         semdriver.ViewSpec
+	sources      []semdriver.Source
+	readers      map[string]semdriver.NativeReader
+	beginErr     error
+	begins       int
+	rejectedPath string
 }
 
 var (
@@ -142,6 +145,7 @@ func (runtime *pairingRuntime) OutputNode() (*outputNode, error) {
 
 func (runtime *pairingRuntime) Start(ctx context.Context) error {
 	runtime.sourceNotice = eebusfacade.RemoteSourceFrom(ctx)
+	runtime.transportNotice = eebusfacade.RemoteTransportFrom(ctx)
 	return nil
 }
 func (runtime *pairingRuntime) Shutdown() error { return nil }
@@ -247,6 +251,7 @@ func (session *pairingSession) View(spec semdriver.ViewSpec) error {
 	return nil
 }
 func (session *pairingSession) Begin(context.Context) (semdriver.PublicationTransaction, error) {
+	session.begins++
 	if session.beginErr != nil {
 		return nil, session.beginErr
 	}
@@ -329,6 +334,7 @@ func TestPairingUnpairedRemoteIsListedAndPublishesAfterPairing(t *testing.T) {
 	if err := world.instance.publishReady(ctx); !errors.As(err, &declaration) || !errors.Is(err, world.session.beginErr) {
 		t.Fatalf("publishReady declaration error = %v", err)
 	}
+	begins := world.session.begins
 	listed = nil
 	if err := json.Unmarshal(world.read(t, "remotes"), &listed); err != nil {
 		t.Fatal(err)
@@ -336,10 +342,14 @@ func TestPairingUnpairedRemoteIsListedAndPublishesAfterPairing(t *testing.T) {
 	if len(listed) != 1 || listed[0] != (pairingRemote{SKI: ski, ShipState: "connected", PairingState: "paired"}) {
 		t.Fatalf("remotes while source declaration fails = %+v", listed)
 	}
-	world.session.beginErr = nil
-	if listedAgain := world.read(t, "remotes"); len(listedAgain) == 0 {
-		t.Fatal("paired remote was not listed")
+	if world.session.begins != begins {
+		t.Fatal("reading remotes retried a failed declaration")
 	}
+	world.session.beginErr = nil
+	if listedAgain := world.read(t, "remotes"); len(listedAgain) == 0 || len(world.session.sources) != 0 {
+		t.Fatalf("reading paired remotes returned %s and declared %+v", listedAgain, world.session.sources)
+	}
+	world.runtime.transportNotice(eebusfacade.RemoteTransportNotice{Kind: eebusfacade.RemoteTransportRemotesChanged})
 	if len(world.session.sources) != 1 || world.session.sources[0].Priority != 3 || world.session.sources[0].PathKey != "heating.east/"+ski+"/4" {
 		t.Fatalf("paired declaration = %#v", world.session.sources)
 	}
@@ -439,6 +449,27 @@ func TestPairingDisconnectKeepsStaleSourceAndUntrustWithdrawsOnlyThatRemote(t *t
 	kept, ok := world.instance.sourceForSKI(second)
 	if !ok || kept.value != "12.0" || kept.availability != "available" || kept.ski != second {
 		t.Fatalf("other remote = %+v ok=%v", kept, ok)
+	}
+
+	world.runtime.transportNotice(eebusfacade.RemoteTransportNotice{Kind: eebusfacade.RemoteTransportRemotesChanged})
+	if len(world.session.sources) != 2 {
+		t.Fatal("snapshot notice redeclared a withdrawn source")
+	}
+	world.runtime.snapshot.Pairing[0].State = eebusraw.PairingStateUnpaired
+	world.runtime.sourceNotice(eebusfacade.RemoteSourceNotice{
+		Kind: eebusfacade.RemoteSourceValue, SKI: first, Generation: 5, Value: "51.0",
+	})
+	if len(world.session.sources) != 2 {
+		t.Fatal("new generation published before re-pairing")
+	}
+	world.runtime.snapshot.Pairing[0].State = eebusraw.PairingStatePaired
+	world.runtime.transportNotice(eebusfacade.RemoteTransportNotice{Kind: eebusfacade.RemoteTransportRemotesChanged})
+	world.runtime.transportNotice(eebusfacade.RemoteTransportNotice{Kind: eebusfacade.RemoteTransportConnected, SKI: first})
+	views := world.instance.sourceViews()
+	if len(world.session.sources) != 3 || world.session.sources[2].PathKey != world.instance.defaultPath(first, 5) ||
+		len(views) != 3 || views[0].Availability != "withdrawn" || views[1].Value != "12.0" ||
+		!views[2].Declared || views[2].Value != "51.0" {
+		t.Fatalf("after re-pairing: sources %+v, views %+v", world.session.sources, views)
 	}
 }
 
