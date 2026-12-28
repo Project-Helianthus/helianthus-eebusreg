@@ -230,6 +230,41 @@ func TestDriverPackageRejectsEveryOtherPortalName(t *testing.T) {
 	}
 }
 
+// The method's result types are matched by name, so they must be the predeclared
+// ones. A declaration in any file of the package would replace them.
+func TestDriverPackageRejectsRedeclaredHostPageResultType(t *testing.T) {
+	for name, source := range map[string]struct {
+		file, declaration string
+		rejected          bool
+	}{
+		"byte in an earlier file":  {"driver/a.go", "type byte = int", true},
+		"byte in a later file":     {"driver/z.go", "type byte = int", true},
+		"defined byte":             {"driver/z.go", "type byte uint8", true},
+		"error in an earlier file": {"driver/a.go", "type error = string", true},
+		"error in a later file":    {"driver/z.go", "type error interface{ Error() string }", true},
+		"other type":               {"driver/z.go", "type bytes = int", false},
+		"test file":                {"driver/z_test.go", "type byte = int", false},
+		"package below driver":     {"driver/sample/z.go", "type byte = int", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := newDriverRepository(t)
+			writeDriverFile(t, root, hostPageFile, "package driver\n\n"+hostPageImport+"\n\ntype Factory struct{}\n\n"+hostPageMethod+"\n")
+			writeDriverFile(t, root, source.file, "package "+filepath.Base(filepath.Dir(source.file))+"\n\n"+source.declaration+"\n")
+			_, violations, err := inspectGoBoundary(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			violations = withoutInventoryDrift(violations)
+			if !source.rejected && len(violations) != 0 {
+				t.Fatalf("declaration was rejected: %v", violations)
+			}
+			if source.rejected && (len(violations) != 1 || !strings.HasPrefix(violations[0], source.file+":3: ") || !strings.Contains(violations[0], "must not redeclare")) {
+				t.Fatalf("want one redeclaration violation in %s: %v", source.file, violations)
+			}
+		})
+	}
+}
+
 // The admitted name does not lift the checks of the method's types or imports.
 func TestDriverPackageChecksImportsBesideHostPageMethod(t *testing.T) {
 	for imported, fragment := range map[string]string{

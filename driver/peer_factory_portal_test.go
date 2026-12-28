@@ -3,6 +3,7 @@ package driver
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -140,8 +141,10 @@ func TestPeerPageStatesOnePagePerPlannedInstance(t *testing.T) {
 
 // The contribution format limits an ID to 128 code points. An instance key has no
 // such limit, so a longer key is a valid plan and still needs a page of its own.
+// A key can also equal the identity of a longer key; the two pages stay apart.
 func TestPeerPageIdentityFitsTheContributionFormat(t *testing.T) {
 	long := strings.Repeat("k", 128)
+	digestOf := func(key string) string { return fmt.Sprintf("eebusreg.sha256.%x", sha256.Sum256([]byte(key))) }
 	factory, seen := NewFactory(), map[string]semdriver.InstanceKey{}
 	for _, test := range []struct {
 		key  semdriver.InstanceKey
@@ -152,6 +155,9 @@ func TestPeerPageIdentityFitsTheContributionFormat(t *testing.T) {
 		{semdriver.InstanceKey(long + "a"), false},
 		{semdriver.InstanceKey(long + "b"), false},
 		{semdriver.InstanceKey(strings.Repeat("\u0103", 129)), false},
+		{semdriver.InstanceKey(digestOf(long + "a")), false},
+		{semdriver.InstanceKey(digestOf(digestOf(long + "a"))), false},
+		{"eebusreg.sha256", true},
 	} {
 		config := runtimeConfig(filepath.Join(t.TempDir(), "state"), "lo0", "192.0.2.10:4711", nil)
 		if plans, err := factory.Plan(driverConfig(string(test.key), config)); err != nil || len(plans) != 1 || plans[0].Instance != test.key {

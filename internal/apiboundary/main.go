@@ -461,10 +461,7 @@ func inspectGoBoundary(root string) (apiManifest, []string, error) {
 	modulePath := moduleFile.Module.Mod.Path
 	runtimeLifecycleActive := false
 	for _, required := range moduleFile.Require {
-		if required.Mod.Path == "github.com/Project-Helianthus/helianthus-eebus-go" {
-			runtimeLifecycleActive = true
-			break
-		}
+		runtimeLifecycleActive = runtimeLifecycleActive || required.Mod.Path == "github.com/Project-Helianthus/helianthus-eebus-go"
 	}
 
 	fset := token.NewFileSet()
@@ -507,10 +504,7 @@ func inspectGoBoundary(root string) (apiManifest, []string, error) {
 			if !allowed || file.Name.Name != allowedName {
 				violations = append(violations, fmt.Sprintf("%s: unexpected public package %s", rel, file.Name.Name))
 			} else {
-				importPath := modulePath
-				if directory != "." {
-					importPath += "/" + directory
-				}
+				importPath := filepath.ToSlash(filepath.Join(modulePath, directory))
 				inventory := packages[importPath]
 				if inventory == nil {
 					inventory = &packageInventory{
@@ -572,6 +566,12 @@ func inspectGoBoundary(root string) (apiManifest, []string, error) {
 		return apiManifest{}, nil, err
 	}
 
+	// checkExportedFunctionName matches these result types by name.
+	for _, name := range []string{"byte", "error"} {
+		if inventory := packages[modulePath+"/driver"]; inventory != nil && inventory.types[name].spec != nil {
+			violations = append(violations, at(fset, inventory.types[name].spec.Pos(), inventory.types[name].rel, "public driver package must not redeclare "+name))
+		}
+	}
 	if err := appendDriverPackageViolations(root, modulePath, fset, packages, &violations); err != nil {
 		return apiManifest{}, nil, err
 	}

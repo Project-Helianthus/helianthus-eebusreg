@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strings"
 	"unicode/utf8"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
@@ -187,13 +188,15 @@ func (f *Factory) PortalContribution(key semdriver.InstanceKey) ([]byte, error) 
 }
 
 // portalDriverID returns the instance key, or a digest of it when the key is
-// longer than the contribution format permits for an ID.
+// longer than the contribution format permits for an ID. A key that starts like a
+// digest is digested too, so it cannot equal the ID of a longer key.
 func portalDriverID(key semdriver.InstanceKey) string {
-	if utf8.RuneCountInString(string(key)) <= portalIDLimit {
+	const digestPrefix = string(Kind) + ".sha256."
+	if utf8.RuneCountInString(string(key)) <= portalIDLimit && !strings.HasPrefix(string(key), digestPrefix) {
 		return string(key)
 	}
 	digest := sha256.Sum256([]byte(key))
-	return string(Kind) + ".sha256." + hex.EncodeToString(digest[:])
+	return digestPrefix + hex.EncodeToString(digest[:])
 }
 
 func portalDefinition(id string) semreg.DefinitionRef {
