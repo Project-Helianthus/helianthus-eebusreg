@@ -23,9 +23,17 @@ import (
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/operation"
 )
 
-func TestSecondHostPowerLimitRoutesAddressedWrites(t *testing.T) {
+// secondHostStep bounds one step of the fixture. A step starts when the one
+// before it has been observed to finish, so a slow step leaves the next its
+// whole limit and a missing observation still ends the step that waits for it.
+func secondHostStep(t *testing.T) context.Context {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
+	return ctx
+}
+
+func TestSecondHostPowerLimitRoutesAddressedWrites(t *testing.T) {
 	factory := newSecondHostPeerFactory(t)
 	owners := eebusruntime.NewSecondHostPowerOwnerFactory(t)
 	config := eebusruntime.Config{
@@ -44,6 +52,8 @@ func TestSecondHostPowerLimitRoutesAddressedWrites(t *testing.T) {
 	instances := append(owners.Configs(), host.InstanceConfig{
 		Kind: eebusdriver.Kind, Instance: "limits", Enabled: true, Options: raw,
 	})
+	// The synthetic owners above are built before the first limit starts.
+	began, ctx := time.Now(), secondHostStep(t)
 	site, err := host.Open(ctx, host.Config{
 		InstallationKey: "offline-limit-fixture", BridgeID: "bridge.limit", StateDir: t.TempDir(), Instances: instances,
 	}, factory, owners)
@@ -51,9 +61,7 @@ func TestSecondHostPowerLimitRoutesAddressedWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		closeCtx, cancelClose := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancelClose()
-		if err := site.Close(closeCtx); err != nil {
+		if err := site.Close(secondHostStep(t)); err != nil {
 			t.Errorf("close second host: %v", err)
 		}
 	})
@@ -64,24 +72,28 @@ func TestSecondHostPowerLimitRoutesAddressedWrites(t *testing.T) {
 	select {
 	case startup = <-factory.started:
 	case <-ctx.Done():
-		t.Fatal(ctx.Err())
+		t.Fatalf("ordinary peer did not start: %v", ctx.Err())
 	}
 	if startup.err != nil || startup.binding == nil {
 		t.Fatalf("ordinary peer startup: %+v", startup)
 	}
 	if err := site.WaitInitial(ctx); err != nil {
-		t.Fatal(err)
+		t.Fatalf("initial publications: %v", err)
 	}
+	t.Logf("second host ready after %v", time.Since(began))
 	wire := factory.runtime.GridGuard(t)
 	inverter, evse := secondHostPowerCases()
 	t.Run("inverter", func(t *testing.T) {
+		ctx := secondHostStep(t)
 		admitSecondHostInverter(t, ctx, factory.runtime, startup.binding, owners, inverter)
 		assertSecondHostPeerLimit(t, ctx, factory, startup.binding, owners, wire, inverter)
 	})
 	t.Run("heat pump", func(t *testing.T) {
+		ctx := secondHostStep(t)
 		assertSecondHostHeatPump(t, ctx, factory, startup.binding, owners, wire)
 	})
 	t.Run("evse", func(t *testing.T) {
+		ctx := secondHostStep(t)
 		assertSecondHostPeerLimit(t, ctx, factory, startup.binding, owners, wire, evse)
 		assertSecondHostRetiredOwner(t, ctx, site, startup, owners, wire, evse)
 	})
@@ -246,7 +258,7 @@ func admitSecondHostInverter(t *testing.T, ctx context.Context, node *offlinepee
 	if err := owners.PublishDeferredRoute(ctx, test.instance); err != nil {
 		t.Fatal(err)
 	}
-	waitSecondHost(t, ctx, served)
+	waitSecondHost(t, ctx, "the qualified inverter route to expose its power limit", served)
 	after := binding.MonitoringLoss(test.resource)
 	for _, gap := range gaps {
 		if slices.Contains(after, gap) {
@@ -258,7 +270,7 @@ func admitSecondHostInverter(t *testing.T, ctx context.Context, node *offlinepee
 	}
 }
 
-func waitSecondHost(t *testing.T, ctx context.Context, reached func() bool) {
+func waitSecondHost(t *testing.T, ctx context.Context, what string, reached func() bool) {
 	t.Helper()
 	poll := time.NewTicker(5 * time.Millisecond)
 	defer poll.Stop()
@@ -266,7 +278,7 @@ func waitSecondHost(t *testing.T, ctx context.Context, reached func() bool) {
 		select {
 		case <-poll.C:
 		case <-ctx.Done():
-			t.Fatal(ctx.Err())
+			t.Fatalf("waiting for %s: %v", what, ctx.Err())
 		}
 	}
 }
@@ -332,7 +344,7 @@ func assertSecondHostRetiredOwner(t *testing.T, ctx context.Context, site *host.
 	if _, err := site.SetDesired(ctx, ref, life.MethodRestart, status.DesiredRevision); err != nil {
 		t.Fatal(err)
 	}
-	waitSecondHost(t, ctx, func() bool {
+	waitSecondHost(t, ctx, "the restarted owner to run", func() bool {
 		status, err = site.Snapshot(ref)
 		return err == nil && status.ObservedState == life.ObservedRunning && (status.Epoch != epoch || status.Generation > generation)
 	})
@@ -344,7 +356,7 @@ func assertSecondHostRetiredOwner(t *testing.T, ctx context.Context, site *host.
 		t.Fatalf("retired route reached an executor: calls %d, want %d", got, len(calls))
 	}
 	// The production output binding must converge on the live generation.
-	waitSecondHost(t, ctx, func() bool {
+	waitSecondHost(t, ctx, "the output binding to take the live owner", func() bool {
 		owner := eebusruntime.SecondHostBoundPowerOwner(startup.binding, test.resource)
 		return owner != "" && owner != originalOwner
 	})
@@ -367,7 +379,7 @@ func assertSecondHostRetiredOwner(t *testing.T, ctx context.Context, site *host.
 func publishAndWaitForSecondHostHeartbeat(t *testing.T, ctx context.Context, binding *eebusruntime.OutputBinding, wire *offlinepeer.Peer, entity offlinepeer.Entity, resource string) {
 	t.Helper()
 	wire.Heartbeat(entity)
-	waitSecondHost(t, ctx, func() bool {
+	waitSecondHost(t, ctx, "the peer heartbeat of "+resource, func() bool {
 		return eebusruntime.SecondHostPowerHeartbeatObserved(binding, resource)
 	})
 }

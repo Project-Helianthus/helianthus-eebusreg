@@ -1,0 +1,1 @@
+The offline vehicle diagnosis and second-host power limit tests follow the publications they check one step at a time, so a slow step no longer uses up the time of the steps after it.
