@@ -31,13 +31,13 @@ type fact = struct {
 // error state for measurements. The returned losses are SemReg element IDs for
 // supplied facts that could not be published as known values.
 //
-// For resource.battery_pack it publishes the measurements alone, on a Battery
-// entity without a parent. It announces no use case, because a pack is not the
-// battery that Monitoring of Battery describes.
+// For resource.battery_pack it publishes the measurements alone, on an
+// entity added with OutputNode.AddBatteryPack. It announces no use case, because
+// a pack is not the battery that Monitoring of Battery describes.
 func Serve(surface any, address, resourceKind string, facts []fact) ([]string, error) {
 	node, entity := resolveEntity(surface, address)
 	if resourceKind == "resource.battery_pack" {
-		return servePack(node, entity, address, facts)
+		return servePack(entity, facts)
 	}
 	if resourceKind != "resource.battery" || entity == nil || entity.EntityType() != model.EntityTypeTypeBattery || inverterVariant(parentOf(entity)) == "" {
 		return nil, errors.New("existing battery hierarchy is unavailable")
@@ -62,23 +62,15 @@ func Serve(surface any, address, resourceKind string, facts []fact) ([]string, e
 	return losses, nil
 }
 
-func servePack(node *eebusfacade.OutputNode, entity spineapi.EntityLocalInterface, address string, facts []fact) ([]string, error) {
-	if entity == nil || entity.EntityType() != model.EntityTypeTypeBattery || parentOf(entity) != nil {
+// servePack needs the servers the node gave the pack before announcing it. A
+// server added here would never be announced to a subscribed peer.
+func servePack(entity spineapi.EntityLocalInterface, facts []fact) ([]string, error) {
+	if entity == nil || entity.EntityType() != model.EntityTypeTypeBattery || parentOf(entity) != nil ||
+		serverFeature(entity, model.FeatureTypeTypeMeasurement) == nil || serverFeature(entity, model.FeatureTypeTypeElectricalConnection) == nil {
 		return nil, errors.New("existing battery pack entity is unavailable")
-	}
-	unserved := serverFeature(entity, model.FeatureTypeTypeMeasurement) == nil
-	if _, err := node.AddServerFeatures(address, []string{"measurement", "electrical connection"}); err != nil {
-		return nil, err
 	}
 	var losses []string
 	err := publishMeasurements(entity, "battery pack", facts, &losses)
-	if unserved {
-		// The node announced the entity before it had servers, and announces no
-		// later feature. A peer acts only on an entity it does not know, so the
-		// entity is removed and added again with its servers.
-		entity.Device().RemoveEntity(entity)
-		entity.Device().AddEntity(entity)
-	}
 	return losses, err
 }
 

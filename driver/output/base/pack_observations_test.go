@@ -167,10 +167,11 @@ func TestPackObservationsReachPairedPeer(t *testing.T) {
 	requirePacks(t, run, peer, want)
 }
 
-// A peer subscribed to discovery acts on an added entity only when it does not
-// know that entity, so that notification must already carry both servers.
+// A peer subscribed to discovery acts on the first addition of an entity it
+// does not know, so that very notification must already carry both servers.
 func TestPackAnnouncementCarriesItsServers(t *testing.T) {
 	const pack = "resource:pack-can"
+	added, removed := model.NetworkManagementStateChangeTypeAdded, model.NetworkManagementStateChangeTypeRemoved
 	feed := newPackFeed(t)
 	shapes := packTransports()
 	remaining := slices.Delete(slices.Clone(shapes), 1, 2)
@@ -186,7 +187,12 @@ func TestPackAnnouncementCarriesItsServers(t *testing.T) {
 			model.FunctionTypeElectricalConnectionParameterDescriptionListData,
 		},
 	}
-	requireAnnouncedServers(t, "added", wire, run.device, entity, want)
+	events := packAnnouncements(wire, entity)
+	if len(events) == 0 {
+		t.Fatal("the pack was not announced")
+	}
+	requireAnnouncedServers(t, "first", events[0], run.device, entity, want)
+	requireAnnouncedStates(t, "added", events, added)
 	announced := len(wire.commands)
 	run.advance(t, feed.commit(t, graph.CutComplete, shapes))
 	if len(wire.commands) != announced {
@@ -194,11 +200,11 @@ func TestPackAnnouncementCarriesItsServers(t *testing.T) {
 	}
 
 	run.advance(t, feed.commit(t, graph.CutComplete, remaining))
-	if servers, known := announcedServers(wire, entity); known {
-		t.Fatalf("withdrawn pack is still known with %v", servers)
-	}
+	requireAnnouncedStates(t, "withdrawn", packAnnouncements(wire, entity), added, removed)
 	run.advance(t, feed.commit(t, graph.CutComplete, shapes))
-	requireAnnouncedServers(t, "restored", wire, run.device, entity, want)
+	events = packAnnouncements(wire, entity)
+	requireAnnouncedStates(t, "restored", events, added, removed, added)
+	requireAnnouncedServers(t, "restored", events[2], run.device, entity, want)
 }
 
 func subscribeDiscovery(t *testing.T, device spineapi.DeviceLocalInterface) *publicationWire {
@@ -220,11 +226,16 @@ func subscribeDiscovery(t *testing.T, device spineapi.DeviceLocalInterface) *pub
 	return wire
 }
 
-// announcedServers follows the discovery notifications as a peer does and
-// returns the servers the entity had when the peer last learned of it.
-func announcedServers(wire *publicationWire, entity []model.AddressEntityType) (map[string]*model.NetworkManagementFeatureDescriptionDataType, bool) {
-	var servers map[string]*model.NetworkManagementFeatureDescriptionDataType
-	known := false
+// packAnnouncement is one discovery notification about an entity.
+type packAnnouncement struct {
+	state   model.NetworkManagementStateChangeType
+	servers map[string]*model.NetworkManagementFeatureDescriptionDataType
+}
+
+// packAnnouncements returns every discovery notification about the entity in
+// the order the peer received them.
+func packAnnouncements(wire *publicationWire, entity []model.AddressEntityType) []packAnnouncement {
+	var events []packAnnouncement
 	for _, command := range wire.commands {
 		discovery := command.NodeManagementDetailedDiscoveryData
 		if discovery == nil {
@@ -234,31 +245,36 @@ func announcedServers(wire *publicationWire, entity []model.AddressEntityType) (
 			if !slices.Equal(row.Description.EntityAddress.Entity, entity) {
 				continue
 			}
-			if *row.Description.LastStateChange == model.NetworkManagementStateChangeTypeRemoved {
-				servers, known = nil, false
-				continue
-			}
-			if known {
-				continue
-			}
-			servers, known = map[string]*model.NetworkManagementFeatureDescriptionDataType{}, true
+			event := packAnnouncement{state: *row.Description.LastStateChange, servers: map[string]*model.NetworkManagementFeatureDescriptionDataType{}}
 			for _, feature := range discovery.FeatureInformation {
 				if *feature.Description.Role == model.RoleTypeServer {
-					servers[feature.Description.FeatureAddress.String()] = feature.Description
+					event.servers[feature.Description.FeatureAddress.String()] = feature.Description
 				}
 			}
+			events = append(events, event)
 		}
 	}
-	return servers, known
+	return events
 }
 
-func requireAnnouncedServers(t *testing.T, step string, wire *publicationWire, device spineapi.DeviceLocalInterface,
+func requireAnnouncedStates(t *testing.T, step string, events []packAnnouncement, want ...model.NetworkManagementStateChangeType) {
+	t.Helper()
+	var got []model.NetworkManagementStateChangeType
+	for _, event := range events {
+		got = append(got, event.state)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("%s pack was announced as %v, want %v", step, got, want)
+	}
+}
+
+func requireAnnouncedServers(t *testing.T, step string, event packAnnouncement, device spineapi.DeviceLocalInterface,
 	entity []model.AddressEntityType, want map[model.FeatureTypeType][]model.FunctionType,
 ) {
 	t.Helper()
-	servers, known := announcedServers(wire, entity)
-	if !known || len(servers) != len(want) {
-		t.Fatalf("%s pack was announced with servers %v, known %t", step, servers, known)
+	servers := event.servers
+	if event.state != model.NetworkManagementStateChangeTypeAdded || len(servers) != len(want) {
+		t.Fatalf("%s announcement of the pack is %s with servers %v", step, event.state, servers)
 	}
 	for kind, functions := range want {
 		address := device.Entity(entity).FeatureOfTypeAndRole(kind, model.RoleTypeServer).Address().String()

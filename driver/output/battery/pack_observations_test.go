@@ -10,7 +10,7 @@ import (
 
 func TestServePackObservations(t *testing.T) {
 	node := preparedBattery(t, "ElectricalStorage")
-	if err := node.AddEntity("Battery", "d", ""); err != nil {
+	if err := node.AddBatteryPack("d"); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
@@ -106,6 +106,7 @@ func TestServePackRejectsAnotherPlace(t *testing.T) {
 		{"battery under an inverter", "Battery", "c", "b", "resource.battery_pack"},
 		{"inverter", "Inverter", "d", "", "resource.battery_pack"},
 		{"missing entity", "", "e", "", "resource.battery_pack"},
+		{"battery announced without servers", "Battery", "d", "", "resource.battery_pack"},
 		{"pack as battery", "Battery", "d", "", "resource.battery"},
 		{"module", "Battery", "d", "", "resource.battery_module"},
 	} {

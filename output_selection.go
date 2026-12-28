@@ -267,6 +267,16 @@ func observedAtPack(result LensResult) bool {
 	return len(result.Facts) != 0 && !slices.ContainsFunc(result.Facts, func(fact LensFact) bool { return fact.Pack != result.ResourceID })
 }
 
+// addPack adds the pack with its servers, so that its only announcement is
+// complete. A pack has no parent entity.
+func (b *OutputBinding) addPack(_, address, parent string) error {
+	node, native := b.node.(*eebusfacade.OutputNode)
+	if !native || parent != "" {
+		return errExistingNode
+	}
+	return node.AddBatteryPack(address)
+}
+
 // applyPackObservations serves the measurements of a pack without a battery use
 // case. A measurement the pack stops reporting in a complete cut becomes unknown.
 func (b *OutputBinding) applyPackObservations(result LensResult) error {
