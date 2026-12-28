@@ -145,6 +145,105 @@ func TestDriverPackageAcceptsPairingHookOnDriverType(t *testing.T) {
 	requireDriverAccepted(t, driverSampleSource(nil, "type Sample struct{}\n\ntype OpenPairingWindowRequestV1 struct{}\n\nfunc (Sample) OpenPairingWindow(OpenPairingWindowRequestV1) error { return nil }\n"))
 }
 
+// hostPageViolations inspects one file that declares Factory and the given
+// declarations, and imports the packages by the given import lines.
+func hostPageViolations(t *testing.T, rel, pkg, imports, declarations string) []string {
+	t.Helper()
+	root := newDriverRepository(t)
+	writeDriverFile(t, root, rel, "package "+pkg+"\n\n"+imports+"\n\ntype Factory struct{}\n\n"+declarations+"\n")
+	_, violations, err := inspectGoBoundary(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return withoutInventoryDrift(violations)
+}
+
+const (
+	hostPageFile   = "driver/factory.go"
+	hostPageImport = `import semdriver "` + driverSemregModule + `/semreg/v1/driver"`
+	hostPageMethod = "func (f *Factory) PortalContribution(key semdriver.InstanceKey) ([]byte, error) { return nil, nil }"
+	hostPageTerm   = "public API exposes forbidden boundary term Portal"
+)
+
+func TestDriverPackageAcceptsHostPageMethod(t *testing.T) {
+	for name, source := range map[string][2]string{
+		"import alias":       {hostPageImport, hostPageMethod},
+		"import name":        {`import "` + driverSemregModule + `/semreg/v1/driver"`, strings.ReplaceAll(hostPageMethod, "semdriver.", "driver.")},
+		"no parameter names": {hostPageImport, "func (*Factory) PortalContribution(semdriver.InstanceKey) ([]byte, error) { return nil, nil }"},
+		"result names":       {hostPageImport, "func (*Factory) PortalContribution(semdriver.InstanceKey) (document []byte, err error) { return nil, nil }"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if violations := hostPageViolations(t, hostPageFile, "driver", source[0], source[1]); len(violations) != 0 {
+				t.Fatalf("host page method was rejected: %v", violations)
+			}
+		})
+	}
+}
+
+// Each case differs from the admitted method in one property.
+func TestDriverPackageRejectsEveryOtherPortalName(t *testing.T) {
+	signature := func(parameters, results string) string {
+		return "func (*Factory) PortalContribution(" + parameters + ") " + results + " { panic(0) }"
+	}
+	const key, page = "semdriver.InstanceKey", "([]byte, error)"
+	for name, source := range map[string]struct{ file, pkg, imports, declarations string }{
+		"package below driver":     {"driver/sample/sample.go", "sample", hostPageImport, hostPageMethod},
+		"nested package driver":    {"driver/driver/factory.go", "driver", hostPageImport, hostPageMethod},
+		"package outside driver":   {"eebusraw/factory.go", "eebusraw", hostPageImport, hostPageMethod},
+		"module root":              {"factory.go", "eebusruntime", hostPageImport, hostPageMethod},
+		"other name in driver":     {hostPageFile, "driver_test", hostPageImport, hostPageMethod},
+		"function":                 {hostPageFile, "driver", hostPageImport, strings.Replace(hostPageMethod, "(f *Factory) ", "", 1)},
+		"type":                     {hostPageFile, "driver", hostPageImport, "type PortalContribution func(semdriver.InstanceKey) ([]byte, error)"},
+		"variable":                 {hostPageFile, "driver", hostPageImport, "var PortalContribution func(semdriver.InstanceKey) ([]byte, error)"},
+		"constant":                 {hostPageFile, "driver", hostPageImport, "const PortalContribution = 1"},
+		"value receiver":           {hostPageFile, "driver", hostPageImport, strings.Replace(hostPageMethod, "*Factory", "Factory", 1)},
+		"other receiver":           {hostPageFile, "driver", hostPageImport, "type Instance struct{}\n\n" + strings.Replace(hostPageMethod, "*Factory", "*Instance", 1)},
+		"no parameter":             {hostPageFile, "driver", hostPageImport, signature("", page)},
+		"two parameters":           {hostPageFile, "driver", hostPageImport, signature(key+", "+key, page)},
+		"two names, one type":      {hostPageFile, "driver", hostPageImport, signature("first, second "+key, page)},
+		"variadic parameter":       {hostPageFile, "driver", hostPageImport, signature("..."+key, page)},
+		"pointer parameter":        {hostPageFile, "driver", hostPageImport, signature("*"+key, page)},
+		"other contract type":      {hostPageFile, "driver", hostPageImport, signature("semdriver.DriverKind", page)},
+		"local key type":           {hostPageFile, "driver", hostPageImport, "type InstanceKey string\n\n" + signature("InstanceKey", page)},
+		"key of another package":   {hostPageFile, "driver", `import semdriver "` + driverSemregModule + `/semreg/v1"`, hostPageMethod},
+		"key without its import":   {hostPageFile, "driver", "", hostPageMethod},
+		"no result":                {hostPageFile, "driver", hostPageImport, signature(key, "")},
+		"document only":            {hostPageFile, "driver", hostPageImport, signature(key, "[]byte")},
+		"other document type":      {hostPageFile, "driver", hostPageImport, signature(key, "(string, error)")},
+		"other error type":         {hostPageFile, "driver", hostPageImport, signature(key, "([]byte, bool)")},
+		"results in other order":   {hostPageFile, "driver", hostPageImport, signature(key, "(error, []byte)")},
+		"third result":             {hostPageFile, "driver", hostPageImport, signature(key, "([]byte, error, error)")},
+		"two documents, one type":  {hostPageFile, "driver", hostPageImport, signature(key, "(first, second []byte)")},
+		"longer method name":       {hostPageFile, "driver", hostPageImport, strings.Replace(hostPageMethod, "PortalContribution", "PortalContributions", 1)},
+		"other method name":        {hostPageFile, "driver", hostPageImport, strings.Replace(hostPageMethod, "PortalContribution", "PortalPage", 1)},
+		"beside the host's method": {hostPageFile, "driver", hostPageImport, hostPageMethod + "\n\ntype PortalManifest struct{}"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			violations := hostPageViolations(t, source.file, source.pkg, source.imports, source.declarations)
+			named := slices.DeleteFunc(slices.Clone(violations), func(violation string) bool {
+				return !strings.HasSuffix(violation, hostPageTerm)
+			})
+			if len(named) != 1 {
+				t.Fatalf("want one %q, violations: %v", hostPageTerm, violations)
+			}
+		})
+	}
+}
+
+// The admitted name does not lift the checks of the method's types or imports.
+func TestDriverPackageChecksImportsBesideHostPageMethod(t *testing.T) {
+	for imported, fragment := range map[string]string{
+		"github.com/Project-Helianthus/helianthus-gateway/portal/contributionv1": "gateway",
+		"example.test/registry/internal/eebusstore":                              "internal implementation",
+		driverSemregModule + "/semreg/host":                                      "semreg",
+	} {
+		violations := hostPageViolations(t, hostPageFile, "driver", hostPageImport+"\n\nimport _ \""+imported+"\"", hostPageMethod)
+		if len(violations) != 1 || !strings.Contains(violations[0], fragment) {
+			t.Errorf("import of %s beside the host page method: %v", imported, violations)
+		}
+	}
+}
+
 func newDriverRepository(t *testing.T) string {
 	t.Helper()
 	previousNames := exportInventoryNames

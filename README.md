@@ -293,6 +293,29 @@ and immutable targets; fixtures demonstrate persistence round trips and negative
 states only. Real atomic storage, timeout/cancellation, tombstones, cross-owner
 reconciliation and physical effects remain implementation/integration gates.
 
+## Portal Page Of A Hosted Peer
+
+`Factory.PortalContribution` in [`driver`](./driver/peer_factory_portal.go)
+returns the read-only Portal page of one planned instance in the gateway's
+[contribution format v1](https://github.com/Project-Helianthus/helianthus-gateway/blob/main/docs/architecture/portal-driver-contribution-contract-v1.md).
+The instance key is the contributing driver's identity, so two instances have
+two pages. The page declares the charger quantities this driver can publish,
+grouped by charging point, connector, phase, charging session and vehicle. Each
+field names its SemReg definition, service, read capability and unit. A group's
+`resource_context` is a resource kind, not a resource identifier.
+
+The page holds no resource and no value, and does not change with the peer. The
+host selects both from its semantic read. An absent, unpaired or withdrawn peer,
+and a peer without a charger, therefore leave the page without values. Two
+connectors are two resources of one group. States and texts, such as the
+charging state, are not on the page because the format requires a unit on every
+field. An instance this factory did not plan returns an error.
+
+The page alone does not make the values appear in a host. The driver publishes
+no read service or read capability instance, and no relation from a charging
+station to its charging points or connectors, because a peer does not state that
+relation. A host that selects by lens and capability must resolve both itself.
+
 ## Reproduce From A Clean Public Checkout
 
 ### Prerequisites
