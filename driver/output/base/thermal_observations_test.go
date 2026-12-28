@@ -1,0 +1,495 @@
+package base
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
+	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
+	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
+	"github.com/Project-Helianthus/helianthus-spine-go/model"
+	"github.com/Project-Helianthus/helianthus-spine-go/spine"
+)
+
+const (
+	terminalAir   = "thermal.measurement.terminal_unit_air_temperature"
+	generatorFlow = "thermal.measurement.heat_generator_flow_temperature"
+	terminalType  = "thermal.configuration.ac_type"
+)
+
+// thermalSubject is one synthetic asset with one resource and no other equipment.
+type thermalSubject struct {
+	id, kind, dimension string
+}
+
+var (
+	terminalSubject  = thermalSubject{"resource:unit:01", "resource.terminal_unit", "thermal.dimension.terminal_unit"}
+	generatorSubject = thermalSubject{"resource:generator:01", "resource.heat_generator", "thermal.dimension.heat_generator"}
+)
+
+func (s thermalSubject) asset() string { return "asset:" + s.id }
+
+type thermalReading struct {
+	element      string
+	value        semreg.Value
+	availability semreg.Availability
+}
+
+func reading(element, coefficient string, exponent int32, unit string) thermalReading {
+	return thermalReading{element, quantityValue(coefficient, exponent, unit), semreg.AvailabilityAvailable}
+}
+
+func token(element, name string) thermalReading {
+	value := semreg.Value{Kind: semreg.ValueSymbol, Symbol: &semreg.Symbol{Namespace: semreg.DefinitionID(element), Token: element + "." + name, Known: true}}
+	return thermalReading{element, value, semreg.AvailabilityAvailable}
+}
+
+var thermalPackRef = semreg.PackRef{ID: "helianthus.pack.thermal", Version: "1.0.0"}
+
+// thermalPack declares the thermal pack of the embedded catalog and admits a fact
+// value of the declared kind, unit and vocabulary. The snapshots carry nothing but facts,
+// so every other hook of the embedded nil validator is out of use.
+type thermalPack struct {
+	semreg.PackValidator
+	index  semreg.DefinitionIndex
+	fields map[semreg.DefinitionID]graph.CatalogFieldMetadata
+}
+
+func newThermalPack(catalog *graph.Catalog) thermalPack {
+	pack := thermalPack{index: semreg.DefinitionIndex{
+		Pack: thermalPackRef, Fields: []semreg.DefinitionRef{}, Services: []semreg.DefinitionRef{}, Capabilities: []semreg.DefinitionRef{},
+		Operations: []semreg.DefinitionRef{}, EffectRules: []semreg.DefinitionRef{}, Events: []semreg.DefinitionRef{},
+	}, fields: map[semreg.DefinitionID]graph.CatalogFieldMetadata{}}
+	lists := map[graph.ElementKind]*[]semreg.DefinitionRef{
+		graph.KindFact: &pack.index.Fields, graph.KindService: &pack.index.Services, graph.KindCapability: &pack.index.Capabilities,
+		graph.KindOperation: &pack.index.Operations, graph.KindEffectRule: &pack.index.EffectRules, graph.KindEvent: &pack.index.Events,
+	}
+	for _, element := range catalog.Elements() {
+		list, listed := lists[element.ElementKind]
+		if ref, ok := element.Ref.DefinitionRef(); ok && listed && ref.Pack == thermalPackRef {
+			*list = append(*list, ref)
+		}
+	}
+	for _, list := range lists {
+		slices.SortFunc(*list, func(a, b semreg.DefinitionRef) int { return strings.Compare(string(a.ID), string(b.ID)) })
+	}
+	for _, field := range catalog.FieldMetadata() {
+		if field.Definition.Pack == thermalPackRef {
+			pack.fields[field.Definition.ID] = field
+		}
+	}
+	return pack
+}
+
+func (p thermalPack) Pack() semreg.PackRef                { return p.index.Pack }
+func (p thermalPack) Definitions() semreg.DefinitionIndex { return p.index }
+func (p thermalPack) ValidateFact(key semreg.FactKey, value *semreg.Value) error {
+	field, ok := p.fields[key.FactID]
+	if !ok || value == nil || value.Kind != field.ValueKind {
+		return fmt.Errorf("%s: value %+v is not of the declared kind %q", key.FactID, value, field.ValueKind)
+	}
+	if value.Quantity != nil && (field.Unit.Ref == nil || value.Quantity.Unit != field.Unit.Ref.ID) {
+		return fmt.Errorf("%s: unit %s is not the declared %+v", key.FactID, value.Quantity.Unit, field.Unit.Ref)
+	}
+	if symbol := value.Symbol; symbol != nil {
+		// The pack admits a token with and without its namespace.
+		local := strings.TrimPrefix(symbol.Token, string(symbol.Namespace)+".")
+		if !slices.Contains(field.Symbols.Values, graph.CatalogFieldSymbol{Namespace: symbol.Namespace, Token: local}) {
+			return fmt.Errorf("%s: symbol %s is not declared", key.FactID, symbol.Token)
+		}
+	}
+	return nil
+}
+
+// thermalFeed answers lens reads from the SemReg graph over published snapshots.
+type thermalFeed struct {
+	*feedScript
+	catalog *graph.Catalog
+	store   *graph.CutStore
+
+	membersMu sync.Mutex
+	members   map[semreg.Digest][]semreg.Snapshot
+}
+
+func newThermalFeed(t *testing.T) *thermalFeed {
+	t.Helper()
+	catalog, err := graph.Embedded()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &thermalFeed{feedScript: newFeedScript(graph.CutRef{}), catalog: catalog,
+		store: graph.NewCutStore(nil), members: map[semreg.Digest][]semreg.Snapshot{}}
+}
+
+func (feed *thermalFeed) RetrieveLens(_ context.Context, ref graph.CutRef, request graph.LensRequest) (graph.LensResult, error) {
+	feed.membersMu.Lock()
+	defer feed.membersMu.Unlock()
+	request.CutID, request.Members, request.NotIncluded = &ref.CutID, feed.members[ref.CutID], ref.NotIncluded
+	return graph.RetrieveLens(feed.store, feed.catalog, request, semreg.EvaluationContext{
+		EvaluatedAt: thermalWall, EvaluateMonotonic: thermalClock,
+	})
+}
+
+func (feed *thermalFeed) publish(t *testing.T, completeness graph.Completeness, gaps []graph.NotIncludedAsset, subject thermalSubject, readings ...thermalReading) semdriver.SemanticCut {
+	t.Helper()
+	snapshot := thermalSnapshot(t, feed.catalog, subject, readings)
+	cut, err := graph.AssembleCut([]semreg.Snapshot{snapshot}, feed.catalog, completeness)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feed.membersMu.Lock()
+	defer feed.membersMu.Unlock()
+	feed.members[cut.ID()] = []semreg.Snapshot{snapshot}
+	if err := feed.store.Retain(cut, feed.members[cut.ID()], feed.catalog); err != nil {
+		t.Fatal(err)
+	}
+	return semdriver.SemanticCut{Ref: graph.CutRef{CutID: cut.ID(), Completeness: completeness, NotIncluded: gaps}}
+}
+
+var (
+	thermalWall  = semreg.TimePoint{UnixNanoseconds: "1700000000000000000", ClockID: "clock.utc", UncertaintyNS: "0"}
+	thermalClock = semreg.MonotonicPoint{ClockEpochID: "clock-epoch:thermal", Nanoseconds: "1000"}
+)
+
+func thermalEvidence(label string) semreg.EvidenceRef {
+	sum := sha256.Sum256([]byte(label))
+	return semreg.EvidenceRef{Owner: "owner.test", Kind: "evidence.test", Digest: semreg.Digest("sha256:" + hex.EncodeToString(sum[:])),
+		Contract: "test.evidence/v1", Access: semreg.EvidenceAccessPublic, Redaction: semreg.RedactionNone}
+}
+
+func thermalSnapshot(t *testing.T, catalog *graph.Catalog, subject thermalSubject, readings []thermalReading) semreg.Snapshot {
+	t.Helper()
+	asset, resource := semreg.AssetID(subject.asset()), semreg.ResourceID(subject.id)
+	source, epoch, binding := semreg.SourceID("source:thermal"), semreg.SourceEpochID("source-epoch:thermal"), semreg.NativeBindingID("binding:thermal")
+	generation, slot := semreg.Uint64("1"), "slot"
+	batch := semreg.PublicationBatch{
+		Contract: semreg.ContractKernelV1, BatchID: "batch:thermal:1", AssetID: asset, SourceID: source, SourceEpochID: epoch,
+		DriverGeneration: generation, Sequence: "1", ExpectedSemanticRevision: "0", ObservedAt: thermalWall,
+		SourceUpserts: []semreg.SourceDescriptor{{
+			SourceID: source, SourceEpochID: epoch, ProtocolID: "protocol.test", ProfileID: "profile.test", ProfileVersion: "1",
+			RegistryEvidence: thermalEvidence("registry"), StartedAt: thermalWall, State: semreg.SourceCurrent, Revision: "1",
+		}},
+		SourceRetirements: []semreg.SourceEpochID{},
+		BindingUpserts: []semreg.NativeBinding{{
+			BindingID: binding, AssetID: asset, SourceID: source, SourceEpochID: epoch, DriverGeneration: generation,
+			NativeResource: thermalEvidence("native"), State: semreg.BindingCurrent, Revision: "1",
+		}},
+		IdentityLinkUpserts: []semreg.IdentityLink{{
+			AssetID: asset, BindingID: binding, State: semreg.LinkQualified, Basis: []semreg.EvidenceRef{thermalEvidence("link")}, Revision: "1", Resource: &resource,
+		}},
+		ResourceUpserts: []semreg.Resource{{
+			ResourceID: resource, Kind: semreg.DefinitionID(subject.kind), State: semreg.ResourceCurrent, Revision: "1",
+			Anchor: semreg.ResourceAnchor{Class: semreg.AnchorEquipment, Basis: semreg.AnchorOperatorSlot, Slot: &slot, Evidence: []semreg.EvidenceRef{thermalEvidence("anchor")}},
+			Origin: semreg.OriginRef{OriginID: "origin:operator:slot", Kind: semreg.OriginOperator, Evidence: []semreg.EvidenceRef{thermalEvidence("origin")}},
+		}},
+		FactUpserts: []semreg.FactCandidate{}, FactWithdrawals: []semreg.CandidateID{},
+		ServiceUpserts: []semreg.ServiceInstance{}, ServiceWithdrawals: []semreg.ServiceInstanceID{},
+		CapabilityUpserts: []semreg.CapabilityInstance{}, CapabilityWithdrawals: []semreg.CapabilityInstanceID{},
+		GenerationFences: []semreg.GenerationFence{},
+	}
+	for _, item := range readings {
+		quality := promotedQuality()
+		quality.Reasons = []semreg.DefinitionID{}
+		quality.Availability = item.availability
+		value := item.value
+		batch.FactUpserts = append(batch.FactUpserts, semreg.FactCandidate{
+			CandidateID: semreg.CandidateID("candidate:" + item.element),
+			Key: semreg.FactKey{PackID: thermalPackRef.ID, PackVersion: thermalPackRef.Version, FactID: semreg.DefinitionID(item.element),
+				Dimensions: []semreg.Dimension{{ID: semreg.DefinitionID(subject.dimension), Value: textValue(subject.id)}}},
+			Value: &value, Quality: quality, Revision: "1",
+			Times:           semreg.Times{ReceivedAt: thermalWall, ReceiptMonotonic: thermalClock, EvaluatedAt: thermalWall, EvaluateMonotonic: thermalClock},
+			FreshnessPolicy: semreg.FreshnessPolicy{PolicyID: "policy:fresh", Version: "1.0.0", FreshForNS: "30000000000", RetainForNS: "100000000000", MaxWallUncertaintyNS: "0"},
+			BindingID:       &binding, SourceEpochID: &epoch, DriverGeneration: &generation,
+			Origin: semreg.OriginRef{OriginID: semreg.OriginID("origin:" + item.element), Kind: semreg.OriginNativeObservation,
+				SourceID: &source, SourceEpochID: &epoch, BindingID: &binding, Evidence: []semreg.EvidenceRef{thermalEvidence("origin-" + item.element)}},
+			Evidence: []semreg.EvidenceRef{thermalEvidence("fact-" + item.element)},
+		})
+	}
+	slices.SortFunc(batch.FactUpserts, func(a, b semreg.FactCandidate) int {
+		if a.CandidateID < b.CandidateID {
+			return -1
+		}
+		return 1
+	})
+	digest, err := batch.ComputedDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch.BatchDigest = digest
+	kernel, err := semreg.NewGraphPublicationKernel(asset, catalog, newThermalPack(catalog))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, _, err := kernel.Apply(batch, thermalClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snapshot
+}
+
+type thermalStage struct {
+	binding *eebusruntime.OutputBinding
+	device  spineapi.DeviceLocalInterface
+	feed    *thermalFeed
+	output  *Output
+	session *outputSession
+}
+
+func newThermalStage(t *testing.T) *thermalStage {
+	t.Helper()
+	node, device := openFeedNodeAndDevice(t, 4783, feedTokenB)
+	binding := newFeedBinding(t, t.TempDir(), node)
+	return &thermalStage{binding: binding, device: device, feed: newThermalFeed(t), output: New(binding, true, nil), session: newOutputSession(nil)}
+}
+
+func (stage *thermalStage) apply(t *testing.T, completeness graph.Completeness, gaps []graph.NotIncludedAsset, subject thermalSubject, readings ...thermalReading) {
+	t.Helper()
+	cut := stage.feed.publish(t, completeness, gaps, subject, readings...)
+	if err := stage.output.applyCut(context.Background(), stage.feed, cut, stage.session, false); err != nil {
+		t.Fatal(err)
+	}
+	if note := stage.output.Reason().Note; note != "" {
+		t.Fatalf("lens read: %s", note)
+	}
+}
+
+func (stage *thermalStage) kind(subject thermalSubject) string {
+	if !stage.binding.EntityPresent(subject.id) {
+		return ""
+	}
+	types := stage.binding.EntityTypes()
+	return types[len(types)-1]
+}
+
+func sensorRow(t *testing.T, device spineapi.DeviceLocalInterface, address string) (model.MeasurementDescriptionDataType, model.MeasurementDataType) {
+	t.Helper()
+	entity := publicationEntity(t, device, address)
+	server := entity.FeatureOfTypeAndRole(model.FeatureTypeTypeMeasurement, model.RoleTypeServer)
+	if entity.EntityType() != model.EntityTypeTypeTemperatureSensor || len(entity.Address().Entity) != 1 || server == nil {
+		t.Fatalf("entity %s at %v has measurement server %v", entity.EntityType(), entity.Address().Entity, server)
+	}
+	descriptions, _ := spine.LocalFeatureDataCopyOfType[*model.MeasurementDescriptionListDataType](server, model.FunctionTypeMeasurementDescriptionListData)
+	values, _ := spine.LocalFeatureDataCopyOfType[*model.MeasurementListDataType](server, model.FunctionTypeMeasurementListData)
+	if descriptions == nil || len(descriptions.MeasurementDescriptionData) != 1 || values == nil || len(values.MeasurementData) != 1 {
+		t.Fatalf("incomplete measurement: %v, %v", descriptions, values)
+	}
+	return descriptions.MeasurementDescriptionData[0], values.MeasurementData[0]
+}
+
+func celsius(value float64) *float64 { return &value }
+
+// servedValue is the value of the only temperature sensor of the device.
+func servedValue(device spineapi.DeviceLocalInterface) *float64 {
+	for _, entity := range device.Entities() {
+		if entity.EntityType() != model.EntityTypeTypeTemperatureSensor {
+			continue
+		}
+		server := entity.FeatureOfTypeAndRole(model.FeatureTypeTypeMeasurement, model.RoleTypeServer)
+		if server == nil {
+			return nil
+		}
+		values, _ := spine.LocalFeatureDataCopyOfType[*model.MeasurementListDataType](server, model.FunctionTypeMeasurementListData)
+		if values == nil || len(values.MeasurementData) != 1 || values.MeasurementData[0].Value == nil {
+			return nil
+		}
+		return celsius(values.MeasurementData[0].Value.GetValue())
+	}
+	return nil
+}
+
+func TestThermalObservationIsServedOnItsOwnSubject(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		subject   thermalSubject
+		element   string
+		scope     model.ScopeTypeType
+		neighbour []thermalReading
+	}{
+		{"terminal unit", terminalSubject, terminalAir, "", []thermalReading{
+			token(terminalType, "cooling_inverter"), token("thermal.mode.terminal_unit", "cool"),
+			reading("thermal.measurement.terminal_unit_humidity", "45", -2, "unit.ratio"),
+		}},
+		{"heat generator without a regulator", generatorSubject, generatorFlow, model.ScopeTypeTypeFlowTemperature, []thermalReading{
+			token("thermal.status.heat_generator_operation", "active"),
+			reading("thermal.measurement.heat_generator_return_temperature", "31015", -2, "unit.kelvin"),
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stage := newThermalStage(t)
+			cut := func(extra ...thermalReading) semdriver.SemanticCut {
+				return stage.feed.publish(t, graph.CutComplete, nil, tc.subject, append(slices.Clone(tc.neighbour), extra...)...)
+			}
+			stage.feed.push(cut(reading(tc.element, "29515", -2, "unit.kelvin")))
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- stage.output.StartOutput(ctx, stage.feed, nil) }()
+			defer func() { cancel(); <-done }()
+
+			serves := func(want *float64) func() bool {
+				return func() bool { return reflect.DeepEqual(servedValue(stage.device), want) }
+			}
+			waitUntil(t, serves(celsius(22)))
+			address := stage.binding.EntityAddress(tc.subject.id)
+			description, value := sensorRow(t, stage.device, address)
+			if *description.Unit != model.UnitOfMeasurementTypedegC || *description.MeasurementType != model.MeasurementTypeTypeTemperature {
+				t.Fatalf("description %+v", description)
+			}
+			if tc.scope == "" && description.ScopeType != nil || tc.scope != "" && (description.ScopeType == nil || *description.ScopeType != tc.scope) {
+				t.Fatalf("scope %v, want %q", description.ScopeType, tc.scope)
+			}
+			if value.Value == nil || value.Value.GetValue() != 22 || value.ValueSource == nil || *value.ValueSource != model.MeasurementValueSourceTypeMeasuredValue {
+				t.Fatalf("value %+v", value)
+			}
+			if types := stage.binding.EntityTypes(); !slices.Equal(types, []string{"CEM", "TemperatureSensor"}) {
+				t.Fatalf("the single subject produced entities %v", types)
+			}
+
+			invalid := reading(tc.element, "29515", -2, "unit.kelvin")
+			invalid.availability = semreg.AvailabilityUnavailable
+			stage.feed.push(cut(invalid))
+			waitUntil(t, serves(nil))
+			waitUntil(t, func() bool {
+				line, _ := lineByID(stage.output.Reason(), tc.subject.id)
+				return line.Announced && slices.Contains(line.Losses, tc.element)
+			})
+			if _, value = sensorRow(t, stage.device, address); value.Value != nil || *value.ValueState != model.MeasurementValueStateTypeError {
+				t.Fatalf("unavailable reading kept %+v", value)
+			}
+			stage.feed.push(cut(reading(tc.element, "29815", -2, "unit.kelvin")))
+			waitUntil(t, serves(celsius(25)))
+
+			// The neighbouring facts of the subject alone name no temperature.
+			stage.feed.push(cut())
+			waitUntil(t, func() bool { return withdrawn(stage.output.Reason(), tc.subject.id) })
+			if stage.binding.EntityPresent(tc.subject.id) || !slices.Equal(stage.binding.EntityTypes(), []string{"CEM"}) {
+				t.Fatalf("withdrawn reading left %v", stage.binding.EntityTypes())
+			}
+			stage.feed.push(cut(reading(tc.element, "29515", -2, "unit.kelvin")))
+			waitUntil(t, serves(celsius(22)))
+			if again := stage.binding.EntityAddress(tc.subject.id); again != address {
+				t.Fatalf("returned at %q, want %q", again, address)
+			}
+			sensorRow(t, stage.device, address)
+		})
+	}
+}
+
+func TestIncompleteCutKeepsThermalObservation(t *testing.T) {
+	for _, tc := range []struct {
+		subject thermalSubject
+		element string
+	}{{terminalSubject, terminalAir}, {generatorSubject, generatorFlow}} {
+		for name, state := range map[string]struct {
+			completeness graph.Completeness
+			gaps         []graph.NotIncludedAsset
+		}{
+			"partial":        {graph.CutPartial, nil},
+			"omitted source": {graph.CutComplete, oneGap("asset:other", graph.NotIncludedSourceUnavailable)},
+		} {
+			t.Run(tc.subject.kind+" "+name, func(t *testing.T) {
+				stage := newThermalStage(t)
+				stage.apply(t, state.completeness, state.gaps, tc.subject)
+				if stage.binding.EntityAddress(tc.subject.id) != "" {
+					t.Fatal("a cut without a reading announced a sensor")
+				}
+				stage.apply(t, graph.CutComplete, nil, tc.subject, reading(tc.element, "29515", -2, "unit.kelvin"))
+				stage.apply(t, state.completeness, state.gaps, tc.subject)
+				if _, value := sensorRow(t, stage.device, stage.binding.EntityAddress(tc.subject.id)); value.Value == nil || value.Value.GetValue() != 22 {
+					t.Fatalf("incomplete cut replaced the last reading with %+v", value)
+				}
+				stage.apply(t, graph.CutComplete, nil, tc.subject)
+				if stage.binding.EntityPresent(tc.subject.id) {
+					t.Fatal("complete cut without the reading kept the sensor")
+				}
+			})
+		}
+	}
+}
+
+func TestTerminalUnitFollowsItsHeatPumpClassification(t *testing.T) {
+	air := reading(terminalAir, "29515", -2, "unit.kelvin")
+	heatPump := token(terminalType, "heat_pump_inverter")
+	gap := oneGap("asset:other", graph.NotIncludedSourceUnavailable)
+	stage := newThermalStage(t)
+	expect := func(step, want string) {
+		t.Helper()
+		if got := stage.kind(terminalSubject); got != want {
+			t.Fatalf("%s: entity %q, want %q: %+v", step, got, want, stage.output.Reason())
+		}
+		if addresses := stage.binding.EntityAddresses(); !slices.Equal(addresses, []string{"cem", "a"}) {
+			t.Fatalf("%s: addresses %v", step, addresses)
+		}
+	}
+	stage.apply(t, graph.CutComplete, nil, terminalSubject, air)
+	expect("unclassified", "TemperatureSensor")
+	stage.apply(t, graph.CutComplete, nil, terminalSubject, air, heatPump)
+	expect("classified", "HeatPumpAppliance")
+	for _, completeness := range []graph.Completeness{graph.CutComplete, graph.CutPartial} {
+		stage.apply(t, completeness, gap, terminalSubject, air)
+		expect("classification in an omitted source", "HeatPumpAppliance")
+		stage.apply(t, completeness, gap, terminalSubject)
+		expect("classification and reading in an omitted source", "HeatPumpAppliance")
+	}
+	stage.apply(t, graph.CutPartial, gap, terminalSubject, air, token(terminalType, "cooling_inverter"))
+	expect("reclassified", "TemperatureSensor")
+	sensorRow(t, stage.device, "a")
+	stage.apply(t, graph.CutComplete, nil, terminalSubject)
+	expect("no reading", "")
+	stage.apply(t, graph.CutComplete, nil, terminalSubject, heatPump)
+	expect("classified after withdrawal", "HeatPumpAppliance")
+	stage.apply(t, graph.CutComplete, nil, terminalSubject, air)
+	expect("classification withdrawn", "TemperatureSensor")
+	for _, name := range []string{"heat_pump_fixed", "heat_pump_inverter"} {
+		local := token(terminalType, name)
+		local.value.Symbol.Token = name
+		stage.apply(t, graph.CutComplete, nil, terminalSubject, air, local)
+		expect("local token "+name, "HeatPumpAppliance")
+		stage.apply(t, graph.CutComplete, nil, terminalSubject, air)
+		expect("withdrawn "+name, "TemperatureSensor")
+	}
+}
+
+func TestThermalObservationMatchesElementAndSubject(t *testing.T) {
+	quantity := func(element, dimension, id string) graph.LensFact {
+		fact := powerFact(id, "", "0", "1.0.0")
+		fact.Definition.ID = semreg.DefinitionID(element)
+		fact.Key.FactID = fact.Definition.ID
+		fact.Key.Dimensions = []semreg.Dimension{{ID: semreg.DefinitionID(dimension), Value: textValue(id)}}
+		fact.Candidates[0].Value = quantityPointer("29515", -2, "unit.kelvin")
+		return fact
+	}
+	for _, tc := range []struct {
+		name, kind, element, dimension, id, want string
+	}{
+		{"terminal unit", terminalSubject.kind, terminalAir, terminalSubject.dimension, "unit", "terminal unit temperature"},
+		{"heat generator", generatorSubject.kind, generatorFlow, generatorSubject.dimension, "unit", "heat generator temperature"},
+		{"other element of the unit", terminalSubject.kind, "thermal.measurement.coil_temperature", terminalSubject.dimension, "unit", ""},
+		{"other element of the generator", generatorSubject.kind, "thermal.measurement.heat_generator_return_temperature", generatorSubject.dimension, "unit", ""},
+		{"other dimension", terminalSubject.kind, terminalAir, "thermal.dimension.zone", "unit", ""},
+		{"other subject", terminalSubject.kind, terminalAir, terminalSubject.dimension, "neighbour", ""},
+		{"generator reading on a unit", terminalSubject.kind, generatorFlow, generatorSubject.dimension, "unit", ""},
+		{"unit reading on a generator", generatorSubject.kind, terminalAir, terminalSubject.dimension, "unit", ""},
+		{"thermal store", "resource.thermal_store", generatorFlow, generatorSubject.dimension, "unit", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			read := []graph.LensFact{quantity(tc.element, tc.dimension, tc.id)}
+			family, facts := familyFacts(tc.kind, "unit", nil, read, true)
+			if family != tc.want || (len(facts) == 1) != (tc.want != "") {
+				t.Fatalf("family %q with %d facts, want %q", family, len(facts), tc.want)
+			}
+		})
+	}
+	zone, _ := familyFacts("resource.zone", "unit", nil, []graph.LensFact{quantity(generatorFlow, generatorSubject.dimension, "unit")}, true)
+	if zone != "heating zone" {
+		t.Fatalf("zone family %q", zone)
+	}
+}

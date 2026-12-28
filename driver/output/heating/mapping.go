@@ -29,6 +29,15 @@ var measurements = []measurementRow{
 	{circuit, "thermal.measurement.circuit_flow_temperature", "thermal.dimension.circuit", model.ScopeTypeTypeFlowTemperature, ""},
 }
 
+// sensorObservations are readings of equipment on a sensor entity of its own.
+// No eeBUS use case names them, so the entity announces the measurement alone.
+// The air reading has no scope: the available air scopes are the room and the
+// outside, and a terminal unit states neither.
+var sensorObservations = []measurementRow{
+	{outdoor, "thermal.measurement.terminal_unit_air_temperature", "thermal.dimension.terminal_unit", "", model.CommodityTypeTypeAir},
+	{outdoor, "thermal.measurement.heat_generator_flow_temperature", "thermal.dimension.heat_generator", model.ScopeTypeTypeFlowTemperature, ""},
+}
+
 type settingRow struct {
 	element, operation, capability, scenario string
 }

@@ -60,7 +60,7 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 		return preparedCut{omissions: omissionsOf(ref, hierarchy.Cut, composition.Cut)}, errCutMismatch
 	}
 	body := unionBodies(hierarchy, composition)
-	classifications, cuts, err := readThermalClassification(ctx, input, ref, body.resources, hierarchy.Cut, composition.Cut)
+	thermalFacts, cuts, err := readThermalFacts(ctx, input, ref, body.resources, hierarchy.Cut, composition.Cut)
 	omissions := omissionsOf(cuts...)
 	if err != nil {
 		return preparedCut{omissions: omissions}, err
@@ -98,15 +98,11 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 	for _, resource := range current {
 		kind := string(resource.Resource.Kind)
 		id := string(resource.Resource.ResourceID)
-		facts := factsFor(body.facts, id, omitted)
-		classification := facts
-		if kind == "resource.terminal_unit" {
-			classification = factsFor(classifications[resource.Resource.ResourceID], id, omitted)
-		}
-		family := familyFor(kind, id, classification)
+		observed := factsFor(thermalFacts[resource.Resource.ResourceID], id, omitted)
+		family, facts := familyFacts(kind, id, factsFor(body.facts, id, omitted), observed, observationsComplete)
 		if family == "" {
-			if kind == "resource.thermal_system" && !observationsComplete {
-				// The outdoor reading may belong to a source omitted from the cut.
+			if _, thermal := thermalObservations[kind]; (thermal || kind == "resource.thermal_system") && !observationsComplete {
+				// The reading may belong to a source omitted from the cut.
 				prepared.seen[id] = struct{}{}
 			}
 			continue

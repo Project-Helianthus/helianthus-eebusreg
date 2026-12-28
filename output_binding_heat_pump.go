@@ -69,6 +69,32 @@ func (b *OutputBinding) recordGaps(resourceID string, loss []string) {
 	b.gaps[resourceID] = append([]string(nil), loss...)
 }
 
+const (
+	familyHeatPump                 = "heat pump"
+	familyTerminalUnitTemperature  = "terminal unit temperature"
+	familyHeatGeneratorTemperature = "heat generator temperature"
+	terminalUnitTypeElement        = "thermal.configuration.ac_type"
+)
+
+// admitTerminalUnit lets a terminal unit change between its heat pump and its
+// sensor entity when its classification changes. The entity of the other kind
+// is removed and the stored address stays. A result that does not know the
+// classification leaves an existing heat pump in place.
+func (b *OutputBinding) admitTerminalUnit(result LensResult) bool {
+	entity, known := b.byResource[result.ResourceID]
+	if !known || entity.kind == outputEntityKinds[result.Family] {
+		return true
+	}
+	if !entity.withdrawn {
+		if slices.Contains(result.MissingElements, terminalUnitTypeElement) || b.removeEntity(b.node, result.ResourceID) != nil {
+			return false
+		}
+	}
+	delete(b.byResource, result.ResourceID)
+	b.order = slices.DeleteFunc(b.order, func(id string) bool { return id == result.ResourceID })
+	return true
+}
+
 type heatingTemperatureFact = struct {
 	Element   string
 	Value     semreg.Value
@@ -76,7 +102,11 @@ type heatingTemperatureFact = struct {
 }
 
 func publishesHeatingTemperature(family string) bool {
-	return family == "room" || family == "dhw" || family == "outdoor temperature"
+	switch family {
+	case "room", "dhw", "outdoor temperature", familyTerminalUnitTemperature, familyHeatGeneratorTemperature:
+		return true
+	}
+	return false
 }
 
 func (b *OutputBinding) serveHeatingTemperature(result LensResult) error {

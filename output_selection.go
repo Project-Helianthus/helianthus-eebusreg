@@ -206,6 +206,8 @@ func (b *OutputBinding) admitted(result LensResult) bool {
 		return b.parentAdmitted(result, "Inverter")
 	case "ev":
 		return b.parentAdmitted(result, "EVSE")
+	case familyHeatPump, familyTerminalUnitTemperature:
+		return b.admitTerminalUnit(result)
 	default:
 		return true
 	}
@@ -216,7 +218,8 @@ var outputEntityKinds = map[string]string{
 	"pv string": "PV String", "battery": "Battery", "grid": "GridConnectionPointOfPremises",
 	"charger": "EVSE", "ev": "EV", "meter": "SubMeterElectricity",
 	"heating circuit": "HeatingCircuit", "heating zone": "HeatingZone", "room": "HVACRoom",
-	"dhw": "DHWCircuit", "outdoor temperature": "TemperatureSensor", "heat pump": "HeatPumpAppliance",
+	"dhw": "DHWCircuit", "outdoor temperature": "TemperatureSensor", familyHeatPump: "HeatPumpAppliance",
+	familyTerminalUnitTemperature: "TemperatureSensor", familyHeatGeneratorTemperature: "TemperatureSensor",
 }
 
 func publishedFamily(result LensResult) bool {

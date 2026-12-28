@@ -215,7 +215,10 @@ func publishMeasurement(entity spineapi.EntityLocalInterface, row measurementRow
 	id := temperatureMeasurementID
 	description := model.MeasurementDescriptionDataType{
 		MeasurementId: &id, MeasurementType: ptr(model.MeasurementTypeTypeTemperature),
-		Unit: ptr(celsius), ScopeType: &row.scope,
+		Unit: ptr(celsius),
+	}
+	if row.scope != "" {
+		description.ScopeType = &row.scope
 	}
 	if row.commodity != "" {
 		description.CommodityType = &row.commodity
