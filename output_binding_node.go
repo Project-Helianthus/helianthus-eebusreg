@@ -1,9 +1,10 @@
 package eebusruntime
 
 import (
+	"errors"
 	"slices"
+	"strings"
 
-	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/heating"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 )
 
@@ -44,25 +45,28 @@ func (b *OutputBinding) reconcileOutputSubscriptions() {
 	}
 }
 
-const roomTemperatureElement = "thermal.room.measurement_air_temperature"
-
-// endsOnlyRoomTemperature reports a room whose cut omits its parent and holds
-// nothing about it except that its temperature ended.
-func endsOnlyRoomTemperature(result LensResult) bool {
-	return result.Family == "room" && result.RetainParent && !result.Overlapping &&
-		len(result.Facts) == 1 && result.Facts[0].Element == roomTemperatureElement && result.Facts[0].Value.Kind == "" &&
-		!slices.ContainsFunc(result.MissingElements, func(element string) bool { return element != roomTemperatureElement })
+// serveHeating renders the observations and the write routes of this cut. If
+// the cut says nothing about the setpoints, the last ones stay readable while
+// their configuration leaves with its route.
+func (b *OutputBinding) serveHeating(result LensResult) error {
+	node, ok := b.node.(*eebusfacade.OutputNode)
+	if !ok {
+		return b.serveHeatingTemperature(result)
+	}
+	address := b.byResource[result.ResourceID].address
+	if b.omitsSetpoints(result) {
+		return errors.Join(node.HoldSetpoints(address), b.serveHeatingTemperature(result))
+	}
+	return errors.Join(b.serveHeatingTemperature(result), node.ReleaseSetpoints(address))
 }
 
-// endRoomTemperature clears the temperature and leaves the modes and setpoints
-// of the room as they are. A later rebuild of the entity renders all of it
-// without the ended temperature.
-func (b *OutputBinding) endRoomTemperature(result LensResult) error {
-	entity := b.byResource[result.ResourceID]
-	entity.heatingFacts = retainScopedFacts(entity.heatingFacts, result.Facts)
-	entity.render = func() error { return b.serveHeatingTemperature(result) }
-	b.byResource[result.ResourceID] = entity
-	loss, err := heating.ServeTemperature(b.node, entity.address, []heatingTemperatureFact{{Element: roomTemperatureElement}})
-	b.recordGaps(result.ResourceID, loss)
-	return err
+func (b *OutputBinding) omitsSetpoints(result LensResult) bool {
+	feed, ok := b.retainedSession().operations.(interface{ RoomSetpointsFor(string) any })
+	if !ok || result.Overlapping || slices.ContainsFunc(result.Facts, func(fact LensFact) bool {
+		return fact.Value.Kind == "" && strings.Contains(fact.Element, ".setpoint_")
+	}) {
+		return false
+	}
+	cut, ok := feed.RoomSetpointsFor(result.ResourceID).(eebusfacade.RoomSetpointCut)
+	return ok && len(cut.Cohorts) == 0 && !cut.ScalarAttempted
 }

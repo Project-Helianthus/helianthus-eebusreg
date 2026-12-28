@@ -3,6 +3,7 @@ package base
 import (
 	"context"
 	"errors"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -41,11 +42,17 @@ type appliedResource struct {
 }
 
 // servedReading names the resource whose fact supplied a reading, and the
-// assets that held this fact. The state of charge of a battery is a fact of
-// its pack.
+// facts that the output selected for it. The state of charge of a battery is
+// a fact of its pack.
 type servedReading struct {
 	resource string
-	assets   []string
+	supplies []suppliedFact
+}
+
+// suppliedFact is the value of one selected fact and the asset that held it.
+type suppliedFact struct {
+	asset string
+	value semreg.Value
 }
 
 type readingScope struct {
@@ -207,7 +214,7 @@ func (o *Output) StartOutput(ctx context.Context, input semdriver.SemanticInput,
 
 func (o *Output) applyCut(ctx context.Context, input semdriver.SemanticInput, cut semdriver.SemanticCut, session *outputSession, live bool) error {
 	session.current.Store(nil)
-	reads := &lensReads{SemanticInput: input, unavailable: map[resourceReading]struct{}{}}
+	reads := &lensReads{SemanticInput: input, unavailable: map[resourceReading]struct{}{}, supplies: map[resourceReading][]suppliedFact{}}
 	prepared, err := prepareCut(ctx, reads, cut.Ref, o.enabled)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -217,7 +224,9 @@ func (o *Output) applyCut(ctx context.Context, input semdriver.SemanticInput, cu
 		return nil
 	}
 	prepared.include(reads, cut.Ref)
-	o.retireReadings(&prepared, captureFacts(cut, prepared.omissions, reads.unavailable))
+	captured := captureFacts(cut, prepared.omissions, reads.unavailable)
+	captured.supplies = reads.supplies
+	o.retireReadings(&prepared, captured)
 	// Record the prepared lines before Apply. Apply is the long section that
 	// makes entity addresses visible, and a reader of those addresses must
 	// already see this cut's member sum. The second record settles losses
@@ -298,9 +307,7 @@ func (o *Output) record(prepared preparedCut, losses [][]string, settle bool) {
 					continue
 				}
 				_, ended := prepared.ended[id]
-				if !ended && (prepared.partial || omissionHas(prepared.omissions, applied.asset) || slices.ContainsFunc(applied.arrayAssets, func(asset string) bool {
-					return omissionHas(prepared.omissions, asset)
-				})) {
+				if !ended && prepared.retains(applied) {
 					continue
 				}
 				lines, _ = o.withdrawBranch(state, id, lines)
@@ -323,6 +330,14 @@ func (o *Output) record(prepared preparedCut, losses [][]string, settle bool) {
 			Omissions: append([]AssetGap(nil), prepared.omissions...),
 			Note:      prepared.note,
 		}
+	})
+}
+
+// retains reports whether a resource that the cut does not hold stays served,
+// because the cut could not reach every source of it.
+func (prepared *preparedCut) retains(applied appliedResource) bool {
+	return prepared.partial || omissionHas(prepared.omissions, applied.asset) || slices.ContainsFunc(applied.arrayAssets, func(asset string) bool {
+		return omissionHas(prepared.omissions, asset)
 	})
 }
 
@@ -428,6 +443,8 @@ type capturedFacts struct {
 	snapshots   map[string]*semreg.Snapshot
 	held        map[resourceReading][]heldFact
 	unavailable map[resourceReading]struct{}
+	omissions   []AssetGap
+	supplies    map[resourceReading][]suppliedFact
 	packs       map[string]string
 }
 
@@ -437,6 +454,7 @@ type lensReads struct {
 	cuts        []graph.CutRef
 	topology    []graph.LensResult
 	unavailable map[resourceReading]struct{}
+	supplies    map[resourceReading][]suppliedFact
 }
 
 func (reads *lensReads) RetrieveLens(ctx context.Context, ref graph.CutRef, request graph.LensRequest) (graph.LensResult, error) {
@@ -457,6 +475,9 @@ func (reads *lensReads) RetrieveLens(ctx context.Context, ref graph.CutRef, requ
 		if candidate == nil || element == "thermal.dhw.one_time_overrun" &&
 			(candidate.Quality.Assertion != semreg.AssertionObserved || effectiveFreshness(fact, candidate) != semreg.FreshnessFresh) {
 			reads.unavailable[resourceReading{string(fact.Subject), scopeOf(element, fact.Key)}] = struct{}{}
+		} else {
+			reading := resourceReading{string(fact.Subject), scopeOf(element, fact.Key)}
+			reads.supplies[reading] = append(reads.supplies[reading], suppliedFact{string(fact.AssetID), *candidate.Value})
 		}
 	}
 	return page, nil
@@ -532,6 +553,7 @@ func captureFacts(cut semdriver.SemanticCut, omissions []AssetGap, unavailable m
 		snapshots:   map[string]*semreg.Snapshot{},
 		held:        map[resourceReading][]heldFact{},
 		unavailable: unavailable,
+		omissions:   omissions,
 	}
 	for index := range cut.Snapshots {
 		snapshot := &cut.Snapshots[index]
@@ -560,15 +582,22 @@ func captureFacts(cut semdriver.SemanticCut, omissions []AssetGap, unavailable m
 	return captured
 }
 
-func (c *capturedFacts) sourceOf(resource string, scope readingScope) servedReading {
+// sourceOf names the fact that supplied the shown value. Several assets can
+// hold a fact with the same key. The output shows the first one in the order
+// of the lens.
+func (c *capturedFacts) sourceOf(resource string, scope readingScope, shown eebusruntime.LensValue) servedReading {
 	source := servedReading{resource: resource}
 	if pack := c.packs[resource]; pack != "" && scope.element == batteryCharge {
 		source.resource = pack
 	}
-	for _, held := range c.held[resourceReading{source.resource, scope}] {
-		if promotedCandidate(held.fact) != nil && !slices.Contains(source.assets, held.asset) {
-			source.assets = append(source.assets, held.asset)
-		}
+	reading := resourceReading{source.resource, scope}
+	index := slices.IndexFunc(c.supplies[reading], func(supply suppliedFact) bool {
+		return reflect.DeepEqual(lensValue(scope.element, supply.value), shown) && slices.ContainsFunc(c.held[reading], func(held heldFact) bool {
+			return held.asset == supply.asset && promotedCandidate(held.fact) != nil
+		})
+	})
+	if index >= 0 {
+		source.supplies = []suppliedFact{c.supplies[reading][index]}
 	}
 	return source
 }
@@ -585,19 +614,28 @@ func (c *capturedFacts) holdsResource(asset, resource string) bool {
 	})
 }
 
-func (c *capturedFacts) holdsReading(resource string, scope readingScope) bool {
-	return slices.ContainsFunc(c.held[resourceReading{resource, scope}], func(held heldFact) bool {
-		return promotedCandidate(held.fact) != nil
+// holdsReading reports whether a selected asset still holds the reading, or
+// another asset holds the same value.
+func (c *capturedFacts) holdsReading(source servedReading, scope readingScope) bool {
+	return slices.ContainsFunc(c.held[resourceReading{source.resource, scope}], func(held heldFact) bool {
+		candidate := promotedCandidate(held.fact)
+		return candidate != nil && slices.ContainsFunc(source.supplies, func(supply suppliedFact) bool {
+			return supply.asset == held.asset || reflect.DeepEqual(supply.value, *candidate.Value)
+		})
 	})
+}
+
+func (c *capturedFacts) omitsSource(source servedReading) bool {
+	return slices.ContainsFunc(source.supplies, func(supply suppliedFact) bool { return omissionHas(c.omissions, supply.asset) })
 }
 
 func (c *capturedFacts) endedReading(source servedReading, scope readingScope) bool {
 	if _, unavailable := c.unavailable[resourceReading{source.resource, scope}]; unavailable {
 		return true
 	}
-	return len(source.assets) != 0 && !slices.ContainsFunc(source.assets, func(asset string) bool {
-		return c.snapshots[asset] == nil
-	}) && !c.holdsReading(source.resource, scope)
+	return len(source.supplies) != 0 && !slices.ContainsFunc(source.supplies, func(supply suppliedFact) bool {
+		return c.snapshots[supply.asset] == nil
+	}) && !c.holdsReading(source, scope)
 }
 
 // missingReading reports an unphased reading that the lens holds on another
@@ -612,6 +650,14 @@ func (c *capturedFacts) missingReading(missing []string, scope readingScope) boo
 		}
 	}
 	return false
+}
+
+// clearsOnlyEndedReadings reports whether the output of a family keeps the
+// readings that an update leaves out, so that one reading can end alone. A
+// charger replaces all its readings, a vehicle needs its connector and a heat
+// pump serves no reading.
+func clearsOnlyEndedReadings(family string) bool {
+	return family != "charger" && family != "ev" && family != "heat pump"
 }
 
 func (o *Output) retireReadings(prepared *preparedCut, captured *capturedFacts) {
@@ -642,8 +688,12 @@ func (o *Output) retireReadings(prepared *preparedCut, captured *capturedFacts) 
 			if _, retained := prepared.seen[id]; !retained {
 				if applied.captured && captured.snapshots[applied.asset] != nil && !captured.holdsResource(applied.asset, id) {
 					prepared.ended[id] = struct{}{}
+					continue
 				}
-				continue
+				// A reading can have another source than its resource.
+				if !prepared.retains(applied) || !clearsOnlyEndedReadings(applied.family) || o.binding != nil && !o.binding.EntityPresent(id) {
+					continue
+				}
 			}
 			result := eebusruntime.LensResult{
 				Family: applied.family, ResourceID: id, ParentResourceID: applied.parent, ContainsCited: applied.parent != "",
@@ -672,13 +722,21 @@ func retireResult(result *eebusruntime.LensResult, served map[readingScope]serve
 			unavailable[scope] = struct{}{}
 			continue
 		}
-		readings[scope] = captured.sourceOf(result.ResourceID, scope)
+		source := captured.sourceOf(result.ResourceID, scope, fact.Value)
+		// Facts that differ in another dimension share one scope.
+		source.supplies = append(source.supplies, readings[scope].supplies...)
+		readings[scope] = source
 	}
 	for scope, source := range served {
 		if _, current := readings[scope]; current {
 			continue
 		}
 		readings[scope] = source
+		if captured.omitsSource(source) {
+			// What another asset reports cannot end this value.
+			keepReading(result, scope)
+			continue
+		}
 		if _, cleared := unavailable[scope]; cleared {
 			continue
 		}
@@ -687,6 +745,15 @@ func retireResult(result *eebusruntime.LensResult, served map[readingScope]serve
 		}
 	}
 	return readings
+}
+
+func keepReading(result *eebusruntime.LensResult, scope readingScope) {
+	result.Facts = slices.DeleteFunc(result.Facts, func(fact eebusruntime.LensFact) bool {
+		return fact.Value.Kind == "" && scope == readingScope{fact.Element, fact.Phase, fact.Connector}
+	})
+	if scope == (readingScope{element: scope.element}) {
+		result.MissingElements = slices.DeleteFunc(result.MissingElements, func(element string) bool { return element == scope.element })
+	}
 }
 
 type retainedSettingSession struct {

@@ -1,6 +1,7 @@
 package base
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"testing"
@@ -19,6 +20,7 @@ func TestReadingRetiresOnlyWhenItsOwnSourceEndedIt(t *testing.T) {
 	type held struct {
 		asset, resource, element, phase, connector string
 		unqualified                                bool
+		coefficient                                string
 	}
 	own := held{asset: "asset-a", resource: "inverter", element: "pv.ac.current", phase: "a", connector: "left"}
 	vary := func(change func(*held)) held {
@@ -30,6 +32,7 @@ func TestReadingRetiresOnlyWhenItsOwnSourceEndedIt(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		sources     []held
+		second      bool
 		now         []held
 		captured    []string
 		omitted     []AssetGap
@@ -47,8 +50,21 @@ func TestReadingRetiresOnlyWhenItsOwnSourceEndedIt(t *testing.T) {
 		{name: "another asset holds it now", now: []held{vary(func(r *held) { r.asset = "asset-b" })}, captured: []string{"asset-a", "asset-b"}},
 		{name: "source not captured", now: []held{other}, captured: []string{"asset-b"}},
 		{name: "source omitted", captured: []string{"asset-a"}, omitted: []AssetGap{{Asset: "asset-a"}}},
-		{name: "one of two sources not captured", sources: []held{own, vary(func(r *held) { r.asset = "asset-b" })}, captured: []string{"asset-a"}},
+		{name: "one of two sources not captured", second: true, sources: []held{own, vary(func(r *held) { r.asset, r.coefficient = "asset-b", "9" })}, captured: []string{"asset-a"}},
 		{name: "both sources ended it", sources: []held{own, vary(func(r *held) { r.asset = "asset-b" })}, captured: []string{"asset-a", "asset-b"}, retired: true},
+		{name: "unselected source omitted", sources: []held{own, vary(func(r *held) { r.asset, r.coefficient = "asset-b", "9" })},
+			captured: []string{"asset-a"}, omitted: []AssetGap{{Asset: "asset-b"}}, retired: true},
+		{name: "unselected source of the same value omitted", sources: []held{own, vary(func(r *held) { r.asset = "asset-b" })},
+			captured: []string{"asset-a"}, omitted: []AssetGap{{Asset: "asset-b"}}, retired: true},
+		{name: "unselected source holds another value", sources: []held{own, vary(func(r *held) { r.asset, r.coefficient = "asset-b", "9" })},
+			now: []held{vary(func(r *held) { r.asset, r.coefficient = "asset-b", "9" })}, captured: []string{"asset-a", "asset-b"}, retired: true},
+		{name: "selected source holds another value", now: []held{vary(func(r *held) { r.coefficient = "9" })}, captured: []string{"asset-a"}},
+		{name: "selected source omitted and the other ended", sources: []held{own, vary(func(r *held) { r.asset, r.coefficient = "asset-b", "9" })},
+			captured: []string{"asset-b"}, omitted: []AssetGap{{Asset: "asset-a"}}},
+		{name: "selected source omitted and the other unavailable", captured: []string{"asset-b"}, omitted: []AssetGap{{Asset: "asset-a"}},
+			missing: []string{own.element}, unavailable: []held{own}},
+		{name: "selected source omitted and the other clears it", captured: []string{"asset-b"}, omitted: []AssetGap{{Asset: "asset-a"}},
+			unavailable: []held{own}, cleared: true},
 		{name: "omitted asset held only an unqualified envelope", sources: []held{own, vary(func(r *held) { r.asset, r.unqualified = "asset-b", true })},
 			captured: []string{"asset-a"}, omitted: []AssetGap{{Asset: "asset-b"}}, retired: true},
 		{name: "source never identified", sources: []held{other}, captured: []string{"asset-a", "asset-b"}},
@@ -82,7 +98,7 @@ func TestReadingRetiresOnlyWhenItsOwnSourceEndedIt(t *testing.T) {
 								{ID: "pv.dimension.inverter", Value: textValue(row.resource)},
 								{ID: dimensionPhase, Value: textValue(row.phase)}, {ID: dimensionConnector, Value: textValue(row.connector)},
 							}},
-							Candidates: []semreg.FactCandidate{{Value: quantityPointer("7", 0, "unit.ampere"), Quality: quality}},
+							Candidates: []semreg.FactCandidate{{Value: quantityPointer(cmp.Or(row.coefficient, "7"), 0, "unit.ampere"), Quality: quality}},
 						})
 					}
 					cut.Snapshots = append(cut.Snapshots, snapshot)
@@ -97,7 +113,20 @@ func TestReadingRetiresOnlyWhenItsOwnSourceEndedIt(t *testing.T) {
 			first := eebusruntime.LensResult{ResourceID: own.resource, Facts: []eebusruntime.LensFact{{
 				Element: own.element, Phase: own.phase, Connector: own.connector, Value: eebusruntime.LensValue{Kind: "quantity", Coefficient: "7"},
 			}}}
-			served := retireResult(&first, nil, captureFacts(cutOf([]string{"asset-a", "asset-b"}, sources), nil, nil), true)
+			if tc.second {
+				first.Facts = append(first.Facts, first.Facts[0])
+				first.Facts[1].Value.Coefficient = "9"
+			}
+			published := captureFacts(cutOf([]string{"asset-a", "asset-b"}, sources), nil, nil)
+			published.supplies = map[resourceReading][]suppliedFact{}
+			for _, row := range sources {
+				if !row.unqualified {
+					reading := resourceReading{row.resource, scopeFor(row)}
+					published.supplies[reading] = append(published.supplies[reading],
+						suppliedFact{row.asset, *quantityPointer(cmp.Or(row.coefficient, "7"), 0, "unit.ampere")})
+				}
+			}
+			served := retireResult(&first, nil, published, true)
 			unavailable := map[resourceReading]struct{}{}
 			for _, row := range tc.unavailable {
 				unavailable[resourceReading{row.resource, scopeFor(row)}] = struct{}{}

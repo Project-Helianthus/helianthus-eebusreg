@@ -2,6 +2,7 @@ package eebusfacade
 
 import (
 	"reflect"
+	"slices"
 	"sync"
 	"unsafe"
 
@@ -238,6 +239,55 @@ func (n *OutputNode) WithdrawUseCase(address string, actor spinemodel.UseCaseAct
 	entity.RemoveUseCaseSupport(actor, name)
 	n.ensureHeartbeatLocked(address)
 	return nil
+}
+
+// heldSetpoints marks a Setpoint server that stays without a use case.
+var heldSetpoints = outputUseCaseKey{name: "held setpoints"}
+
+// HoldSetpoints keeps the last setpoints of an entity readable, but not
+// changeable, after the use case that configures them is withdrawn.
+func (n *OutputNode) HoldSetpoints(address string) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	entity := n.byLetter[address]
+	if entity == nil {
+		return errOutputNode
+	}
+	feature := entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeSetpoint, spinemodel.RoleTypeServer)
+	if feature == nil || n.useCases[address] == nil {
+		return nil
+	}
+	n.useCases[address][heldSetpoints] = []string{"setpoint"}
+	const function = spinemodel.FunctionTypeSetpointListData
+	list, _ := spine.LocalFeatureDataCopyOfType[*spinemodel.SetpointListDataType](feature, function)
+	if list == nil {
+		return nil
+	}
+	list.SetpointData = slices.Clone(list.SetpointData)
+	changed := false
+	for index := range list.SetpointData {
+		if changeable := list.SetpointData[index].IsSetpointChangeable; changeable != nil && *changeable {
+			readOnly := false
+			list.SetpointData[index].IsSetpointChangeable, changed = &readOnly, true
+		}
+	}
+	if changed && feature.UpdateData(function, list, nil, nil) != nil {
+		return errOutputNode
+	}
+	return nil
+}
+
+// ReleaseSetpoints ends the hold. The Setpoint server leaves unless a use case
+// needs it.
+func (n *OutputNode) ReleaseSetpoints(address string) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	features, held := n.useCases[address][heldSetpoints]
+	if !held {
+		return nil
+	}
+	delete(n.useCases[address], heldSetpoints)
+	return n.dropFeaturesLocked(address, features, outputUseCaseKey{})
 }
 
 func (n *OutputNode) noteUseCaseLocked(address string, support OutputUseCase) error {

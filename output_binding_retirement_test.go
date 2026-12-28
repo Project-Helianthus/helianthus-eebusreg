@@ -120,6 +120,143 @@ func TestStoppedObservationLeavesTheServedPeerOutput(t *testing.T) {
 	}
 }
 
+func TestServedTemperatureFollowsTheAssetThatSuppliedIt(t *testing.T) {
+	const first, second = semreg.AssetID("asset-a"), semreg.AssetID("asset-b")
+	temperature := func(asset semreg.AssetID, coefficient string) graph.LensFact {
+		fact := retirementFact(retiredTemperature, "pv.dimension.inverter", "device", roomSetpointQuantity(coefficient, -2, "unit.kelvin"))
+		fact.AssetID = asset
+		return fact
+	}
+	frequency := retirementFact(retiredFrequency, "pv.dimension.inverter", "device", roomSetpointQuantity("5", 1, "unit.hertz"))
+	fromFirst, fromSecond := temperature(first, "29865"), temperature(second, "30325")
+	unavailable := fromSecond
+	unavailable.Candidates = nil
+	both := []semreg.AssetID{first, second}
+	type step struct {
+		name     semreg.Digest
+		captured []semreg.AssetID
+		omitted  []semreg.AssetID
+		facts    []graph.LensFact
+		want     *float64
+	}
+	published := step{"published", both, nil, []graph.LensFact{fromFirst, fromSecond}, ptrTo(25.5)}
+	for _, tc := range []struct {
+		name  string
+		steps []step
+	}{
+		{"selected source ended", []step{published,
+			{"other omitted", both[:1], both[1:], nil, nil},
+			{"both omitted", nil, both, nil, nil},
+			{"measured again", both, nil, []graph.LensFact{fromFirst, fromSecond}, ptrTo(25.5)}}},
+		{"selected source omitted", []step{published,
+			{"other ended", both[1:], both[:1], nil, ptrTo(25.5)},
+			{"other unavailable", both[1:], both[:1], []graph.LensFact{unavailable}, ptrTo(25.5)},
+			{"selected ended", both[:1], both[1:], nil, nil}}},
+		{"other source selected", []step{published,
+			{"other shown", both[1:], both[:1], []graph.LensFact{fromSecond}, ptrTo(30.1)},
+			{"first ended", both[:1], both[1:], nil, ptrTo(30.1)},
+			{"other ended", both[1:], both[:1], nil, nil}}},
+	} {
+		for _, completeness := range []graph.Completeness{graph.CutComplete, graph.CutPartial} {
+			t.Run(tc.name+"/"+string(completeness), func(t *testing.T) {
+				var cuts []retirementCut
+				for index, step := range tc.steps {
+					cut := retirementCut{name: step.name, completeness: completeness, resources: map[string]string{"device": "resource.inverter"},
+						sources: step.captured, omitted: step.omitted, facts: append([]graph.LensFact{frequency}, step.facts...)}
+					if index == 0 {
+						cut.name, cut.completeness = "bare", graph.CutComplete
+					}
+					cuts = append(cuts, cut)
+				}
+				input := retirementInput(cuts...)
+				service, _ := startOutputWithOperations(t, input, nil)
+				input.settled(t)
+				peer := newVehicleReader(t, service)
+				for index, step := range tc.steps {
+					if index != 0 {
+						input.advance(t, step.name)
+					}
+					if got := servedMeasurement("Inverter", "componentTemperature")(t, peer); !sameReading(got, step.want) {
+						t.Errorf("%s: peer read %s, want %s", step.name, readingText(got), readingText(step.want))
+					}
+					if got := servedMeasurement("Inverter", "acFrequency")(t, peer); !sameReading(got, ptrTo(50)) {
+						t.Errorf("%s: peer read frequency %s", step.name, readingText(got))
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestSeparateSourceEndsItsReadingWhileTheResourceIsOmitted(t *testing.T) {
+	const separate = semreg.AssetID("asset-separate")
+	from := func(facts ...graph.LensFact) []graph.LensFact {
+		for index := range facts {
+			facts[index].AssetID = separate
+		}
+		return facts
+	}
+	kelvin := func(coefficient string) semreg.Value { return roomSetpointQuantity(coefficient, -2, "unit.kelvin") }
+	inverterFact := func(element string, value semreg.Value) graph.LensFact {
+		return retirementFact(element, "pv.dimension.inverter", "device", value)
+	}
+	meterFact := func(element, coefficient string) graph.LensFact {
+		return retirementFact(element, "infrastructure.dimension.meter", "device", roomSetpointQuantity(coefficient, 5, "unit.joule"))
+	}
+	for _, tc := range []struct {
+		name, kind                   string
+		sibling                      graph.LensFact
+		first, replacement           []graph.LensFact
+		reading, siblingReading      func(*testing.T, *vehicleReader) *float64
+		want, replaced, siblingValue float64
+	}{
+		{"hot water mode", "resource.domestic_hot_water", retirementFact(retiredHotWater, "thermal.dimension.dhw", "device", kelvin("32315")),
+			from(retirementModeFacts("device", "auto")...), from(retirementModeFacts("device", "on")...),
+			servedHotWaterMode, servedMeasurement("DHWCircuit", "dhwTemperature"), 1, 2, 50},
+		{"inverter temperature", "resource.inverter", inverterFact(retiredFrequency, roomSetpointQuantity("5", 1, "unit.hertz")),
+			from(inverterFact(retiredTemperature, kelvin("29865"))), from(inverterFact(retiredTemperature, kelvin("30325"))),
+			servedMeasurement("Inverter", "componentTemperature"), servedMeasurement("Inverter", "acFrequency"), 25.5, 30.1, 50},
+		{"meter import", "resource.meter", meterFact(retiredExport, "36"),
+			from(meterFact(retiredImport, "36")), from(meterFact(retiredImport, "72")),
+			servedMeasurement("SubMeterElectricity", "acEnergyConsumed"), servedMeasurement("SubMeterElectricity", "acEnergyProduced"), 1000, 2000, -1000},
+	} {
+		for _, completeness := range []graph.Completeness{graph.CutComplete, graph.CutPartial} {
+			t.Run(tc.name+"/"+string(completeness), func(t *testing.T) {
+				resources := map[string]string{"device": tc.kind}
+				device, sources := []semreg.AssetID{"asset-device"}, []semreg.AssetID{separate}
+				input := retirementInput(
+					retirementCut{name: "bare", completeness: graph.CutComplete, resources: resources, sources: sources, facts: append([]graph.LensFact{tc.sibling}, tc.first...)},
+					retirementCut{name: "nothing captured", completeness: completeness, resources: resources, omitted: append(device, sources...)},
+					retirementCut{name: "still held", completeness: completeness, resources: resources, omitted: device, sources: sources, facts: tc.first},
+					retirementCut{name: "ended", completeness: completeness, resources: resources, omitted: device, sources: sources},
+					retirementCut{name: "replaced", completeness: completeness, resources: resources, sources: sources, facts: append([]graph.LensFact{tc.sibling}, tc.replacement...)},
+				)
+				service, _ := startOutputWithOperations(t, input, nil)
+				input.settled(t)
+				peer := newVehicleReader(t, service)
+				entities := peer.discover(t)
+				for index, step := range []struct {
+					name semreg.Digest
+					want *float64
+				}{{"bare", &tc.want}, {"nothing captured", &tc.want}, {"still held", &tc.want}, {"ended", nil}, {"nothing captured", nil}, {"replaced", &tc.replaced}} {
+					if index != 0 {
+						input.advance(t, step.name)
+					}
+					if got := tc.reading(t, peer); !sameReading(got, step.want) {
+						t.Errorf("%s: peer read %s, want %s", step.name, readingText(got), readingText(step.want))
+					}
+					if got := tc.siblingReading(t, peer); !sameReading(got, &tc.siblingValue) {
+						t.Errorf("%s: peer read sibling %s, want %v", step.name, readingText(got), tc.siblingValue)
+					}
+					if got := peer.discover(t); !reflect.DeepEqual(got, entities) {
+						t.Errorf("%s: entities %v, want %v", step.name, got, entities)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestRetiredAddressNeverServesTheReplacement(t *testing.T) {
 	temperature := func(resource, coefficient string) graph.LensFact {
 		return retirementFact(retiredTemperature, "pv.dimension.inverter", resource, roomSetpointQuantity(coefficient, -2, "unit.kelvin"))
@@ -286,19 +423,30 @@ func TestEndedChargerTakesItsVehicleWithIt(t *testing.T) {
 	assertVehiclePeerValues(t, peer, vehicle, 7)
 }
 
-func TestEndedRoomTemperatureKeepsTheManagedSetpoints(t *testing.T) {
-	t.Run("fact gone", func(t *testing.T) { endRoomTemperatureWithManagedSetpoints(t, false) })
-	t.Run("fact reported unavailable", func(t *testing.T) { endRoomTemperatureWithManagedSetpoints(t, true) })
+func TestRoomSettingsStayReadableWithoutTheirRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name                          string
+		measured, reported, withdrawn bool
+	}{
+		{name: "temperature gone, settings omitted"},
+		{name: "temperature reported unavailable, settings omitted", reported: true},
+		{name: "temperature measured, settings omitted", measured: true, reported: true},
+		{name: "temperature gone, settings withdrawn", withdrawn: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) { stopRoomSettings(t, tc.measured, tc.reported, tc.withdrawn) })
+	}
 }
 
-func endRoomTemperatureWithManagedSetpoints(t *testing.T, reported bool) {
+func stopRoomSettings(t *testing.T, measured, reported, withdrawn bool) {
 	t.Helper()
-	const temperature, monitoring = "thermal.room.measurement_air_temperature", "monitoringOfRoomTemperature"
+	const temperature, settings = "thermal.room.measurement_air_temperature", semreg.AssetID("asset:settings-a")
 	input := roomHeatingSetpointInput()
 	page, cut := input.pages["bare"], input.commits["bare"]
+	source := semreg.Snapshot{AssetID: settings}
 	for index := range page.Facts {
-		if page.Facts[index].Subject == "room-a" {
-			page.Facts[index].AssetID = "asset:settings-a"
+		if fact := &page.Facts[index]; fact.Subject == "room-a" {
+			fact.AssetID = settings
+			source.Facts = append(source.Facts, semreg.FactEnvelope{AssetID: settings, Key: fact.Key, Candidates: fact.Candidates})
 		}
 	}
 	page.Relations[0].AssetID = "asset:link-a"
@@ -309,10 +457,16 @@ func endRoomTemperatureWithManagedSetpoints(t *testing.T, reported bool) {
 	}
 	stopped := graph.LensResult{Resources: page.Resources, Relations: page.Relations[1:], Facts: slices.Clone(page.Facts),
 		Cut: graph.CutRef{CutID: "stopped", Completeness: graph.CutPartial, NotIncluded: []graph.NotIncludedAsset{
-			{AssetID: "asset:link-a", Reason: graph.NotIncludedSourceUnavailable}, {AssetID: "asset:settings-a", Reason: graph.NotIncludedSourceUnavailable},
+			{AssetID: "asset:link-a", Reason: graph.NotIncludedSourceUnavailable},
 		}}}
+	stoppedCut := semdriver.SemanticCut{Snapshots: slices.Clone(cut.Snapshots)}
+	if withdrawn {
+		stoppedCut.Snapshots = append(stoppedCut.Snapshots, semreg.Snapshot{AssetID: settings})
+	} else {
+		stopped.Cut.NotIncluded = append(stopped.Cut.NotIncluded, graph.NotIncludedAsset{AssetID: settings, Reason: graph.NotIncludedSourceUnavailable})
+	}
+	stoppedCut.Ref = stopped.Cut
 	stopped.Facts = slices.DeleteFunc(stopped.Facts, func(fact graph.LensFact) bool { return fact.Subject == "room-a" })
-	stoppedCut := semdriver.SemanticCut{Ref: stopped.Cut, Snapshots: slices.Clone(cut.Snapshots)}
 	for _, route := range cut.SettingRoutes {
 		if route.For.Subject.ID != "room-a" {
 			stoppedCut.SettingRoutes = append(stoppedCut.SettingRoutes, route)
@@ -324,14 +478,16 @@ func endRoomTemperatureWithManagedSetpoints(t *testing.T, reported bool) {
 		envelope := semreg.FactEnvelope{AssetID: fact.AssetID, Key: fact.Key, Candidates: fact.Candidates}
 		page.Facts = append(page.Facts, fact)
 		cut.Snapshots[index].Facts = append(cut.Snapshots[index].Facts, envelope)
-		if room == "room-b" {
-			stopped.Facts = append(stopped.Facts, fact)
+		if room == "room-b" || measured {
 			stoppedCut.Snapshots[index].Facts = append(stoppedCut.Snapshots[index].Facts, envelope)
-		} else if reported {
+		} else {
 			fact.Candidates = nil
+		}
+		if room == "room-b" || reported {
 			stopped.Facts = append(stopped.Facts, fact)
 		}
 	}
+	cut.Snapshots = append(cut.Snapshots, source)
 	input.pages["bare"], input.commits["bare"] = page, cut
 	input.pages["stopped"], input.commits["stopped"] = stopped, stoppedCut
 	owner := roomModeOwner{requests: make(chan roomModeRequest, 1)}
@@ -342,67 +498,131 @@ func endRoomTemperatureWithManagedSetpoints(t *testing.T, reported bool) {
 	if len(rooms) != 2 {
 		t.Fatalf("managed output rooms: %v", rooms)
 	}
-	setpoint := peer.discovery(t).server(t, rooms[0], "Setpoint")
-	hvac := peer.discovery(t).server(t, rooms[0], "HVAC")
-	measurements := []vehicleWireAddress{
-		peer.discovery(t).server(t, rooms[0], "Measurement"), peer.discovery(t).server(t, rooms[1], "Measurement"),
-	}
-	type served struct{ setpoints, relations, modes json.RawMessage }
-	read := func() (result served) {
+	setpoint, hvac := peer.discovery(t).server(t, rooms[0], "Setpoint"), peer.discovery(t).server(t, rooms[0], "HVAC")
+	measurement := peer.discovery(t).server(t, rooms[0], "Measurement")
+	values := func() json.RawMessage {
 		t.Helper()
-		for _, row := range []struct {
-			address  vehicleWireAddress
-			function string
-			into     *json.RawMessage
-		}{
-			{setpoint, "setpointListData", &result.setpoints},
-			{hvac, "hvacSystemFunctionSetpointRelationListData", &result.relations},
-			{hvac, "hvacSystemFunctionListData", &result.modes},
-		} {
-			raw, err := peerReadResult(t, peer, row.address, row.function)
-			if err != nil || len(raw) == 0 {
-				t.Fatalf("read %s: %s, %v", row.function, raw, err)
-			}
-			*row.into = raw
+		raw, err := peerReadResult(t, peer, setpoint, "setpointListData")
+		if err != nil || len(raw) == 0 {
+			t.Fatalf("read setpoints: %s, %v", raw, err)
 		}
-		return result
+		return raw
 	}
-	require := func(step string, want *float64) {
+	mode := func() (current uint, changeable bool) {
 		t.Helper()
-		for index, value := range []*float64{want, ptrTo(21)} {
-			if value == nil {
+		var data struct {
+			Rows []struct {
+				Mode       uint `json:"currentOperationModeId"`
+				Changeable bool `json:"isOperationModeIdChangeable"`
+			} `json:"hvacSystemFunctionData"`
+		}
+		peer.read(t, hvac, "hvacSystemFunctionListData", &data)
+		if len(data.Rows) != 1 {
+			t.Fatalf("room modes %+v", data)
+		}
+		return data.Rows[0].Mode, data.Rows[0].Changeable
+	}
+	type roomState struct{ measured, monitored, configured bool }
+	require := func(step string, first roomState) {
+		t.Helper()
+		for index, want := range []roomState{first, {true, true, true}} {
+			if want.measured {
+				got := readMeasurement(t, peer, peer.discovery(t).server(t, rooms[index], "Measurement"), "roomAirTemperature")
+				if !sameReading(got, ptrTo(21)) {
+					t.Errorf("%s: room %d temperature %s", step, index, readingText(got))
+				}
+			} else if raw, err := peerReadResult(t, peer, measurement, "measurementListData"); err == nil {
 				// The Measurement server leaves with its only use case.
-				if raw, err := peerReadResult(t, peer, measurements[index], "measurementListData"); err == nil {
-					t.Errorf("%s: room %d still answers %s", step, index, raw)
-				}
-			} else if got := readMeasurement(t, peer, peer.discovery(t).server(t, rooms[index], "Measurement"), "roomAirTemperature"); !sameReading(got, value) {
-				t.Errorf("%s: room %d temperature %s, want %s", step, index, readingText(got), readingText(value))
+				t.Errorf("%s: room %d still answers %s", step, index, raw)
 			}
-			if announced := heatingUseCaseAvailable(t, peer, rooms[index], "HVACRoom", monitoring); announced != (value != nil) {
-				t.Errorf("%s: room %d announces its temperature: %v", step, index, announced)
-			}
-			for _, name := range []string{fixtureHeatingConfig, "monitoringOfRoomHeatingSystemFunction", "configurationOfRoomHeatingSystemFunction"} {
-				if !heatingUseCaseAvailable(t, peer, rooms[index], "HVACRoom", name) {
-					t.Errorf("%s: room %d no longer announces %s", step, index, name)
+			for name, announced := range map[string]bool{
+				"monitoringOfRoomTemperature":              want.measured,
+				"monitoringOfRoomHeatingSystemFunction":    want.monitored,
+				fixtureHeatingConfig:                       want.configured,
+				"configurationOfRoomHeatingSystemFunction": want.configured,
+			} {
+				if got := heatingUseCaseAvailable(t, peer, rooms[index], "HVACRoom", name); got != announced {
+					t.Errorf("%s: room %d announces %s: %v, want %v", step, index, name, got, announced)
 				}
+			}
+			if got := setpointWriteOffered(t, peer, rooms[index]); got != want.configured {
+				t.Errorf("%s: room %d offers a setpoint write: %v", step, index, got)
 			}
 		}
 	}
-	require("published", ptrTo(21))
-	before := read()
-	input.advance(t, "stopped")
-	require("stopped", nil)
-	if after := read(); !reflect.DeepEqual(after, before) {
-		t.Errorf("room settings changed from %s to %s", before, after)
-	}
-	write := offlinepeer.RoomSetpointClient(t, service.LocalDevice(), setpoint.Entity, setpoint.Feature, func(time.Time) {})
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if result := write(ctx, 2, 22, true); result == offlinepeer.Accepted || len(owner.requests) != 0 {
-		t.Errorf("write without a current setpoint source answered %d and reached %d owners", result, len(owner.requests))
+	requireWrite := func(step string, index int, room string) {
+		t.Helper()
+		address := peer.discovery(t).server(t, rooms[index], "Setpoint")
+		write := offlinepeer.RoomSetpointClient(t, service.LocalDevice(), address.Entity, address.Feature, nil)
+		if result := write(ctx, 2, 22, true); result != offlinepeer.Accepted {
+			t.Fatalf("%s: %s write answered %d", step, room, result)
+		}
+		assertRoomHeatingSetpointRequest(t, <-owner.requests, room)
 	}
+	require("published", roomState{true, true, true})
+	requireWrite("published", 0, "room-a")
+	stale := offlinepeer.RoomSetpointClient(t, service.LocalDevice(), setpoint.Entity, setpoint.Feature, nil)
+	heldValues := values()
+	heldMode, changeable := mode()
+	if !changeable {
+		t.Fatal("published mode is not changeable")
+	}
+
+	input.advance(t, "stopped")
+	require("stopped", roomState{measured: measured, monitored: !withdrawn})
+	if withdrawn {
+		if raw, err := peerReadResult(t, peer, setpoint, "setpointListData"); err == nil {
+			t.Errorf("withdrawn setpoints still answer %s", raw)
+		}
+	} else {
+		if got := values(); !reflect.DeepEqual(got, heldValues) {
+			t.Errorf("held setpoints changed from %s to %s", heldValues, got)
+		}
+		if got, changeable := mode(); got != heldMode || changeable {
+			t.Errorf("held mode %d, changeable %v, want %d", got, changeable, heldMode)
+		}
+	}
+	if result := stale(ctx, 2, 22, true); result == offlinepeer.Accepted || len(owner.requests) != 0 {
+		t.Errorf("write without a route answered %d and reached %d owners", result, len(owner.requests))
+	}
+	requireWrite("stopped", 1, "room-b")
+
 	input.advance(t, "bare")
-	require("measured again", ptrTo(21))
+	require("available again", roomState{true, true, true})
+	requireWrite("available again", 0, "room-a")
+}
+
+// setpointWriteOffered reports whether discovery offers the setpoint write of an entity.
+func setpointWriteOffered(t *testing.T, peer *vehicleReader, entity []uint) bool {
+	t.Helper()
+	var discovery struct {
+		Features []struct {
+			Description struct {
+				Type    string             `json:"featureType"`
+				Address vehicleWireAddress `json:"featureAddress"`
+				Offered []struct {
+					Function   string `json:"function"`
+					Operations struct {
+						Write json.RawMessage `json:"write"`
+					} `json:"possibleOperations"`
+				} `json:"supportedFunction"`
+			} `json:"description"`
+		} `json:"featureInformation"`
+	}
+	peer.read(t, vehicleNodeManagement(), "nodeManagementDetailedDiscoveryData", &discovery)
+	for _, feature := range discovery.Features {
+		if feature.Description.Type != "Setpoint" || !slices.Equal(feature.Description.Address.Entity, entity) {
+			continue
+		}
+		for _, offered := range feature.Description.Offered {
+			if offered.Function == "setpointListData" {
+				return len(offered.Operations.Write) != 0
+			}
+		}
+	}
+	return false
 }
 
 type retirementCut struct {
@@ -410,6 +630,7 @@ type retirementCut struct {
 	completeness graph.Completeness
 	resources    map[string]string
 	emptied      []string
+	sources      []semreg.AssetID // captured assets that hold no resource
 	omitted      []semreg.AssetID
 	facts        []graph.LensFact
 }
@@ -424,10 +645,21 @@ func retirementInput(cuts ...retirementCut) *vehicleCutInput {
 		for _, asset := range step.omitted {
 			ref.NotIncluded = append(ref.NotIncluded, graph.NotIncludedAsset{AssetID: asset, Reason: graph.NotIncludedSourceUnavailable})
 		}
-		page := graph.LensResult{Cut: ref, Facts: step.facts}
+		page := graph.LensResult{Cut: ref}
 		cut := semdriver.SemanticCut{Ref: ref}
 		for _, id := range step.emptied {
 			cut.Snapshots = append(cut.Snapshots, semreg.Snapshot{AssetID: semreg.AssetID("asset-" + id)})
+		}
+		factsOf := func(asset semreg.AssetID) (held []semreg.FactEnvelope) {
+			for _, fact := range step.facts {
+				if fact.AssetID == asset {
+					held = append(held, semreg.FactEnvelope{AssetID: asset, Key: fact.Key, Candidates: fact.Candidates})
+				}
+			}
+			return held
+		}
+		for _, asset := range step.sources {
+			cut.Snapshots = append(cut.Snapshots, semreg.Snapshot{AssetID: asset, Facts: factsOf(asset)})
 		}
 		for id, kind := range step.resources {
 			resource := semreg.Resource{ResourceID: semreg.ResourceID(id), Kind: semreg.DefinitionID(kind), State: semreg.ResourceCurrent}
@@ -436,13 +668,13 @@ func retirementInput(cuts ...retirementCut) *vehicleCutInput {
 				continue
 			}
 			page.Resources = append(page.Resources, graph.LensResource{AssetID: asset, Resource: resource})
-			snapshot := semreg.Snapshot{AssetID: asset, Resources: []semreg.Resource{resource}}
+			cut.Snapshots = append(cut.Snapshots, semreg.Snapshot{AssetID: asset, Resources: []semreg.Resource{resource}, Facts: factsOf(asset)})
+			// The lens gives the facts of the resources it reaches.
 			for _, fact := range step.facts {
-				if fact.AssetID == asset {
-					snapshot.Facts = append(snapshot.Facts, semreg.FactEnvelope{AssetID: asset, Key: fact.Key, Candidates: fact.Candidates})
+				if fact.Subject == resource.ResourceID {
+					page.Facts = append(page.Facts, fact)
 				}
 			}
-			cut.Snapshots = append(cut.Snapshots, snapshot)
 		}
 		input.pages[step.name], input.commits[step.name] = page, cut
 	}
