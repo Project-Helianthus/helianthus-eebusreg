@@ -1,0 +1,1 @@
+The eeBUS output of a PV string declares the measurement and electrical connection functions it serves, so a client finds string power, current and voltage in feature discovery. A subscribed client no longer keeps the last number of a string measurement that was withdrawn.
