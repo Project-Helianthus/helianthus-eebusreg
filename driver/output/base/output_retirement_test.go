@@ -52,7 +52,9 @@ func TestReadingRetiresOnlyWhenItsOwnSourceEndedIt(t *testing.T) {
 		{name: "lens reports another phase unavailable", unavailable: []held{vary(func(r *held) { r.phase = "b" })}},
 		{name: "lens reports another connector unavailable", unavailable: []held{vary(func(r *held) { r.connector = "right" })}},
 		{name: "lens reports another resource unavailable", unavailable: []held{vary(func(r *held) { r.resource = "second" })}},
-		{name: "element missing", missing: []string{own.element}, retired: true},
+		{name: "element missing in this scope", missing: []string{own.element}, unavailable: []held{own}, retired: true},
+		{name: "element missing in another phase", missing: []string{own.element}, unavailable: []held{vary(func(r *held) { r.phase = "b" })}},
+		{name: "element missing in another connector", missing: []string{own.element}, unavailable: []held{vary(func(r *held) { r.connector = "right" })}},
 		{name: "another element missing", missing: []string{"pv.ac.voltage"}},
 		{name: "complete cut", complete: true, retired: true},
 		{name: "result already clears it", cleared: true, complete: true, retired: true},
@@ -248,5 +250,111 @@ func TestRetirementNotifiesOnceAndKeepsUnreachedReadings(t *testing.T) {
 		t.Fatal("new outdoor temperature is not served")
 	} else {
 		requirePublicationData(t, restored, 20)
+	}
+}
+
+func TestEnergyLensOmissionKeepsTheServedReading(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind, element, dimension, coefficient, unit string
+		exponent                                          int32
+		want                                              float64
+	}{
+		{"meter import", "resource.meter", "infrastructure.energy.import", "infrastructure.dimension.meter", "72", "unit.joule", 5, 2000},
+		{"hot water temperature", "resource.domestic_hot_water", "thermal.measurement.dhw_temperature", "thermal.dimension.dhw", "32315", "unit.kelvin", -2, 50},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node, device := openFeedNodeAndDevice(t, 4711, feedTokenA)
+			binding := newFeedBinding(t, t.TempDir(), node)
+			output := New(binding, true, nil)
+			session := newOutputSession(nil)
+			fact := powerFact("target", "", "1", "1.0.0")
+			fact.Definition.ID = semreg.DefinitionID(tc.element)
+			fact.Key.FactID = fact.Definition.ID
+			fact.Key.Dimensions = []semreg.Dimension{{ID: semreg.DefinitionID(tc.dimension), Value: textValue("target")}}
+			fact.Candidates[0].Value = quantityPointer(tc.coefficient, tc.exponent, tc.unit)
+			target := lensResource("target", tc.kind, "asset-target")
+			apply := func(name string, measured bool, gaps []graph.NotIncludedAsset) {
+				t.Helper()
+				ref := cutRef(name, graph.CutComplete)
+				page := graph.LensResult{Cut: ref, Resources: []graph.LensResource{target, lensResource("reader", "resource.meter", "asset-reader")}}
+				if measured {
+					page.Facts = []graph.LensFact{fact}
+				}
+				energy := graph.LensResult{Cut: ref}
+				energy.Cut.NotIncluded = gaps
+				script := newFeedScript(ref)
+				script.setLens(ref, lensHierarchy, page)
+				script.setLens(ref, lensEnergy, energy)
+				if err := output.applyCut(context.Background(), script, semdriver.SemanticCut{Ref: ref}, session, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			apply("published", true, nil)
+			server := publicationEntity(t, device, binding.EntityAddress("target")).FeatureOfTypeAndRole(model.FeatureTypeTypeMeasurement, model.RoleTypeServer)
+			requirePublicationData(t, server, tc.want)
+			apply("energy source unavailable", false, oneGap("asset-target", graph.NotIncludedSourceUnavailable))
+			requirePublicationData(t, server, tc.want)
+			if !gapReason(output.Reason(), "asset-target", "source_unavailable") {
+				t.Fatalf("energy omission is not reported: %+v", output.Reason().Omissions)
+			}
+			apply("ended", false, nil)
+			values, _ := spine.LocalFeatureDataCopyOfType[*model.MeasurementListDataType](server, model.FunctionTypeMeasurementListData)
+			if values == nil || len(values.MeasurementData) != 1 || values.MeasurementData[0].Value != nil {
+				t.Fatalf("ended reading is still served: %+v", values)
+			}
+		})
+	}
+}
+
+func TestEndedCircuitTakesOnlyTheRoomStillBelowIt(t *testing.T) {
+	node, device := openFeedNodeAndDevice(t, 4711, feedTokenA)
+	binding := newFeedBinding(t, t.TempDir(), node)
+	output := New(binding, true, nil)
+	session := newOutputSession(nil)
+	const element = "thermal.room.measurement_air_temperature"
+	fact := powerFact("room", "", "1", "1.0.0")
+	fact.Definition.ID, fact.Key.FactID = element, element
+	fact.Key.Dimensions = []semreg.Dimension{{ID: "thermal.dimension.room", Value: textValue("room")}}
+	fact.Candidates[0].Value = quantityPointer("29315", -2, "unit.kelvin")
+	apply := func(name string, completeness graph.Completeness, parent string) {
+		t.Helper()
+		ref := cutRef(name, completeness)
+		page := graph.LensResult{Cut: ref, Resources: []graph.LensResource{lensResource("room", "resource.room", "asset-room")}, Facts: []graph.LensFact{fact}}
+		source := semreg.Snapshot{AssetID: "asset-circuit"}
+		if parent != "" {
+			circuit := lensResource(parent, "resource.thermal_circuit", "asset-circuit")
+			page.Resources = append(page.Resources, circuit)
+			page.Relations = []graph.LensRelation{namedRelation(relationCircuitRoom, parent, "room", "asset-circuit")}
+			source.Resources = []semreg.Resource{circuit.Resource}
+		}
+		script := newFeedScript(ref)
+		script.setLens(ref, lensHierarchy, page)
+		if err := output.applyCut(context.Background(), script, semdriver.SemanticCut{Ref: ref, Snapshots: []semreg.Snapshot{source}}, session, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	requireBelow := func(circuit string) {
+		t.Helper()
+		if !binding.EntityPresent(circuit) || !binding.EntityPresent("room") || binding.ParentAddress("room") != binding.EntityAddress(circuit) {
+			t.Fatalf("room is not below %s", circuit)
+		}
+		server := publicationEntity(t, device, binding.EntityAddress("room")).FeatureOfTypeAndRole(model.FeatureTypeTypeMeasurement, model.RoleTypeServer)
+		requirePublicationData(t, server, 20)
+	}
+	apply("published", graph.CutComplete, "circuit")
+	requireBelow("circuit")
+	apply("circuit replaced", graph.CutPartial, "replacement")
+	requireBelow("replacement")
+	if binding.EntityPresent("circuit") {
+		t.Fatal("ended circuit is still served")
+	}
+	apply("replacement ended", graph.CutPartial, "")
+	if binding.EntityPresent("replacement") || binding.EntityPresent("room") {
+		t.Fatalf("replacement present %v, room present %v", binding.EntityPresent("replacement"), binding.EntityPresent("room"))
+	}
+	for _, line := range output.Reason().Resources {
+		if line.ResourceID == "room" && line.Announced {
+			t.Fatalf("withdrawn room is reported as announced: %+v", line)
+		}
 	}
 }

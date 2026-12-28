@@ -198,8 +198,8 @@ func (o *Output) StartOutput(ctx context.Context, input semdriver.SemanticInput,
 
 func (o *Output) applyCut(ctx context.Context, input semdriver.SemanticInput, cut semdriver.SemanticCut, session *outputSession, live bool) error {
 	session.current.Store(nil)
-	unavailable := map[resourceReading]struct{}{}
-	prepared, err := prepareCut(ctx, lensAvailability{input, unavailable}, cut.Ref, o.enabled)
+	reads := &lensReads{SemanticInput: input, unavailable: map[resourceReading]struct{}{}}
+	prepared, err := prepareCut(ctx, reads, cut.Ref, o.enabled)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -207,7 +207,8 @@ func (o *Output) applyCut(ctx context.Context, input semdriver.SemanticInput, cu
 		o.noteReadFailure(prepared.omissions)
 		return nil
 	}
-	o.retireReadings(&prepared, captureFacts(cut, prepared.omissions, unavailable))
+	prepared.include(reads, cut.Ref)
+	o.retireReadings(&prepared, captureFacts(cut, prepared.omissions, reads.unavailable))
 	// Record the prepared lines before Apply. Apply is the long section that
 	// makes entity addresses visible, and a reader of those addresses must
 	// already see this cut's member sum. The second record settles losses
@@ -293,14 +294,7 @@ func (o *Output) record(prepared preparedCut, losses [][]string, settle bool) {
 				})) {
 					continue
 				}
-				if o.binding != nil {
-					if err := o.binding.Withdraw(id); err != nil {
-						lines = append(lines, ResourceLine{ResourceID: id, Losses: []string{"existing_node"}})
-						continue
-					}
-				}
-				lines = append(lines, ResourceLine{ResourceID: id, Withdrawn: true, Losses: []string{"withdrawn"}})
-				delete(state.applied, id)
+				lines, _ = o.withdrawBranch(state, id, lines)
 			}
 		}
 		lossCount := 0
@@ -321,6 +315,35 @@ func (o *Output) record(prepared preparedCut, losses [][]string, settle bool) {
 			Note:      prepared.note,
 		}
 	})
+}
+
+// withdrawBranch removes id after the entities below it. An entity address
+// contains the address of its parent, so none of them can outlive id, even if
+// the cut omits their own assets.
+func (o *Output) withdrawBranch(state *feedState, id string, lines []ResourceLine) ([]ResourceLine, bool) {
+	if o.binding != nil {
+		if address := o.binding.EntityAddress(id); address != "" {
+			for child := range state.applied {
+				if !o.binding.EntityPresent(child) || o.binding.ParentAddress(child) != address {
+					continue
+				}
+				var removed bool
+				if lines, removed = o.withdrawBranch(state, child, lines); !removed {
+					return lines, false
+				}
+			}
+		}
+		if err := o.binding.Withdraw(id); err != nil {
+			return append(lines, ResourceLine{ResourceID: id, Losses: []string{"existing_node"}}), false
+		}
+	}
+	for index := range lines {
+		if lines[index].ResourceID == id {
+			lines[index].Announced = false
+		}
+	}
+	delete(state.applied, id)
+	return append(lines, ResourceLine{ResourceID: id, Withdrawn: true, Losses: []string{"withdrawn"}}), true
 }
 
 func gapsFrom(items []eebusruntime.LensNotIncluded) []AssetGap {
@@ -397,22 +420,57 @@ type capturedFacts struct {
 	unavailable map[resourceReading]struct{}
 }
 
-type lensAvailability struct {
+// lensReads notes what every lens read of one cut left out or could not give.
+type lensReads struct {
 	semdriver.SemanticInput
+	cuts        []graph.CutRef
 	unavailable map[resourceReading]struct{}
 }
 
-func (input lensAvailability) RetrieveLens(ctx context.Context, ref graph.CutRef, request graph.LensRequest) (graph.LensResult, error) {
-	page, err := input.SemanticInput.RetrieveLens(ctx, ref, request)
+func (reads *lensReads) RetrieveLens(ctx context.Context, ref graph.CutRef, request graph.LensRequest) (graph.LensResult, error) {
+	page, err := reads.SemanticInput.RetrieveLens(ctx, ref, request)
 	if err != nil {
 		return page, err
 	}
+	reads.cuts = append(reads.cuts, page.Cut)
 	for _, fact := range page.Facts {
-		if promotedCandidate(fact) == nil {
-			input.unavailable[resourceReading{string(fact.Subject), scopeOf(elementID(fact), fact.Key)}] = struct{}{}
+		element := elementID(fact)
+		candidate := promotedCandidate(fact)
+		if candidate == nil || element == "thermal.dhw.one_time_overrun" &&
+			(candidate.Quality.Assertion != semreg.AssertionObserved || effectiveFreshness(fact, candidate) != semreg.FreshnessFresh) {
+			reads.unavailable[resourceReading{string(fact.Subject), scopeOf(element, fact.Key)}] = struct{}{}
 		}
 	}
 	return page, nil
+}
+
+// include adds the omissions of every lens read to the cut, and names each
+// unavailable phase reading as its vehicle serves it: by the phase letter
+// instead of the native phase resource.
+func (prepared *preparedCut) include(reads *lensReads, ref graph.CutRef) {
+	complete := !prepared.partial && len(prepared.omissions) == 0
+	prepared.omissions = omissionsOf(append([]graph.CutRef{ref}, reads.cuts...)...)
+	if complete && len(prepared.omissions) != 0 {
+		// The elements were called absent before the omission was known.
+		for index := range prepared.results {
+			result := &prepared.results[index]
+			result.MissingElements = slices.DeleteFunc(result.MissingElements, func(element string) bool {
+				_, unavailable := reads.unavailable[resourceReading{result.ResourceID, readingScope{element: element}}]
+				return !unavailable
+			})
+		}
+	}
+	for id, vehicle := range prepared.vehicles {
+		for letter, phase := range vehicle.phases {
+			for reading := range reads.unavailable {
+				if reading.resource == phase && reading.scope.phase == phase {
+					scope := reading.scope
+					scope.phase = letter
+					reads.unavailable[resourceReading{id, scope}] = struct{}{}
+				}
+			}
+		}
+	}
 }
 
 func scopeOf(element string, key semreg.FactKey) readingScope {
@@ -476,6 +534,20 @@ func (c *capturedFacts) endedReading(resource string, scope readingScope, assets
 	return len(assets) != 0 && !slices.ContainsFunc(assets, func(asset string) bool {
 		return c.snapshots[asset] == nil
 	}) && !c.holdsReading(resource, scope)
+}
+
+// missingReading reports an unphased reading that the lens holds on another
+// resource than the one serving it, such as the session of a vehicle.
+func (c *capturedFacts) missingReading(missing []string, scope readingScope) bool {
+	if scope != (readingScope{element: scope.element}) || !slices.Contains(missing, scope.element) {
+		return false
+	}
+	for reading := range c.unavailable {
+		if reading.scope == scope {
+			return true
+		}
+	}
+	return false
 }
 
 func (o *Output) retireReadings(prepared *preparedCut, captured *capturedFacts) {
@@ -545,7 +617,7 @@ func retireResult(result *eebusruntime.LensResult, served map[readingScope][]str
 		if _, cleared := unavailable[scope]; cleared {
 			continue
 		}
-		if complete || slices.Contains(result.MissingElements, scope.element) || captured.endedReading(result.ResourceID, scope, assets) {
+		if complete || captured.missingReading(result.MissingElements, scope) || captured.endedReading(result.ResourceID, scope, assets) {
 			result.Facts = append(result.Facts, eebusruntime.LensFact{Element: scope.element, Phase: scope.phase, Connector: scope.connector})
 		}
 	}

@@ -177,6 +177,111 @@ func TestRetiredAddressNeverServesTheReplacement(t *testing.T) {
 	}
 }
 
+func TestUnavailablePhaseLeavesTheOtherPhase(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		current      string
+		phaseB       float64
+		otherOmitted bool
+	}{
+		{name: "other phase measured", current: "9", phaseB: 9},
+		{name: "other phase omitted", phaseB: 8, otherOmitted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := newVehicleCutInput()
+			ref := graph.CutRef{CutID: "phase", Completeness: graph.CutPartial}
+			page, energy := input.pages["admitted"], input.energyPages["admitted"]
+			unavailable := subjectFact("phase-1", vehicleQuantity("evse.ac.current", "phase-1", "7", 0, "unit.ampere"))
+			unavailable.Candidates = nil
+			energy.Facts = []graph.LensFact{unavailable}
+			if tc.otherOmitted {
+				ref.NotIncluded = []graph.NotIncludedAsset{{AssetID: "asset-phase-2", Reason: graph.NotIncludedSourceUnavailable}}
+				energy.Resources = slices.DeleteFunc(slices.Clone(energy.Resources), func(row graph.LensResource) bool { return row.AssetID == "asset-phase-2" })
+				energy.Relations = slices.DeleteFunc(slices.Clone(energy.Relations), func(row graph.LensRelation) bool { return row.To == "phase-2" })
+			} else {
+				session := subjectFact("session-a", vehicleQuantity("evse.energy.session", "", "72", 5, "unit.joule"))
+				session.Candidates = nil
+				energy.Facts = append(energy.Facts, session, subjectFact("phase-2", vehicleQuantity("evse.ac.current", "phase-2", tc.current, 0, "unit.ampere")))
+			}
+			page.Cut, energy.Cut = ref, ref
+			input.pages["phase"], input.energyPages["phase"] = page, energy
+
+			service, _ := startVehicleOutput(t, input)
+			input.settled(t)
+			peer := newVehicleReader(t, service)
+			input.advance(t, "admitted")
+			address := peer.discover(t)["EV"][0]
+			assertVehiclePeerValues(t, peer, address, 7)
+			input.advance(t, "phase")
+			var values struct {
+				Rows []struct {
+					Value *struct {
+						Number float64 `json:"number"`
+						Scale  int     `json:"scale"`
+					} `json:"value"`
+				} `json:"measurementData"`
+			}
+			peer.read(t, peer.discovery(t).server(t, address, "Measurement"), "measurementListData", &values)
+			if len(values.Rows) != 5 {
+				t.Fatalf("EV measurements %+v", values)
+			}
+			if values.Rows[1].Value != nil {
+				t.Errorf("unavailable phase still serves %+v", *values.Rows[1].Value)
+			}
+			if b := values.Rows[2].Value; b == nil || b.Number*math.Pow10(b.Scale) != tc.phaseB {
+				t.Errorf("other phase serves %+v, want %v", b, tc.phaseB)
+			}
+			if session := values.Rows[4].Value; (session != nil) != tc.otherOmitted {
+				t.Errorf("session energy serves %+v, want a value: %v", session, tc.otherOmitted)
+			}
+		})
+	}
+}
+
+func TestEndedChargerTakesItsVehicleWithIt(t *testing.T) {
+	input := newVehicleCutInput()
+	charger := semreg.Resource{ResourceID: "bay-a", Kind: "resource.evse", State: semreg.ResourceCurrent}
+	input.snapshots = map[semreg.Digest][]semreg.Snapshot{
+		"admitted": {{AssetID: "asset-bay-a", Resources: []semreg.Resource{charger}}},
+		"ended":    {{AssetID: "asset-bay-a"}},
+	}
+	ref := graph.CutRef{CutID: "ended", Completeness: graph.CutPartial,
+		NotIncluded: []graph.NotIncludedAsset{{AssetID: "asset-vehicle", Reason: graph.NotIncludedSourceUnavailable}}}
+	page := graph.LensResult{Cut: ref}
+	for _, row := range input.pages["bare"].Resources {
+		if row.Resource.ResourceID != charger.ResourceID {
+			page.Resources = append(page.Resources, row)
+		}
+	}
+	input.pages["ended"], input.energyPages["ended"] = page, graph.LensResult{Cut: ref}
+
+	service, output := startVehicleOutput(t, input)
+	input.settled(t)
+	peer := newVehicleReader(t, service)
+	input.advance(t, "admitted")
+	before := peer.discover(t)
+	vehicle := before["EV"][0]
+	measurement := peer.discovery(t).server(t, vehicle, "Measurement")
+
+	input.advance(t, "ended")
+	after := peer.discover(t)
+	if len(after["EV"]) != 0 || len(after["EVSE"]) != 1 || slices.Equal(after["EVSE"][0], vehicle[:1]) || len(after["SubMeterElectricity"]) != 1 {
+		t.Errorf("entities after the charger ended: %v", after)
+	}
+	if raw, err := peerReadResult(t, peer, measurement, "measurementListData"); err == nil {
+		t.Errorf("vehicle below the ended charger answered %s", raw)
+	}
+	if line := vehicleResourceLine(output.Reason()); !line.Withdrawn || line.Announced {
+		t.Errorf("vehicle withdrawal reason: %+v", line)
+	}
+
+	input.advance(t, "admitted")
+	if got := peer.discover(t)["EV"]; len(got) != 1 || !slices.Equal(got[0], vehicle) {
+		t.Fatalf("returned vehicle entities %v, want %v", got, vehicle)
+	}
+	assertVehiclePeerValues(t, peer, vehicle, 7)
+}
+
 type retirementCut struct {
 	name         semreg.Digest
 	completeness graph.Completeness
