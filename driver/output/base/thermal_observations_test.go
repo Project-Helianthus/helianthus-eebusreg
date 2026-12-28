@@ -493,3 +493,45 @@ func TestThermalObservationMatchesElementAndSubject(t *testing.T) {
 		t.Fatalf("zone family %q", zone)
 	}
 }
+
+func TestTerminalUnitResultKeepsEntityOfAnotherResource(t *testing.T) {
+	observed := func(family, element string) eebusruntime.LensResult {
+		result := eebusruntime.LensResult{Family: family, ResourceID: "north", LensAdmitted: true, RuntimeEnabled: true}
+		if element != "" {
+			result.Facts = []eebusruntime.LensFact{{Element: element, Unit: "unit.kelvin",
+				Value:   eebusruntime.LensValue{Kind: "quantity", Coefficient: "29515", Exponent: -2},
+				Quality: eebusruntime.LensQuality{Assertion: "observed"}}}
+		}
+		return result
+	}
+	heatPump := observed(familyHeatPump, "")
+	unit := observed("terminal unit temperature", terminalAir)
+	unclassified := unit
+	unclassified.MissingElements = []string{terminalType}
+	for _, tc := range []struct {
+		name            string
+		first, conflict eebusruntime.LensResult
+		kind            string
+	}{
+		{"heat pump on an inverter", observed("inverter", ""), heatPump, "Inverter"},
+		{"unit reading on an inverter", observed("inverter", ""), unit, "Inverter"},
+		{"unclassified unit reading on an inverter", observed("inverter", ""), unclassified, "Inverter"},
+		{"heat pump on an outdoor sensor", observed("outdoor temperature", "thermal.measurement.outdoor_air_temperature"), heatPump, "TemperatureSensor"},
+		{"heat pump on a heat generator sensor", observed("heat generator temperature", generatorFlow), heatPump, "TemperatureSensor"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stage := newThermalStage(t)
+			stage.binding.Apply(tc.first)
+			entity := publicationEntity(t, stage.device, stage.binding.EntityAddress("north"))
+			if loss := stage.binding.Apply(tc.conflict); !slices.Equal(loss, []string{"merged_resources"}) {
+				t.Fatalf("loss %v", loss)
+			}
+			if types := stage.binding.EntityTypes(); !slices.Equal(types, []string{"CEM", tc.kind}) {
+				t.Fatalf("merge changed entities %v", types)
+			}
+			if publicationEntity(t, stage.device, stage.binding.EntityAddress("north")) != entity {
+				t.Fatal("merge replaced the entity")
+			}
+		})
+	}
+}

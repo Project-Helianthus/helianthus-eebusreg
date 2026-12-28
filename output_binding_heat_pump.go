@@ -74,15 +74,17 @@ const (
 	familyTerminalUnitTemperature  = "terminal unit temperature"
 	familyHeatGeneratorTemperature = "heat generator temperature"
 	terminalUnitTypeElement        = "thermal.configuration.ac_type"
+	terminalUnitAirElement         = "thermal.measurement.terminal_unit_air_temperature"
 )
 
 // admitTerminalUnit lets a terminal unit change between its heat pump and its
 // sensor entity when its classification changes. The entity of the other kind
 // is removed and the stored address stays. A result that does not know the
-// classification leaves an existing heat pump in place.
+// classification leaves an existing heat pump in place. An entity of any other
+// resource stays, and ensureEntity reports the merge.
 func (b *OutputBinding) admitTerminalUnit(result LensResult) bool {
 	entity, known := b.byResource[result.ResourceID]
-	if !known || entity.kind == outputEntityKinds[result.Family] {
+	if !known || entity.kind == outputEntityKinds[result.Family] || !entity.presentsTerminalUnit() {
 		return true
 	}
 	if !entity.withdrawn {
@@ -93,6 +95,21 @@ func (b *OutputBinding) admitTerminalUnit(result LensResult) bool {
 	delete(b.byResource, result.ResourceID)
 	b.order = slices.DeleteFunc(b.order, func(id string) bool { return id == result.ResourceID })
 	return true
+}
+
+// presentsTerminalUnit reports whether the entity is the heat pump or the sensor
+// of a terminal unit. Outdoor and heat generator readings use the same sensor
+// kind, so a served sensor is known by its element. A withdrawn one has no facts.
+func (entity boundEntity) presentsTerminalUnit() bool {
+	switch entity.kind {
+	case outputEntityKinds[familyHeatPump]:
+		return true
+	case outputEntityKinds[familyTerminalUnitTemperature]:
+		return entity.withdrawn || slices.ContainsFunc(entity.heatingFacts, func(fact LensFact) bool {
+			return fact.Element == terminalUnitAirElement
+		})
+	}
+	return false
 }
 
 type heatingTemperatureFact = struct {

@@ -7,6 +7,7 @@ import (
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	model "github.com/Project-Helianthus/helianthus-spine-go/model"
+	"github.com/Project-Helianthus/helianthus-spine-go/spine"
 )
 
 func TestPeerReadsEquipmentTemperatureOnItsSensor(t *testing.T) {
@@ -104,6 +105,102 @@ func TestPeerReadsEquipmentTemperatureOnItsSensor(t *testing.T) {
 			for _, address := range []string{"b", "c", "g"} {
 				if features := node.ServerFeatures(address); len(features) != 0 {
 					t.Fatalf("reading reached entity %s: %v", address, features)
+				}
+			}
+		})
+	}
+}
+
+func TestSubscribedPeerLearnsEquipmentSensorMeasurement(t *testing.T) {
+	for _, element := range []string{
+		"thermal.measurement.terminal_unit_air_temperature", "thermal.measurement.heat_generator_flow_temperature",
+	} {
+		t.Run(element, func(t *testing.T) {
+			node := preparedNode(t)
+			local := outputEntity(node, "f").Device()
+			peer := remotePeer(local.NodeManagement(), model.EntityTypeTypeCEM)
+			manager := local.SubscriptionManager()
+			if err := manager.AddSubscription(peer.device, model.SubscriptionManagementRequestCallType{
+				ClientAddress: peer.client.Address(), ServerAddress: peer.server.Address(), ServerFeatureType: ptr(peer.server.Type()),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { manager.RemoveSubscriptionsForDevice(peer.device) })
+
+			// The mirror is the peer's view, built from notifications alone.
+			mirror := spine.NewDeviceRemote(local, "synthetic-output", peer.peerSender)
+			mirror.UpdateDevice(&model.NetworkManagementDeviceDescriptionDataType{
+				DeviceAddress: &model.DeviceAddressType{Device: local.Address()},
+			})
+			// announced holds the feature count of each entity the peer sees as new.
+			var announced []int
+			follow := func() int {
+				t.Helper()
+				updates := 0
+				for _, cmd := range peer.notifications {
+					data := cmd.NodeManagementDetailedDiscoveryData
+					if data == nil {
+						continue
+					}
+					updates++
+					for _, entity := range data.EntityInformation {
+						if *entity.Description.LastStateChange == model.NetworkManagementStateChangeTypeRemoved {
+							mirror.RemoveEntityByAddress(entity.Description.EntityAddress.Entity)
+							continue
+						}
+						added, err := mirror.AddEntityAndFeatures(false, data)
+						if err != nil {
+							t.Fatal(err)
+						}
+						for _, entity := range added {
+							announced = append(announced, len(entity.Features()))
+						}
+					}
+				}
+				peer.notifications = nil
+				return updates
+			}
+			serve := func(value semreg.Value) {
+				t.Helper()
+				if _, err := ServeTemperature(node, "h", []fact{{Element: element, Value: value, Assertion: semreg.AssertionObserved}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if err := node.AddEntity("TemperatureSensor", "h", ""); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := node.RemoveEntity("h"); err != nil {
+					t.Error(err)
+				}
+			})
+			serve(semreg.Value{})
+			follow()
+			serve(temperature("31315", -2))
+			follow()
+			if !slices.Equal(announced, []int{0, 1}) {
+				t.Fatalf("feature counts of the announced sensor %v", announced)
+			}
+			sensor := outputEntity(node, "h")
+			remote := mirror.Entity(sensor.Address().Entity)
+			if remote == nil || remote.EntityType() != model.EntityTypeTypeTemperatureSensor {
+				t.Fatalf("subscribed peer sees sensor %v", remote)
+			}
+			measurement := remote.FeatureOfTypeAndRole(model.FeatureTypeTypeMeasurement, model.RoleTypeServer)
+			if measurement == nil {
+				t.Fatal("subscribed peer did not learn the measurement")
+			}
+			reader := remotePeer(local.FeatureByAddress(measurement.Address()), model.EntityTypeTypeCEM)
+			reader.read(t, model.CmdType{MeasurementListData: &model.MeasurementListDataType{}})
+			if rows := reader.reply.MeasurementListData.MeasurementData; len(rows) != 1 || rows[0].Value == nil || rows[0].Value.GetValue() != 40 {
+				t.Fatalf("reading at the learned address %+v", rows)
+			}
+
+			for _, value := range []semreg.Value{temperature("31415", -2), {}, temperature("31515", -2)} {
+				serve(value)
+				if updates := follow(); updates != 0 {
+					t.Fatalf("a later reading sent %d discovery updates", updates)
 				}
 			}
 		})
