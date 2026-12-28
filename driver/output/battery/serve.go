@@ -31,12 +31,16 @@ type fact = struct {
 // error state for measurements. The returned losses are SemReg element IDs for
 // supplied facts that could not be published as known values.
 //
-// For resource.battery_pack it publishes the measurements alone, on an
-// entity added with OutputNode.AddBatteryPack. It announces no use case, because
-// a pack is not the battery that Monitoring of Battery describes.
+// For resource.battery_pack it publishes the measurements alone, on an entity
+// from OutputNode.PrepareBatteryPack. The surface is that entity itself before it
+// is added, and the node afterwards. It announces no use case, because a pack is
+// not the battery that Monitoring of Battery describes.
 func Serve(surface any, address, resourceKind string, facts []fact) ([]string, error) {
 	node, entity := resolveEntity(surface, address)
 	if resourceKind == "resource.battery_pack" {
+		if prepared, ok := surface.(spineapi.EntityLocalInterface); ok {
+			entity = prepared
+		}
 		return servePack(entity, facts)
 	}
 	if resourceKind != "resource.battery" || entity == nil || entity.EntityType() != model.EntityTypeTypeBattery || inverterVariant(parentOf(entity)) == "" {

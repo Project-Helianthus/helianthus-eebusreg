@@ -41,6 +41,48 @@ func subscribePackDiscovery(t *testing.T, device spineapi.DeviceLocalInterface) 
 	return peer
 }
 
+// addPreparedPack adds a pack without readings.
+func addPreparedPack(node *OutputNode, address string) error {
+	pack, err := node.PrepareBatteryPack(address)
+	if err != nil {
+		return err
+	}
+	return node.AddBatteryPack(address, pack)
+}
+
+func TestOutputNodeBatteryPackIsUnknownUntilAdded(t *testing.T) {
+	node, _ := openOutputNode(t)
+	device := node.device()
+	peer := subscribePackDiscovery(t, device)
+	before := len(device.Entities())
+	pack, err := node.PrepareBatteryPack("d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := node.PrepareBatteryPack("d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(peer.received) != 0 || len(device.Entities()) != before || node.EntityOnDevice("d") || len(node.EntityTypes()) != 1 {
+		t.Fatalf("a prepared pack is visible: %d notifications, entities %v", len(peer.received), node.EntityTypes())
+	}
+	if node.AddBatteryPack("d", nil) == nil || node.AddBatteryPack("e", pack) == nil {
+		t.Fatal("a pack was added without its own entity")
+	}
+	if err := node.AddBatteryPack("d", pack); err != nil {
+		t.Fatal(err)
+	}
+	if node.AddBatteryPack("d", other) == nil {
+		t.Fatal("a second entity replaced the pack")
+	}
+	if again, err := node.PrepareBatteryPack("d"); err != nil || again != pack {
+		t.Fatalf("the added pack was prepared again: %v", err)
+	}
+	if len(peer.received) != 1 || len(device.Entities()) != before+1 {
+		t.Fatalf("%d notifications and %d entities, want one added pack", len(peer.received), len(device.Entities())-before)
+	}
+}
+
 func TestOutputNodeBatteryPackSetupFailureIsNotAnnounced(t *testing.T) {
 	node, _ := openOutputNode(t)
 	device := node.device()
@@ -50,7 +92,7 @@ func TestOutputNodeBatteryPackSetupFailureIsNotAnnounced(t *testing.T) {
 	for _, rejected := range []string{"measurement", "electrical connection"} {
 		attachOutputServerFeature = accepting
 		RejectOutputServerFeatureForTest(t, rejected)
-		if err := node.AddBatteryPack("d"); err == nil {
+		if err := addPreparedPack(node, "d"); err == nil {
 			t.Fatalf("a pack without its %s server was added", rejected)
 		}
 		if len(peer.received) != 0 || len(device.Entities()) != before || node.EntityOnDevice("d") || len(node.EntityTypes()) != 1 {
@@ -60,7 +102,7 @@ func TestOutputNodeBatteryPackSetupFailureIsNotAnnounced(t *testing.T) {
 
 	attachOutputServerFeature = accepting
 	for range 2 {
-		if err := node.AddBatteryPack("d"); err != nil {
+		if err := addPreparedPack(node, "d"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -93,7 +135,7 @@ func TestOutputNodeBatteryPackKeepsOtherEntities(t *testing.T) {
 			}
 		}
 		features := node.ObservedServerFeatures(entity[1])
-		if err := node.AddBatteryPack(entity[1]); err == nil {
+		if err := addPreparedPack(node, entity[1]); err == nil {
 			t.Fatalf("%s at %s under %q became a pack", entity[0], entity[1], entity[2])
 		}
 		if got := node.ObservedServerFeatures(entity[1]); !reflect.DeepEqual(got, features) {

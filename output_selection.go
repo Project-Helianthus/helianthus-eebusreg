@@ -267,14 +267,22 @@ func observedAtPack(result LensResult) bool {
 	return len(result.Facts) != 0 && !slices.ContainsFunc(result.Facts, func(fact LensFact) bool { return fact.Pack != result.ResourceID })
 }
 
-// addPack adds the pack with its servers, so that its only announcement is
-// complete. A pack has no parent entity.
-func (b *OutputBinding) addPack(_, address, parent string) error {
+// addPack stores the observations of the pack before the node announces it, so a
+// peer that reads on the announcement finds them. A pack that cannot be prepared
+// is not added. A pack has no parent entity.
+func (b *OutputBinding) addPack(address, parent string, observations []LensFact) error {
 	node, native := b.node.(*eebusfacade.OutputNode)
 	if !native || parent != "" {
 		return errExistingNode
 	}
-	return node.AddBatteryPack(address)
+	pack, err := node.PrepareBatteryPack(address)
+	if err != nil {
+		return err
+	}
+	if _, err := battery.Serve(pack, address, "resource.battery_pack", publicationLeafFacts(observations)); err != nil {
+		return err
+	}
+	return node.AddBatteryPack(address, pack)
 }
 
 // applyPackObservations serves the measurements of a pack without a battery use

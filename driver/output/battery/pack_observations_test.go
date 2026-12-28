@@ -5,12 +5,17 @@ import (
 	"testing"
 
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
+	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	model "github.com/Project-Helianthus/helianthus-spine-go/model"
 )
 
 func TestServePackObservations(t *testing.T) {
 	node := preparedBattery(t, "ElectricalStorage")
-	if err := node.AddBatteryPack("d"); err != nil {
+	pack, err := node.PrepareBatteryPack("d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := node.AddBatteryPack("d", pack); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
@@ -98,6 +103,71 @@ func TestServePackObservations(t *testing.T) {
 	battery.read(t, model.CmdType{MeasurementDescriptionListData: &model.MeasurementDescriptionListDataType{}})
 	if got := battery.reply.MeasurementDescriptionListData.MeasurementDescriptionData; len(got) != 1 || got[0].Description != nil {
 		t.Fatalf("battery measurement was labelled as a pack: %+v", got)
+	}
+}
+
+// refusingEntity rejects every write of one function.
+type refusingEntity struct {
+	spineapi.EntityLocalInterface
+	function model.FunctionType
+}
+
+type refusingFeature struct {
+	spineapi.FeatureLocalInterface
+	function model.FunctionType
+}
+
+func (entity refusingEntity) FeatureOfTypeAndRole(kind model.FeatureTypeType, role model.RoleType) spineapi.FeatureLocalInterface {
+	return refusingFeature{entity.EntityLocalInterface.FeatureOfTypeAndRole(kind, role), entity.function}
+}
+
+func (feature refusingFeature) UpdateData(function model.FunctionType, data any, partial, deleted *model.FilterType) *model.ErrorType {
+	if function == feature.function {
+		return model.NewErrorTypeFromString("synthetic write failure")
+	}
+	return feature.FeatureLocalInterface.UpdateData(function, data, partial, deleted)
+}
+
+// A prepared pack holds its readings before the node knows it, and a reading
+// that cannot be stored leaves neither an entity nor a value behind.
+func TestServePreparedPack(t *testing.T) {
+	node := preparedBattery(t, "ElectricalStorage")
+	facts := []fact{{Element: "storage.pack.current", Value: quantity("3", 0, "unit.ampere"), Assertion: semreg.AssertionObserved}}
+	for _, function := range []model.FunctionType{
+		model.FunctionTypeElectricalConnectionDescriptionListData, model.FunctionTypeElectricalConnectionParameterDescriptionListData,
+		model.FunctionTypeMeasurementDescriptionListData, model.FunctionTypeMeasurementListData,
+	} {
+		pack, err := node.PrepareBatteryPack("d")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Serve(refusingEntity{pack, function}, "d", "resource.battery_pack", facts); err == nil {
+			t.Fatalf("a refused %s was reported as served", function)
+		}
+		if node.EntityOnDevice("d") {
+			t.Fatalf("a refused %s left the pack on the device", function)
+		}
+	}
+	pack, err := node.PrepareBatteryPack("d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := serverFeature(pack, "Measurement")
+	if got := localData[model.MeasurementListDataType](server, model.FunctionTypeMeasurementListData); len(got.MeasurementData) != 0 {
+		t.Fatalf("a new pack holds readings %+v", got)
+	}
+	if losses, err := Serve(pack, "d", "resource.battery_pack", facts); err != nil || len(losses) != 0 {
+		t.Fatalf("prepared pack losses %v, error %v", losses, err)
+	}
+	if _, err := Serve(pack, "d", "resource.battery", facts); err == nil {
+		t.Fatal("a prepared pack was served as a battery")
+	}
+	if node.EntityOnDevice("d") {
+		t.Fatal("serving a prepared pack added it")
+	}
+	got := localData[model.MeasurementListDataType](server, model.FunctionTypeMeasurementListData).MeasurementData
+	if len(got) != 1 || got[0].Value == nil || got[0].Value.GetValue() != 3 {
+		t.Fatalf("prepared readings %+v", got)
 	}
 }
 

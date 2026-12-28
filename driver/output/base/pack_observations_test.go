@@ -14,6 +14,7 @@ import (
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
@@ -51,64 +52,63 @@ const (
 
 // packTransports has one synthetic source for each storage transport. The
 // linked source reports two modules, each with a pack of its own, and states no
-// direction for the current of the second.
-func packTransports() []packShape {
+// direction for the current of the second. The readings are what a peer gets.
+func packTransports() ([]packShape, map[string][]packReading) {
 	amps, volts := "unit.ampere", "unit.volt"
 	return []packShape{
-		{asset: "asset:rs485", id: "resource:pack-rs485", values: []packValue{
-			{element: packCurrent, unit: amps, coefficient: "-1"},
-			{element: packVoltage, unit: volts, coefficient: "52"},
-			{element: packSOC, unit: "unit.ratio", coefficient: "75", exponent: -2},
-			{element: "storage.temperature.pack", unit: "unit.kelvin", coefficient: "29815", exponent: -2},
-		}},
-		{asset: "asset:can", id: "resource:pack-can", values: []packValue{
-			{element: packCurrent, unit: amps, coefficient: "7"},
-			{element: packVoltage, unit: volts, coefficient: "512", exponent: -1},
-			{element: packPower, unit: "unit.watt", coefficient: "3584", exponent: -1},
-			{element: "storage.state.soh", unit: "unit.ratio", coefficient: "97", exponent: -2},
-		}},
-		{asset: "asset:pcs-can", id: "resource:pack-pcs-can", values: []packValue{
-			{element: packCurrent, unit: amps, coefficient: "-125", exponent: -1},
-			{element: packVoltage, unit: volts, coefficient: "531", exponent: -1},
-			{element: "storage.state.cycle_count", unit: "unit.one", coefficient: "41"},
-		}},
-		{asset: "asset:linked-can", id: "resource:pack-linked-can-a", values: []packValue{
-			{element: packCurrent, unit: amps, coefficient: "32", exponent: -1},
-			{element: packVoltage, unit: volts, coefficient: "505", exponent: -1},
-		}},
-		{asset: "asset:linked-can", id: "resource:pack-linked-can-b", values: []packValue{
-			{element: packCurrent, unit: amps, coefficient: "-9", unstated: true},
-			{element: packVoltage, unit: volts, coefficient: "497", exponent: -1},
-		}},
-	}
+			{asset: "asset:rs485", id: "resource:pack-rs485", values: []packValue{
+				{element: packCurrent, unit: amps, coefficient: "-1"},
+				{element: packVoltage, unit: volts, coefficient: "52"},
+				{element: packSOC, unit: "unit.ratio", coefficient: "75", exponent: -2},
+				{element: "storage.temperature.pack", unit: "unit.kelvin", coefficient: "29815", exponent: -2},
+			}},
+			{asset: "asset:can", id: "resource:pack-can", values: []packValue{
+				{element: packCurrent, unit: amps, coefficient: "7"},
+				{element: packVoltage, unit: volts, coefficient: "512", exponent: -1},
+				{element: packPower, unit: "unit.watt", coefficient: "3584", exponent: -1},
+				{element: "storage.state.soh", unit: "unit.ratio", coefficient: "97", exponent: -2},
+			}},
+			{asset: "asset:pcs-can", id: "resource:pack-pcs-can", values: []packValue{
+				{element: packCurrent, unit: amps, coefficient: "-125", exponent: -1},
+				{element: packVoltage, unit: volts, coefficient: "531", exponent: -1},
+				{element: "storage.state.cycle_count", unit: "unit.one", coefficient: "41"},
+			}},
+			{asset: "asset:linked-can", id: "resource:pack-linked-can-a", values: []packValue{
+				{element: packCurrent, unit: amps, coefficient: "32", exponent: -1},
+				{element: packVoltage, unit: volts, coefficient: "505", exponent: -1},
+			}},
+			{asset: "asset:linked-can", id: "resource:pack-linked-can-b", values: []packValue{
+				{element: packCurrent, unit: amps, coefficient: "-9", unstated: true},
+				{element: packVoltage, unit: volts, coefficient: "497", exponent: -1},
+			}},
+		}, map[string][]packReading{
+			"resource:pack-rs485": {
+				{scope: "stateOfCharge", unit: "pct", value: 75}, {scope: "dcCurrent", unit: "A", value: -1},
+				{scope: "dcVoltage", unit: "V", value: 52}, {scope: "componentTemperature", unit: "degC", value: 25},
+			},
+			"resource:pack-can": {
+				{scope: "stateOfHealth", unit: "pct", value: 97}, {scope: "dcPower", unit: "W", value: 358.4},
+				{scope: "dcCurrent", unit: "A", value: 7}, {scope: "dcVoltage", unit: "V", value: 51.2},
+			},
+			"resource:pack-pcs-can": {
+				{scope: "dcCurrent", unit: "A", value: -12.5}, {scope: "dcVoltage", unit: "V", value: 53.1},
+				{scope: "loadCycleCount", unit: "1", value: 41},
+			},
+			"resource:pack-linked-can-a": {
+				{scope: "dcCurrent", unit: "A", value: 3.2}, {scope: "dcVoltage", unit: "V", value: 50.5},
+			},
+			"resource:pack-linked-can-b": {
+				{scope: "dcCurrent", unit: "A", unknown: true}, {scope: "dcVoltage", unit: "V", value: 49.7},
+			},
+		}
 }
 
 func TestPackObservationsReachPairedPeer(t *testing.T) {
 	feed := newPackFeed(t)
-	shapes := packTransports()
+	shapes, want := packTransports()
 	run := feed.start(t, feed.commit(t, graph.CutComplete, shapes))
 	peer := newPackPeer(run.device)
 
-	want := map[string][]packReading{
-		"resource:pack-rs485": {
-			{scope: "stateOfCharge", unit: "pct", value: 75}, {scope: "dcCurrent", unit: "A", value: -1},
-			{scope: "dcVoltage", unit: "V", value: 52}, {scope: "componentTemperature", unit: "degC", value: 25},
-		},
-		"resource:pack-can": {
-			{scope: "stateOfHealth", unit: "pct", value: 97}, {scope: "dcPower", unit: "W", value: 358.4},
-			{scope: "dcCurrent", unit: "A", value: 7}, {scope: "dcVoltage", unit: "V", value: 51.2},
-		},
-		"resource:pack-pcs-can": {
-			{scope: "dcCurrent", unit: "A", value: -12.5}, {scope: "dcVoltage", unit: "V", value: 53.1},
-			{scope: "loadCycleCount", unit: "1", value: 41},
-		},
-		"resource:pack-linked-can-a": {
-			{scope: "dcCurrent", unit: "A", value: 3.2}, {scope: "dcVoltage", unit: "V", value: 50.5},
-		},
-		"resource:pack-linked-can-b": {
-			{scope: "dcCurrent", unit: "A", unknown: true}, {scope: "dcVoltage", unit: "V", value: 49.7},
-		},
-	}
 	requirePacks(t, run, peer, want)
 	line, _ := lineByID(run.output.Reason(), "resource:pack-linked-can-b")
 	if !slices.Equal(line.Losses, []string{packCurrent}) {
@@ -168,62 +168,86 @@ func TestPackObservationsReachPairedPeer(t *testing.T) {
 }
 
 // A peer subscribed to discovery acts on the first addition of an entity it
-// does not know, so that very notification must already carry both servers.
+// does not know. That very notification carries both servers, and a read issued
+// while it is handled returns every reading. A pack that cannot be added yet is
+// not announced and leaves no entity.
 func TestPackAnnouncementCarriesItsServers(t *testing.T) {
-	const pack = "resource:pack-can"
+	const pack, address = "resource:pack-can", "b"
 	added, removed := model.NetworkManagementStateChangeTypeAdded, model.NetworkManagementStateChangeTypeRemoved
-	feed := newPackFeed(t)
-	shapes := packTransports()
-	remaining := slices.Delete(slices.Clone(shapes), 1, 2)
-	run := feed.start(t, feed.commit(t, graph.CutComplete, remaining))
-	wire := subscribeDiscovery(t, run.device)
-
-	run.advance(t, feed.commit(t, graph.CutComplete, shapes))
-	entity := publicationEntity(t, run.device, run.binding.EntityAddress(pack)).Address().Entity
-	want := map[model.FeatureTypeType][]model.FunctionType{
+	functions := map[model.FeatureTypeType][]model.FunctionType{
 		model.FeatureTypeTypeMeasurement: {model.FunctionTypeMeasurementDescriptionListData, model.FunctionTypeMeasurementListData},
 		model.FeatureTypeTypeElectricalConnection: {
 			model.FunctionTypeElectricalConnectionCharacteristicListData, model.FunctionTypeElectricalConnectionDescriptionListData,
 			model.FunctionTypeElectricalConnectionParameterDescriptionListData,
 		},
 	}
-	events := packAnnouncements(wire, entity)
-	if len(events) == 0 {
-		t.Fatal("the pack was not announced")
+	feed := newPackFeed(t)
+	shapes, want := packTransports()
+	run := feed.start(t, feed.commit(t, graph.CutComplete, shapes[:1]))
+	peer := newPackPeer(run.device)
+	if err := run.node.AddEntity("Inverter", address, ""); err != nil {
+		t.Fatal(err)
 	}
-	requireAnnouncedServers(t, "first", events[0], run.device, entity, want)
-	requireAnnouncedStates(t, "added", events, added)
-	announced := len(wire.commands)
+	subscribeDiscovery(t, peer)
+
 	run.advance(t, feed.commit(t, graph.CutComplete, shapes))
-	if len(wire.commands) != announced {
-		t.Fatalf("an unchanged pack was announced again: %+v", wire.commands[announced:])
+	entity := publicationEntity(t, run.device, address).Address().Entity
+	line, _ := lineByID(run.output.Reason(), pack)
+	if !slices.Equal(line.Losses, []string{"existing_node"}) || run.binding.EntityPresent(pack) ||
+		len(packAnnouncements(&peer.publicationWire, entity)) != 0 || len(run.device.Entity(entity).Features()) != 0 {
+		t.Fatalf("a pack without a free address lost %v and left %+v", line.Losses, peer.commands)
+	}
+	if err := run.node.RemoveEntity(address); err != nil {
+		t.Fatal(err)
+	}
+	peer.commands = nil
+	run.advance(t, feed.commit(t, graph.CutComplete, shapes))
+	events := packAnnouncements(&peer.publicationWire, entity)
+	requireAnnouncedStates(t, "added", events, added)
+	requireAnnouncedServers(t, "first", events[0], run.device, entity, functions)
+	for _, shape := range shapes[1:] {
+		requireReadings(t, shape.id+" when announced", peer.immediate[run.binding.EntityAddress(shape.id)], want[shape.id])
 	}
 
-	run.advance(t, feed.commit(t, graph.CutComplete, remaining))
-	requireAnnouncedStates(t, "withdrawn", packAnnouncements(wire, entity), added, removed)
+	announced := len(peer.commands)
 	run.advance(t, feed.commit(t, graph.CutComplete, shapes))
-	events = packAnnouncements(wire, entity)
+	if len(peer.commands) != announced {
+		t.Fatalf("an unchanged pack was announced or written again: %+v", peer.commands[announced:])
+	}
+	shapes[1].values[0].coefficient, want[pack][2].value = "-8", -8
+	run.advance(t, feed.commit(t, graph.CutComplete, shapes))
+	if len(peer.commands) != announced+1 {
+		t.Fatalf("one changed value was notified as %+v", peer.commands[announced:])
+	}
+	requirePublishedValue(t, peer.commands[announced].MeasurementListData, -8)
+	requirePacks(t, run, peer, want)
+
+	run.advance(t, feed.commit(t, graph.CutComplete, slices.Delete(slices.Clone(shapes), 1, 2)))
+	requireAnnouncedStates(t, "withdrawn", packAnnouncements(&peer.publicationWire, entity), added, removed)
+	shapes[1].values[0].coefficient, want[pack][2].value = "9", 9
+	run.advance(t, feed.commit(t, graph.CutComplete, shapes))
+	events = packAnnouncements(&peer.publicationWire, entity)
 	requireAnnouncedStates(t, "restored", events, added, removed, added)
-	requireAnnouncedServers(t, "restored", events[2], run.device, entity, want)
+	requireAnnouncedServers(t, "restored", events[2], run.device, entity, functions)
+	requireReadings(t, "restored pack when announced", peer.immediate[address], want[pack])
+	requirePacks(t, run, peer, want)
 }
 
-func subscribeDiscovery(t *testing.T, device spineapi.DeviceLocalInterface) *publicationWire {
+func subscribeDiscovery(t *testing.T, peer *packPeer) {
 	t.Helper()
-	wire := &publicationWire{}
-	remote := spine.NewDeviceRemote(device, "synthetic-discovery-subscriber", wire)
-	entity := spine.NewEntityRemote(remote, model.EntityTypeTypeDeviceInformation, []model.AddressEntityType{0})
-	remote.AddEntity(entity)
+	entity := spine.NewEntityRemote(peer.remote, model.EntityTypeTypeDeviceInformation, []model.AddressEntityType{0})
+	peer.remote.AddEntity(entity)
 	kind := model.FeatureTypeTypeNodeManagement
 	client := spine.NewFeatureRemote(0, entity, kind, model.RoleTypeSpecial)
 	entity.AddFeature(client)
-	manager := device.SubscriptionManager()
-	if err := manager.AddSubscription(remote, model.SubscriptionManagementRequestCallType{
-		ClientAddress: client.Address(), ServerAddress: device.NodeManagement().Address(), ServerFeatureType: &kind,
+	manager := peer.device.SubscriptionManager()
+	if err := manager.AddSubscription(peer.remote, model.SubscriptionManagementRequestCallType{
+		ClientAddress: client.Address(), ServerAddress: peer.device.NodeManagement().Address(), ServerFeatureType: &kind,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { manager.RemoveSubscriptionsForDevice(remote) })
-	return wire
+	peer.test, peer.immediate = t, map[string][]packReading{}
+	t.Cleanup(func() { manager.RemoveSubscriptionsForDevice(peer.remote) })
 }
 
 // packAnnouncement is one discovery notification about an entity.
@@ -297,7 +321,8 @@ func requireAnnouncedServers(t *testing.T, step string, event packAnnouncement, 
 
 func TestPackObservationExpiryClearsTheValue(t *testing.T) {
 	feed := newPackFeed(t)
-	shapes := packTransports()[2:3]
+	shapes, _ := packTransports()
+	shapes = shapes[2:3]
 	run := feed.start(t, feed.commit(t, graph.CutComplete, shapes))
 	peer := newPackPeer(run.device)
 	want := map[string][]packReading{shapes[0].id: {
@@ -556,6 +581,7 @@ type packFeed struct {
 }
 
 type packRun struct {
+	node    *eebusfacade.OutputNode
 	binding *eebusruntime.OutputBinding
 	output  *Output
 	device  spineapi.DeviceLocalInterface
@@ -710,7 +736,7 @@ func startPacks(t *testing.T, input semdriver.SemanticInput, feed *publicationFe
 	t.Helper()
 	node, device := openFeedNodeAndDevice(t, 4711, feedTokenA)
 	binding := newFeedBinding(t, t.TempDir(), node)
-	run := &packRun{binding: binding, output: New(binding, true, nil), device: device, feed: feed}
+	run := &packRun{node: node, binding: binding, output: New(binding, true, nil), device: device, feed: feed}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- run.output.StartOutput(ctx, input, nil) }()
@@ -744,9 +770,13 @@ func (run *packRun) advance(t *testing.T, cut semdriver.SemanticCut) {
 	run.settled(t)
 }
 
-// packPeer reads the node with SPINE datagrams.
+// packPeer reads the node with SPINE datagrams. Once subscribed to discovery it
+// keeps, by entity letter, what it read while it handled the last announcement.
 type packPeer struct {
-	spineapi.SenderInterface
+	publicationWire
+	test      *testing.T
+	immediate map[string][]packReading
+
 	device  spineapi.DeviceLocalInterface
 	remote  spineapi.DeviceRemoteInterface
 	entity  spineapi.EntityRemoteInterface
@@ -770,6 +800,27 @@ func (peer *packPeer) Reply(_ *model.HeaderType, _ *model.FeatureAddressType, da
 	return nil
 }
 
+// Notify reads and subscribes to each announced measurement server at once. It
+// runs on the goroutine that adds the entity, so a failure must not end the test.
+func (peer *packPeer) Notify(from, to *model.FeatureAddressType, command model.CmdType) (*model.MsgCounterType, error) {
+	if discovery := command.NodeManagementDetailedDiscoveryData; discovery != nil {
+		for _, feature := range discovery.FeatureInformation {
+			kind, server := feature.Description.FeatureType, feature.Description.FeatureAddress
+			if *kind != model.FeatureTypeTypeMeasurement {
+				continue
+			}
+			letter := string(rune('a' + server.Entity[0] - 2))
+			peer.immediate[letter] = peer.readings(peer.test, peer.device.Entity(server.Entity))
+			if err := peer.device.SubscriptionManager().AddSubscription(peer.remote, model.SubscriptionManagementRequestCallType{
+				ClientAddress: peer.clients[*kind].Address(), ServerAddress: server, ServerFeatureType: kind,
+			}); err != nil {
+				peer.test.Error(err)
+			}
+		}
+	}
+	return peer.publicationWire.Notify(from, to, command)
+}
+
 func (peer *packPeer) read(t *testing.T, server spineapi.FeatureLocalInterface, command model.CmdType) model.CmdType {
 	t.Helper()
 	client := peer.clients[server.Type()]
@@ -785,7 +836,7 @@ func (peer *packPeer) read(t *testing.T, server spineapi.FeatureLocalInterface, 
 		Header:  model.HeaderType{AddressDestination: server.Address(), AddressSource: client.Address(), CmdClassifier: &classifier, MsgCounter: &counter},
 		Payload: model.PayloadType{Cmd: []model.CmdType{command}},
 	}, peer.remote); err != nil {
-		t.Fatal(err)
+		t.Error(err)
 	}
 	return peer.reply
 }
@@ -821,7 +872,8 @@ func (peer *packPeer) readings(t *testing.T, entity spineapi.EntityLocalInterfac
 	t.Helper()
 	server := entity.FeatureOfTypeAndRole(model.FeatureTypeTypeMeasurement, model.RoleTypeServer)
 	if server == nil {
-		t.Fatalf("entity %v serves no measurement", entity.Address().Entity)
+		t.Errorf("entity %v serves no measurement", entity.Address().Entity)
+		return nil
 	}
 	descriptions := peer.read(t, server, model.CmdType{MeasurementDescriptionListData: &model.MeasurementDescriptionListDataType{}}).MeasurementDescriptionListData
 	values := peer.read(t, server, model.CmdType{MeasurementListData: &model.MeasurementListDataType{}}).MeasurementListData
@@ -838,7 +890,7 @@ func (peer *packPeer) readings(t *testing.T, entity spineapi.EntityLocalInterfac
 			if row.Value != nil {
 				reading.value = row.Value.GetValue()
 			} else if row.ValueState == nil || *row.ValueState != model.MeasurementValueStateTypeError {
-				t.Fatalf("missing value has state %v", row.ValueState)
+				t.Errorf("missing value has state %v", row.ValueState)
 			}
 			readings = append(readings, reading)
 		}
