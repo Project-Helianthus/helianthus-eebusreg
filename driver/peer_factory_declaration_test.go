@@ -46,9 +46,8 @@ func TestPairingDeclaresSourceInManagedSession(t *testing.T) {
 		t.Fatal("unpaired source was declared")
 	}
 	runtime.snapshot = remoteSnapshot(ski, eebusruntime.ObservedSessionStateV1Connected, eebusraw.PairingStatePaired, true)
-	if err := instance.publishReady(ctx); err != nil {
-		t.Fatalf("publishReady: %v", err)
-	}
+	notice := eebusfacade.RemoteTransportNotice{Kind: eebusfacade.RemoteTransportRemotesChanged}
+	runtime.transportNotice(notice)
 	if len(session.committed) != 1 || session.committed[0].PathKey != key+"/"+ski+"/1" {
 		t.Fatalf("committed declarations: %+v", session.committed)
 	}
@@ -56,9 +55,7 @@ func TestPairingDeclaresSourceInManagedSession(t *testing.T) {
 	if !ok || !record.declared || record.value != "48.5" {
 		t.Fatalf("paired source record: %+v", record)
 	}
-	if err := instance.publishReady(ctx); err != nil {
-		t.Fatalf("second publishReady: %v", err)
-	}
+	runtime.transportNotice(notice)
 	if len(session.committed) != 1 {
 		t.Fatalf("second publishReady repeated the declaration: %+v", session.committed)
 	}
@@ -68,7 +65,7 @@ func TestPairingDeclaresSourceInManagedSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer monitoring.close()
-	notice := eebusfacade.RemoteSourceNotice{
+	reading := eebusfacade.RemoteSourceNotice{
 		Kind: eebusfacade.RemoteSourceQualifiedReadings, SKI: ski, Generation: 1,
 		Configuration: []eebusfacade.QualifiedConfigurationValue{{
 			Device: "test-grid-device", Entity: []uint64{3}, Actor: "GridConnectionPoint",
@@ -76,10 +73,10 @@ func TestPairingDeclaresSourceInManagedSession(t *testing.T) {
 			Generation: 1, ObservedAt: time.Unix(1, 0), Unit: "%", Coefficient: 35, Carrier: "reply",
 		}},
 	}
-	if err := monitoring.source(notice); err != nil {
+	if err := monitoring.source(reading); err != nil {
 		t.Fatalf("qualified inbound publication after declaration: %v", err)
 	}
-	if !monitoring.active[notice.SKI].published {
+	if !monitoring.active[reading.SKI].published {
 		t.Fatal("qualified inbound fixture did not publish")
 	}
 }
@@ -292,6 +289,7 @@ func assertMonitoringCoefficient(t *testing.T, ctx context.Context, session semd
 type declarationSession struct {
 	semdriver.Session
 	committed    []semdriver.Source
+	begins       int
 	beforeCommit func([]semdriver.Source)
 }
 
@@ -302,6 +300,7 @@ func (s *declarationSession) ResourceIdentity() semdriver.ResourceIdentity {
 }
 
 func (s *declarationSession) Begin(ctx context.Context) (semdriver.PublicationTransaction, error) {
+	s.begins++
 	tx, err := s.Session.Publisher().Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -347,6 +346,9 @@ func (tx *pairingTransaction) Stage(semreg.PublicationBatch) error {
 }
 
 func (tx *pairingTransaction) DeclareSource(source semdriver.Source) error {
+	if source.PathKey == tx.session.rejectedPath {
+		return errors.New("synthetic declaration rejection")
+	}
 	if err := source.Validate(); err != nil {
 		return err
 	}

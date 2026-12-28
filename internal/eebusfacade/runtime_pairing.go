@@ -15,7 +15,8 @@ const (
 	// RemoteTransportConnected is the notice kind sent from RemoteSKIConnected.
 	RemoteTransportConnected = "connected"
 	// RemoteTransportDisconnected is the notice kind sent from RemoteSKIDisconnected.
-	RemoteTransportDisconnected = "disconnected"
+	RemoteTransportDisconnected   = "disconnected"
+	RemoteTransportRemotesChanged = "remotes_changed"
 	// RemoteSourceValue is a qualified remote read or notify for one connection generation.
 	RemoteSourceValue = "value"
 	// RemoteSourceGenerationStopped is the end of one remote connection generation.
@@ -24,14 +25,13 @@ const (
 	RemoteSourceQualifiedReadings = "qualified_readings"
 )
 
-// RemoteTransportNotice is one SHIP connection notice for one remote SKI.
-// Kind is RemoteTransportConnected or RemoteTransportDisconnected.
+// RemoteTransportNotice carries a connection change for one SKI or a change to the remote snapshot.
 type RemoteTransportNotice struct {
 	Kind string
 	SKI  string
 }
 
-// RemoteTransportFunc receives SHIP connection notices for one runtime instance.
+// RemoteTransportFunc receives remote lifecycle notices for one runtime instance.
 type RemoteTransportFunc func(RemoteTransportNotice)
 
 type remoteTransportContextKey struct{}
@@ -231,7 +231,7 @@ func (handler *runtimeServiceHandler) stoppedSourceNoticesLocked() []RemoteSourc
 }
 
 func (handler *runtimeServiceHandler) notifyTransport(kind, ski string) {
-	if handler == nil || ski == "" {
+	if handler == nil || (ski == "" && kind != RemoteTransportRemotesChanged) {
 		return
 	}
 	handler.mu.Lock()
