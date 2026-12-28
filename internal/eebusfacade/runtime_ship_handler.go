@@ -243,7 +243,11 @@ func (handler *runtimeServiceHandler) VisibleRemoteServicesUpdated(_ eebusapi.Se
 	}
 	handler.mu.Unlock()
 	if changed {
-		handler.publishOrReport()
+		if err := handler.publishCurrent(); err != nil {
+			handler.report(err)
+			return
+		}
+		handler.notifyTransport(RemoteTransportRemotesChanged, "")
 	}
 }
 
@@ -414,19 +418,28 @@ func (handler *runtimeServiceHandler) publishCurrent() error {
 
 func (handler *runtimeServiceHandler) publishTrustAdminProjection(projection trustAdminProjection) error {
 	graph, remotes, runtimeRevision := handler.runtimeGraphAndProjectionRemotes()
+	trustChanged, err := handler.publishProjectedGraph(graph, remotes, projection, runtimeRevision)
+	if trustChanged {
+		handler.notifyTransport(RemoteTransportRemotesChanged, "")
+	}
+	return err
+}
+
+func (handler *runtimeServiceHandler) publishProjectedGraph(graph []runtimeGraphObservation, remotes []string, projection trustAdminProjection, runtimeRevision uint64) (bool, error) {
 	handler.publishMu.Lock()
 	defer handler.publishMu.Unlock()
 	if projection.revision < handler.publishedTrustRevision ||
 		runtimeRevision < handler.publishedRuntimeRevision {
-		return nil
+		return false, nil
 	}
 	applyTrustAdminProjection(graph, remotes, projection)
 	if err := handler.publishRuntimeGraph(graph); err != nil {
-		return err
+		return false, err
 	}
+	trustChanged := projection.revision > handler.publishedTrustRevision
 	handler.publishedRuntimeRevision = runtimeRevision
 	handler.publishedTrustRevision = projection.revision
-	return nil
+	return trustChanged, nil
 }
 
 func (handler *runtimeServiceHandler) remoteLivenessAllowed(ski string) bool {

@@ -1,6 +1,7 @@
 package eebusfacade
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"reflect"
@@ -205,6 +206,73 @@ func TestRuntimeShipHandlerHonoursLivenessProjection(t *testing.T) {
 		t.Fatal("denied remote was observed")
 	}
 	shipHandlerNoReport(t, handler)
+}
+
+func TestRuntimeDiscoveryNotifiesAfterSnapshotPublication(t *testing.T) {
+	first, second := shipHandlerRemote("a"), shipHandlerRemote("b")
+	handler, publications := newShipHandlerFixture(t)
+	var seen []runtimeSnapshotPayload
+	bindRemoteTransport(handler, WithRemoteTransport(context.Background(), func(notice RemoteTransportNotice) {
+		if notice != (RemoteTransportNotice{Kind: RemoteTransportRemotesChanged}) {
+			t.Errorf("discovery notice = %+v", notice)
+		}
+		seen = append(seen, publications.last(t, len(seen)+1))
+	}))
+	entries := []shipapi.RemoteService{{Ski: first}, {Ski: second}}
+	handler.VisibleRemoteServicesUpdated(nil, entries)
+	handler.VisibleRemoteServicesUpdated(nil, entries)
+	handler.VisibleRemoteServicesUpdated(nil, []shipapi.RemoteService{{Ski: second}})
+	if len(seen) != 2 || len(seen[0].Sessions) != 0 || len(seen[0].Services) != 2 ||
+		len(seen[1].Services) != 2 {
+		t.Fatalf("discovery snapshots delivered to owner = %+v", seen)
+	}
+	for _, service := range seen[0].Services {
+		if !service.Visible || (service.SKI != first && service.SKI != second) {
+			t.Fatalf("initial discovery = %+v", service)
+		}
+	}
+	for _, service := range seen[1].Services {
+		if service.Visible != (service.SKI == second) {
+			t.Fatalf("discovery after disappearance = %+v", service)
+		}
+	}
+	injected := errors.New("synthetic snapshot serialization failure")
+	handler.setSnapshotSerializer(func(string, string, []runtimeGraphObservation, time.Time) ([]byte, error) {
+		return nil, injected
+	})
+	handler.VisibleRemoteServicesUpdated(nil, nil)
+	if len(seen) != 2 || !errors.Is(<-handler.errors, injected) {
+		t.Fatalf("failed publication emitted %d discovery notices", len(seen))
+	}
+}
+
+func TestRuntimeTrustProjectionNotifiesAfterPairingPublication(t *testing.T) {
+	ski := shipHandlerRemote("a")
+	handler, publications := newShipHandlerFixture(t, ski)
+	handler.projectionRemotes = []string{ski}
+	handler.VisibleRemoteServicesUpdated(nil, []shipapi.RemoteService{{Ski: ski}})
+	notices := 0
+	bindRemoteTransport(handler, WithRemoteTransport(context.Background(), func(notice RemoteTransportNotice) {
+		notices++
+		snapshot := publications.last(t, 2)
+		if notice != (RemoteTransportNotice{Kind: RemoteTransportRemotesChanged}) ||
+			len(snapshot.Services) != 1 || !snapshot.Services[0].Paired ||
+			len(snapshot.Sessions) != 0 {
+			t.Errorf("notice %+v saw snapshot %+v", notice, snapshot)
+		}
+	}))
+	pairing := trustAdminProjection{
+		contract: trustAdminProjectionContract, revision: 1,
+		remotes: []trustAdminRemoteProjection{{configuredIndex: 0, paired: true, state: "paired"}},
+	}
+	for range 2 {
+		if err := handler.publishTrustAdminProjection(pairing); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if notices != 1 {
+		t.Fatalf("pairing notices = %d, want one", notices)
+	}
 }
 
 func TestRuntimeShipHandlerPublicationOrderAndSerializer(t *testing.T) {
