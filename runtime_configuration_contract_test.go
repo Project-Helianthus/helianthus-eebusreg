@@ -33,6 +33,7 @@ func TestRuntimeConfigurationPublicShapeIsExact(t *testing.T) {
 		{name: "MutationLabProfiles", typ: reflect.TypeOf([]eebusraw.MutationLabProfileV1(nil))},
 		{name: "OutputPowerLimitFallbacks", typ: reflect.TypeOf([]OutputPowerLimitFallback(nil))},
 		{name: "OutputVehiclePeers", typ: reflect.TypeOf([]OutputVehiclePeer(nil))},
+		{name: "RemoteLinks", typ: reflect.TypeOf([]RemoteLink(nil))},
 	})
 	assertMSP05PStructFields(t, reflect.TypeOf(OutputPowerLimitFallback{}), []msp05pField{
 		{name: "Resource", typ: reflect.TypeOf(semreg.ResourceID(""))},
@@ -282,6 +283,7 @@ func TestRuntimeConfigurationDisabledModeIsStrictlyInert(t *testing.T) {
 		{name: "pairing policy", config: Config{PairingPolicy: PairingPolicyClosed}},
 		{name: "power limit fallbacks", config: Config{OutputPowerLimitFallbacks: []OutputPowerLimitFallback{}}},
 		{name: "vehicle peers", config: Config{OutputVehiclePeers: []OutputVehiclePeer{}}},
+		{name: "remote links", config: Config{RemoteLinks: []RemoteLink{}}},
 	}
 	for _, test := range mixed {
 		t.Run(test.name, func(t *testing.T) {

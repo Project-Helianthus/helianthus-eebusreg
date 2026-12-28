@@ -152,10 +152,10 @@ func TestReplaySettingOwnerPublishesAndWithdraws(t *testing.T) {
 	requireReplay(t, owner.update(ctx, recorded.Expected.UpdatedHz, "2"))
 	shadow := <-factory.shadow
 	input := owner.session.SemanticInput()
-	_, err := input.Capture(ctx, semdriver.Filter{})
+	baseline, err := input.Capture(ctx, semdriver.Filter{})
 	requireReplay(t, err)
 	requireReplay(t, shadow.setResource(ctx, semreg.ResourceCurrent, "1"))
-	requireReplayOmission(t, resumeReplayCut(t, ctx, input), asset)
+	requireReplayOmission(t, resumeReplayCut(t, ctx, input, baseline.Ref, shadow.session), asset)
 	recoverReplayInverter(t, ctx, site, owner, shadow, asset, recorded.Expected.OutputHz)
 	withdrawReplayInverter(t, ctx, site, owner)
 }
@@ -195,20 +195,38 @@ func TestReplayPartialCutReportsExcludedAsset(t *testing.T) {
 	owner, shadow := <-factory.ready, <-factory.shadow
 	asset := replayAsset(t, captureReplayCut(t, ctx, site))
 	input := owner.session.SemanticInput()
-	_, err := input.Capture(ctx, semdriver.Filter{})
+	baseline, err := input.Capture(ctx, semdriver.Filter{})
 	requireReplay(t, err)
 	requireReplay(t, shadow.setResource(ctx, semreg.ResourceCurrent, "1"))
-	requireReplayOmission(t, resumeReplayCut(t, ctx, input), asset)
+	requireReplayOmission(t, resumeReplayCut(t, ctx, input, baseline.Ref, shadow.session), asset)
+}
+
+func TestReplayPartialCutWithUnrelatedPeerUpdate(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	factory := newReplayOwner(49)
+	site := openReplayHost(t, ctx, factory)
+	owner, shadow := <-factory.ready, <-factory.shadow
+	other := seedReplayOtherInverter(t, ctx, owner)
+	asset := replayAsset(t, captureReplayCut(t, ctx, site))
+	input := owner.session.SemanticInput()
+	baseline, err := input.Capture(ctx, semdriver.Filter{})
+	requireReplay(t, err)
+	excluded := make(chan error, 1)
+	go func() { excluded <- shadow.setResource(ctx, semreg.ResourceCurrent, "1") }()
+	updateReplayOtherFrequency(t, ctx, other)
+	requireReplay(t, <-excluded)
+	requireReplayOmission(t, resumeReplayCut(t, ctx, input, baseline.Ref, shadow.session), asset)
 }
 
 func (connection replayConnection) observePartialAndWithdrawal(t *testing.T, ctx context.Context, site *host.Site, owner, shadow *replayOwner, target *model.FeatureAddressType, recoveredHz int64) {
 	t.Helper()
 	asset := replayAsset(t, captureReplayCut(t, ctx, site))
 	input := owner.session.SemanticInput()
-	_, err := input.Capture(ctx, semdriver.Filter{})
+	baseline, err := input.Capture(ctx, semdriver.Filter{})
 	requireReplay(t, err)
 	requireReplay(t, shadow.setResource(ctx, semreg.ResourceCurrent, "1"))
-	requireReplayOmission(t, resumeReplayCut(t, ctx, input), asset)
+	requireReplayOmission(t, resumeReplayCut(t, ctx, input, baseline.Ref, shadow.session), asset)
 	discovery := connection.discovery(t, ctx)
 	feature := replayInverterFeature(discovery, model.FeatureTypeTypeMeasurement)
 	if feature == nil || feature.String() != target.String() || !connection.hasInverterUseCase(t, ctx, target) {

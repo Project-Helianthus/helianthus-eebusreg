@@ -8,6 +8,7 @@ import (
 	"go/token"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -106,6 +107,27 @@ func TestManagedRoomSetpointReadsFollowFunctionAccess(t *testing.T) {
 	refresh()
 	allow(values, constraints, descriptions)
 	refresh(descriptions)
+}
+
+// Run with -race: a refresh replaces the remote of the lease while the
+// subscription actions of an earlier one request its setpoint data.
+func TestManagedRoomSetpointReadRunsBesideRemoteRefresh(t *testing.T) {
+	fixture := newRemoteSubscriptionFixture(t, strings.Repeat("a", 40), remoteSubscriptionMeasurementSpec())
+	fixture.admit(t, 4)
+	var refreshes sync.WaitGroup
+	for range 4 {
+		refreshes.Add(1)
+		go func() {
+			defer refreshes.Done()
+			for range 50 {
+				if err := fixture.bridge.refreshRemote(fixture.remoteSKI, fixture.shipID, 4, fixture.remote); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}()
+	}
+	refreshes.Wait()
 }
 
 func TestManagedRoomSetpointHasNoEvidenceBeforeObservation(t *testing.T) {

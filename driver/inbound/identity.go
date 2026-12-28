@@ -52,6 +52,15 @@ func (w *world) allocate(identity driver.ResourceIdentity, scope Scope) error {
 	return nil
 }
 
+// idsOf keeps the identities of the given nodes only.
+func (w *world) idsOf(nodes map[string]placedNode) map[string]semreg.ResourceID {
+	ids := make(map[string]semreg.ResourceID, len(nodes))
+	for slot := range nodes {
+		ids[slot] = w.ids[slot]
+	}
+	return ids
+}
+
 func (w *world) allocateNode(identity driver.ResourceIdentity, scope Scope, slot string) error {
 	node := w.nodes[slot]
 	if w.ids[slot] != "" || node.incomplete || node.kind == "" {
