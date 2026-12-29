@@ -39,6 +39,12 @@ const (
 	outdoorElement      = "thermal.measurement.outdoor_air_temperature"
 	terminalAirElement  = "thermal.measurement.terminal_unit_air_temperature"
 	generatorElement    = "thermal.measurement.heat_generator_flow_temperature"
+
+	thermalScenarioTime = 3 * time.Minute
+	thermalPollInterval = 250 * time.Millisecond
+	// A refused retry keeps one of the 128 replay entries of the receiver until
+	// the admin revision moves, and a lost discovery may not move it.
+	thermalRetryInterval = 3 * time.Second
 )
 
 // thermalOutputRuntime gives the output binding the node of a prepared service.
@@ -481,7 +487,7 @@ func awaitThermal(t *testing.T, ctx context.Context, what string, ready func() (
 		if ctx.Err() != nil {
 			t.Fatalf("%s: last observation %v", what, last)
 		}
-		time.Sleep(250 * time.Millisecond)
+		time.Sleep(thermalPollInterval)
 	}
 }
 
@@ -517,20 +523,22 @@ func pairThermal(t *testing.T, ctx context.Context, site *host.Site, sender *the
 	reconnectThermal(t, ctx, site, sender, previous)
 }
 
-// thermalRetryRefusal returns the answer to a trusted retry as an error when the
-// retry must not be sent again. A temporary refusal has started no dial, and the
-// end of the scenario is not an answer of the receiver.
-func thermalRetryRefusal(ctx context.Context, err error) error {
+// thermalNextRetry returns the earliest time of another trusted retry after the
+// answer to the one sent at sent, or the answer as an error when the retry must
+// not be sent again. A temporary refusal has started no dial, and the end of the
+// scenario is not an answer of the receiver.
+func thermalNextRetry(ctx context.Context, sent time.Time, err error) (time.Time, error) {
+	next := sent.Add(thermalRetryInterval)
 	if err == nil || ctx.Err() != nil {
-		return nil
+		return next, nil
 	}
 	switch eebusruntime.AdminErrorCodeV1(err.Error()) {
 	case eebusruntime.AdminErrorCodeV1BackoffActive, eebusruntime.AdminErrorCodeV1CandidateBusy,
 		eebusruntime.AdminErrorCodeV1DiscoveryUnavailable, eebusruntime.AdminErrorCodeV1ObservationStale,
 		eebusruntime.AdminErrorCodeV1StateConflict:
-		return nil
+		return next, nil
 	}
-	return fmt.Errorf("trusted retry refused: %w", err)
+	return time.Time{}, fmt.Errorf("trusted retry refused: %w", err)
 }
 
 // reconnectThermal ends the previous link and waits for the first publication
@@ -548,18 +556,19 @@ func reconnectThermal(t *testing.T, ctx context.Context, site *host.Site, sender
 	case <-ctx.Done():
 		t.Fatal("the first link was not retired")
 	}
-	accepted, answer := false, ""
+	accepted, answer, due := false, "", time.Time{}
 	awaitThermal(t, ctx, "trusted reconnect and first publication", func() (bool, any) {
 		link := sender.currentLink()
 		if !isThermalReplacement(previous, link) {
-			if !accepted {
+			if now := time.Now(); !accepted && !now.Before(due) {
 				err := thermalCall(ctx, site, "retry_trusted", map[string]any{"ski": sender.ski})
 				if next := fmt.Sprint(err); next != answer {
 					answer = next
 					t.Logf("trusted retry: %s", answer)
 				}
-				requireThermal(t, thermalRetryRefusal(ctx, err))
 				accepted = err == nil
+				due, err = thermalNextRetry(ctx, now, err)
+				requireThermal(t, err)
 			}
 			return false, fmt.Sprintf("no replacement link, trusted retry accepted=%t (%s)", accepted, answer)
 		}
@@ -750,10 +759,27 @@ func TestThermalTrustedRetryStopsAtATerminalRefusal(t *testing.T) {
 		{running, errors.New("trusted partner is absent"), true},
 		{expired, context.DeadlineExceeded, false},
 	} {
-		refusal := thermalRetryRefusal(test.ctx, test.answer)
+		_, refusal := thermalNextRetry(test.ctx, time.Now(), test.answer)
 		if (refusal != nil) != test.refused || test.refused && !errors.Is(refusal, test.answer) {
 			t.Errorf("refusal of the answer %v = %v, want refused %t", test.answer, refusal, test.refused)
 		}
+	}
+	// At an unchanged admin revision no replay entry of a refused retry is evicted,
+	// so an unavailable discovery must not use them all up before the scenario ends.
+	const replayEntries = 128
+	start := time.Unix(1_700_000_000, 0)
+	sent, due := 0, start
+	for now := start; now.Before(start.Add(thermalScenarioTime)); now = now.Add(thermalPollInterval) {
+		if now.Before(due) {
+			continue
+		}
+		sent++
+		var err error
+		due, err = thermalNextRetry(running, now, errors.New("discovery_unavailable"))
+		requireThermal(t, err)
+	}
+	if sent < 2 || sent >= replayEntries {
+		t.Errorf("%d retries during an unavailable discovery, want several and fewer than %d", sent, replayEntries)
 	}
 }
 
@@ -800,7 +826,7 @@ func TestReceivingNodeReadsTheOutdoorSensorBesideEquipmentSensors(t *testing.T) 
 }
 
 func receiveOutdoorBesideEquipment(t *testing.T, end func(*testing.T, *thermalSender)) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), thermalScenarioTime)
 	defer cancel()
 	interfaceName, address := thermalDiscoveryNetwork(t)
 	sender := startThermalSender(t, interfaceName, address)
