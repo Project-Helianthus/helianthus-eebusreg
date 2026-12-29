@@ -133,20 +133,25 @@ type boundEntity struct {
 	vehiclePhases    map[string]string
 	vehicleConnector string
 	batteryFacts     []LensFact
+	gridFacts        []LensFact
 	heatingFacts     []LensFact
 	dhwOverrun       *dhwOverrunState
 	pvStringFacts    []LensFact
+	endedFacts       []LensFact
 }
 
 // LensResult is an admitted lens result. It carries no SPINE type.
 // Facts are the promoted SemReg elements of that resource. MemberSum is the
 // same-cut member sum of an EVSE, when the cut asked for one. RetainParent
 // applies observations only to an existing entity when its hierarchy is unknown.
+// ReadingsOnly marks a result whose Facts end readings of a resource that the
+// cut does not give. It says nothing about the operations of the resource.
 type LensResult struct {
 	Family           string
 	ResourceID       string
 	ParentResourceID string
 	RetainParent     bool
+	ReadingsOnly     bool
 	LensAdmitted     bool
 	RuntimeEnabled   bool
 	InputDimension   bool
@@ -291,12 +296,19 @@ func (b *OutputBinding) applyResult(result LensResult, relay powerLimitRelay, or
 			result.ContainsCited = existing.parent != ""
 		}
 	}
+	admitted := b.admitted(result)
+	if result.ReadingsOnly && !admitted {
+		return announcementLoss(result)
+	}
+	if native, ok := node.(*eebusfacade.OutputNode); ok && result.ReadingsOnly && result.Family == "inverter" {
+		return b.endInverterReadings(native, result)
+	}
 	delete(b.gaps, result.ResourceID)
 	if entity := b.byResource[result.ResourceID]; entity.setting != nil {
 		entity.setting = nil
 		b.byResource[result.ResourceID] = entity
 	}
-	if !b.admitted(result) {
+	if !admitted {
 		if native, ok := node.(*eebusfacade.OutputNode); ok && result.Family == "pv string" {
 			if err := b.withdrawPVString(native, result.ResourceID); err != nil {
 				return applyLoss(err)
@@ -339,7 +351,7 @@ func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay, or
 	case result.Family == "heat pump":
 		return b.serveHeatPump(result.ResourceID, result.Overlapping)
 	case publishesHeatingTemperature(result.Family):
-		return b.serveHeatingTemperature(result)
+		return b.serveHeating(result)
 	case result.Overlapping:
 		return nil
 	case result.Family == "ev":
@@ -348,7 +360,9 @@ func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay, or
 		return b.applyPVString(result)
 	case native && result.Family == "battery":
 		return b.applyBatteryMonitoring(result)
-	case native && (result.Family == "grid" || result.Family == "meter"):
+	case native && result.Family == "grid":
+		return b.serveGridReadings(result)
+	case native && result.Family == "meter":
 		return b.applyGridMonitoring(result)
 	case result.Family != "charger" && result.Family != "inverter" && result.Family != "pv string":
 		return nil
@@ -363,6 +377,7 @@ func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay, or
 		result.MemberSum = &sum
 	}
 	entity := b.byResource[result.ResourceID]
+	entity.endedFacts = nil
 	entity.render = func() error {
 		if result.Family == "charger" {
 			served := withExtensionElements(result)
@@ -376,7 +391,7 @@ func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay, or
 			b.recordGaps(result.ResourceID, loss)
 			return nil
 		}
-		err := b.applyInverterMonitoring(result, relay)
+		err := b.applyInverterMonitoring(b.withoutEndedReadings(result), relay)
 		feed, managed := b.retainedSession().operations.(interface {
 			ServeBatteryControl(any, string, string, string) ([]string, error)
 		})
@@ -462,6 +477,7 @@ func (b *OutputBinding) withdraw(resourceID, kind string) error {
 	entity.heatingFacts = nil
 	entity.dhwOverrun = nil
 	entity.pvStringFacts = nil
+	entity.endedFacts = nil
 	b.byResource[resourceID] = entity
 	delete(b.gaps, resourceID)
 	return nil
@@ -684,44 +700,6 @@ func (b *OutputBinding) addEntity(resource string, entity boundEntity) error {
 	entity.withdrawn = false
 	b.byResource[resource] = entity
 	return nil
-}
-
-// SPINE addresses include the full parent path. Rebuild the subtree in place
-// using the stored letters, including entities omitted from a partial cut.
-func (b *OutputBinding) reparentEntity(resource, parent string) error {
-	branch := []string{resource}
-	for index := 0; index < len(branch); index++ {
-		for _, id := range b.order {
-			entity := b.byResource[id]
-			if !entity.withdrawn && entity.parent == branch[index] {
-				branch = append(branch, id)
-			}
-		}
-	}
-	if slices.Contains(branch, parent) {
-		return errExistingNode
-	}
-	var failure error
-	for index := len(branch) - 1; index >= 0; index-- {
-		if failure = b.removeEntity(b.node, branch[index]); failure != nil {
-			break
-		}
-	}
-	for _, id := range branch {
-		entity := b.byResource[id]
-		if !entity.withdrawn {
-			continue
-		}
-		if id == resource && failure == nil {
-			entity.parent = parent
-		}
-		if err := b.addEntity(id, entity); err != nil {
-			failure = err
-		} else if entity.render != nil {
-			failure = errors.Join(failure, entity.render())
-		}
-	}
-	return failure
 }
 
 func (b *OutputBinding) allocate(resourceID string) (string, error) {

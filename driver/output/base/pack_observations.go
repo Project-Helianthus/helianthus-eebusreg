@@ -37,6 +37,10 @@ func (p *preparedCut) readPackObservations(ctx context.Context, input semdriver.
 			return err
 		}
 		energyUnavailable := err != nil || !sameCut(ref, page.Cut) || resourceKinds(currentResources(page.Resources, nil))[id] != batteryPackKind
+		if p.packEnergy == nil {
+			p.packEnergy = make(map[string]bool)
+		}
+		p.packEnergy[id] = !energyUnavailable
 		measurements := packMeasurements
 		if energyUnavailable {
 			// Keep earlier energy readings and qualify temperature against the

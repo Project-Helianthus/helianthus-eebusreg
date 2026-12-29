@@ -127,6 +127,7 @@ func TestPackReadFailureKeepsUnrelatedSettings(t *testing.T) {
 	setTemperature := semreg.DefinitionRef{Pack: thermal, ID: "thermal.room.operation_set_temperature", Version: "1.0.0"}
 	setpoint := []semreg.TypedField{{ID: "thermal.room.setpoint_temperature_setpoint", Value: quantityValue("294", 0, "unit.kelvin")}}
 	snapshot := settingSnapshot("room", "11", "12", "13", "14", thermal)
+	feed := newPackFeed(t)
 	input := &packReadFailure{feedScript: newFeedScript(graph.CutRef{}), pack: failing}
 	node, device := openFeedNodeAndDevice(t, 4711, feedTokenA)
 	output := New(newFeedBinding(t, t.TempDir(), node), true, nil)
@@ -148,14 +149,15 @@ func TestPackReadFailureKeepsUnrelatedSettings(t *testing.T) {
 		err                 error
 		failing, sibling    float64
 		silent, unlisted    bool
+		captured            bool
 		withdrawn           bool
 		temperature         int
 		wantTemperature     int
 		unknownCurrent      bool
 	}{
 		{name: "first reply without the pack", current: "3", reply: withoutPack, note: unread, sibling: 3},
-		{name: "read", current: "4", failing: 4, sibling: 4, temperature: 24, wantTemperature: 24},
-		{name: "read error", current: "5", err: errors.New("synthetic pack read failure"), note: unread, failing: 4, sibling: 5, temperature: 25, wantTemperature: 25},
+		{name: "read", current: "4", failing: 4, sibling: 4, temperature: 24, wantTemperature: 24, captured: true},
+		{name: "read error", current: "5", err: errors.New("synthetic pack read failure"), note: unread, failing: 4, sibling: 5, temperature: 25, wantTemperature: 25, captured: true},
 		{name: "read again", current: "6", failing: 6, sibling: 6, temperature: 26, wantTemperature: 26},
 		{name: "page of another cut", current: "7", cut: cutRef("pack-other", graph.CutComplete).CutID, note: unread, failing: 6, sibling: 7, wantTemperature: 26},
 		{name: "reply without the pack", current: "8", reply: withoutPack, note: unread, failing: 6, sibling: 8, temperature: 28, wantTemperature: 28},
@@ -179,14 +181,17 @@ func TestPackReadFailureKeepsUnrelatedSettings(t *testing.T) {
 		energy.Facts = []graph.LensFact{
 			packLensFact(failing, packCurrent, step.current, 0, "unit.ampere"), packLensFact(sibling, packCurrent, step.current, 0, "unit.ampere"),
 		}
+		energy.Facts[0].AssetID = "asset-a"
 		input.setLens(ref, lensEnergy, energy)
 		if step.unlisted {
 			page.Resources = page.Resources[1:]
 		}
 		input.setLens(ref, lensHierarchy, page)
+		kelvin := strconv.Itoa(27315 + step.temperature*100)
 		if step.temperature != 0 {
-			kelvin := strconv.Itoa(27315 + step.temperature*100)
-			page.Facts = []graph.LensFact{packLensFact(failing, "storage.temperature.pack", kelvin, -2, "unit.kelvin")}
+			temperature := packLensFact(failing, packTemperature, kelvin, -2, "unit.kelvin")
+			temperature.AssetID = "asset-a"
+			page.Facts = []graph.LensFact{temperature}
 		}
 		input.setLens(ref, lensComposition, page)
 		input.page, input.err = nil, step.err
@@ -207,7 +212,17 @@ func TestPackReadFailureKeepsUnrelatedSettings(t *testing.T) {
 		if errors.Is(step.err, context.Canceled) {
 			cancel()
 		}
-		err := output.applyCut(ctx, input, semdriver.SemanticCut{Ref: ref, Snapshots: []semreg.Snapshot{snapshot}}, session, true)
+		cut := semdriver.SemanticCut{Ref: ref, Snapshots: []semreg.Snapshot{snapshot}}
+		if step.captured {
+			shape := packShape{id: failing, values: []packValue{
+				{element: packTemperature, unit: "unit.kelvin", coefficient: kelvin, exponent: -2},
+			}}
+			if step.err == nil {
+				shape.values = append(shape.values, packValue{element: packCurrent, unit: "unit.ampere", coefficient: step.current})
+			}
+			cut.Snapshots = append(cut.Snapshots, feed.publish(t, "asset-a", []packShape{shape}))
+		}
+		err := output.applyCut(ctx, input, cut, session, true)
 		if !errors.Is(err, ctx.Err()) {
 			t.Fatalf("%s: applying the cut returned %v, want %v", step.name, err, ctx.Err())
 		}
