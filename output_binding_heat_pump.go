@@ -80,6 +80,12 @@ const (
 	terminalUnitTypeElement        = "thermal.configuration.ac_type"
 )
 
+var sensorTemperatureElements = map[string]string{
+	familyOutdoorTemperature:       "thermal.measurement.outdoor_air_temperature",
+	familyTerminalUnitTemperature:  "thermal.measurement.terminal_unit_air_temperature",
+	familyHeatGeneratorTemperature: "thermal.measurement.heat_generator_flow_temperature",
+}
+
 // thermalSubjectKey addresses the family whose entity was last installed for a
 // resource. A resource identifier holds no space, so the key names no resource.
 // The record outlives a withdrawal, as the stored address does.
@@ -178,7 +184,7 @@ func (b *OutputBinding) presentTerminalUnit(resource string) error {
 // names the unit only as the parent. The address stays reserved. A failed lookup
 // or removal keeps the heat pump for the next result.
 func (b *OutputBinding) endReclassifiedHeatPump(result LensResult) {
-	if result.Family != familyTerminalUnitTemperature || result.ResourceID != "" || !publishedFamily(result) || b.liveNodeLocked() == nil {
+	if result.Family != familyTerminalUnitTemperature || b.prohibitedDeviceType(result) != nil || b.liveNodeLocked() == nil {
 		return
 	}
 	resource := result.ParentResourceID
@@ -211,6 +217,9 @@ func (b *OutputBinding) serveHeatingTemperature(result LensResult) error {
 	update := slices.Clone(result.Facts)
 	for _, element := range result.MissingElements {
 		update = append(update, LensFact{Element: element})
+	}
+	if element := sensorTemperatureElements[result.Family]; element != "" {
+		update = slices.DeleteFunc(update, func(item LensFact) bool { return item.Element != element })
 	}
 	entity := b.byResource[result.ResourceID]
 	entity.heatingFacts = retainScopedFacts(entity.heatingFacts, update)

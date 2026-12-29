@@ -195,12 +195,12 @@ func selectionFillsGuard(useCase string, result LensResult) bool {
 }
 
 func (b *OutputBinding) admitted(result LensResult) bool {
-	b.settleThermalEntities()
-	b.endReclassifiedHeatPump(result)
-	if !publishedFamily(result) || result.ResourceID == "" || result.Basis != "" {
+	if !publishedFamily(result) || result.Basis != "" || strings.ContainsAny(result.ResourceID, " \t\r\n") {
 		return false
 	}
-	if strings.ContainsAny(result.ResourceID, " \t\r\n") {
+	b.settleThermalEntities()
+	if result.ResourceID == "" {
+		b.endReclassifiedHeatPump(result)
 		return false
 	}
 	switch result.Family {

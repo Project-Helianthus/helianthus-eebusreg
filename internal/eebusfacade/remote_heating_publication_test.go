@@ -452,6 +452,39 @@ func TestQualifiedHeatingTakesOutdoorEvidenceOfThisConnection(t *testing.T) {
 	rig.requireOutdoor(t, "one outdoor sensor described on the new connection", 70, "65e-1")
 }
 
+func TestQualifiedHeatingReadsCompleteOutdoorRowFromPartialNotification(t *testing.T) {
+	rig := newHeatingRig(t, heatingDevicePlan{})
+	rig.sessions.set(2, true)
+	entity := rig.peer.Entity([]spinemodel.AddressEntityType{40})
+	feature := entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeServer)
+	data := heatingTestMeasurement(sensorAir, outsideAir, 85)
+	values, descriptions := spinemodel.FunctionTypeMeasurementListData, spinemodel.FunctionTypeMeasurementDescriptionListData
+	value := addressedUseCaseEvent(rig.ski, rig.peer, entity, values, data[values], spinemodel.CmdClassifierTypeReply)
+	value.Feature = feature
+	rig.useCases.HandleEvent(value)
+	rig.requireOutdoor(t, "value on the new connection without its description", 0, "")
+
+	rows := data[descriptions].(*spinemodel.MeasurementDescriptionListDataType).MeasurementDescriptionData
+	row := rows[0]
+	rows[0].Unit = nil
+	notify := addressedUseCaseEvent(rig.ski, rig.peer, entity, descriptions, data[descriptions], spinemodel.CmdClassifierTypeNotify)
+	notify.Feature, notify.FilterPartial = feature, spinemodel.NewFilterTypePartial()
+	rig.useCases.HandleEvent(notify)
+	rig.requireOutdoor(t, "partial notification with an incomplete row", 0, "")
+	notify.Data = &spinemodel.MeasurementDescriptionListDataType{MeasurementDescriptionData: []spinemodel.MeasurementDescriptionDataType{row}}
+	rig.useCases.HandleEvent(notify)
+	rig.requireOutdoor(t, "complete outdoor row before the full list", 40, "85e-1")
+
+	rig.sensor(t, 20, sensorAir, noScope, 220, nil)
+	rig.requireOutdoor(t, "complete outdoor row beside fully described equipment", 40, "85e-1")
+	rig.sensor(t, 50, sensorAir, outsideAir, 95, nil)
+	rig.requireOutdoor(t, "another outdoor sensor", 0, "")
+	rig.removeSensor(t, 50)
+	rig.requireOutdoor(t, "competing sensor withdrawn", 40, "85e-1")
+	rig.removeSensor(t, 40)
+	rig.requireOutdoor(t, "outdoor sensor withdrawn", 0, "")
+}
+
 func TestQualifiedHeatingWaitsForEverySensorDescription(t *testing.T) {
 	for name, test := range map[string]struct {
 		scope   spinemodel.ScopeTypeType

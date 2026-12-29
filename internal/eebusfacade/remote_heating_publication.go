@@ -327,8 +327,8 @@ func (qualification *heatingQualification) emit(
 // the outside air scope. Sensors of equipment use the same entity type. More than
 // one such description leaves the outdoor sensor unknown, whether or not each has
 // a value: the reading must not move to another sensor when a value is lost. A
-// sensor whose whole readable description has not arrived on this connection may
-// state that scope too, so it also leaves the outdoor sensor unknown.
+// complete outdoor row may arrive in a partial list. Every other readable sensor
+// needs a full description to establish that it has no outdoor row.
 func (qualification *heatingQualification) outdoorSensor(
 	sensors []spineapi.EntityRemoteInterface,
 ) (outdoor spineapi.EntityRemoteInterface, ok bool) {
@@ -349,14 +349,19 @@ func (qualification *heatingQualification) outdoorSensor(
 				return nil, false
 			}
 			descriptions := stored.measurementDescriptions.current(qualification.session)
-			if descriptions == nil || !stored.described {
+			if descriptions == nil {
 				return nil, false
 			}
+			hasOutdoorScope := false
 			for _, row := range descriptions.MeasurementDescriptionData {
 				if remoteDeref(row.ScopeType) == model.ScopeTypeTypeOutsideAirTemperature {
 					outdoor = sensor
 					stated++
+					hasOutdoorScope = true
 				}
+			}
+			if !stored.described && !hasOutdoorScope {
+				return nil, false
 			}
 		}
 	}
