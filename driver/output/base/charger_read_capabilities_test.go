@@ -134,6 +134,90 @@ func TestChargerReadFollowsItsPublishedObservation(t *testing.T) {
 	}
 }
 
+// A peer can lose and regain its last readings any number of times in one host
+// session. The registry limits the services, capabilities and bindings of a
+// snapshot, so the ended ones must leave it.
+func TestReturningChargerReadsKeepTheSnapshotSize(t *testing.T) {
+	site := openObservationSite(t)
+	reading := func(field, phase, text, unit string) inbound.Reading {
+		return inbound.Reading{Field: field, Phase: phase, Text: text, Unit: unit, Rank: "producer", Carrier: "notify", Generation: 4,
+			ObservedUnix: 4, WithdrawOnAbsence: true}
+	}
+	entities := func(power, vehicle []inbound.Reading) []inbound.Entity {
+		return []inbound.Entity{
+			{Type: "EVSE", Actor: "EVSE", Address: []uint64{1}, Readings: power},
+			{Type: "EV", Actor: "EV", Address: []uint64{1, 1}, Readings: vehicle},
+			{Type: "EVSE", Actor: "EVSE", Address: []uint64{2}, Readings: []inbound.Reading{reading("power", "", "4857", "W")}},
+		}
+	}
+	publish := func(list []inbound.Entity) {
+		t.Helper()
+		remote := inbound.Remote{Device: observedPeerDevice, SKI: observedPeerSKI, Ready: true, Generation: 4, MultipleChargers: true, Entities: list}
+		if _, err := site.publisher.Apply(site.ctx, site.session, []inbound.Remote{remote}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reporting := entities([]inbound.Reading{reading("power", "", "3711", "W")}, []inbound.Reading{
+		reading("phasesConnected", "", "3", ""), reading("currentPerPhase", "a", "16", "A"), reading("stateOfCharge", "", "55", "%")})
+	// held returns the size of the registry, and the native resource of each
+	// available read, whose binding must also carry the facts of its resource.
+	held := func() ([3]int, map[string]semreg.EvidenceRef) {
+		t.Helper()
+		var size [3]int
+		reads := map[string]semreg.EvidenceRef{}
+		for _, snapshot := range site.capture(t).Snapshots {
+			size[0] += len(snapshot.Services)
+			size[1] += len(snapshot.Capabilities)
+			size[2] += len(snapshot.Bindings)
+			bindings, services := map[semreg.NativeBindingID]semreg.NativeBinding{}, map[semreg.ServiceInstanceID]semreg.ServiceInstance{}
+			for _, binding := range snapshot.Bindings {
+				bindings[binding.BindingID] = binding
+			}
+			for _, service := range snapshot.Services {
+				services[service.InstanceID] = service
+			}
+			for _, capability := range snapshot.Capabilities {
+				if !isChargerRead(capability.Definition) || capability.Availability != semreg.AvailabilityAvailable {
+					continue
+				}
+				if !slices.ContainsFunc(snapshot.Facts, func(fact semreg.FactEnvelope) bool {
+					return slices.ContainsFunc(fact.Candidates, func(candidate semreg.FactCandidate) bool {
+						return candidate.BindingID != nil && *candidate.BindingID == capability.BindingID
+					})
+				}) {
+					t.Fatalf("%s has no fact on its binding", capability.Definition.ID)
+				}
+				reads[string(*services[capability.ServiceInstance].Resource)] = bindings[capability.BindingID].NativeResource
+			}
+		}
+		return size, reads
+	}
+
+	publish(reporting)
+	_, first := held()
+	if len(first) != 5 {
+		t.Fatalf("reads = %v, want those of two charging points, a connector, a phase and a vehicle", first)
+	}
+	var size [3]int
+	for cycle := range 3 {
+		publish(entities(nil, nil))
+		if _, silent := held(); len(silent) != 1 {
+			t.Fatalf("cycle %d: reads of the silent peer = %v, want the one of the sibling", cycle, silent)
+		}
+		publish(reporting)
+		got, reads := held()
+		if cycle == 0 {
+			size = got
+		}
+		if got != size {
+			t.Fatalf("cycle %d: services, capabilities and bindings = %v, want %v", cycle, got, size)
+		}
+		if !maps.Equal(reads, first) {
+			t.Fatalf("cycle %d: reads name native resources %v, want %v", cycle, reads, first)
+		}
+	}
+}
+
 // recordingSession keeps the batches staged on a real session and can refuse a commit.
 type recordingSession struct {
 	semdriver.ResourceIdentitySession
