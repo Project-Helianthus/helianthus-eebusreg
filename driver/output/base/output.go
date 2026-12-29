@@ -34,13 +34,16 @@ type feedState struct {
 }
 
 type appliedResource struct {
-	asset       string
-	arrayAssets []string
-	family      string
-	parent      string
-	captured    bool
-	pack        bool
-	readings    map[readingScope]servedReading
+	asset              string
+	arrayAssets        []string
+	family             string
+	parent             string
+	captured           bool
+	pack               bool
+	readings           map[readingScope]servedReading
+	settingsAdmitted   bool
+	vehicleConnector   string
+	vehiclePhaseAssets map[string]string
 }
 
 // servedReading names the resource whose fact supplied a reading, and the
@@ -295,6 +298,7 @@ func (o *Output) record(prepared preparedCut, losses [][]string, settle bool) {
 					applied.family = result.Family
 					_, applied.captured = prepared.captured[result.ResourceID]
 					_, applied.pack = prepared.packEnergy[result.ResourceID]
+					prepared.recordChargerSettingAdmission(result, &applied)
 				}
 				if settle && !result.RetainParent {
 					applied.parent = result.ParentResourceID
@@ -425,28 +429,29 @@ func copyReason(reason Reason) Reason {
 // of output resources the cut still holds. partial cuts do not withdraw the
 // resources they omit.
 type preparedCut struct {
-	results           []eebusruntime.LensResult
-	inverters         map[string]inverterEnergy
-	arrayInverters    map[string][]string
-	stringArrayAssets map[string][]string
-	batteryParent     map[string]string
-	batteryOwners     map[string]batteryOwnerCut
-	vehicles          map[string]vehicleCut
-	overruns          map[string]*eebusfacade.DHWOverrunObservation
-	roomSetpoints     map[string][]roomSetpointObservations
-	roomScalars       map[string][]graph.LensFact
-	grouping          map[string]string
-	assets            map[string]string
-	observationOnly   map[string]struct{}
-	seen              map[string]struct{}
-	omissions         []AssetGap
-	partial           bool
-	note              string
-	readings          map[string]map[readingScope]servedReading
-	packs             map[string]string
-	packEnergy        map[string]bool // packs read in this cut, with true for an available energy lens
-	captured          map[string]struct{}
-	ended             map[string]struct{}
+	results            []eebusruntime.LensResult
+	inverters          map[string]inverterEnergy
+	arrayInverters     map[string][]string
+	stringArrayAssets  map[string][]string
+	batteryParent      map[string]string
+	batteryOwners      map[string]batteryOwnerCut
+	vehicles           map[string]vehicleCut
+	vehiclePhaseAssets map[string]map[string]string
+	overruns           map[string]*eebusfacade.DHWOverrunObservation
+	roomSetpoints      map[string][]roomSetpointObservations
+	roomScalars        map[string][]graph.LensFact
+	grouping           map[string]string
+	assets             map[string]string
+	observationOnly    map[string]struct{}
+	seen               map[string]struct{}
+	omissions          []AssetGap
+	partial            bool
+	note               string
+	readings           map[string]map[readingScope]servedReading
+	packs              map[string]string
+	packEnergy         map[string]bool // packs read in this cut, with true for an available energy lens
+	captured           map[string]struct{}
+	ended              map[string]struct{}
 }
 
 type resourceReading struct {
@@ -790,6 +795,7 @@ func (o *Output) retireReadings(prepared *preparedCut, captured *capturedFacts) 
 	prepared.ended = map[string]struct{}{}
 	o.withState(func(state *feedState) {
 		present := map[string]struct{}{}
+		retainedChargers := map[string]struct{}{}
 		for index := range prepared.results {
 			result := &prepared.results[index]
 			present[result.ResourceID] = struct{}{}
@@ -803,8 +809,10 @@ func (o *Output) retireReadings(prepared *preparedCut, captured *capturedFacts) 
 				if parent.family == "charger" && omissionHas(prepared.omissions, parent.asset) &&
 					o.binding != nil && o.binding.ParentAddress(result.ResourceID) != "" {
 					result.RetainParent = true
+					retainedChargers[result.ResourceID] = struct{}{}
 				}
 			}
+			prepared.retainChargerSettings(result, applied, captured, retainedChargers)
 			prepared.readings[result.ResourceID] = retireResult(result, applied.readings, captured, complete)
 		}
 		absent := make([]string, 0, len(state.applied))

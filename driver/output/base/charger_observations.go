@@ -29,6 +29,74 @@ func isStationCounter(element string) bool {
 	})
 }
 
+func (p *preparedCut) prepareVehiclePhases(item *draft, vehicle *vehicleCut, evse string, relations []graph.LensRelation, energy graph.LensResult, omitted map[string]struct{}, admitted bool) {
+	vehicle.preserveOmitted = vehicle.preserveOmitted || len(omitted) != 0
+	facts, targets, connector := vehicleConnectorFacts(item.id, evse, relations, energy, omitted)
+	item.facts = append(item.facts, facts...)
+	vehicle.connector = connector
+	vehicle.phases = make(map[string]string, len(targets))
+	phaseAssets := make(map[string]string, len(targets))
+	for letter, resource := range targets {
+		id, asset := string(resource.Resource.ResourceID), string(resource.AssetID)
+		vehicle.phases[letter] = id
+		phaseAssets[id] = asset
+		if admitted {
+			p.assets[id] = asset
+		}
+	}
+	if p.vehiclePhaseAssets == nil {
+		p.vehiclePhaseAssets = map[string]map[string]string{}
+	}
+	p.vehiclePhaseAssets[item.id] = phaseAssets
+}
+
+func (p *preparedCut) recordChargerSettingAdmission(result eebusruntime.LensResult, applied *appliedResource) {
+	if result.Family != "charger" && result.Family != "ev" {
+		return
+	}
+	id := result.ResourceID
+	_, observationOnly := p.observationOnly[id]
+	applied.settingsAdmitted = applied.captured && !observationOnly
+	applied.vehicleConnector = p.vehicles[id].connector
+	applied.vehiclePhaseAssets = p.vehiclePhaseAssets[id]
+}
+
+// A retained station link preserves setting admission for its point and
+// vehicle. The captures and capabilities still come from the new cut.
+func (p *preparedCut) retainChargerSettings(result *eebusruntime.LensResult, applied appliedResource, captured *capturedFacts, retainedChargers map[string]struct{}) {
+	id := result.ResourceID
+	if _, observationOnly := p.observationOnly[id]; !observationOnly || !applied.settingsAdmitted ||
+		applied.asset != p.assets[id] || !captured.holdsResource(applied.asset, id) {
+		return
+	}
+	switch result.Family {
+	case "charger":
+		if _, retained := retainedChargers[id]; !retained {
+			return
+		}
+	case "ev":
+		if _, retained := retainedChargers[applied.parent]; !retained || !result.ContainsCited ||
+			result.ParentResourceID != applied.parent || p.vehicles[id].connector != applied.vehicleConnector {
+			return
+		}
+		if _, observationOnly := p.observationOnly[applied.parent]; observationOnly {
+			return
+		}
+		for phase, asset := range p.vehiclePhaseAssets[id] {
+			if applied.vehiclePhaseAssets[phase] != asset {
+				delete(p.vehiclePhaseAssets[id], phase)
+				continue
+			}
+			p.assets[phase] = asset
+		}
+	default:
+		return
+	}
+	snapshot := captured.snapshots[applied.asset]
+	result.Operations = operationsFor(id, snapshot.Services, snapshot.Capabilities)
+	delete(p.observationOnly, id)
+}
+
 // The charger replaces its measurement table on every cut. Carry forward
 // omitted suppliers' facts so their counters stay in that table.
 func (c *capturedFacts) restoreOmittedStationCounter(result *eebusruntime.LensResult, scope readingScope, source servedReading) servedReading {

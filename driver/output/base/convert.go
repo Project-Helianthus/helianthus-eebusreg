@@ -144,18 +144,7 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 			// writes require a vehicle and charging point in the original topology.
 			admitted = admitted && operationKinds[parent] == kindEVSE
 			sessionOmissions := omissionSet(omissionsOf(append(cuts, energy.Cut)...))
-			vehicle.preserveOmitted = vehicle.preserveOmitted || len(sessionOmissions) != 0
-			connectorFacts, targets, connector := vehicleConnectorFacts(item.id, parent, relations, energy, sessionOmissions)
-			item.facts = append(item.facts, connectorFacts...)
-			vehicle.connector = connector
-			vehicle.phases = make(map[string]string, len(targets))
-			for letter, resource := range targets {
-				id := string(resource.Resource.ResourceID)
-				vehicle.phases[letter] = id
-				if admitted {
-					prepared.assets[id] = string(resource.AssetID)
-				}
-			}
+			prepared.prepareVehiclePhases(&item, &vehicle, parent, relations, energy, sessionOmissions, admitted)
 		}
 		result, typed, overrun := convertDraft(item, parent, cited, enabled, vehicle.phases)
 		if !admitted {

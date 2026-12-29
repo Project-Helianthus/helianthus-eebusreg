@@ -422,14 +422,44 @@ func TestStandaloneChargerVehicleServesMeasurementsWithoutWriteAdmission(t *test
 }
 
 func TestChargingPointKeepsStationWhenItsSourceIsOmitted(t *testing.T) {
+	const pointID, connectorID, vehicleID, phaseID, asset = "point", "connector", "vehicle", "phase-a", "asset-points"
 	node, device := openFeedNodeAndDevice(t, 4711, feedTokenA)
 	binding := newFeedBinding(t, t.TempDir(), node)
-	output := New(binding, true, nil)
+	fallbacks := []eebusruntime.OutputPowerLimitFallback{{
+		Resource: pointID, Direction: eebusruntime.PowerLimitDirectionConsumption,
+		Power: *quantityPointer("3", 3, "unit.watt").Quantity,
+	}}
+	output := New(binding, true, fallbacks)
 	t.Cleanup(output.dropState)
-	session := newOutputSession(nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	session := newOutputSession(&callBoundSettingPort{})
+	session.ctx = ctx
+	binding.RetainSession(retainedOutputSession{retainedSettingSession{session}, ctx}, fallbacks)
 	station := lensResource("station", kindStation, "asset-station")
-	point := lensResource("point", kindEVSE, "asset-points")
-	standalone := lensResource("standalone", kindEVSE, "asset-points")
+	point := lensResource(pointID, kindEVSE, asset)
+	standalone := lensResource("standalone", kindEVSE, asset)
+	connector := lensResource(connectorID, "resource.connector", asset)
+	vehicle := lensResource(vehicleID, "resource.vehicle", asset)
+	phase := lensResource(phaseID, "resource.phase", asset)
+	slot := "connector/phase/a"
+	phase.Resource.Anchor.Slot = &slot
+	services := []semreg.ServiceInstance{serviceOn("connector-service", connectorID), serviceOn("phase-service", phaseID)}
+	for index := range services {
+		services[index].Qualification, services[index].Availability = semreg.QualificationQualified, semreg.AvailabilityAvailable
+	}
+	capabilities := []semreg.CapabilityInstance{
+		capabilityOn("allocated-current", "connector-service", capabilityAllocatedCurrent, true),
+		capabilityOn("phase-limit", "phase-service", "evse.capability.set_allocated_current_phase", true),
+	}
+	for index := range capabilities {
+		capabilities[index].Definition.Pack, capabilities[index].Definition.Version = evsePack, evsePack.Version
+	}
+	current := powerFact(phaseID, phaseID, "6", string(evsePack.Version))
+	current.AssetID = asset
+	current.Definition.ID = "evse.ac.current"
+	current.Key.PackID, current.Key.PackVersion, current.Key.FactID = evsePack.ID, evsePack.Version, current.Definition.ID
+	current.Candidates[0].Value = quantityPointer("6", 0, "unit.ampere")
 
 	for _, cut := range []struct {
 		name    string
@@ -445,8 +475,21 @@ func TestChargingPointKeepsStationWhenItsSourceIsOmitted(t *testing.T) {
 		t.Run(cut.name, func(t *testing.T) {
 			ref := cutRef(cut.name, graph.CutComplete)
 			pointPage := chargingPointPage(point, cut.power)
+			pointPage.Resources = append(pointPage.Resources, connector, vehicle)
+			pointPage.Relations = []graph.LensRelation{
+				namedRelation(relationConnector, pointID, connectorID, asset),
+				namedRelation(relationVehicle, connectorID, vehicleID, asset),
+			}
 			feed := chargerEntryFeed{points: map[semreg.ResourceID]graph.LensResult{point.Resource.ResourceID: pointPage}}
-			pointSnapshot := semreg.Snapshot{AssetID: point.AssetID, Resources: []semreg.Resource{point.Resource}}
+			pointSnapshot := semreg.Snapshot{
+				AssetID: asset, EvaluatedAt: packTime(int64(cut.power)),
+				Resources: []semreg.Resource{point.Resource, connector.Resource, vehicle.Resource, phase.Resource},
+				Services:  services, Capabilities: capabilities,
+				Relations: []semreg.RelationInstance{{
+					Definition: semreg.PackElement(semreg.DefinitionRef{Pack: evsePack, ID: relationConnector, Version: evsePack.Version}),
+					From:       pointID, To: connectorID, State: semreg.LinkQualified,
+				}},
+			}
 			if cut.omitted {
 				ref.Completeness = graph.CutPartial
 				ref.NotIncluded = oneGap(string(station.AssetID), graph.NotIncludedSourceUnavailable)
@@ -454,23 +497,30 @@ func TestChargingPointKeepsStationWhenItsSourceIsOmitted(t *testing.T) {
 				feed.points[standalone.Resource.ResourceID] = chargingPointPage(standalone, 2950)
 			}
 			feed.feedScript = newFeedScript(ref)
+			feed.setLens(ref, lensEnergy, graph.LensResult{
+				Cut: ref, Resources: []graph.LensResource{phase}, Facts: []graph.LensFact{current},
+				Relations: []graph.LensRelation{namedRelation(relationPhase, connectorID, phaseID, asset)},
+			})
 			snapshots := []semreg.Snapshot{pointSnapshot}
 			if !cut.omitted {
 				roots := graph.LensResult{Cut: ref, Resources: []graph.LensResource{station}}
 				if cut.linked {
-					roots.Resources = append(roots.Resources, point)
+					roots.Resources = append(roots.Resources, pointPage.Resources...)
 					roots.Facts = pointPage.Facts
-					roots.Relations = []graph.LensRelation{containsRelation("station", "point", string(station.AssetID))}
+					roots.Relations = append([]graph.LensRelation{containsRelation("station", pointID, string(station.AssetID))}, pointPage.Relations...)
 				}
 				feed.setLens(ref, lensHierarchy, roots)
 				snapshots = append(snapshots, semreg.Snapshot{AssetID: station.AssetID, Resources: []semreg.Resource{station.Resource}})
 			}
-			if err := output.applyCut(context.Background(), feed, semdriver.SemanticCut{Ref: ref, Snapshots: snapshots}, session, true); err != nil {
+			if err := output.applyCut(ctx, feed, semdriver.SemanticCut{Ref: ref, Snapshots: snapshots}, session, true); err != nil {
 				t.Fatal(err)
 			}
 			if cut.omitted {
 				if !binding.EntityPresent("standalone") || binding.ParentAddress("standalone") != "" {
 					t.Error("new charging point without a stated parent must be served at the top level")
+				}
+				if _, capture, write := session.SettingFor("standalone"); capture.Snapshot.AssetID != "" || write != nil {
+					t.Error("new charging point gained setting admission during station omission")
 				}
 			}
 			wantParent := ""
@@ -485,6 +535,26 @@ func TestChargingPointKeepsStationWhenItsSourceIsOmitted(t *testing.T) {
 			}
 			entity := publicationEntity(t, device, binding.EntityAddress("point"))
 			requirePublicationData(t, entity.FeatureOfTypeAndRole(model.FeatureTypeTypeMeasurement, model.RoleTypeServer), float64(cut.power))
+			wantWrite := cut.linked || cut.omitted
+			if got := node.HasUseCaseSupport(binding.EntityAddress(pointID), model.UseCaseActorTypeControllableSystem, model.UseCaseNameTypeLimitationOfPowerConsumption); got != wantWrite {
+				t.Errorf("Limitation of Power Consumption advertised = %t, want %t", got, wantWrite)
+			}
+			for _, id := range []string{pointID, vehicleID, phaseID} {
+				_, capture, write := session.SettingFor(id)
+				if (write != nil) != wantWrite || wantWrite && capture.Snapshot.EvaluatedAt != pointSnapshot.EvaluatedAt {
+					t.Errorf("%s write route present = %t with evaluation time %v, want presence %t with evaluation time %v when present",
+						id, write != nil, capture.Snapshot.EvaluatedAt, wantWrite, pointSnapshot.EvaluatedAt)
+				}
+			}
+			vehicleEntity := publicationEntity(t, device, binding.EntityAddress(vehicleID))
+			loadControl := vehicleEntity.FeatureOfTypeAndRole(model.FeatureTypeTypeLoadControl, model.RoleTypeServer)
+			phaseWrite := loadControl != nil && slices.ContainsFunc(loadControl.Information().Description.SupportedFunction, func(function model.FunctionPropertyType) bool {
+				return function.Function != nil && *function.Function == model.FunctionTypeLoadControlLimitListData &&
+					function.PossibleOperations != nil && function.PossibleOperations.Write != nil
+			})
+			if phaseWrite != wantWrite {
+				t.Errorf("vehicle advertises writable phase limits = %t, want %t", phaseWrite, wantWrite)
+			}
 		})
 	}
 }
