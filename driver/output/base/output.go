@@ -218,10 +218,10 @@ func (o *Output) StartOutput(ctx context.Context, input semdriver.SemanticInput,
 func (o *Output) applyCut(ctx context.Context, input semdriver.SemanticInput, cut semdriver.SemanticCut, session *outputSession, live bool) error {
 	session.current.Store(nil)
 	reads := &lensReads{SemanticInput: input, pages: map[lensPage]graph.LensResult{}, unavailable: map[resourceReading]struct{}{}}
-	prepared, err := prepareCut(ctx, reads, cut.Ref, o.enabled)
+	prepared, err := prepareCut(ctx, reads, cut.Ref, o.enabled, cut.Snapshots...)
 	var suppliers map[string][]string
 	if err == nil {
-		suppliers, err = reads.suppliers(ctx, cut.Ref, o.enabled)
+		suppliers, err = reads.suppliers(ctx, cut.Ref, o.enabled, cut.Snapshots)
 	}
 	if err != nil {
 		if ctx.Err() != nil {
@@ -531,8 +531,8 @@ func (supplierReads) SumMembers(context.Context, graph.CutRef, graph.LensRequest
 // suppliers names the asset of each fact that the cut selects. The lenses can
 // give one reading from several assets, also with equal values, so the asset
 // goes through the same selection as the fact. Only the names are used.
-func (reads *lensReads) suppliers(ctx context.Context, ref graph.CutRef, enabled bool) (map[string][]string, error) {
-	named, err := prepareCut(ctx, supplierReads{reads}, ref, enabled)
+func (reads *lensReads) suppliers(ctx context.Context, ref graph.CutRef, enabled bool, snapshots []semreg.Snapshot) (map[string][]string, error) {
+	named, err := prepareCut(ctx, supplierReads{reads}, ref, enabled, snapshots...)
 	if err != nil {
 		return nil, err
 	}

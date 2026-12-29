@@ -411,7 +411,7 @@ func assertMixedCalls(t *testing.T, script *feedScript) {
 	t.Helper()
 	energyDepths := map[semreg.ResourceID]int{
 		"inv-1": 1, "evse-1": depthEnergy, "evse-2": depthEnergy,
-		"vehicle-1": 0, "grid-1": 0, "meter-1": 0,
+		"vehicle-1": 0, "grid-1": 0, "meter-1": 0, "station-1": 0,
 	}
 	seen := map[semreg.ResourceID]bool{}
 	for _, request := range script.Requests() {

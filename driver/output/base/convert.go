@@ -41,27 +41,15 @@ const (
 	operationPowerLimit        = "pv.operation.set_active_power_limit"
 )
 
-func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.CutRef, enabled bool) (preparedCut, error) {
-	hierarchy, err := readLens(ctx, input, ref, lensRequest(lensHierarchy, depthHierarchy, graph.EntryPoint{
-		Kind: graph.EntryLensRoots,
-		Lens: semreg.DefinitionID(lensHierarchy),
-	}))
+func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.CutRef, enabled bool, snapshots ...semreg.Snapshot) (preparedCut, error) {
+	pages, omissions, err := readHierarchyAndComposition(ctx, input, ref, snapshots)
 	if err != nil {
-		return preparedCut{}, err
+		return preparedCut{omissions: omissions}, err
 	}
-	composition, err := readLens(ctx, input, ref, lensRequest(lensComposition, depthComposition, graph.EntryPoint{
-		Kind: graph.EntryLensRoots,
-		Lens: semreg.DefinitionID(lensComposition),
-	}))
-	if err != nil {
-		return preparedCut{}, err
-	}
-	if !sameCut(ref, hierarchy.Cut, composition.Cut) {
-		return preparedCut{omissions: omissionsOf(ref, hierarchy.Cut, composition.Cut)}, errCutMismatch
-	}
-	body := unionBodies(hierarchy, composition)
-	classifications, cuts, err := readThermalClassification(ctx, input, ref, body.resources, hierarchy.Cut, composition.Cut)
-	omissions := omissionsOf(cuts...)
+	body := unionBodies(pages...)
+	classifications, cuts, err := readThermalClassification(ctx, input, ref, body.resources, pages[0].Cut, pages[1].Cut)
+	cuts = append(cuts, cutsOf(ref, pages[2:])...)
+	omissions = omissionsOf(cuts...)
 	if err != nil {
 		return preparedCut{omissions: omissions}, err
 	}
@@ -82,7 +70,7 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 		return preparedCut{omissions: prepared.omissions}, err
 	}
 	if len(arrayPages) != 0 {
-		body = unionBodies(append([]graph.LensResult{hierarchy, composition}, arrayPages...)...)
+		body = unionBodies(append(pages, arrayPages...)...)
 		for _, page := range arrayPages {
 			cuts = append(cuts, page.Cut)
 		}
@@ -126,6 +114,9 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 		return preparedCut{omissions: prepared.omissions}, err
 	}
 	if err := prepared.readPackObservations(ctx, input, ref, cuts, current, body.facts, enabled); err != nil {
+		return preparedCut{omissions: prepared.omissions}, err
+	}
+	if err := prepared.readStationEnergy(ctx, input, ref, cuts, drafts); err != nil {
 		return preparedCut{omissions: prepared.omissions}, err
 	}
 	batteryHierarchyComplete := observationsComplete
