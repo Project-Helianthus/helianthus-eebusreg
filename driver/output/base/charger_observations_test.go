@@ -67,7 +67,7 @@ func TestStationAndPeerChargerObservationsAreServedSeparately(t *testing.T) {
 	station := []peerMeasurement{{"acEnergyConsumed", "Wh", 2000}, {"acEnergyProduced", "Wh", -1000}}
 	first, second := []peerMeasurement{{"acPowerTotal", "W", 3711}}, []peerMeasurement{{"acPowerTotal", "W", 4857}}
 	want := map[string][]peerMeasurement{string(observedStation): station, points["1"]: first, points["2"]: second}
-	reader.await(t, binding, want)
+	site.awaitStation(t, reader, binding, want, []string{"3711", "4857"}, site.energy)
 
 	addresses := map[string]bool{}
 	for id := range want {
@@ -92,9 +92,8 @@ func TestStationAndPeerChargerObservationsAreServedSeparately(t *testing.T) {
 	want[points["2"]] = nil
 	reader.await(t, binding, want)
 
-	site.publishStation(t, map[string]string{stationDischarged: "3600000"})
 	want[string(observedStation)] = station[1:]
-	reader.await(t, binding, want)
+	site.awaitStation(t, reader, binding, want, []string{"3711", ""}, map[string]string{stationDischarged: "3600000"})
 
 	site.publishPeer(t, "2950", "4100")
 	want[points["1"]], want[points["2"]] = []peerMeasurement{{"acPowerTotal", "W", 2950}}, []peerMeasurement{{"acPowerTotal", "W", 4100}}
@@ -943,11 +942,7 @@ func (reader *observationReader) await(t *testing.T, binding *eebusruntime.Outpu
 	t.Helper()
 	var got map[string][]peerMeasurement
 	for deadline := time.Now().Add(observationDeadline / 3); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		got = map[string][]peerMeasurement{}
-		for id := range want {
-			got[id] = reader.read(t, binding.EntityAddress(id))
-		}
-		if maps.EqualFunc(got, want, slices.Equal[[]peerMeasurement]) {
+		if got = reader.readAll(t, binding, want); maps.EqualFunc(got, want, slices.Equal[[]peerMeasurement]) {
 			return
 		}
 	}

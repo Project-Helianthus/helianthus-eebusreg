@@ -51,7 +51,7 @@ func stage(ctx context.Context, session driver.Session, publisher *Publisher, fu
 			current.facts[path] = full.facts[path]
 		}
 	}
-	attached, err := publicationRecords(scope, current)
+	attached, err := publicationRecords(scope, current, publisher.revisions)
 	if err != nil {
 		return fail(ctx, tx, err)
 	}
@@ -64,6 +64,9 @@ func stage(ctx context.Context, session driver.Session, publisher *Publisher, fu
 	}
 	result.Routes = declared.routes
 	attached.capabilities = declared.capabilities
+	if err := attached.endReads(scope, publisher.shown, publisher.revisions, declared.withdrawn); err != nil {
+		return fail(ctx, tx, err)
+	}
 	source, err := sourceDescriptor()
 	if err != nil {
 		return fail(ctx, tx, err)
@@ -97,7 +100,7 @@ func stage(ctx context.Context, session driver.Session, publisher *Publisher, fu
 	if err := tx.Stage(batch); err != nil {
 		return fail(ctx, tx, err)
 	}
-	if err := current.stageFacts(tx, scope); err != nil {
+	if err := current.stageFacts(tx, scope, publisher.revisions); err != nil {
 		return fail(ctx, tx, err)
 	}
 	if err := current.stageLinks(tx, scope); err != nil {
@@ -230,7 +233,7 @@ func (w *world) factWithdrawals(scope Scope, previous *world) []semreg.Candidate
 	return ids
 }
 
-func (w *world) stageFacts(tx driver.PublicationTransaction, scope Scope) error {
+func (w *world) stageFacts(tx driver.PublicationTransaction, scope Scope, revisions map[semreg.CapabilityInstanceID]uint64) error {
 	ids := w.ids
 	paths := make([]string, 0, len(w.facts))
 	for path := range w.facts {
@@ -246,7 +249,7 @@ func (w *world) stageFacts(tx driver.PublicationTransaction, scope Scope) error 
 		if err := tx.DeclareSource(source); err != nil {
 			return err
 		}
-		sample, err := sampleOf(scope, w.timed(fact), source, ids[fact.slot])
+		sample, err := w.boundSample(scope, fact, source, revisions)
 		if err != nil {
 			return err
 		}

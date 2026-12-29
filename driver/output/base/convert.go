@@ -592,7 +592,7 @@ func operationsFor(resource string, services []semreg.ServiceInstance, capabilit
 		if !ok || service.Resource == nil || string(*service.Resource) != resource {
 			continue
 		}
-		if capability.Qualification != semreg.QualificationQualified {
+		if capability.Qualification != semreg.QualificationQualified || isChargerRead(capability.Definition) {
 			continue
 		}
 		if capability.Availability == semreg.AvailabilityWithdrawn || capability.Availability == semreg.AvailabilityUnavailable {

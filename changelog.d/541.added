@@ -1,0 +1,1 @@
+Each charging point, connector, phase, charging session and vehicle of a paired eeBUS device publishes the read service and read capability that its Portal page names, for as long as the driver publishes a charger value on it. A station publishes neither, because the semantic catalog declares no read capability for one.
