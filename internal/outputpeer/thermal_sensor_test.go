@@ -49,8 +49,7 @@ type thermalOutputRuntime struct {
 
 func (r *thermalOutputRuntime) OutputNode() (*eebusfacade.OutputNode, error) { return r.node, nil }
 
-// thermalSender serves the device of a real output binding over SHIP on the
-// loopback interface.
+// thermalSender serves the device of a real output binding over SHIP.
 type thermalSender struct {
 	device  spineapi.DeviceLocalInterface
 	binding *eebusruntime.OutputBinding
@@ -126,33 +125,102 @@ func requireThermal(t *testing.T, err error) {
 	}
 }
 
-func thermalLoopback(t *testing.T) string {
+func thermalDiscoveryNetwork(t *testing.T) (string, netip.Addr) {
 	t.Helper()
 	interfaces, err := net.Interfaces()
 	requireThermal(t, err)
+	name, address := thermalDiscoveryInterface(interfaces, (*net.Interface).Addrs)
+	if !address.IsValid() {
+		t.Fatal("no multicast-capable interface with a usable IPv4 address")
+	}
+	return name, address
+}
+
+// thermalDiscoveryInterface prefers multicast loopback and keeps the address
+// paired with its interface so SHIP can use it for both discovery and TCP.
+func thermalDiscoveryInterface(interfaces []net.Interface, interfaceAddrs func(*net.Interface) ([]net.Addr, error)) (string, netip.Addr) {
+	const upMulticast = net.FlagUp | net.FlagMulticast
+	var fallbackName string
+	var fallbackAddr netip.Addr
 	for _, candidate := range interfaces {
-		if candidate.Flags&(net.FlagLoopback|net.FlagUp) == net.FlagLoopback|net.FlagUp {
-			return candidate.Name
+		if candidate.Flags&upMulticast != upMulticast {
+			continue
+		}
+		loopback := candidate.Flags&net.FlagLoopback != 0
+		if !loopback && (fallbackAddr.IsValid() || candidate.Flags&(net.FlagRunning|net.FlagPointToPoint) != net.FlagRunning) {
+			continue
+		}
+		addresses, err := interfaceAddrs(&candidate)
+		if err != nil {
+			continue
+		}
+		for _, address := range addresses {
+			network, ok := address.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip, _ := netip.AddrFromSlice(network.IP)
+			ip = ip.Unmap()
+			unicast := ip.IsGlobalUnicast() || ip.IsLoopback() || ip.IsLinkLocalUnicast()
+			if !ip.Is4() || !unicast {
+				continue
+			}
+			if loopback {
+				return candidate.Name, ip
+			}
+			fallbackName, fallbackAddr = candidate.Name, ip
+			break
 		}
 	}
-	t.Fatal("no loopback interface")
-	return ""
+	return fallbackName, fallbackAddr
 }
 
-func thermalPort(t *testing.T) netip.AddrPort {
+func TestThermalDiscoverySelectsAnAddressOnAMulticastInterface(t *testing.T) {
+	const upMulticast = net.FlagUp | net.FlagMulticast
+	loopback := net.Interface{Name: "lo", Flags: net.FlagUp | net.FlagLoopback}
+	multicastLoopback := net.Interface{Name: "lo", Flags: upMulticast | net.FlagLoopback}
+	ethernet := net.Interface{Name: "eth0", Flags: upMulticast | net.FlagRunning}
+	ipv6Only := net.Interface{Name: "eth1", Flags: ethernet.Flags}
+	addresses := map[string][]net.Addr{
+		"lo":   {&net.IPNet{IP: net.IPv4(127, 0, 0, 2), Mask: net.CIDRMask(8, 32)}},
+		"eth0": {&net.IPNet{IP: net.IPv4(192, 0, 2, 10), Mask: net.CIDRMask(24, 32)}},
+		"eth1": {&net.IPNet{IP: net.ParseIP("2001:db8::1"), Mask: net.CIDRMask(64, 128)}},
+	}
+	for _, test := range []struct {
+		name       string
+		interfaces []net.Interface
+		wantName   string
+		wantIP     netip.Addr
+	}{
+		{"loopback lacks multicast", []net.Interface{loopback, ipv6Only, ethernet}, ethernet.Name, netip.MustParseAddr("192.0.2.10")},
+		{"multicast loopback takes precedence", []net.Interface{ethernet, multicastLoopback}, multicastLoopback.Name, netip.MustParseAddr("127.0.0.2")},
+		{"no multicast IPv4 endpoint", []net.Interface{loopback, ipv6Only}, "", netip.Addr{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			name, address := thermalDiscoveryInterface(test.interfaces, func(candidate *net.Interface) ([]net.Addr, error) {
+				return addresses[candidate.Name], nil
+			})
+			if name != test.wantName || address != test.wantIP {
+				t.Fatalf("mDNS interface and address = (%q, %v), want (%q, %v)", name, address, test.wantName, test.wantIP)
+			}
+		})
+	}
+}
+
+func thermalPort(t *testing.T, address netip.Addr) netip.AddrPort {
 	t.Helper()
-	reservation, err := net.Listen("tcp4", "127.0.0.1:0")
+	reservation, err := net.ListenTCP("tcp4", net.TCPAddrFromAddrPort(netip.AddrPortFrom(address, 0)))
 	requireThermal(t, err)
-	address := reservation.Addr().(*net.TCPAddr).AddrPort()
+	port := reservation.Addr().(*net.TCPAddr).AddrPort().Port()
 	requireThermal(t, reservation.Close())
-	return netip.AddrPortFrom(address.Addr().Unmap(), address.Port())
+	return netip.AddrPortFrom(address, port)
 }
 
-func startThermalSender(t *testing.T, loopback string) *thermalSender {
+func startThermalSender(t *testing.T, interfaceName string, address netip.Addr) *thermalSender {
 	t.Helper()
 	const name = "thermal-sender"
 	service, err := eebusfacade.NewPreparedOutputService(eebusfacade.RuntimeConfig{
-		Interface: loopback, ListenPort: 4711, ListenAddress: netip.MustParseAddrPort("192.0.2.1:4711"),
+		Interface: interfaceName, ListenPort: 4711, ListenAddress: netip.MustParseAddrPort("192.0.2.1:4711"),
 	}, "0123456789abcdef0123456789abcdef")
 	requireThermal(t, err)
 	t.Cleanup(service.Shutdown)
@@ -175,10 +243,10 @@ func startThermalSender(t *testing.T, loopback string) *thermalSender {
 	details := shipapi.NewServiceDetails(ski)
 	details.SetShipID(name)
 	details.SetDeviceType(string(model.DeviceTypeTypeEnergyManagementSystem))
-	listen := thermalPort(t)
+	listen := thermalPort(t, address)
 	// Browsers keep one service for each instance name, so another run needs another name.
 	discovery := mdns.NewMDNS(ski, "Synthetic", name, details.DeviceType(), name, name+"-"+ski[:16], int(listen.Port()),
-		[]string{loopback}, mdns.MdnsProviderSelectionGoZeroConfOnly)
+		[]string{interfaceName}, mdns.MdnsProviderSelectionGoZeroConfOnly)
 	sender.hub, err = hub.NewHubWithListenerPolicy(sender, discovery, int(listen.Port()), certificate, details,
 		shipapi.ListenerPolicy{ListenAddress: listen, DiscoveryEnabled: true})
 	requireThermal(t, err)
@@ -218,7 +286,7 @@ func (sender *thermalSender) apply(t *testing.T, family, resource, element, hund
 	}
 }
 
-func openThermalReceiver(t *testing.T, ctx context.Context, loopback, partner string) *host.Site {
+func openThermalReceiver(t *testing.T, ctx context.Context, interfaceName string, address netip.Addr, partner string) *host.Site {
 	t.Helper()
 	// The operator socket of the receiver needs a short path.
 	root, err := os.MkdirTemp("", "th-")
@@ -227,7 +295,7 @@ func openThermalReceiver(t *testing.T, ctx context.Context, loopback, partner st
 	root, err = filepath.EvalSymlinks(root)
 	requireThermal(t, err)
 	options, err := json.Marshal(eebusruntime.Config{
-		Enabled: true, StateRoot: filepath.Join(root, "node"), Interface: loopback, ListenAddress: thermalPort(t),
+		Enabled: true, StateRoot: filepath.Join(root, "node"), Interface: interfaceName, ListenAddress: thermalPort(t, address),
 		DiscoveryEnabled: true, PairingPolicy: eebusruntime.PairingPolicyClosed,
 		Remotes: []eebusruntime.Remote{{SKI: partner}},
 	})
@@ -391,8 +459,8 @@ func TestReceivingNodeReadsTheOutdoorSensorBesideEquipmentSensors(t *testing.T) 
 func receiveOutdoorBesideEquipment(t *testing.T, end func(*testing.T, *thermalSender)) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	loopback := thermalLoopback(t)
-	sender := startThermalSender(t, loopback)
+	interfaceName, address := thermalDiscoveryNetwork(t)
+	sender := startThermalSender(t, interfaceName, address)
 	outdoor := func(hundredths string) {
 		t.Helper()
 		sender.apply(t, "outdoor temperature", "outdoor", outdoorElement, hundredths)
@@ -406,7 +474,7 @@ func receiveOutdoorBesideEquipment(t *testing.T, end func(*testing.T, *thermalSe
 		sender.apply(t, "heat generator temperature", "generator", generatorElement, hundredths)
 	}
 	outdoor("26815")
-	site := openThermalReceiver(t, ctx, loopback, sender.ski)
+	site := openThermalReceiver(t, ctx, interfaceName, address, sender.ski)
 	pairThermal(t, ctx, site, sender)
 
 	// The outdoor value is the only temperature the receiver may hold.
