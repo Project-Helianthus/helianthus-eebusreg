@@ -58,7 +58,7 @@ type thermalSender struct {
 	ski     string
 
 	// held stands for the connection of the hub in a sender without a hub.
-	held bool
+	held *shipapi.ConnectionStateDetail
 	// events keeps the reports of the hub about its connections in one order.
 	events sync.Mutex
 
@@ -68,17 +68,35 @@ type thermalSender struct {
 
 // thermalLink is one SHIP data link of the sender to the receiver.
 type thermalLink struct {
-	ski      string
-	opened   time.Time
-	ended    chan struct{}
-	receiver func() shipapi.ShipConnectionDataReaderInterface
+	ski    string
+	opened time.Time
+	ended  chan struct{}
+	device spineapi.DeviceLocalInterface
+	writer shipapi.ShipConnectionDataWriterInterface
+
+	// setupMu orders the setup of the SPINE peer and the end of the link.
+	setupMu  sync.Mutex
+	receiver shipapi.ShipConnectionDataReaderInterface
+	retired  bool
 
 	readsMu sync.Mutex
 	reads   map[string]bool
 }
 
+// HandleShipPayloadMessage sets up the SPINE peer with the first frame: setup
+// sends discovery, so it waits for the receiver. A frame of a retired link is
+// dropped, because the peer of its SKI belongs to a later link.
 func (link *thermalLink) HandleShipPayloadMessage(payload []byte) {
-	link.receiver().HandleShipPayloadMessage(payload)
+	link.setupMu.Lock()
+	if link.receiver == nil && !link.retired {
+		link.receiver = link.device.SetupRemoteDevice(link.ski, link.writer)
+	}
+	receiver, retired := link.receiver, link.retired
+	link.setupMu.Unlock()
+	if retired {
+		return
+	}
+	receiver.HandleShipPayloadMessage(payload)
 	link.recordRead(payload)
 }
 
@@ -126,6 +144,10 @@ func (sender *thermalSender) endLink(ski string) {
 	}
 	sender.link = nil
 	sender.mu.Unlock()
+	// A setup that has begun ends before the peer is removed, and none follows.
+	link.setupMu.Lock()
+	link.retired = true
+	link.setupMu.Unlock()
 	sender.subs.RemoteSKIDisconnected(nil, ski)
 	sender.device.RemoveRemoteDeviceConnection(ski)
 	close(link.ended)
@@ -133,11 +155,8 @@ func (sender *thermalSender) endLink(ski string) {
 
 func (sender *thermalSender) SetupRemoteDevice(ski string, writer shipapi.ShipConnectionDataWriterInterface) shipapi.ShipConnectionDataReaderInterface {
 	_ = sender.subs.Trust(ski, true)
-	// Setup sends discovery, so it waits for the first frame of the receiver.
 	link := &thermalLink{ski: ski, opened: time.Now(), ended: make(chan struct{}), reads: map[string]bool{},
-		receiver: sync.OnceValue(func() shipapi.ShipConnectionDataReaderInterface {
-			return sender.device.SetupRemoteDevice(ski, writer)
-		})}
+		device: sender.device, writer: writer}
 	sender.events.Lock()
 	defer sender.events.Unlock()
 	sender.mu.Lock()
@@ -155,17 +174,42 @@ func (sender *thermalSender) RemoteSKIConnected(ski string) {
 	sender.subs.RemoteSKIConnected(nil, ski)
 }
 
-// holdsConnection reports whether the hub holds a connection to a receiver.
-// Without one the hub answers with the stored detail of the service, and with one
-// it answers with a new detail. The stored detail may be replaced in between.
-func (sender *thermalSender) holdsConnection(ski string) bool {
+// heldConnection returns the state of the connection that the hub holds to a
+// receiver, or nil. Without a connection the hub answers with the stored detail
+// of the service, and with one it answers with a new detail. The stored detail
+// may be replaced in between.
+func (sender *thermalSender) heldConnection(ski string) *shipapi.ConnectionStateDetail {
 	if sender.hub == nil {
 		return sender.held
 	}
 	service := sender.hub.ServiceForSKI(ski)
 	before := service.ConnectionStateDetail()
 	detail := sender.hub.PairingDetailForSki(ski)
-	return detail != before && detail != service.ConnectionStateDetail()
+	if detail == before || detail == service.ConnectionStateDetail() {
+		return nil
+	}
+	return detail
+}
+
+// establishedLink returns the current link once its connection exchanges data.
+// SHIP asks for the link before it completes the handshake, and a disconnect in
+// between aborts the handshake instead of closing a data link.
+func (sender *thermalSender) establishedLink() (*thermalLink, string) {
+	link := sender.currentLink()
+	if link == nil {
+		return nil, "no link"
+	}
+	held := sender.heldConnection(link.ski)
+	if held == nil {
+		return nil, "link without a held connection"
+	}
+	if state := held.State(); state != shipapi.ConnectionStateCompleted {
+		return nil, fmt.Sprintf("link in connection state %d", state)
+	}
+	if sender.currentLink() != link {
+		return nil, "link superseded"
+	}
+	return link, "link established"
 }
 
 // RemoteSKIDisconnected also reports a connection that never became a data link.
@@ -176,7 +220,7 @@ func (sender *thermalSender) holdsConnection(ski string) bool {
 func (sender *thermalSender) RemoteSKIDisconnected(ski string) {
 	sender.events.Lock()
 	defer sender.events.Unlock()
-	if sender.holdsConnection(ski) {
+	if sender.heldConnection(ski) != nil {
 		return
 	}
 	sender.subs.RemoteSKIDisconnected(nil, ski)
@@ -465,9 +509,10 @@ func pairThermal(t *testing.T, ctx context.Context, site *host.Site, sender *the
 		return err == nil, err
 	})
 	var previous *thermalLink
-	awaitThermal(t, ctx, "first link opened", func() (bool, any) {
-		previous = sender.currentLink()
-		return previous != nil, previous
+	awaitThermal(t, ctx, "first link established", func() (bool, any) {
+		link, state := sender.establishedLink()
+		previous = link
+		return link != nil, state
 	})
 	reconnectThermal(t, ctx, site, sender, previous)
 }
@@ -603,14 +648,32 @@ func TestThermalReplacementRequiresANewLinkToTheSameReceiver(t *testing.T) {
 			sender.apply(t, "outdoor temperature", "outdoor", outdoorElement, "26815")
 			entities := sender.device.Entities()
 			outdoor := entities[len(entities)-1]
+			sender.held = shipapi.NewConnectionStateDetail(shipapi.ConnectionStateCompleted, nil)
+			if link, state := sender.establishedLink(); link != nil {
+				t.Fatalf("established without a link: %s", state)
+			}
 			open(sender, receiver)
 			previous := sender.currentLink()
+			for _, state := range []shipapi.ConnectionState{shipapi.ConnectionStateInProgress, shipapi.ConnectionStateError, shipapi.ConnectionStateCompleted} {
+				sender.held = shipapi.NewConnectionStateDetail(state, nil)
+				link, got := sender.establishedLink()
+				if completed := state == shipapi.ConnectionStateCompleted; (link == previous) != completed || (link != nil) != completed {
+					t.Fatalf("established = %t in connection state %d (%s)", link != nil, state, got)
+				}
+			}
+			sender.held = nil
+			if link, state := sender.establishedLink(); link != nil {
+				t.Fatalf("established without a held connection: %s", state)
+			}
 			previous.reads[fmt.Sprint(outdoor.Address().Entity)] = true
 			if !sender.hasRead(outdoor) {
 				t.Fatal("the read on the open link is not recorded")
 			}
 			for _, next := range test.events {
-				sender.held = next.held
+				sender.held = nil
+				if next.held {
+					sender.held = shipapi.NewConnectionStateDetail(shipapi.ConnectionStateInProgress, nil)
+				}
 				if next.connected {
 					open(sender, next.ski)
 				} else {
@@ -629,6 +692,23 @@ func TestThermalReplacementRequiresANewLinkToTheSameReceiver(t *testing.T) {
 			}
 			if sender.hasRead(outdoor) == test.ended {
 				t.Fatalf("read of the previous link counts = %t after ended = %t", !test.ended, test.ended)
+			}
+			if !ended {
+				return
+			}
+			// SHIP may have dispatched the first frame of the previous link before
+			// the link ended. Any frame sets up a peer, also an undecodable one.
+			frame := []byte("undecodable")
+			if replacement {
+				sender.currentLink().HandleShipPayloadMessage(frame)
+			}
+			peer := sender.device.RemoteDeviceForSki(receiver)
+			if (peer != nil) != replacement {
+				t.Fatalf("live peer = %t, want %t", peer != nil, replacement)
+			}
+			previous.HandleShipPayloadMessage(frame)
+			if sender.device.RemoteDeviceForSki(receiver) != peer {
+				t.Fatal("a late frame of the ended link set up its peer again")
 			}
 		})
 	}
