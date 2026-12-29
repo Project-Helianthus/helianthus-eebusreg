@@ -523,3 +523,277 @@ func TestPeerPageHoldsNoValueWithoutAnAdmittedCharger(t *testing.T) {
 		t.Fatalf("the page changed on withdrawal: %s", document)
 	}
 }
+
+// portalReads returns the available read capability of each resource. Each one
+// states its declared service, resource, native binding and source on one cut,
+// and no other charger capability is published.
+func portalReads(t *testing.T, session semdriver.Session) map[semreg.ResourceID]semreg.CapabilityInstance {
+	t.Helper()
+	cut, err := session.SemanticInput().Capture(context.Background(), semdriver.Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reads := map[semreg.ResourceID]semreg.CapabilityInstance{}
+	for _, snapshot := range cut.Snapshots {
+		services := map[semreg.ServiceInstanceID]semreg.ServiceInstance{}
+		for _, service := range snapshot.Services {
+			services[service.InstanceID] = service
+		}
+		current := map[semreg.ResourceID]bool{}
+		for _, resource := range snapshot.Resources {
+			current[resource.ResourceID] = resource.State == semreg.ResourceCurrent
+		}
+		for _, service := range snapshot.Services {
+			if service.Definition.Pack == portalEVSEPack && service.Availability != semreg.AvailabilityWithdrawn &&
+				!slices.ContainsFunc(snapshot.Capabilities, func(capability semreg.CapabilityInstance) bool {
+					return capability.ServiceInstance == service.InstanceID && capability.Availability == semreg.AvailabilityAvailable
+				}) {
+				t.Fatalf("%s is available without its read", service.Definition.ID)
+			}
+		}
+		for _, capability := range snapshot.Capabilities {
+			if capability.Definition.Pack != portalEVSEPack || capability.Availability == semreg.AvailabilityWithdrawn {
+				continue
+			}
+			service := services[capability.ServiceInstance]
+			if service.Resource == nil || !current[*service.Resource] {
+				t.Fatalf("%s is not on a current resource: %+v", capability.Definition.ID, service)
+			}
+			name, isRead := strings.CutPrefix(string(capability.Definition.ID), "evse.capability.read.")
+			if !isRead || service.Definition != portalDefinition("evse.service."+name) {
+				t.Fatalf("%s belongs to %s", capability.Definition.ID, service.Definition.ID)
+			}
+			if capability.Qualification != semreg.QualificationQualified || service.Qualification != semreg.QualificationQualified ||
+				capability.Availability != semreg.AvailabilityAvailable || service.Availability != semreg.AvailabilityAvailable ||
+				capability.BindingID != service.BindingID || capability.SourceEpochID != service.SourceEpochID || len(capability.Constraints) != 0 {
+				t.Fatalf("read %+v does not follow service %+v", capability, service)
+			}
+			if other, taken := reads[*service.Resource]; taken {
+				t.Fatalf("resource %s has reads %s and %s", *service.Resource, other.InstanceID, capability.InstanceID)
+			}
+			reads[*service.Resource] = capability
+		}
+	}
+	return reads
+}
+
+// portalBoundRows keeps the page values whose field, service, capability, fact
+// and current source meet on the resource of the value.
+func portalBoundRows(t *testing.T, page portalManifest, session semdriver.Session) map[string]map[semreg.ResourceID]string {
+	t.Helper()
+	cut, err := session.SemanticInput().Capture(context.Background(), semdriver.Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reads, values := portalReads(t, session), portalRows(t, page, session)
+	rows := map[string]map[semreg.ResourceID]string{}
+	for _, snapshot := range cut.Snapshots {
+		for _, field := range page.Fields {
+			for _, fact := range snapshot.Facts {
+				if fact.Key.FactID != field.Ref.ID || len(fact.Key.Dimensions) != 1 || fact.Key.Dimensions[0].Value.Text == nil {
+					continue
+				}
+				resource := semreg.ResourceID(*fact.Key.Dimensions[0].Value.Text)
+				read, readable := reads[resource]
+				if !readable || read.Definition != field.CapabilityRef {
+					continue
+				}
+				if !slices.ContainsFunc(snapshot.Services, func(service semreg.ServiceInstance) bool {
+					return service.InstanceID == read.ServiceInstance && service.Definition == field.ServiceRef && *service.Resource == resource
+				}) {
+					continue
+				}
+				for _, candidate := range fact.Candidates {
+					if candidate.BindingID == nil || *candidate.BindingID != read.BindingID || !portalCurrentSource(snapshot, candidate) {
+						continue
+					}
+					if rows[field.ID] == nil {
+						rows[field.ID] = map[semreg.ResourceID]string{}
+					}
+					rows[field.ID][resource] = values[field.ID][resource]
+				}
+			}
+		}
+	}
+	return rows
+}
+
+func portalCurrentSource(snapshot semreg.Snapshot, candidate semreg.FactCandidate) bool {
+	return slices.ContainsFunc(snapshot.Bindings, func(binding semreg.NativeBinding) bool {
+		return binding.BindingID == *candidate.BindingID && binding.State == semreg.BindingCurrent &&
+			candidate.SourceEpochID != nil && binding.SourceEpochID == *candidate.SourceEpochID &&
+			slices.ContainsFunc(snapshot.Sources, func(source semreg.SourceDescriptor) bool {
+				return source.SourceID == binding.SourceID && source.SourceEpochID == binding.SourceEpochID && source.State == semreg.SourceCurrent
+			})
+	})
+}
+
+func portalReadNames(reads map[semreg.ResourceID]semreg.CapabilityInstance) []string {
+	var names []string
+	for _, read := range reads {
+		names = append(names, strings.TrimPrefix(string(read.Definition.ID), "evse.capability.read."))
+	}
+	slices.Sort(names)
+	return names
+}
+
+func requirePortalReads(t *testing.T, when string, session semdriver.Session, want ...string) map[semreg.ResourceID]semreg.CapabilityInstance {
+	t.Helper()
+	reads := portalReads(t, session)
+	if got := portalReadNames(reads); !slices.Equal(got, want) {
+		t.Fatalf("%s: read capabilities = %v, want %v", when, got, want)
+	}
+	return reads
+}
+
+// requireKeptReads fails when a read of before is gone from after or has another instance.
+func requireKeptReads(t *testing.T, when string, before, after map[semreg.ResourceID]semreg.CapabilityInstance) {
+	t.Helper()
+	for resource, read := range before {
+		if after[resource].InstanceID != read.InstanceID || after[resource].Revision != read.Revision {
+			t.Errorf("%s: %s of a sibling changed from %s to %s", when, read.Definition.ID, read.InstanceID, after[resource].InstanceID)
+		}
+	}
+}
+
+func portalSubjects(reads map[semreg.ResourceID]semreg.CapabilityInstance, but map[semreg.ResourceID]semreg.CapabilityInstance) map[semreg.ResourceID]semreg.CapabilityInstance {
+	own := maps.Clone(reads)
+	maps.DeleteFunc(own, func(resource semreg.ResourceID, _ semreg.CapabilityInstance) bool {
+		_, shared := but[resource]
+		return shared
+	})
+	return own
+}
+
+func portalStop(ski string) eebusfacade.RemoteSourceNotice {
+	return eebusfacade.RemoteSourceNotice{Kind: eebusfacade.RemoteSourceGenerationStopped, SKI: ski, Generation: 4}
+}
+
+// Two instances and two peers of one instance publish their own reads. Every
+// value of the page has the read service and capability its field names.
+func TestPeerPageFieldsHaveReadsOnTheirOwnResources(t *testing.T) {
+	factory := portalFactory(t)
+	_, page := portalPage(t, factory, portalEast)
+	_, east, eastRuntime := startPortalPeer(t, factory, portalEast)
+	_, west, westRuntime := startPortalPeer(t, factory, portalWest)
+	first, second, other := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
+	charger := []string{"connector", "evse", "phase", "session", "vehicle"}
+	twice := []string{"connector", "connector", "evse", "evse", "phase", "phase", "session", "session", "vehicle", "vehicle"}
+
+	westRuntime.sourceNotice(portalChargers(other, "synthetic-west", portalCharger("11e2", "5", "5e2", "2")))
+	westReads := requirePortalReads(t, "other instance", west, charger...)
+	eastRuntime.sourceNotice(portalChargers(first, "synthetic-first", portalCharger("37e2", "16", "2e3", "3"), portalCharger("23e2", "10", "1e3", "1")))
+	firstReads := requirePortalReads(t, "one peer with two charging points", east, twice...)
+	eastRuntime.sourceNotice(portalChargers(second, "synthetic-second", portalCharger("7e2", "3", "2e2", "2")))
+	bothReads := portalReads(t, east)
+	requireKeptReads(t, "second peer", firstReads, bothReads)
+	secondReads := portalSubjects(bothReads, firstReads)
+	if got := portalReadNames(secondReads); !slices.Equal(got, charger) {
+		t.Fatalf("reads of the second peer = %v", got)
+	}
+
+	want := map[string][]string{
+		"evse.ac.total_active_power": {"23e2", "37e2", "7e2"},
+		"evse.ac.connected_phases":   {"1e0", "2e0", "3e0"},
+		"evse.ac.current":            {"16e0", "1e1", "3e0"},
+		"evse.energy.session":        {"36e5", "72e4", "72e5"},
+	}
+	requirePortalValues(t, "published", portalRows(t, page, east), want)
+	requirePortalValues(t, "bound", portalBoundRows(t, page, east), want)
+	for resource := range bothReads {
+		if _, shared := westReads[resource]; shared {
+			t.Errorf("both instances read resource %s", resource)
+		}
+	}
+
+	reads := eastRuntime.reads
+	eastRuntime.sourceNotice(portalStop(first))
+	left := requirePortalReads(t, "first peer withdrawn", east, charger...)
+	requireKeptReads(t, "first peer withdrawn", secondReads, left)
+	requirePortalValues(t, "first peer withdrawn", portalBoundRows(t, page, east), map[string][]string{
+		"evse.ac.total_active_power": {"7e2"}, "evse.ac.connected_phases": {"2e0"},
+		"evse.ac.current": {"3e0"}, "evse.energy.session": {"72e4"},
+	})
+
+	// Another peer takes the place of the withdrawn one under the same device name.
+	replacement := portalChargers(strings.Repeat("d", 40), "synthetic-first", portalCharger("5e2", "4", "1e2", "2"))
+	eastRuntime.sourceNotice(replacement)
+	replaced := portalReads(t, east)
+	requireKeptReads(t, "peer replaced", secondReads, replaced)
+	added := portalSubjects(replaced, secondReads)
+	if got := portalReadNames(added); !slices.Equal(got, charger) {
+		t.Fatalf("reads of the replacement = %v", got)
+	}
+	for resource, read := range added {
+		if read.InstanceID == firstReads[resource].InstanceID {
+			t.Errorf("%s of the replaced peer is available again as %s", read.Definition.ID, read.InstanceID)
+		}
+	}
+	requirePortalValues(t, "peer replaced", portalBoundRows(t, page, east), map[string][]string{
+		"evse.ac.total_active_power": {"5e2", "7e2"}, "evse.ac.connected_phases": {"2e0", "2e0"},
+		"evse.ac.current": {"3e0", "4e0"}, "evse.energy.session": {"36e4", "72e4"},
+	})
+	requireKeptReads(t, "other instance", westReads, portalReads(t, west))
+	if eastRuntime.reads != reads {
+		t.Errorf("publishing reads made %d native reads", eastRuntime.reads-reads)
+	}
+}
+
+// A resource without an admitted charger observation has no read. The station
+// has none, and no relation from a station or a charging point is published.
+func TestPeerPageStatesWhatHasNoRead(t *testing.T) {
+	factory := portalFactory(t)
+	_, page := portalPage(t, factory, portalEast)
+	_, session, runtime := startPortalPeer(t, factory, portalEast)
+	ski := strings.Repeat("a", 40)
+	requirePortalReads(t, "absent peer", session)
+
+	runtime.sourceNotice(compositionNotice(ski, true, false))
+	requirePortalReads(t, "peer without a charger", session)
+	runtime.sourceNotice(portalStop(ski))
+
+	power := []composedReading{{entityType: "EVSE", field: "power", text: "37e2", unit: "W"}}
+	unsupported := []composedReading{{entityType: "EVSE", field: "power", text: "not a number", unit: "W"}}
+	charger := strings.Repeat("b", 40)
+	runtime.sourceNotice(portalChargers(charger, "synthetic-charger", power, unsupported, nil))
+	reads := requirePortalReads(t, "one of three charging points reports", session, "evse")
+	requirePortalValues(t, "one of three charging points reports", portalBoundRows(t, page, session),
+		map[string][]string{"evse.ac.total_active_power": {"37e2"}})
+
+	full := portalCharger("37e2", "16", "2e3", "3")
+	runtime.sourceNotice(portalChargers(charger, "synthetic-charger", power, full, nil))
+	requireKeptReads(t, "sibling reports", reads, requirePortalReads(t, "sibling reports", session,
+		"connector", "evse", "evse", "phase", "session", "vehicle"))
+	runtime.sourceNotice(portalChargers(charger, "synthetic-charger", power, nil, nil))
+	requireKeptReads(t, "sibling is silent", reads, requirePortalReads(t, "sibling is silent", session, "evse"))
+
+	cut, err := session.SemanticInput().Capture(context.Background(), semdriver.Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kinds := map[semreg.ResourceID]string{}
+	points := 0
+	for _, snapshot := range cut.Snapshots {
+		for _, resource := range snapshot.Resources {
+			kinds[resource.ResourceID] = string(resource.Kind)
+			if resource.Kind == "resource.evse" && resource.State == semreg.ResourceCurrent {
+				points++
+			}
+		}
+	}
+	if points != 3 {
+		t.Fatalf("charging points = %d, want the two without a reading too", points)
+	}
+	for _, snapshot := range cut.Snapshots {
+		for _, relation := range snapshot.Relations {
+			if from := kinds[relation.From]; from == "resource.charging_station" || from == "resource.evse" {
+				t.Errorf("relation %s starts at %s", relation.Definition.ID, from)
+			}
+		}
+		for _, service := range snapshot.Services {
+			if service.Resource != nil && kinds[*service.Resource] == "resource.charging_station" {
+				t.Errorf("the station has service %s", service.Definition.ID)
+			}
+		}
+	}
+}

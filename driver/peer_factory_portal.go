@@ -143,9 +143,13 @@ func portalResources() []portalResource {
 //
 // A group's resource_context is a resource kind, not a resource identifier. States
 // and texts are not on the page, because the format requires a unit on each field.
-// The page alone does not make a value appear in a host: the driver publishes no
-// read service or read capability instance, and no relation from a charging station
-// to its charging points or connectors, because a peer does not state that relation.
+// The driver publishes the read service and read capability that a field names on
+// each resource with an admitted charger observation, and withdraws both with the
+// last of them. The page alone does not make a value appear in a host: the
+// driver publishes no relation from a charging station to its charging points or
+// from a charging point to its connector, because a peer does not state them. A
+// charging station has no field, because the catalog declares no read capability
+// for it.
 func (f *Factory) PortalContribution(key semdriver.InstanceKey) ([]byte, error) {
 	f.lock()
 	_, planned := f.planned[key]

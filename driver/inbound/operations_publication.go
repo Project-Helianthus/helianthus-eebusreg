@@ -16,10 +16,12 @@ type attachedBatch struct {
 	capabilities []semreg.CapabilityInstance
 	links        []semreg.IdentityLink
 	withdrawals  []semreg.CandidateID
+	endedReads   []semreg.ServiceInstanceID
 }
 
 func (a attachedBatch) apply(batch *semreg.PublicationBatch) {
 	asset, source, epoch, generation := batch.AssetID, batch.SourceID, batch.SourceEpochID, batch.DriverGeneration
+	a.nameReadServices()
 	for i := range a.bindings {
 		a.bindings[i].AssetID = asset
 		a.bindings[i].SourceID = source
@@ -46,6 +48,7 @@ func (a attachedBatch) apply(batch *semreg.PublicationBatch) {
 	if len(a.services) > 0 {
 		batch.ServiceUpserts = a.services
 	}
+	batch.ServiceWithdrawals = append(batch.ServiceWithdrawals, a.endedReads...)
 	if len(a.capabilities) > 0 {
 		batch.CapabilityUpserts = a.capabilities
 	}
@@ -260,7 +263,102 @@ func operationRecords(scope Scope, current *world, ids map[string]semreg.Resourc
 			return nil, nil, nil, err
 		}
 	}
+	if err := chargerReadRecords(scope, current, ids, services, capabilities, bindings); err != nil {
+		return nil, nil, nil, err
+	}
 	return sortedServices(services), sortedCapabilities(capabilities), bindings, nil
+}
+
+// chargerReads names the read service and capability of each charger dimension.
+// The catalog declares no read capability for a station.
+var chargerReads = map[string]struct{ service, capability string }{
+	"evse.dimension.evse":      {"evse.service.evse", "evse.capability.read.evse"},
+	"evse.dimension.connector": {"evse.service.connector", "evse.capability.read.connector"},
+	"evse.dimension.phase":     {"evse.service.phase", "evse.capability.read.phase"},
+	"evse.dimension.session":   {"evse.service.session", "evse.capability.read.session"},
+	"evse.dimension.vehicle":   {"evse.service.vehicle", "evse.capability.read.vehicle"},
+}
+
+const readCapabilityPrefix = "capability.read."
+
+// chargerReadRecords adds one read for each resource with a published charger
+// observation, on the binding of that observation. An unavailable or stale
+// observation keeps its read, because the fact states its own quality.
+func chargerReadRecords(scope Scope, current *world, ids map[string]semreg.ResourceID,
+	services map[semreg.ServiceInstanceID]semreg.ServiceInstance,
+	capabilities map[semreg.CapabilityInstanceID]semreg.CapabilityInstance,
+	bindings map[semreg.NativeBindingID]semreg.NativeBinding,
+) error {
+	for _, fact := range current.facts {
+		read, ok := chargerReads[factDimension(fact.fact)]
+		resource := ids[fact.slot]
+		if !ok || resource == "" || !admittedSample(fact) || !serviceAdmitted(read.service, current.nodes[fact.slot]) {
+			continue
+		}
+		capabilityID := semreg.CapabilityInstanceID(opaqueID(readCapabilityPrefix, scope.Installation, scope.Instance, read.capability, fact.slot))
+		if _, listed := capabilities[capabilityID]; listed {
+			continue
+		}
+		binding := subjectBinding(scope, fact.device, fact.slot)
+		if err := putBinding(bindings, binding, fact.device); err != nil {
+			return err
+		}
+		proof, err := proofFor(read.capability, fact.slot)
+		if err != nil {
+			return err
+		}
+		serviceID := readServiceID(capabilityID)
+		services[serviceID] = semreg.ServiceInstance{
+			InstanceID: serviceID, AssetID: "asset.pending", Definition: thermalRef(read.service),
+			BindingID: binding, SourceEpochID: "epoch.pending", DriverGeneration: "1",
+			Qualification: semreg.QualificationQualified, Availability: semreg.AvailabilityAvailable,
+			Revision: "1", Resource: &resource,
+		}
+		capabilities[capabilityID] = semreg.CapabilityInstance{
+			InstanceID: capabilityID, AssetID: "asset.pending", ServiceInstance: serviceID,
+			Definition: thermalRef(read.capability), BindingID: binding, SourceEpochID: "epoch.pending",
+			DriverGeneration: "1", Qualification: semreg.QualificationQualified,
+			Availability: semreg.AvailabilityAvailable, Constraints: []semreg.TypedField{},
+			ActivationEvidence: []semreg.EvidenceRef{proof}, Revision: "1",
+		}
+	}
+	return nil
+}
+
+func readServiceID(capability semreg.CapabilityInstanceID) semreg.ServiceInstanceID {
+	return semreg.ServiceInstanceID(opaqueID("service.", string(capability)))
+}
+
+// nameReadServices gives the service of each read the revision of its
+// capability. A withdrawn instance is not available again, so a read that
+// returns has a new capability and a new service.
+func (a attachedBatch) nameReadServices() {
+	for i, capability := range a.capabilities {
+		read, ok := chargerReads[strings.Replace(string(capability.Definition.ID), "evse.capability.read.", "evse.dimension.", 1)]
+		if !ok || read.capability != string(capability.Definition.ID) {
+			continue
+		}
+		revised := readServiceID(capability.InstanceID)
+		for j := range a.services {
+			if a.services[j].InstanceID == capability.ServiceInstance {
+				a.services[j].InstanceID = revised
+			}
+		}
+		a.capabilities[i].ServiceInstance = revised
+	}
+	sort.Slice(a.services, func(i, j int) bool { return a.services[i].InstanceID < a.services[j].InstanceID })
+}
+
+// endReads withdraws the service of each withdrawn read capability. An available
+// service must name a current resource, and a resource can end with its last
+// observation. published holds the capabilities of the last committed batch.
+func (a *attachedBatch) endReads(published map[semreg.CapabilityInstanceID]publishedCapability, withdrawn []semreg.CapabilityInstanceID) {
+	for _, id := range withdrawn {
+		if strings.HasPrefix(string(published[id].base), readCapabilityPrefix) {
+			a.endedReads = append(a.endedReads, readServiceID(id))
+		}
+	}
+	sort.Slice(a.endedReads, func(i, j int) bool { return a.endedReads[i] < a.endedReads[j] })
 }
 
 func putDeviceBindings(scope Scope, current *world, bindings map[semreg.NativeBindingID]semreg.NativeBinding) error {

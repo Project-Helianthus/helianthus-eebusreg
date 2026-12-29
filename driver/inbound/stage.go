@@ -64,6 +64,7 @@ func stage(ctx context.Context, session driver.Session, publisher *Publisher, fu
 	}
 	result.Routes = declared.routes
 	attached.capabilities = declared.capabilities
+	attached.endReads(publisher.published, declared.withdrawn)
 	source, err := sourceDescriptor()
 	if err != nil {
 		return fail(ctx, tx, err)
