@@ -1,0 +1,1 @@
+A node that reads a partner with several temperature sensors keeps the outdoor temperature: it takes the only sensor that is described as outside air, and reports none when no sensor or more than one is. The eeBUS output now declares the description and the value of a served temperature as readable, so a partner that follows the discovery reads them.

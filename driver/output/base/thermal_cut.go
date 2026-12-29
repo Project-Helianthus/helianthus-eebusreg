@@ -8,26 +8,28 @@ import (
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
 )
 
-func readThermalClassification(ctx context.Context, input semdriver.SemanticInput, ref graph.CutRef, resources []graph.LensResource, hierarchy, composition graph.CutRef) (map[semreg.ResourceID][]graph.LensFact, []graph.CutRef, error) {
+// readThermalFacts reads the facts that classify or measure a terminal unit or a
+// heat generator. Composition admits the resource without them.
+func readThermalFacts(ctx context.Context, input semdriver.SemanticInput, ref graph.CutRef, resources []graph.LensResource, hierarchy, composition graph.CutRef) (map[semreg.ResourceID][]graph.LensFact, []graph.CutRef, error) {
 	cuts := []graph.CutRef{ref, hierarchy, composition}
 	current := currentResources(resources, omissionSet(omissionsOf(cuts...)))
-	classifications := make(map[semreg.ResourceID][]graph.LensFact)
+	facts := make(map[semreg.ResourceID][]graph.LensFact)
 	for _, resource := range current {
-		if resource.Resource.Kind != "resource.terminal_unit" {
+		observation, ok := thermalObservations[string(resource.Resource.Kind)]
+		if !ok {
 			continue
 		}
-		// Composition admits the resource. Its AC type belongs to the thermal control plane.
 		id := resource.Resource.ResourceID
-		request := lensRequest(lensThermal, 0, graph.EntryPoint{Kind: graph.EntryResource, Resource: id})
-		thermal, err := readLens(ctx, input, ref, request)
+		request := lensRequest(observation.lens, 0, graph.EntryPoint{Kind: graph.EntryResource, Resource: id})
+		page, err := readLens(ctx, input, ref, request)
 		if err != nil {
 			return nil, cuts, err
 		}
-		cuts = append(cuts, thermal.Cut)
-		if !sameCut(ref, thermal.Cut) {
+		cuts = append(cuts, page.Cut)
+		if !sameCut(ref, page.Cut) {
 			return nil, cuts, errCutMismatch
 		}
-		classifications[id] = thermal.Facts
+		facts[id] = page.Facts
 	}
-	return classifications, cuts, nil
+	return facts, cuts, nil
 }
