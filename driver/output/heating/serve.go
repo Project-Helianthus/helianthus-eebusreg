@@ -3,6 +3,7 @@ package heating
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"sync"
 	"time"
@@ -202,6 +203,34 @@ func writeData(feature spineapi.FeatureLocalInterface, function model.FunctionTy
 
 func equalData(feature spineapi.FeatureLocalInterface, function model.FunctionType, data any) bool {
 	return reflect.DeepEqual(feature.DataCopy(function), data)
+}
+
+// RebuildSetpointServer creates the room feature at a new address without a
+// write route. A later settings cut can configure it in the usual way.
+func (*roomSetpointFeature) RebuildSetpointServer(entity spineapi.EntityLocalInterface) (spineapi.FeatureLocalInterface, error) {
+	return newRoomSetpointFeature(entity)
+}
+
+// Operations offers the setpoint write only while a route can take it.
+func (feature *roomSetpointFeature) Operations() map[model.FunctionType]spineapi.OperationsInterface {
+	operations := feature.FeatureLocal.Operations()
+	if feature.route.Load() == nil {
+		operations = maps.Clone(operations)
+		operations[roomSetpointFunction] = spine.NewOperations(true, false, false, false)
+	}
+	return operations
+}
+
+func (feature *roomSetpointFeature) Information() *model.NodeManagementDetailedDiscoveryFeatureInformationType {
+	information := feature.FeatureLocal.Information()
+	allowed := feature.Operations()[roomSetpointFunction]
+	for index := range information.Description.SupportedFunction {
+		entry := &information.Description.SupportedFunction[index]
+		if entry.Function != nil && *entry.Function == roomSetpointFunction {
+			entry.PossibleOperations = allowed.Information()
+		}
+	}
+	return information
 }
 
 const temperatureMeasurementID model.MeasurementIdType = 1

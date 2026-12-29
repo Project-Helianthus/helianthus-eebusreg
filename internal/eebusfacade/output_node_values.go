@@ -2,6 +2,7 @@ package eebusfacade
 
 import (
 	"reflect"
+	"slices"
 	"sync"
 	"unsafe"
 
@@ -238,6 +239,113 @@ func (n *OutputNode) WithdrawUseCase(address string, actor spinemodel.UseCaseAct
 	entity.RemoveUseCaseSupport(actor, name)
 	n.ensureHeartbeatLocked(address)
 	return nil
+}
+
+// heldSetpoints marks a Setpoint server that stays without a use case.
+var heldSetpoints = outputUseCaseKey{name: "held setpoints"}
+
+// HoldSetpoints keeps the last setpoints of an entity readable, but not
+// changeable, after the use case that configures them is withdrawn.
+func (n *OutputNode) HoldSetpoints(address string) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	entity := n.byLetter[address]
+	if entity == nil {
+		return errOutputNode
+	}
+	feature := entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeSetpoint, spinemodel.RoleTypeServer)
+	if feature == nil || n.useCases[address] == nil {
+		return nil
+	}
+	n.useCases[address][heldSetpoints] = []string{"setpoint"}
+	const function = spinemodel.FunctionTypeSetpointListData
+	list, _ := spine.LocalFeatureDataCopyOfType[*spinemodel.SetpointListDataType](feature, function)
+	if list == nil {
+		return nil
+	}
+	if readOnlySetpointValues(list) && feature.UpdateData(function, list, nil, nil) != nil {
+		return errOutputNode
+	}
+	return nil
+}
+
+func readOnlySetpointValues(list *spinemodel.SetpointListDataType) bool {
+	list.SetpointData = slices.Clone(list.SetpointData)
+	changed := false
+	for index := range list.SetpointData {
+		if changeable := list.SetpointData[index].IsSetpointChangeable; changeable != nil && *changeable {
+			readOnly := false
+			list.SetpointData[index].IsSetpointChangeable, changed = &readOnly, true
+		}
+	}
+	return changed
+}
+
+// SetpointsForMove captures the read data of a room's Setpoint server. The
+// returned function can restore it after the entity is rebuilt at a new path.
+func (n *OutputNode) SetpointsForMove(address string) func() error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	entity := n.byLetter[address]
+	if entity == nil {
+		return nil
+	}
+	feature := entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeSetpoint, spinemodel.RoleTypeServer)
+	factory, ok := feature.(interface {
+		RebuildSetpointServer(spineapi.EntityLocalInterface) (spineapi.FeatureLocalInterface, error)
+	})
+	if !ok {
+		return nil
+	}
+	const values = spinemodel.FunctionTypeSetpointListData
+	list, _ := spine.LocalFeatureDataCopyOfType[*spinemodel.SetpointListDataType](feature, values)
+	if list == nil {
+		return nil
+	}
+	readOnlySetpointValues(list)
+	const descriptions = spinemodel.FunctionTypeSetpointDescriptionListData
+	const constraints = spinemodel.FunctionTypeSetpointConstraintsListData
+	descriptionData, constraintData := feature.DataCopy(descriptions), feature.DataCopy(constraints)
+	return func() error {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		entity := n.byLetter[address]
+		if entity == nil {
+			return errOutputNode
+		}
+		if entity.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeSetpoint, spinemodel.RoleTypeServer) != nil {
+			return nil
+		}
+		feature, err := factory.RebuildSetpointServer(entity)
+		if err != nil {
+			return err
+		}
+		if err := n.noteUseCaseLocked(address, OutputUseCase{Name: heldSetpoints.name, Features: []string{"setpoint"}}); err != nil {
+			return err
+		}
+		for _, data := range []struct {
+			function spinemodel.FunctionType
+			value    any
+		}{{descriptions, descriptionData}, {constraints, constraintData}, {values, list}} {
+			if data.value != nil && feature.UpdateData(data.function, data.value, nil, nil) != nil {
+				return errOutputNode
+			}
+		}
+		return nil
+	}
+}
+
+// ReleaseSetpoints ends the hold. The Setpoint server leaves unless a use case
+// needs it.
+func (n *OutputNode) ReleaseSetpoints(address string) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	features, held := n.useCases[address][heldSetpoints]
+	if !held {
+		return nil
+	}
+	delete(n.useCases[address], heldSetpoints)
+	return n.dropFeaturesLocked(address, features, outputUseCaseKey{})
 }
 
 func (n *OutputNode) noteUseCaseLocked(address string, support OutputUseCase) error {
