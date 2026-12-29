@@ -63,16 +63,6 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 		omissions: omissions,
 		partial:   ref.Completeness == graph.CutPartial,
 	}
-	// Per-resource charger reads extend observation coverage. Operation admission
-	// still comes from the hierarchy and composition roots.
-	rootChargers := map[string]struct{}{}
-	for _, page := range pages[:2] {
-		for _, resource := range page.Resources {
-			if resource.Resource.Kind == kindEVSE {
-				rootChargers[string(resource.Resource.ResourceID)] = struct{}{}
-			}
-		}
-	}
 	inverterPages, err := prepared.readInverterEnergy(ctx, input, ref, cuts, currentResources(body.resources, omissionSet(omissions)))
 	if err != nil {
 		return preparedCut{omissions: prepared.omissions}, err
@@ -88,6 +78,13 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 		}
 		prepared.omissions = omissionsOf(cuts...)
 	}
+	// Per-resource charger reads extend observation coverage. Admit operations
+	// only from the topology we would have without those reads.
+	operationBody := body
+	if len(pages) > 2 {
+		operationBody = unionBodies(append(pages[:2:2], arrayPages...)...)
+	}
+	operationKinds := resourceKinds(operationBody.resources)
 	omitted := omissionSet(prepared.omissions)
 	kinds := resourceKinds(body.resources)
 	current := currentResources(body.resources, omitted)
@@ -113,8 +110,8 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 			family:   family,
 			asset:    string(resource.AssetID),
 			facts:    facts,
-			services: body.services,
-			caps:     body.capabilities,
+			services: operationBody.services,
+			caps:     operationBody.capabilities,
 		})
 	}
 	relations := currentRelations(body.relations, parentKinds, omitted)
@@ -140,8 +137,12 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 	for _, item := range drafts {
 		parent, cited, grouping := parentOf(item.id, item.kind, relations, parentKinds, prepared.arrayInverters)
 		parent, cited, grouping = prepared.energyParent(item, parent, cited, grouping)
+		_, admitted := operationKinds[item.id]
 		vehicle := vehicleCut{preserveOmitted: !observationsComplete}
 		if energy, ok := energyByEVSE[parent]; item.kind == "resource.vehicle" && ok {
+			// Phase measurements can come from the energy lens, but phase
+			// writes require a vehicle and charging point in the original topology.
+			admitted = admitted && operationKinds[parent] == kindEVSE
 			sessionOmissions := omissionSet(omissionsOf(append(cuts, energy.Cut)...))
 			vehicle.preserveOmitted = vehicle.preserveOmitted || len(sessionOmissions) != 0
 			connectorFacts, targets, connector := vehicleConnectorFacts(item.id, parent, relations, energy, sessionOmissions)
@@ -151,11 +152,13 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 			for letter, resource := range targets {
 				id := string(resource.Resource.ResourceID)
 				vehicle.phases[letter] = id
-				prepared.assets[id] = string(resource.AssetID)
+				if admitted {
+					prepared.assets[id] = string(resource.AssetID)
+				}
 			}
 		}
 		result, typed, overrun := convertDraft(item, parent, cited, enabled, vehicle.phases)
-		if _, reached := rootChargers[item.id]; item.kind == kindEVSE && !reached {
+		if !admitted {
 			if prepared.observationOnly == nil {
 				prepared.observationOnly = map[string]struct{}{}
 			}
