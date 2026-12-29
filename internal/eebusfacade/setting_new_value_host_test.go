@@ -28,8 +28,9 @@ import (
 
 type settingPeer struct {
 	*identityPeer
-	writes atomic.Int64
-	refuse atomic.Bool
+	writes    atomic.Int64
+	completed atomic.Int64
+	refuse    atomic.Bool
 }
 
 // serve offers the functions of one server feature. A write of a listed
@@ -51,6 +52,7 @@ func (peer *settingPeer) serve(
 	if len(writable) != 0 {
 		requireIdentity(t, feature.AddWriteApprovalCallback(func(message *spineapi.Message) {
 			peer.writes.Add(1)
+			defer peer.completed.Add(1)
 			answer := model.ErrorType{}
 			if peer.refuse.Load() {
 				answer.ErrorNumber = model.ErrorNumberTypeCommandRejected
@@ -238,9 +240,10 @@ func (peer *settingPeer) serveCharger(t *testing.T, limits bool) spineapi.Featur
 }
 
 type settingHost struct {
-	ctx  context.Context
-	site *host.Site
-	peer *settingPeer
+	ctx    context.Context
+	site   *host.Site
+	peer   *settingPeer
+	marker int64
 }
 
 func openSettingHost(t *testing.T, ctx context.Context, serve func(*settingPeer)) *settingHost {
@@ -264,30 +267,20 @@ func openSettingHost(t *testing.T, ctx context.Context, serve func(*settingPeer)
 	// The first connection starts before trust is confirmed, so the simulated
 	// device connects once more and discovers the host as a paired one.
 	awaitPublishedIdentity(t, ctx, site, peer.identityPeer, "first publication", true)
-	h := &settingHost{ctx: ctx, site: site, peer: peer}
-	h.reconnect(t)
+	h := &settingHost{ctx: ctx, site: site, peer: peer, marker: 3500}
+	h.connect(t, h.disconnect(t))
 	return h
 }
 
-func (h *settingHost) reconnect(t *testing.T) {
+func (h *settingHost) disconnect(t *testing.T) *identityLink {
 	t.Helper()
-	h.connect(t, h.disconnect(t))
+	return disconnectIdentityPeer(t, h.ctx, h.site, h.peer.identityPeer)
 }
 
-func (h *settingHost) disconnect(t *testing.T) string {
+func (h *settingHost) connect(t *testing.T, previous *identityLink) *identityLink {
 	t.Helper()
-	h.peer.hub.SetAutoAccept(false)
-	hostSKI := <-h.peer.hosts
-	h.peer.hub.UnregisterRemoteSKI(hostSKI)
-	awaitPublishedIdentity(t, h.ctx, h.site, h.peer.identityPeer, "disconnect", false)
-	return hostSKI
-}
-
-func (h *settingHost) connect(t *testing.T, hostSKI string) {
-	t.Helper()
-	h.peer.hub.SetAutoAccept(true)
-	h.peer.hub.RegisterRemoteSKI(hostSKI)
-	awaitPublishedIdentity(t, h.ctx, h.site, h.peer.identityPeer, "reconnect", true)
+	link, _ := reconnectIdentityPeer(t, h.ctx, h.site, h.peer.identityPeer, previous)
+	return link
 }
 
 func (h *settingHost) capture(t *testing.T) semdriver.SemanticCut {
@@ -313,7 +306,6 @@ func (h *settingHost) awaitRoutes(t *testing.T, operations ...string) {
 	defer cancel()
 	var missing []string
 	for {
-		_ = identityCall(deadline, h.site, "retry_trusted", map[string]any{"ski": h.peer.ski})
 		cut := h.capture(t)
 		missing = missing[:0]
 		for _, id := range operations {
@@ -358,7 +350,11 @@ func (h *settingHost) invoke(t *testing.T, operationID string, arguments ...semr
 
 func (h *settingHost) invokeOnce(t *testing.T, operationID string, arguments ...semreg.TypedField) semdriver.OperationResult {
 	t.Helper()
-	captured := h.capture(t)
+	return h.dispatch(t, settingRequest(t, h.capture(t), operationID, arguments...))
+}
+
+func settingRequest(t *testing.T, captured semdriver.SemanticCut, operationID string, arguments ...semreg.TypedField) semdriver.OperationRequest {
+	t.Helper()
 	route, ok := availableSettingRouteOf(captured, operationID)
 	if !ok {
 		t.Fatalf("no setting route for %s", operationID)
@@ -380,7 +376,7 @@ func (h *settingHost) invokeOnce(t *testing.T, operationID string, arguments ...
 	if request == nil {
 		t.Fatalf("no capability for %s", operationID)
 	}
-	return h.dispatch(t, *request)
+	return *request
 }
 
 // dispatch hands one request to the host's public method for its operation.
@@ -414,51 +410,36 @@ func (h *settingHost) dispatch(t *testing.T, request semdriver.OperationRequest)
 // published waits until the fact carries the value the peer reads back.
 func (h *settingHost) published(t *testing.T, factID string, want string) {
 	t.Helper()
-	h.publishedRevision(t, factID, want, 0)
-}
-
-func (h *settingHost) publishedRevision(t *testing.T, factID string, want string, minimum uint64) uint64 {
-	t.Helper()
 	deadline, cancel := context.WithTimeout(h.ctx, 15*time.Second)
 	defer cancel()
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-	var seen []string
-	for {
-		seen = seen[:0]
-		for _, snapshot := range h.capture(t).Snapshots {
-			for _, envelope := range snapshot.Facts {
-				if string(envelope.Key.FactID) != factID {
+	awaitIdentity(t, deadline, factID+" published as "+want, func() bool {
+		return hasPublishedSetting(h.capture(t), factID, want)
+	})
+}
+
+func hasPublishedSetting(cut semdriver.SemanticCut, factID string, want string) bool {
+	for _, snapshot := range cut.Snapshots {
+		for _, envelope := range snapshot.Facts {
+			if string(envelope.Key.FactID) != factID {
+				continue
+			}
+			for _, candidate := range envelope.Candidates {
+				if candidate.Value == nil || candidate.Quality.Availability != semreg.AvailabilityAvailable {
 					continue
 				}
-				for _, candidate := range envelope.Candidates {
-					var value string
-					switch {
-					case candidate.Value == nil:
-						continue
-					case candidate.Value.Quantity != nil:
-						number := candidate.Value.Quantity.Number
-						value = number.Coefficient + "e" + strconv.Itoa(int(number.Exponent10))
-					case candidate.Value.Symbol != nil:
-						value = candidate.Value.Symbol.Token
-					default:
-						continue
+				if quantity := candidate.Value.Quantity; quantity != nil {
+					number := quantity.Number
+					if number.Coefficient+"e"+strconv.Itoa(int(number.Exponent10)) == want {
+						return true
 					}
-					revision, err := strconv.ParseUint(string(candidate.Revision), 10, 64)
-					requireIdentity(t, err)
-					if value == want && revision >= minimum {
-						return revision
-					}
-					seen = append(seen, value+" at revision "+string(candidate.Revision))
+				}
+				if symbol := candidate.Value.Symbol; symbol != nil && symbol.Token == want {
+					return true
 				}
 			}
 		}
-		select {
-		case <-deadline.Done():
-			t.Fatalf("%s = %v, want %s at revision %d or later", factID, seen, want, minimum)
-		case <-ticker.C:
-		}
 	}
+	return false
 }
 
 // presentPublished waits until a capability states the value the peer reads back
@@ -698,12 +679,22 @@ func TestPairedPeerTemperatureSettingsSurviveReconnect(t *testing.T) {
 	const zone = "thermal.setpoint.temperature_setpoint"
 	settings := []string{setWaterTemperature, setZoneTemperature, setWaterMode, setOneTimeWater, setZoneMode, setRoomMode}
 	h.awaitRoutes(t, settings...)
-	h.accepted(t, setWaterTemperature, settingQuantity(water, "32315", -2, "unit.kelvin"))
-	h.published(t, water, "32315e-2")
-	h.accepted(t, setZoneTemperature, settingQuantity(zone, "29465", -2, "unit.kelvin"))
-	h.published(t, zone, "29465e-2")
+	link := h.peer.currentLink()
+	cut := h.readySettingCut(t, link)
+	write := func(operationID string, feature spineapi.FeatureLocalInterface, functions []model.FunctionType, argument semreg.TypedField) {
+		t.Helper()
+		nextCut := h.watchReadback(t, link, feature, functions...)
+		writes := h.peer.writes.Load()
+		h.requireAccepted(t, operationID, writes, h.dispatch(t, settingRequest(t, cut, operationID, argument)))
+		cut = nextCut()
+	}
+	setpoint := []model.FunctionType{model.FunctionTypeSetpointListData}
+	write(setWaterTemperature, features.waterSetpoint, setpoint, settingQuantity(water, "32315", -2, "unit.kelvin"))
+	requirePublishedSetting(t, cut, water, "32315e-2")
+	write(setZoneTemperature, features.roomSetpoint, setpoint, settingQuantity(zone, "29465", -2, "unit.kelvin"))
+	requirePublishedSetting(t, cut, zone, "29465e-2")
 
-	before := h.capture(t)
+	before := cut
 	old := map[string]semreg.CapabilityInstance{}
 	for _, id := range settings {
 		route, ok := availableSettingRouteOf(before, id)
@@ -713,7 +704,7 @@ func TestPairedPeerTemperatureSettingsSurviveReconnect(t *testing.T) {
 		}
 		old[id] = capability
 	}
-	hostSKI := h.disconnect(t)
+	previous := h.disconnect(t)
 	disconnected := h.capture(t)
 	for id, capability := range old {
 		if _, ok := availableSettingRouteOf(disconnected, id); ok ||
@@ -733,9 +724,10 @@ func TestPairedPeerTemperatureSettingsSurviveReconnect(t *testing.T) {
 			}
 		}
 	}
-	h.connect(t, hostSKI)
+	link = h.connect(t, previous)
 	h.awaitRoutes(t, settings...)
-	reconnected := h.capture(t)
+	cut = h.readySettingCut(t, link)
+	reconnected := cut
 	for id, previous := range old {
 		route, ok := availableSettingRouteOf(reconnected, id)
 		capability := settingCapabilityOf(reconnected, route.Route.CapabilityInstance)
@@ -743,30 +735,34 @@ func TestPairedPeerTemperatureSettingsSurviveReconnect(t *testing.T) {
 			t.Fatalf("%s did not get a fresh capability in source epoch %s: %+v", id, previous.SourceEpochID, capability)
 		}
 	}
-	waterRevision := h.publishedRevision(t, water, "32315e-2", 0)
-	writes := h.peer.writes.Load()
-	h.requireAccepted(t, setWaterTemperature, writes, h.invokeOnce(t, setWaterTemperature, settingQuantity(water, "32415", -2, "unit.kelvin")))
-	// The subscribed peer notifies on approval and then answers the executor's
-	// follow-up read. Both observations advance the candidate even at the same
-	// temperature. Capture the zone request after the reply has been published.
-	h.publishedRevision(t, water, "32415e-2", waterRevision+2)
-	writes = h.peer.writes.Load()
-	h.requireAccepted(t, setZoneTemperature, writes, h.invokeOnce(t, setZoneTemperature, settingQuantity(zone, "29515", -2, "unit.kelvin")))
-	h.published(t, zone, "29515e-2")
+	requirePublishedSetting(t, cut, water, "32315e-2")
+	requirePublishedSetting(t, cut, zone, "29465e-2")
+	zoneArgument := settingQuantity(zone, "29515", -2, "unit.kelvin")
+	staleZone := settingRequest(t, cut, setZoneTemperature, zoneArgument)
+	write(setWaterTemperature, features.waterSetpoint, setpoint, settingQuantity(water, "32415", -2, "unit.kelvin"))
+	requirePublishedSetting(t, cut, water, "32415e-2")
+	h.requireNotSent(t, staleZone, "admission:revision_conflict")
+	write(setZoneTemperature, features.roomSetpoint, setpoint, zoneArgument)
+	requirePublishedSetting(t, cut, zone, "29515e-2")
 	if setpointText(t, features.waterSetpoint) != 51 || setpointText(t, features.roomSetpoint) != 22 {
 		t.Fatal("the peer did not receive the new temperatures after reconnect")
 	}
 
 	const outside = "semantic.operation.reason.outside_limit "
-	h.notSent(t, setWaterTemperature, outside+"max=33315e-2 unit.kelvin", settingQuantity(water, "33415", -2, "unit.kelvin"))
-	h.notSent(t, setZoneTemperature, outside+"min=27815e-2 unit.kelvin", settingQuantity(zone, "27715", -2, "unit.kelvin"))
+	h.requireNotSent(t, settingRequest(t, cut, setWaterTemperature, settingQuantity(water, "33415", -2, "unit.kelvin")),
+		outside+"max=33315e-2 unit.kelvin origin=device_query")
+	h.requireNotSent(t, settingRequest(t, cut, setZoneTemperature, settingQuantity(zone, "27715", -2, "unit.kelvin")),
+		outside+"min=27815e-2 unit.kelvin origin=device_query")
 
-	h.accepted(t, setWaterMode, settingSymbol("thermal.mode.dhw", "off"))
-	h.published(t, "thermal.mode.dhw", "off")
-	h.accepted(t, setZoneMode, settingSymbol("thermal.mode.zone", "on"))
-	h.published(t, "thermal.mode.zone", "on")
-	h.accepted(t, setOneTimeWater, settingSymbol("thermal.overrun.one_time_dhw", "active"))
-	h.published(t, "thermal.overrun.one_time_dhw", "active")
+	mode := []model.FunctionType{model.FunctionTypeHvacSystemFunctionListData}
+	write(setWaterMode, features.water, mode, settingSymbol("thermal.mode.dhw", "off"))
+	requirePublishedSetting(t, cut, "thermal.mode.dhw", "off")
+	write(setZoneMode, features.room, mode, settingSymbol("thermal.mode.zone", "on"))
+	requirePublishedSetting(t, cut, "thermal.mode.zone", "on")
+	write(setOneTimeWater, features.water, []model.FunctionType{
+		model.FunctionTypeHvacOverrunListData, model.FunctionTypeHvacSystemFunctionListData,
+	}, settingSymbol("thermal.overrun.one_time_dhw", "active"))
+	requirePublishedSetting(t, cut, "thermal.overrun.one_time_dhw", "active")
 	if functionMode(features.water) != 2 || functionMode(features.room) != 1 ||
 		overrunStatus(features.water) != model.HvacOverrunStatusTypeActive {
 		t.Fatal("the peer did not receive the new modes after reconnect")
@@ -788,33 +784,25 @@ func (port outputPort) InvokeCallBound(ctx context.Context, request semdriver.Op
 }
 
 // outputWrite sends one phase current as the eeBUS output does for a peer write.
-func (h *settingHost) outputWrite(t *testing.T, operationID, scenario string, arguments []semreg.TypedField) operations.Outcome {
+func (h *settingHost) outputWrite(t *testing.T, cut semdriver.SemanticCut, operationID, scenario string, arguments []semreg.TypedField) operations.Outcome {
 	t.Helper()
-	relay := operations.NewRelay()
-	deadline := time.Now().Add(15 * time.Second)
-	for {
-		cut := h.capture(t)
-		route, ok := availableSettingRouteOf(cut, operationID)
-		if !ok {
-			t.Fatalf("no setting route for %s", operationID)
+	route, ok := availableSettingRouteOf(cut, operationID)
+	if !ok {
+		t.Fatalf("no setting route for %s", operationID)
+	}
+	capability := settingCapabilityOf(cut, route.Route.CapabilityInstance)
+	for _, snapshot := range cut.Snapshots {
+		capture := operations.Capture{Snapshot: snapshot}
+		if !capture.MatchesSettingRoute(capability.Definition, string(route.For.Subject.ID), route.Route) {
+			continue
 		}
-		var capture operations.Capture
-		for _, snapshot := range cut.Snapshots {
-			for _, capability := range snapshot.Capabilities {
-				if capability.InstanceID == route.Route.CapabilityInstance {
-					capture.Snapshot = snapshot
-				}
-			}
-		}
-		outcome, err := relay.PeerWrite(h.ctx, outputPort{t: t, h: h}, capture, route.Operation, arguments,
+		outcome, err := operations.NewRelay().PeerWrite(h.ctx, outputPort{t: t, h: h}, capture, route.Operation, arguments,
 			string(route.For.Subject.ID), operations.Budget{Timeout: 15 * time.Second}, "CEM", scenario)
 		requireIdentity(t, err)
-		if outcome.Delivery != operation.DeliveryNotSent || !strings.HasSuffix(outcome.Reason, "admission:revision_conflict") ||
-			time.Now().After(deadline) {
-			return outcome
-		}
-		time.Sleep(100 * time.Millisecond)
+		return outcome
 	}
+	t.Fatalf("no phase current capability matches the route for %s", operationID)
+	return operations.Outcome{}
 }
 
 func availableSettingCapabilities(cut semdriver.SemanticCut, definition string) []semreg.CapabilityInstance {
@@ -843,16 +831,17 @@ func TestPairedPeerPhaseCurrentSettingsSurviveReconnect(t *testing.T) {
 		setRecommended: "evse.capability.set_recommended_current_phase",
 	}
 	h.awaitRoutes(t, setAllocated, setRecommended)
+	initial := h.capture(t)
 	before := map[string]semreg.CapabilityInstance{}
 	for id, definition := range definitions {
-		found := availableSettingCapabilities(h.capture(t), definition)
+		found := availableSettingCapabilities(initial, definition)
 		if len(found) != 1 {
 			t.Fatalf("%s before disconnect = %+v, want one", definition, found)
 		}
 		before[id] = found[0]
 	}
 
-	hostSKI := h.disconnect(t)
+	previous := h.disconnect(t)
 	disconnected := h.capture(t)
 	for id, definition := range definitions {
 		if found := availableSettingCapabilities(disconnected, definition); len(found) != 0 ||
@@ -860,13 +849,15 @@ func TestPairedPeerPhaseCurrentSettingsSurviveReconnect(t *testing.T) {
 			t.Fatalf("%s was not withdrawn on disconnect: %+v", definition, found)
 		}
 	}
-	h.connect(t, hostSKI)
+	link := h.connect(t, previous)
 	h.awaitRoutes(t, setAllocated, setRecommended)
-	reconnected := h.capture(t)
+	cut := h.readySettingCut(t, link)
 	for id, definition := range definitions {
-		found := availableSettingCapabilities(reconnected, definition)
-		if len(found) != 1 || found[0].InstanceID == before[id].InstanceID {
-			t.Fatalf("%s after reconnect = %+v, want one fresh capability", definition, found)
+		found := availableSettingCapabilities(cut, definition)
+		route, available := availableSettingRouteOf(cut, id)
+		if len(found) != 1 || found[0].InstanceID == before[id].InstanceID || found[0].SourceEpochID != before[id].SourceEpochID ||
+			!available || route.Route.CapabilityInstance != found[0].InstanceID {
+			t.Fatalf("%s after reconnect = %+v, want one fresh capability and route in source epoch %s", definition, found, before[id].SourceEpochID)
 		}
 	}
 
@@ -878,8 +869,9 @@ func TestPairedPeerPhaseCurrentSettingsSurviveReconnect(t *testing.T) {
 		{setAllocated, "OPEV-003", allocated, "13", 1, 13},
 		{setRecommended, "OSCEV-003", recommended, "7", 2, 7},
 	} {
+		nextCut := h.watchReadback(t, link, loadControl, model.FunctionTypeLoadControlLimitListData)
 		sent := h.peer.writes.Load()
-		outcome := h.outputWrite(t, write.operation, write.scenario, settingPhase(write.fact, write.amperes))
+		outcome := h.outputWrite(t, cut, write.operation, write.scenario, settingPhase(write.fact, write.amperes))
 		if outcome.Reply != operations.ReplyACK || outcome.Delivery != operation.DeliverySent {
 			t.Fatalf("%s through the output = %+v, want an accepted write", write.operation, outcome)
 		}
@@ -889,7 +881,8 @@ func TestPairedPeerPhaseCurrentSettingsSurviveReconnect(t *testing.T) {
 		if got := phaseCurrent(loadControl, write.limit); got != write.current {
 			t.Fatalf("%s at the peer = %v, want %v", write.operation, got, write.current)
 		}
-		h.presentPublished(t, write.fact, write.amperes+"e0")
+		cut = nextCut()
+		requirePresentSetting(t, cut, write.fact, write.amperes+"e0")
 	}
 }
 
