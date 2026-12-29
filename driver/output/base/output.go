@@ -50,12 +50,11 @@ type servedReading struct {
 	supplies []suppliedFact
 }
 
-// suppliedFact is the shown value of one selected fact and the asset that the
+// suppliedFact is one selected fact and the asset that the
 // lens took it from.
 type suppliedFact struct {
 	asset string
-	value eebusruntime.LensValue
-	unit  string
+	fact  eebusruntime.LensFact
 }
 
 type readingScope struct {
@@ -691,7 +690,7 @@ func (c *capturedFacts) sourceOf(resource string, scope readingScope, shown eebu
 	if slices.ContainsFunc(c.held[resourceReading{source.resource, scope}], func(held heldFact) bool {
 		return held.asset == asset && promotedCandidate(held.fact) != nil
 	}) {
-		source.supplies = []suppliedFact{{asset, shown.Value, shown.Unit}}
+		source.supplies = []suppliedFact{{asset, shown}}
 	}
 	return source
 }
@@ -734,10 +733,10 @@ func (c *capturedFacts) retainedReading(source servedReading, scope readingScope
 			continue
 		}
 		value, unit := lensValue(scope.element, *candidate.Value), quantityUnit(*candidate.Value)
-		if slices.ContainsFunc(source.supplies, func(supply suppliedFact) bool {
-			return supply.unit == unit && reflect.DeepEqual(supply.value, value)
-		}) {
-			replacement = suppliedFact{held.asset, value, unit}
+		if index := slices.IndexFunc(source.supplies, func(supply suppliedFact) bool {
+			return supply.fact.Unit == unit && reflect.DeepEqual(supply.fact.Value, value)
+		}); index >= 0 {
+			replacement = suppliedFact{held.asset, source.supplies[index].fact}
 		}
 	}
 	if replacement.asset == "" {
@@ -867,6 +866,12 @@ func retireResult(result *eebusruntime.LensResult, served map[readingScope]serve
 	}
 	for scope, source := range served {
 		if _, current := readings[scope]; current {
+			continue
+		}
+		if result.Family == "charger" && isStationCounter(scope.element) {
+			if retained := captured.restoreOmittedStationCounter(result, scope, source); len(retained.supplies) != 0 {
+				readings[scope] = retained
+			}
 			continue
 		}
 		readings[scope] = source

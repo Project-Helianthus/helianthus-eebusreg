@@ -2,7 +2,9 @@ package base
 
 import (
 	"context"
+	"slices"
 
+	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
@@ -20,6 +22,31 @@ var stationEnergyFacts = func() []outputEnergyFact {
 		{pack, "evse.energy.station_lifetime_discharged", "evse.dimension.asset"},
 	}
 }()
+
+func isStationCounter(element string) bool {
+	return slices.ContainsFunc(stationEnergyFacts, func(row outputEnergyFact) bool {
+		return string(row.element) == element
+	})
+}
+
+// The charger replaces its measurement table on every cut. Carry forward
+// omitted suppliers' facts so their counters stay in that table.
+func (c *capturedFacts) restoreOmittedStationCounter(result *eebusruntime.LensResult, scope readingScope, source servedReading) servedReading {
+	source.supplies = slices.DeleteFunc(slices.Clone(source.supplies), func(supply suppliedFact) bool {
+		return !omissionHas(c.omissions, supply.asset)
+	})
+	if len(source.supplies) == 0 {
+		return source
+	}
+	keepReading(result, scope)
+	for index := len(source.supplies) - 1; index >= 0; index-- {
+		result.Facts = append(result.Facts, source.supplies[index].fact)
+	}
+	if !slices.Contains(result.Elements, scope.element) {
+		result.Elements = append(result.Elements, scope.element)
+	}
+	return source
+}
 
 func (p *preparedCut) readStationEnergy(ctx context.Context, input semdriver.SemanticInput, ref graph.CutRef, cuts []graph.CutRef, drafts []draft) error {
 	for index := range drafts {

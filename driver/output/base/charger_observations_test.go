@@ -108,6 +108,76 @@ func TestStationAndPeerChargerObservationsAreServedSeparately(t *testing.T) {
 	reader.await(t, binding, want)
 }
 
+func TestStationCountersSurviveOmittedSupplier(t *testing.T) {
+	node, device := openFeedNodeAndDevice(t, 4711, feedTokenA)
+	binding := newFeedBinding(t, t.TempDir(), node)
+	output := New(binding, true, nil)
+	t.Cleanup(output.dropState)
+	session := newOutputSession(nil)
+	reader := newObservationReader(t, device)
+	station := lensResource("station", kindStation, "asset-station")
+	const chargeSupplier = "asset-charge"
+
+	charged := peerMeasurement{"acEnergyConsumed", "Wh", 2000}
+	discharged := peerMeasurement{"acEnergyProduced", "Wh", -1000}
+	updated := peerMeasurement{"acEnergyProduced", "Wh", -1500}
+	for _, step := range []struct {
+		name               string
+		omitChargeSupplier bool
+		charge, discharge  string
+		want               []peerMeasurement
+	}{
+		{name: "both counters", charge: "72", discharge: "36", want: []peerMeasurement{charged, discharged}},
+		{name: "charge supplier omitted and discharge updated", omitChargeSupplier: true, discharge: "54", want: []peerMeasurement{charged, updated}},
+		{name: "charge supplier still omitted and discharge withdrawn", omitChargeSupplier: true, want: []peerMeasurement{charged}},
+		{name: "charge supplier returns without its counter"},
+		{name: "later omission cannot revive a withdrawn counter", omitChargeSupplier: true},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			ref := cutRef(step.name, graph.CutComplete)
+			if step.omitChargeSupplier {
+				ref.Completeness = graph.CutPartial
+				ref.NotIncluded = oneGap(chargeSupplier, graph.NotIncludedSourceUnavailable)
+			}
+			roots := graph.LensResult{Cut: ref, Resources: []graph.LensResource{station}}
+			energy := roots
+			stationSnapshot := semreg.Snapshot{AssetID: station.AssetID, Resources: []semreg.Resource{station.Resource}}
+			chargeSnapshot := semreg.Snapshot{AssetID: chargeSupplier}
+			if step.charge != "" {
+				fact := stationLensFact("station")
+				fact.AssetID = chargeSupplier
+				fact.Candidates[0].Value = quantityPointer(step.charge, 5, "unit.joule")
+				energy.Facts = append(energy.Facts, fact)
+				chargeSnapshot.Facts = []semreg.FactEnvelope{{Key: fact.Key, Candidates: fact.Candidates}}
+			}
+			if step.discharge != "" {
+				fact := stationLensFact("station")
+				fact.Definition.ID, fact.Key.FactID = stationDischarged, stationDischarged
+				fact.Candidates[0].Value = quantityPointer(step.discharge, 5, "unit.joule")
+				energy.Facts = append(energy.Facts, fact)
+				stationSnapshot.Facts = []semreg.FactEnvelope{{Key: fact.Key, Candidates: fact.Candidates}}
+			}
+			script := newFeedScript(ref)
+			script.setLens(ref, lensHierarchy, roots)
+			script.setLens(ref, lensEnergy, energy)
+			cut := semdriver.SemanticCut{Ref: ref, Snapshots: []semreg.Snapshot{stationSnapshot}}
+			if !step.omitChargeSupplier {
+				cut.Snapshots = append(cut.Snapshots, chargeSnapshot)
+			}
+			if err := output.applyCut(context.Background(), script, cut, session, true); err != nil {
+				t.Fatal(err)
+			}
+			address := binding.EntityAddress("station")
+			if address == "" {
+				t.Fatal("station is no longer admitted")
+			}
+			if got := reader.read(t, address); !slices.Equal(got, step.want) {
+				t.Errorf("station measurements %v, want %v", got, step.want)
+			}
+		})
+	}
+}
+
 // TestStationEnergyKeepsTheScopeOfItsFact changes one field of the fact at a
 // time. Only the energy of the station itself reaches the station.
 func TestStationEnergyKeepsTheScopeOfItsFact(t *testing.T) {
