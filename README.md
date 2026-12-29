@@ -293,6 +293,16 @@ and immutable targets; fixtures demonstrate persistence round trips and negative
 states only. Real atomic storage, timeout/cancellation, tombstones, cross-owner
 reconciliation and physical effects remain implementation/integration gates.
 
+## Portal Page Of A Hosted Peer
+
+`Factory.PortalContribution` in [`driver`](./driver/peer_factory_portal.go)
+describes the read-only Portal page of one planned instance. Its Go
+documentation states what a caller needs in this repository. Canonical API and
+architecture documentation belongs in
+[`helianthus-docs-eebus`](https://github.com/Project-Helianthus/helianthus-docs-eebus/blob/main/api/README.md);
+the gateway owns the
+[contribution format](https://github.com/Project-Helianthus/helianthus-gateway/blob/main/docs/architecture/portal-driver-contribution-contract-v1.md).
+
 ## Reproduce From A Clean Public Checkout
 
 ### Prerequisites

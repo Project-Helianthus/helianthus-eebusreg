@@ -1120,11 +1120,15 @@ func newSyntheticRepository(t *testing.T) string {
 		if err != nil {
 			t.Fatal(err)
 		}
+		var imports string
 		var stubLines []string
 		for _, entry := range strings.Split(strings.TrimSpace(string(inventoryData)), "\n") {
 			kind, name, _ := strings.Cut(entry, " ")
 			receiver, method, hasMethod := strings.Cut(name, ".")
 			switch {
+			case inventory.pkg == "driver" && entry == "func Factory.PortalContribution":
+				imports = "import semdriver \"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver\"\n\n"
+				stubLines = append(stubLines, "func (*Factory) PortalContribution(semdriver.InstanceKey) ([]byte, error) { return nil, nil }")
 			case kind == "const":
 				stubLines = append(stubLines, "const "+name+" = 0")
 			case kind == "type":
@@ -1136,7 +1140,7 @@ func newSyntheticRepository(t *testing.T) string {
 			}
 		}
 		sort.Strings(stubLines)
-		writeFile(t, root, inventory.relPath, "package "+inventory.pkg+"\n\n"+strings.Join(stubLines, "\n")+"\n")
+		writeFile(t, root, inventory.relPath, "package "+inventory.pkg+"\n\n"+imports+strings.Join(stubLines, "\n")+"\n")
 	}
 	runGit(t, root, nil, "init", "-q")
 	runGit(t, root, nil, "config", "core.ignorecase", "false")
