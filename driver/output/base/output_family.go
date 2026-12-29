@@ -4,7 +4,6 @@ import (
 	"slices"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
-	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
 )
 
@@ -19,20 +18,16 @@ func familyFor(kind, id string, facts []graph.LensFact) string {
 		}
 	case "resource.terminal_unit":
 		for _, fact := range facts {
-			if elementID(fact) != "thermal.configuration.ac_type" ||
-				dimensionText(fact.Key, "thermal.dimension.terminal_unit") != id {
-				continue
-			}
-			value, _, ok := promotedValue(fact)
-			if !ok || value.Kind != semreg.ValueSymbol || value.Symbol == nil || !value.Symbol.Known ||
-				value.Symbol.Namespace != fact.Definition.ID {
-				continue
-			}
-			switch value.Symbol.Token {
-			case "thermal.configuration.ac_type.heat_pump_fixed", "thermal.configuration.ac_type.heat_pump_inverter":
-				return "heat pump"
+			switch token, _ := terminalClassification(fact, id); token {
+			case "heat_pump_fixed", "heat_pump_inverter":
+				return familyHeatPump
 			}
 		}
+	}
+	if observation, ok := thermalObservations[kind]; ok && slices.ContainsFunc(facts, func(fact graph.LensFact) bool {
+		return observation.reads(fact, id)
+	}) {
+		return observation.family
 	}
 	return outputFamilies[kind]
 }

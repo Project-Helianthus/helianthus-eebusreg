@@ -197,10 +197,12 @@ func selectionFillsGuard(useCase string, result LensResult) bool {
 }
 
 func (b *OutputBinding) admitted(result LensResult) bool {
-	if !publishedFamily(result) || result.ResourceID == "" || result.Basis != "" {
+	if !publishedFamily(result) || result.Basis != "" || strings.ContainsAny(result.ResourceID, " \t\r\n") {
 		return false
 	}
-	if strings.ContainsAny(result.ResourceID, " \t\r\n") {
+	b.settleThermalEntities()
+	if result.ResourceID == "" {
+		b.endReclassifiedHeatPump(result)
 		return false
 	}
 	switch result.Family {
@@ -208,6 +210,8 @@ func (b *OutputBinding) admitted(result LensResult) bool {
 		return b.parentAdmitted(result, "Inverter")
 	case "ev":
 		return b.parentAdmitted(result, "EVSE")
+	case familyHeatPump, familyTerminalUnitTemperature, familyHeatGeneratorTemperature, familyOutdoorTemperature:
+		return b.admitThermalEntity(result)
 	default:
 		return true
 	}
@@ -218,7 +222,8 @@ var outputEntityKinds = map[string]string{
 	"pv string": "PV String", "battery": "Battery", "grid": "GridConnectionPointOfPremises",
 	"charger": "EVSE", "ev": "EV", "meter": "SubMeterElectricity",
 	"heating circuit": "HeatingCircuit", "heating zone": "HeatingZone", "room": "HVACRoom",
-	"dhw": "DHWCircuit", "outdoor temperature": "TemperatureSensor", "heat pump": "HeatPumpAppliance",
+	"dhw": "DHWCircuit", familyOutdoorTemperature: "TemperatureSensor", familyHeatPump: "HeatPumpAppliance",
+	familyTerminalUnitTemperature: "TemperatureSensor", familyHeatGeneratorTemperature: "TemperatureSensor",
 }
 
 func publishedFamily(result LensResult) bool {

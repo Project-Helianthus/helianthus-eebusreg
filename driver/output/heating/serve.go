@@ -240,11 +240,20 @@ func publishMeasurement(entity spineapi.EntityLocalInterface, row measurementRow
 	if feature == nil {
 		return false, errors.New("measurement server is unavailable")
 	}
-	feature.AddFunctionType(model.FunctionTypeMeasurementConstraintsListData, true, false)
+	// A peer reads only the functions that the discovery declares.
+	for _, function := range []model.FunctionType{
+		model.FunctionTypeMeasurementDescriptionListData, model.FunctionTypeMeasurementListData,
+		model.FunctionTypeMeasurementConstraintsListData,
+	} {
+		feature.AddFunctionType(function, true, false)
+	}
 	id := temperatureMeasurementID
 	description := model.MeasurementDescriptionDataType{
 		MeasurementId: &id, MeasurementType: ptr(model.MeasurementTypeTypeTemperature),
-		Unit: ptr(celsius), ScopeType: &row.scope,
+		Unit: ptr(celsius),
+	}
+	if row.scope != "" {
+		description.ScopeType = &row.scope
 	}
 	if row.commodity != "" {
 		description.CommodityType = &row.commodity

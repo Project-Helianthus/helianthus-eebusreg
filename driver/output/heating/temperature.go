@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
+	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	model "github.com/Project-Helianthus/helianthus-spine-go/model"
 )
 
@@ -14,6 +15,7 @@ var temperatureUseCases = map[model.EntityTypeType]model.UseCaseNameType{
 }
 
 // ServeTemperature publishes only the read-only temperature use case on an existing heating entity.
+// A terminal unit or heat generator reading is published on its sensor without a use case.
 func ServeTemperature(surface any, address string, facts []fact) ([]string, error) {
 	node, ok := surface.(*eebusfacade.OutputNode)
 	if !ok || node == nil {
@@ -24,6 +26,12 @@ func ServeTemperature(surface any, address string, facts []fact) ([]string, erro
 		return nil, errors.New("existing heating hierarchy is unavailable")
 	}
 	kind := entity.EntityType()
+	current := selectFacts(facts)
+	for _, row := range sensorObservations {
+		if item, present := current[row.element]; present && row.entity == kind {
+			return serveSensorObservation(node, address, entity, row, item)
+		}
+	}
 	name, ok := temperatureUseCases[kind]
 	if !ok {
 		return nil, errors.New("existing entity does not monitor temperature")
@@ -32,7 +40,7 @@ func ServeTemperature(surface any, address string, facts []fact) ([]string, erro
 		if row.entity != kind {
 			continue
 		}
-		item := selectFacts(facts)[row.element]
+		item := current[row.element]
 		actor := model.UseCaseActorType(kind)
 		if kind == outdoor {
 			actor = model.UseCaseActorTypeOutdoorTemperatureSensor
@@ -65,4 +73,27 @@ func ServeTemperature(surface any, address string, facts []fact) ([]string, erro
 		return nil, nil
 	}
 	return nil, errors.New("existing heating temperature mapping is unavailable")
+}
+
+// serveSensorObservation attaches the measurement on the first known value. A
+// node announces an entity once, with the features it has then, so the sensor
+// leaves the device and returns with its measurement: a peer that subscribed to
+// the discovery before then learns the feature address.
+func serveSensorObservation(node *eebusfacade.OutputNode, address string, entity spineapi.EntityLocalInterface, row measurementRow, item fact) ([]string, error) {
+	if serverFeature(entity, model.FeatureTypeTypeMeasurement) == nil {
+		if inCelsius(item.Value) == nil {
+			return []string{row.element}, nil
+		}
+		device := entity.Device()
+		device.RemoveEntity(entity)
+		defer device.AddEntity(entity)
+		if err := node.AddServerFeature(address, "measurement"); err != nil {
+			return nil, err
+		}
+	}
+	known, err := publishMeasurement(entity, row, item)
+	if !known {
+		return []string{row.element}, err
+	}
+	return nil, err
 }

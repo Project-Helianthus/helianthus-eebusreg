@@ -1,0 +1,1 @@
+The eeBUS output publishes the air temperature of a terminal unit and the flow temperature of a heat generator, each on a temperature sensor of its own, without a heat pump classification or a regulator, and clears or withdraws the value with its source. A terminal unit that is later classified as a heat pump changes to the heat pump entity.
