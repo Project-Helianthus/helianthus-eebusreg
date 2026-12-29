@@ -132,6 +132,7 @@ type boundEntity struct {
 	vehiclePhases    map[string]string
 	vehicleConnector string
 	batteryFacts     []LensFact
+	gridFacts        []LensFact
 	heatingFacts     []LensFact
 	dhwOverrun       *dhwOverrunState
 	pvStringFacts    []LensFact
@@ -358,7 +359,9 @@ func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay, or
 		return b.applyPVString(result)
 	case native && result.Family == "battery":
 		return b.applyBatteryMonitoring(result)
-	case native && (result.Family == "grid" || result.Family == "meter"):
+	case native && result.Family == "grid":
+		return b.serveGridReadings(result)
+	case native && result.Family == "meter":
 		return b.applyGridMonitoring(result)
 	case result.Family != "charger" && result.Family != "inverter" && result.Family != "pv string":
 		return nil
@@ -688,54 +691,6 @@ func (b *OutputBinding) addEntity(resource string, entity boundEntity) error {
 	entity.withdrawn = false
 	b.byResource[resource] = entity
 	return nil
-}
-
-// SPINE addresses include the full parent path. Rebuild the subtree in place
-// using the stored letters, including entities omitted from a partial cut.
-func (b *OutputBinding) reparentEntity(resource, parent string) error {
-	branch := []string{resource}
-	for index := 0; index < len(branch); index++ {
-		for _, id := range b.order {
-			entity := b.byResource[id]
-			if !entity.withdrawn && entity.parent == branch[index] {
-				branch = append(branch, id)
-			}
-		}
-	}
-	if slices.Contains(branch, parent) {
-		return errExistingNode
-	}
-	var failure error
-	setpoints := map[string]func() error{}
-	for index := len(branch) - 1; index >= 0; index-- {
-		id := branch[index]
-		if restore := b.setpointsForMove(id); restore != nil {
-			setpoints[id] = restore
-		}
-		if failure = b.removeEntity(b.node, id); failure != nil {
-			break
-		}
-	}
-	for _, id := range branch {
-		entity := b.byResource[id]
-		if !entity.withdrawn {
-			continue
-		}
-		if id == resource && failure == nil {
-			entity.parent = parent
-		}
-		if err := b.addEntity(id, entity); err != nil {
-			failure = err
-			continue
-		}
-		if entity.render != nil {
-			failure = errors.Join(failure, entity.render())
-		}
-		if restore := setpoints[id]; restore != nil {
-			failure = errors.Join(failure, restore())
-		}
-	}
-	return failure
 }
 
 func (b *OutputBinding) allocate(resourceID string) (string, error) {
