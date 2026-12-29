@@ -1,6 +1,7 @@
 package base
 
 import (
+	"context"
 	"math"
 	"slices"
 	"testing"
@@ -12,6 +13,64 @@ import (
 	model "github.com/Project-Helianthus/helianthus-spine-go/model"
 	"github.com/Project-Helianthus/helianthus-spine-go/spine"
 )
+
+func TestPackCapturedSourceRetiresEndedMeasurements(t *testing.T) {
+	const asset, pack = "asset:pack", "resource:pack"
+	for _, step := range []struct {
+		name         string
+		completeness graph.Completeness
+		omitted      []string
+	}{
+		{name: "unrelated omission", completeness: graph.CutComplete, omitted: []string{"asset:unrelated"}},
+		{name: "partial capture", completeness: graph.CutPartial},
+		{name: "omitted supplier", completeness: graph.CutComplete, omitted: []string{asset}},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			feed := newPackFeed(t)
+			shapes := []packShape{{asset: asset, id: pack, values: []packValue{
+				{element: packCurrent, unit: "unit.ampere", coefficient: "4"},
+				{element: packVoltage, unit: "unit.volt", coefficient: "52"},
+			}}}
+			initial := feed.commit(t, graph.CutComplete, shapes)
+			initial.Snapshots = feed.members[initial.Ref.CutID]
+			run := feed.start(t, initial)
+			peer := newPackPeer(run.device)
+			want := map[string][]packReading{pack: {{scope: "dcCurrent", unit: "A", value: 4}, {scope: "dcVoltage", unit: "V", value: 52}}}
+			requirePacks(t, run, peer, want)
+			address := run.binding.EntityAddress(pack)
+
+			voltage := shapes[0].values[1]
+			voltage.coefficient = "53"
+			for _, values := range [][]packValue{{voltage}, nil} {
+				shapes[0].values = values
+				cut := feed.commit(t, step.completeness, shapes, step.omitted...)
+				cut.Snapshots = feed.members[cut.Ref.CutID]
+				page, err := feed.RetrieveLens(context.Background(), cut.Ref, lensRequest(lensEnergy, 0,
+					graph.EntryPoint{Kind: graph.EntryResource, Resource: pack}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, fact := range page.Facts {
+					if fact.Subject == pack && (fact.Key.FactID == packCurrent || len(values) == 0) {
+						t.Fatalf("the energy lens still holds ended fact %s", fact.Key.FactID)
+					}
+				}
+				run.advance(t, cut)
+				if !slices.Contains(step.omitted, asset) {
+					want[pack][0] = packReading{scope: "dcCurrent", unit: "A", unknown: true}
+					want[pack][1].value = 53
+					if len(values) == 0 {
+						want[pack][1] = packReading{scope: "dcVoltage", unit: "V", unknown: true}
+					}
+				}
+				requirePacks(t, run, peer, want)
+				if got := run.binding.EntityAddress(pack); got != address {
+					t.Fatalf("pack moved from %s to %s", address, got)
+				}
+			}
+		})
+	}
+}
 
 func TestPackObservationsReachPairedPeer(t *testing.T) {
 	feed := newPackFeed(t)

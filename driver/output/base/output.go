@@ -38,6 +38,7 @@ type appliedResource struct {
 	family      string
 	parent      string
 	captured    bool
+	pack        bool
 	readings    map[readingScope]servedReading
 }
 
@@ -286,6 +287,7 @@ func (o *Output) record(prepared preparedCut, losses [][]string, settle bool) {
 				if settle {
 					applied.family = result.Family
 					_, applied.captured = prepared.captured[result.ResourceID]
+					_, applied.pack = prepared.packEnergy[result.ResourceID]
 				}
 				if settle && !result.RetainParent {
 					applied.parent = result.ParentResourceID
@@ -434,6 +436,7 @@ type preparedCut struct {
 	note              string
 	readings          map[string]map[readingScope]servedReading
 	packs             map[string]string
+	packEnergy        map[string]bool // packs read in this cut, with true for an available energy lens
 	captured          map[string]struct{}
 	ended             map[string]struct{}
 }
@@ -455,6 +458,7 @@ type capturedFacts struct {
 	omissions   []AssetGap
 	suppliers   map[string][]string // the asset of each fact of a result, in the order of its facts
 	packs       map[string]string
+	packEnergy  map[string]bool
 }
 
 // lensReads notes what every lens read of one cut left out or could not give.
@@ -581,6 +585,9 @@ func (prepared *preparedCut) include(reads *lensReads, ref graph.CutRef) {
 	prepared.omissions = omissionsOf(append([]graph.CutRef{ref}, reads.cuts...)...)
 	late := complete && len(prepared.omissions) != 0
 	if late {
+		for pack := range prepared.packEnergy {
+			prepared.seen[pack] = struct{}{}
+		}
 		prepared.retainUnread(reads)
 	}
 	for id, vehicle := range prepared.vehicles {
@@ -769,6 +776,7 @@ func clearsOnlyEndedReadings(family string) bool {
 func (o *Output) retireReadings(prepared *preparedCut, captured *capturedFacts) {
 	complete := !prepared.partial && len(prepared.omissions) == 0
 	captured.packs = prepared.packs
+	captured.packEnergy = prepared.packEnergy
 	prepared.readings = map[string]map[readingScope]servedReading{}
 	prepared.captured = map[string]struct{}{}
 	prepared.ended = map[string]struct{}{}
@@ -801,6 +809,9 @@ func (o *Output) retireReadings(prepared *preparedCut, captured *capturedFacts) 
 					continue
 				}
 			}
+			if _, read := prepared.packEnergy[id]; applied.pack && !read {
+				continue
+			}
 			result := eebusruntime.LensResult{
 				Family: applied.family, ResourceID: id, ParentResourceID: applied.parent, ContainsCited: applied.parent != "",
 				RetainParent: true, ReadingsOnly: true, LensAdmitted: true, RuntimeEnabled: o.enabled,
@@ -820,10 +831,12 @@ func (o *Output) retireReadings(prepared *preparedCut, captured *capturedFacts) 
 }
 
 func retireResult(result *eebusruntime.LensResult, served map[readingScope]servedReading, captured *capturedFacts, complete bool) map[readingScope]servedReading {
-	// The pack publisher retires its own measurements using the pack lens's
-	// completeness. It can still update temperature after an energy read fails.
-	if result.Family == "battery" && len(result.Facts) > 0 && result.Facts[0].Pack == result.ResourceID {
-		return nil
+	energyAvailable, pack := captured.packEnergy[result.ResourceID]
+	var packID string
+	if pack {
+		packID = result.ResourceID
+		complete = complete && energyAvailable
+		result.RetainParent = result.RetainParent || !complete
 	}
 	readings := make(map[readingScope]servedReading, len(result.Facts))
 	unavailable := map[readingScope]struct{}{}
@@ -848,6 +861,9 @@ func retireResult(result *eebusruntime.LensResult, served map[readingScope]serve
 			continue
 		}
 		readings[scope] = source
+		if pack && !energyAvailable && scope.element != packTemperature {
+			continue
+		}
 		if captured.omitsSource(source) {
 			// What another asset reports cannot end this value.
 			keepReading(result, scope)
@@ -862,7 +878,7 @@ func retireResult(result *eebusruntime.LensResult, served map[readingScope]serve
 				continue
 			}
 		}
-		result.Facts = append(result.Facts, eebusruntime.LensFact{Element: scope.element, Phase: scope.phase, Connector: scope.connector})
+		result.Facts = append(result.Facts, eebusruntime.LensFact{Element: scope.element, Phase: scope.phase, Connector: scope.connector, Pack: packID})
 	}
 	return readings
 }
