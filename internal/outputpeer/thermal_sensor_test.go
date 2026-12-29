@@ -57,6 +57,11 @@ type thermalSender struct {
 	hub     *hub.Hub
 	ski     string
 
+	// held stands for the connection of the hub in a sender without a hub.
+	held bool
+	// events keeps the reports of the hub about its connections in one order.
+	events sync.Mutex
+
 	mu   sync.Mutex
 	link *thermalLink
 }
@@ -133,6 +138,8 @@ func (sender *thermalSender) SetupRemoteDevice(ski string, writer shipapi.ShipCo
 		receiver: sync.OnceValue(func() shipapi.ShipConnectionDataReaderInterface {
 			return sender.device.SetupRemoteDevice(ski, writer)
 		})}
+	sender.events.Lock()
+	defer sender.events.Unlock()
 	sender.mu.Lock()
 	defer sender.mu.Unlock()
 	sender.link = link
@@ -142,12 +149,36 @@ func (sender *thermalSender) SetupRemoteDevice(ski string, writer shipapi.ShipCo
 // RemoteSKIConnected ends the link that the new connection supersedes: the hub
 // does not report the closure of a superseded connection.
 func (sender *thermalSender) RemoteSKIConnected(ski string) {
+	sender.events.Lock()
+	defer sender.events.Unlock()
 	sender.endLink(ski)
 	sender.subs.RemoteSKIConnected(nil, ski)
 }
 
+// holdsConnection reports whether the hub holds a connection to a receiver.
+// Without one the hub answers with the stored detail of the service, and with one
+// it answers with a new detail. The stored detail may be replaced in between.
+func (sender *thermalSender) holdsConnection(ski string) bool {
+	if sender.hub == nil {
+		return sender.held
+	}
+	service := sender.hub.ServiceForSKI(ski)
+	before := service.ConnectionStateDetail()
+	detail := sender.hub.PairingDetailForSki(ski)
+	return detail != before && detail != service.ConnectionStateDetail()
+}
+
 // RemoteSKIDisconnected also reports a connection that never became a data link.
+// The hub releases a connection before it reports the closure, so the report can
+// arrive when the next connection is already open. It names only the SKI: while
+// the hub holds a connection, the report belongs to an earlier one. A link that
+// did end then retires when the held connection is reported as connected or closed.
 func (sender *thermalSender) RemoteSKIDisconnected(ski string) {
+	sender.events.Lock()
+	defer sender.events.Unlock()
+	if sender.holdsConnection(ski) {
+		return
+	}
 	sender.subs.RemoteSKIDisconnected(nil, ski)
 	sender.endLink(ski)
 }
@@ -477,6 +508,12 @@ func reconnectThermal(t *testing.T, ctx context.Context, site *host.Site, sender
 		return len(published) != 0 && sender.currentLink() == link,
 			fmt.Sprintf("outdoor measurement read on the replacement link, published since it opened: %v", published)
 	})
+	// The hub names only the SKI, so a late report of the first closure looks like this.
+	link := sender.currentLink()
+	sender.RemoteSKIDisconnected(previous.ski)
+	if !isThermalReplacement(previous, link) || sender.currentLink() != link {
+		t.Fatal("a late report of the first closure ended the replacement link")
+	}
 }
 
 // receivedTemperatures returns every usable thermal quantity the receiver holds
@@ -542,6 +579,7 @@ func TestThermalReplacementRequiresANewLinkToTheSameReceiver(t *testing.T) {
 	type event struct {
 		ski       string
 		connected bool
+		held      bool // the hub holds a connection when it reports a closure
 	}
 	for _, test := range []struct {
 		name        string
@@ -550,12 +588,15 @@ func TestThermalReplacementRequiresANewLinkToTheSameReceiver(t *testing.T) {
 		replacement bool
 	}{
 		{"link still open", nil, false, false},
-		{"closed", []event{{receiver, false}}, true, false},
-		{"closed and a later dial refused", []event{{receiver, false}, {receiver, false}}, true, false},
-		{"another receiver closed", []event{{other, false}}, false, false},
-		{"closed and another receiver connected", []event{{receiver, false}, {other, true}}, true, false},
-		{"closed and connected", []event{{receiver, false}, {receiver, true}}, true, true},
-		{"superseded without a reported closure", []event{{receiver, true}}, true, true},
+		{"closed", []event{{receiver, false, false}}, true, false},
+		{"closed and a later dial refused", []event{{receiver, false, false}, {receiver, false, false}}, true, false},
+		{"another receiver closed", []event{{other, false, false}}, false, false},
+		{"closed and another receiver connected", []event{{receiver, false, false}, {other, true, false}}, true, false},
+		{"closed and connected", []event{{receiver, false, false}, {receiver, true, false}}, true, true},
+		{"superseded without a reported closure", []event{{receiver, true, false}}, true, true},
+		{"superseded and the first closure reported late", []event{{receiver, true, false}, {receiver, false, true}}, true, true},
+		{"replacement closed after the late report", []event{{receiver, true, false}, {receiver, false, true}, {receiver, false, false}}, true, false},
+		{"closure reported before the next connection has a link", []event{{receiver, false, true}, {receiver, true, false}}, true, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			sender := newThermalSender(t, "lo")
@@ -569,6 +610,7 @@ func TestThermalReplacementRequiresANewLinkToTheSameReceiver(t *testing.T) {
 				t.Fatal("the read on the open link is not recorded")
 			}
 			for _, next := range test.events {
+				sender.held = next.held
 				if next.connected {
 					open(sender, next.ski)
 				} else {
