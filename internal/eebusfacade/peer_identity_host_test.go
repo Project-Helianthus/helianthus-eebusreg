@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +29,7 @@ import (
 	shipcert "github.com/Project-Helianthus/helianthus-ship-go/cert"
 	"github.com/Project-Helianthus/helianthus-ship-go/hub"
 	"github.com/Project-Helianthus/helianthus-ship-go/mdns"
+	spineapi "github.com/Project-Helianthus/helianthus-spine-go/api"
 	"github.com/Project-Helianthus/helianthus-spine-go/model"
 	"github.com/Project-Helianthus/helianthus-spine-go/spine"
 	"github.com/Project-Helianthus/helianthus-spine-go/util"
@@ -44,31 +46,66 @@ type identityPeer struct {
 	subs  *session.Instance
 	hub   *hub.Hub
 	ski   string
-	hosts chan string
+	grid  spineapi.FeatureLocalInterface
+	mu    sync.Mutex
+	link  *identityLink
 }
 
-type identityLink struct{ receiver func() *spine.DeviceRemote }
+type identityLink struct {
+	ski      string
+	closed   chan struct{}
+	receiver func() *spine.DeviceRemote
+	writer   shipapi.ShipConnectionDataWriterInterface
+	readback atomic.Pointer[settingReadback]
+}
 
-func (link identityLink) HandleShipPayloadMessage(payload []byte) {
+func (link *identityLink) HandleShipPayloadMessage(payload []byte) {
+	if readback := link.readback.Load(); readback != nil {
+		readback.received(payload)
+	}
 	link.receiver().HandleShipPayloadMessage(payload)
+}
+
+func (link *identityLink) WriteShipMessageWithPayload(payload []byte) {
+	readback := link.readback.Load()
+	if readback != nil {
+		readback.sending(payload)
+	}
+	link.writer.WriteShipMessageWithPayload(payload)
+	if readback != nil {
+		readback.sent(payload)
+	}
 }
 
 func (peer *identityPeer) SetupRemoteDevice(ski string, writer shipapi.ShipConnectionDataWriterInterface) shipapi.ShipConnectionDataReaderInterface {
 	_ = peer.subs.Trust(ski, true)
-	select {
-	case peer.hosts <- ski:
-	default:
-	}
-	return identityLink{sync.OnceValue(func() *spine.DeviceRemote {
-		return peer.local.SetupRemoteDevice(ski, writer).(*spine.DeviceRemote)
-	})}
+	link := &identityLink{ski: ski, closed: make(chan struct{}), writer: writer}
+	link.receiver = sync.OnceValue(func() *spine.DeviceRemote {
+		return peer.local.SetupRemoteDevice(ski, link).(*spine.DeviceRemote)
+	})
+	peer.mu.Lock()
+	peer.link = link
+	peer.mu.Unlock()
+	return link
 }
 
 func (peer *identityPeer) RemoteSKIConnected(ski string) { peer.subs.RemoteSKIConnected(nil, ski) }
 
 func (peer *identityPeer) RemoteSKIDisconnected(ski string) {
+	peer.mu.Lock()
+	defer peer.mu.Unlock()
 	peer.subs.RemoteSKIDisconnected(nil, ski)
 	peer.local.RemoveRemoteDevice(ski)
+	if peer.link != nil && peer.link.ski == ski {
+		close(peer.link.closed)
+		peer.link = nil
+	}
+}
+
+func (peer *identityPeer) currentLink() *identityLink {
+	peer.mu.Lock()
+	defer peer.mu.Unlock()
+	return peer.link
 }
 
 func (*identityPeer) AllowWaitingForTrust(string) bool                                  { return true }
@@ -138,7 +175,7 @@ func startIdentityPeer(t *testing.T, networkName string, address netip.Addr) *id
 	requireIdentity(t, err)
 	local := spine.NewDeviceLocal("", "", "", name, "d:_n:"+name,
 		model.DeviceTypeTypeEnergyManagementSystem, model.NetworkManagementFeatureSetTypeSmart)
-	peer := &identityPeer{local: local, ski: ski, hosts: make(chan string, 1)}
+	peer := &identityPeer{local: local, ski: ski}
 	local.EntityForType(model.EntityTypeTypeDeviceInformation).
 		FeatureOfTypeAndRole(model.FeatureTypeTypeDeviceClassification, model.RoleTypeServer).
 		SetData(model.FunctionTypeDeviceClassificationManufacturerData, &model.DeviceClassificationManufacturerDataType{
@@ -147,6 +184,7 @@ func startIdentityPeer(t *testing.T, networkName string, address netip.Addr) *id
 		})
 	grid := spine.NewEntityLocal(local, model.EntityTypeTypeGridConnectionPointOfPremises, []model.AddressEntityType{3}, 0)
 	configuration := grid.GetOrAddFeature(model.FeatureTypeTypeDeviceConfiguration, model.RoleTypeServer)
+	peer.grid = configuration
 	key := model.DeviceConfigurationKeyIdType(1)
 	for function, data := range map[model.FunctionType]any{
 		model.FunctionTypeDeviceConfigurationKeyValueDescriptionListData: &model.DeviceConfigurationKeyValueDescriptionListDataType{
@@ -437,13 +475,8 @@ func TestPairedPeerIdentityClaimIsAdmittedAndKept(t *testing.T) {
 		t.Fatalf("claims = %+v, resources = %v", claim, first)
 	}
 
-	peer.hub.SetAutoAccept(false)
-	hostSKI := <-peer.hosts
-	peer.hub.UnregisterRemoteSKI(hostSKI)
-	awaitPublishedIdentity(t, ctx, site, peer, "disconnect", false)
-	peer.hub.SetAutoAccept(true)
-	peer.hub.RegisterRemoteSKI(hostSKI)
-	reconnected := awaitPublishedIdentity(t, ctx, site, peer, "reconnect", true)
+	previous := disconnectIdentityPeer(t, ctx, site, peer)
+	_, reconnected := reconnectIdentityPeer(t, ctx, site, peer, previous)
 	if !maps.Equal(first, reconnected) {
 		t.Fatalf("reconnect changed identities: %v, %v", first, reconnected)
 	}
