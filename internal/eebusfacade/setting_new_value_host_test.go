@@ -750,9 +750,9 @@ func TestPairedPeerTemperatureSettingsSurviveReconnect(t *testing.T) {
 
 	const outside = "semantic.operation.reason.outside_limit "
 	h.requireNotSent(t, settingRequest(t, cut, setWaterTemperature, settingQuantity(water, "33415", -2, "unit.kelvin")),
-		outside+"max=33315e-2 unit.kelvin")
+		outside+"max=33315e-2 unit.kelvin origin=device_query")
 	h.requireNotSent(t, settingRequest(t, cut, setZoneTemperature, settingQuantity(zone, "27715", -2, "unit.kelvin")),
-		outside+"min=27815e-2 unit.kelvin")
+		outside+"min=27815e-2 unit.kelvin origin=device_query")
 
 	mode := []model.FunctionType{model.FunctionTypeHvacSystemFunctionListData}
 	write(setWaterMode, features.water, mode, settingSymbol("thermal.mode.dhw", "off"))
