@@ -517,6 +517,22 @@ func pairThermal(t *testing.T, ctx context.Context, site *host.Site, sender *the
 	reconnectThermal(t, ctx, site, sender, previous)
 }
 
+// thermalRetryRefusal returns the answer to a trusted retry as an error when the
+// retry must not be sent again. A temporary refusal has started no dial, and the
+// end of the scenario is not an answer of the receiver.
+func thermalRetryRefusal(ctx context.Context, err error) error {
+	if err == nil || ctx.Err() != nil {
+		return nil
+	}
+	switch eebusruntime.AdminErrorCodeV1(err.Error()) {
+	case eebusruntime.AdminErrorCodeV1BackoffActive, eebusruntime.AdminErrorCodeV1CandidateBusy,
+		eebusruntime.AdminErrorCodeV1DiscoveryUnavailable, eebusruntime.AdminErrorCodeV1ObservationStale,
+		eebusruntime.AdminErrorCodeV1StateConflict:
+		return nil
+	}
+	return fmt.Errorf("trusted retry refused: %w", err)
+}
+
 // reconnectThermal ends the previous link and waits for the first publication
 // that the receiver observed on a replacement. The sender keeps its trust: a
 // safe SHIP close takes half a second, and the receiver may dial again in that
@@ -542,6 +558,7 @@ func reconnectThermal(t *testing.T, ctx context.Context, site *host.Site, sender
 					answer = next
 					t.Logf("trusted retry: %s", answer)
 				}
+				requireThermal(t, thermalRetryRefusal(ctx, err))
 				accepted = err == nil
 			}
 			return false, fmt.Sprintf("no replacement link, trusted retry accepted=%t (%s)", accepted, answer)
@@ -617,10 +634,6 @@ func usableTemperatures(cut semdriver.SemanticCut, since time.Time) ([]string, e
 
 func TestThermalReplacementRequiresANewLinkToTheSameReceiver(t *testing.T) {
 	const receiver, other = "synthetic-receiver", "other-synthetic-receiver"
-	open := func(sender *thermalSender, ski string) {
-		sender.RemoteSKIConnected(ski)
-		sender.SetupRemoteDevice(ski, nil)
-	}
 	type event struct {
 		ski       string
 		connected bool
@@ -652,7 +665,8 @@ func TestThermalReplacementRequiresANewLinkToTheSameReceiver(t *testing.T) {
 			if link, state := sender.establishedLink(); link != nil {
 				t.Fatalf("established without a link: %s", state)
 			}
-			open(sender, receiver)
+			sender.RemoteSKIConnected(receiver)
+			sender.SetupRemoteDevice(receiver, nil)
 			previous := sender.currentLink()
 			for _, state := range []shipapi.ConnectionState{shipapi.ConnectionStateInProgress, shipapi.ConnectionStateError, shipapi.ConnectionStateCompleted} {
 				sender.held = shipapi.NewConnectionStateDetail(state, nil)
@@ -675,7 +689,8 @@ func TestThermalReplacementRequiresANewLinkToTheSameReceiver(t *testing.T) {
 					sender.held = shipapi.NewConnectionStateDetail(shipapi.ConnectionStateInProgress, nil)
 				}
 				if next.connected {
-					open(sender, next.ski)
+					sender.RemoteSKIConnected(next.ski)
+					sender.SetupRemoteDevice(next.ski, nil)
 				} else {
 					sender.RemoteSKIDisconnected(next.ski)
 				}
@@ -714,6 +729,34 @@ func TestThermalReplacementRequiresANewLinkToTheSameReceiver(t *testing.T) {
 	}
 }
 
+func TestThermalTrustedRetryStopsAtATerminalRefusal(t *testing.T) {
+	running := context.Background()
+	expired, cancel := context.WithCancel(running)
+	cancel()
+	for _, test := range []struct {
+		ctx     context.Context
+		answer  error
+		refused bool
+	}{
+		{running, nil, false},
+		{running, errors.New("backoff_active"), false},
+		{running, errors.New("candidate_busy"), false},
+		{running, errors.New("discovery_unavailable"), false},
+		{running, errors.New("observation_stale"), false},
+		{running, errors.New("state_conflict"), false},
+		{running, errors.New("terminal_quarantine"), true},
+		{running, errors.New("trust_denied"), true},
+		{running, errors.New("persistence_failure"), true},
+		{running, errors.New("trusted partner is absent"), true},
+		{expired, context.DeadlineExceeded, false},
+	} {
+		refusal := thermalRetryRefusal(test.ctx, test.answer)
+		if (refusal != nil) != test.refused || test.refused && !errors.Is(refusal, test.answer) {
+			t.Errorf("refusal of the answer %v = %v, want refused %t", test.answer, refusal, test.refused)
+		}
+	}
+}
+
 func TestThermalPublicationExcludesValuesObservedBeforeTheLink(t *testing.T) {
 	opened := time.Unix(1_700_000_000, 500)
 	cut := semdriver.SemanticCut{Snapshots: []semreg.Snapshot{{Facts: []semreg.FactEnvelope{{
@@ -736,13 +779,10 @@ func TestThermalPublicationExcludesValuesObservedBeforeTheLink(t *testing.T) {
 		{"observed as the link opened", opened, 1},
 		{"observed before the link opened", opened.Add(time.Nanosecond), 0},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			got, err := usableTemperatures(cut, test.since)
-			requireThermal(t, err)
-			if len(got) != test.want {
-				t.Fatalf("usable temperatures = %v, want %d", got, test.want)
-			}
-		})
+		got, err := usableTemperatures(cut, test.since)
+		if err != nil || len(got) != test.want {
+			t.Errorf("%s: usable temperatures = %v, %v, want %d", test.name, got, err, test.want)
+		}
 	}
 }
 
