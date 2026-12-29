@@ -820,6 +820,11 @@ func (o *Output) retireReadings(prepared *preparedCut, captured *capturedFacts) 
 }
 
 func retireResult(result *eebusruntime.LensResult, served map[readingScope]servedReading, captured *capturedFacts, complete bool) map[readingScope]servedReading {
+	// The pack publisher retires its own measurements using the pack lens's
+	// completeness. It can still update temperature after an energy read fails.
+	if result.Family == "battery" && len(result.Facts) > 0 && result.Facts[0].Pack == result.ResourceID {
+		return nil
+	}
 	readings := make(map[readingScope]servedReading, len(result.Facts))
 	unavailable := map[readingScope]struct{}{}
 	suppliers := captured.suppliers[result.ResourceID]
