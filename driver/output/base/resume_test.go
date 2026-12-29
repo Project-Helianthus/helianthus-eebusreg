@@ -139,12 +139,15 @@ func TestEqualReadingsFollowTheSupplierThatTheCutSelected(t *testing.T) {
 	}
 	const hierarchy, energy = "asset-hierarchy", "asset-energy"
 	type step struct {
-		name      string
-		hierarchy bool   // the hierarchy lens gives its reading
-		energy    bool   // the energy lens gives its reading
-		omitted   string // an asset that the whole cut omits
-		late      string // an asset that only the energy lens omits
-		served    bool
+		name          string
+		hierarchy     bool   // the hierarchy lens gives its reading
+		energy        bool   // the energy lens gives its reading
+		omitted       string // an asset that the whole cut omits
+		late          string // an asset that only the energy lens omits
+		served        bool
+		snapshotOnly  string
+		energyVersion semreg.SemanticVersion
+		meterOmitted  bool
 	}
 	published := step{name: "published", hierarchy: true, energy: true, served: true}
 	for _, tc := range []struct {
@@ -158,6 +161,14 @@ func TestEqualReadingsFollowTheSupplierThatTheCutSelected(t *testing.T) {
 			{name: "energy ended", omitted: hierarchy, served: true}, {name: "both ended", omitted: "asset-unrelated"}}},
 		{"both suppliers ended", []step{{name: "ended"}}},
 		{"supplier omitted only by the energy lens", []step{{name: "late", hierarchy: true, late: hierarchy, served: true}, {name: "ended", omitted: energy}}},
+		{"selected supplier holds an unsupported pack version", []step{
+			{name: "unsupported", energy: true, energyVersion: "2.0.0", omitted: "asset-unrelated"}}},
+		{"equal value takes over from the ended supplier", []step{
+			{name: "held", snapshotOnly: hierarchy, omitted: "asset-unrelated", served: true},
+			{name: "replacement ended", omitted: energy}}},
+		{"equal value takes over while the meter is omitted", []step{
+			{name: "held", snapshotOnly: hierarchy, omitted: "asset-meter", meterOmitted: true, served: true},
+			{name: "replacement ended", omitted: energy}}},
 	} {
 		for _, completeness := range []graph.Completeness{graph.CutComplete, graph.CutPartial} {
 			t.Run(tc.name+"/"+string(completeness), func(t *testing.T) {
@@ -177,6 +188,9 @@ func TestEqualReadingsFollowTheSupplierThatTheCutSelected(t *testing.T) {
 					sibling := imported("sibling", "asset-sibling")
 					page := graph.LensResult{Cut: ref, Resources: resources, Facts: []graph.LensFact{sibling}}
 					reading := graph.LensResult{Cut: ref, Resources: resources, Facts: []graph.LensFact{sibling}}
+					if step.meterOmitted {
+						page.Resources, reading.Resources = resources[1:], resources[1:]
+					}
 					cut := semdriver.SemanticCut{Ref: ref}
 					for _, source := range []struct {
 						asset string
@@ -187,8 +201,15 @@ func TestEqualReadingsFollowTheSupplierThatTheCutSelected(t *testing.T) {
 							continue
 						}
 						snapshot := semreg.Snapshot{AssetID: semreg.AssetID(source.asset)}
-						if fact := imported("meter", source.asset); source.held && source.page != nil {
-							source.page.Facts = append(source.page.Facts, fact)
+						if fact := imported("meter", source.asset); source.held && source.page != nil || source.asset == step.snapshotOnly {
+							if source.asset == energy && step.energyVersion != "" {
+								fact.Definition.Pack.Version = step.energyVersion
+								fact.Definition.Version = step.energyVersion
+								fact.Key.PackVersion = step.energyVersion
+							}
+							if source.page != nil && source.held {
+								source.page.Facts = append(source.page.Facts, fact)
+							}
 							snapshot.Facts = []semreg.FactEnvelope{{AssetID: fact.AssetID, Key: fact.Key, Candidates: fact.Candidates}}
 						}
 						cut.Snapshots = append(cut.Snapshots, snapshot)

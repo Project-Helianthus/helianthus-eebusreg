@@ -294,6 +294,10 @@ func (b *OutputBinding) applyResult(result LensResult, relay powerLimitRelay, or
 			result.ContainsCited = existing.parent != ""
 		}
 	}
+	admitted := b.admitted(result)
+	if result.ReadingsOnly && !admitted {
+		return announcementLoss(result)
+	}
 	if native, ok := node.(*eebusfacade.OutputNode); ok && result.ReadingsOnly && result.Family == "inverter" {
 		return b.endInverterReadings(native, result)
 	}
@@ -302,7 +306,7 @@ func (b *OutputBinding) applyResult(result LensResult, relay powerLimitRelay, or
 		entity.setting = nil
 		b.byResource[result.ResourceID] = entity
 	}
-	if !b.admitted(result) {
+	if !admitted {
 		if native, ok := node.(*eebusfacade.OutputNode); ok && result.Family == "pv string" {
 			if err := b.withdrawPVString(native, result.ResourceID); err != nil {
 				return applyLoss(err)
@@ -702,8 +706,13 @@ func (b *OutputBinding) reparentEntity(resource, parent string) error {
 		return errExistingNode
 	}
 	var failure error
+	setpoints := map[string]func() error{}
 	for index := len(branch) - 1; index >= 0; index-- {
-		if failure = b.removeEntity(b.node, branch[index]); failure != nil {
+		id := branch[index]
+		if restore := b.setpointsForMove(id); restore != nil {
+			setpoints[id] = restore
+		}
+		if failure = b.removeEntity(b.node, id); failure != nil {
 			break
 		}
 	}
@@ -717,8 +726,13 @@ func (b *OutputBinding) reparentEntity(resource, parent string) error {
 		}
 		if err := b.addEntity(id, entity); err != nil {
 			failure = err
-		} else if entity.render != nil {
+			continue
+		}
+		if entity.render != nil {
 			failure = errors.Join(failure, entity.render())
+		}
+		if restore := setpoints[id]; restore != nil {
+			failure = errors.Join(failure, restore())
 		}
 	}
 	return failure

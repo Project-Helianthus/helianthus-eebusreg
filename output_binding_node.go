@@ -72,6 +72,15 @@ func (b *OutputBinding) omitsSetpoints(result LensResult) bool {
 	return ok && len(cut.Cohorts) == 0 && !cut.ScalarAttempted
 }
 
+func (b *OutputBinding) setpointsForMove(resource string) func() error {
+	node, ok := b.node.(*eebusfacade.OutputNode)
+	entity := b.byResource[resource]
+	if !ok || entity.kind != "HVACRoom" || !b.omitsSetpoints(LensResult{ResourceID: resource}) {
+		return nil
+	}
+	return node.SetpointsForMove(entity.address)
+}
+
 // endInverterReadings clears the readings of an inverter that the cut does not
 // give. Its limits, timers, settings and use cases stay as they are, because the
 // cut says nothing about them. A later rebuild of the entity keeps the readings

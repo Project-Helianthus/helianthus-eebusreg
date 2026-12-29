@@ -32,9 +32,6 @@ func TestStoppedObservationLeavesTheServedPeerOutput(t *testing.T) {
 	inverterFact := func(element string, value semreg.Value) graph.LensFact {
 		return retirementFact(element, "pv.dimension.inverter", "device", value)
 	}
-	meterFact := func(element, coefficient string, exponent int32) graph.LensFact {
-		return retirementFact(element, "infrastructure.dimension.meter", "device", roomSetpointQuantity(coefficient, exponent, "unit.joule"))
-	}
 	frequency := inverterFact(retiredFrequency, roomSetpointQuantity("5", 1, "unit.hertz"))
 	withdrawnFrequency := frequency
 	withdrawnFrequency.Candidates = nil
@@ -56,9 +53,9 @@ func TestStoppedObservationLeavesTheServedPeerOutput(t *testing.T) {
 		},
 		{
 			name: "meter import", kind: "resource.meter", element: retiredImport,
-			first:       []graph.LensFact{meterFact(retiredImport, "2355552", 3), meterFact(retiredExport, "36", 5)},
-			stopped:     []graph.LensFact{meterFact(retiredExport, "36", 5)},
-			replacement: []graph.LensFact{meterFact(retiredImport, "72", 5), meterFact(retiredExport, "36", 5)},
+			first:       []graph.LensFact{retirementMeterFact(retiredImport, "2355552", 3), retirementMeterFact(retiredExport, "36", 5)},
+			stopped:     []graph.LensFact{retirementMeterFact(retiredExport, "36", 5)},
+			replacement: []graph.LensFact{retirementMeterFact(retiredImport, "72", 5), retirementMeterFact(retiredExport, "36", 5)},
 			reading:     servedMeasurement("SubMeterElectricity", "acEnergyConsumed"), sibling: servedMeasurement("SubMeterElectricity", "acEnergyProduced"),
 			want: 654320, replaced: 2000, siblingValue: -1000,
 		},
@@ -203,9 +200,6 @@ func TestSeparateSourceEndsItsReadingWhileTheResourceIsOmitted(t *testing.T) {
 	inverterFact := func(element string, value semreg.Value) graph.LensFact {
 		return retirementFact(element, "pv.dimension.inverter", "device", value)
 	}
-	meterFact := func(element, coefficient string) graph.LensFact {
-		return retirementFact(element, "infrastructure.dimension.meter", "device", roomSetpointQuantity(coefficient, 5, "unit.joule"))
-	}
 	for _, tc := range []struct {
 		name, kind                   string
 		sibling                      graph.LensFact
@@ -219,8 +213,8 @@ func TestSeparateSourceEndsItsReadingWhileTheResourceIsOmitted(t *testing.T) {
 		{"inverter temperature", "resource.inverter", inverterFact(retiredFrequency, roomSetpointQuantity("5", 1, "unit.hertz")),
 			from(inverterFact(retiredTemperature, kelvin("29865"))), from(inverterFact(retiredTemperature, kelvin("30325"))),
 			servedMeasurement("Inverter", "componentTemperature"), servedMeasurement("Inverter", "acFrequency"), 25.5, 30.1, 50},
-		{"meter import", "resource.meter", meterFact(retiredExport, "36"),
-			from(meterFact(retiredImport, "36")), from(meterFact(retiredImport, "72")),
+		{"meter import", "resource.meter", retirementMeterFact(retiredExport, "36", 5),
+			from(retirementMeterFact(retiredImport, "36", 5)), from(retirementMeterFact(retiredImport, "72", 5)),
 			servedMeasurement("SubMeterElectricity", "acEnergyConsumed"), servedMeasurement("SubMeterElectricity", "acEnergyProduced"), 1000, 2000, -1000},
 	} {
 		for _, completeness := range []graph.Completeness{graph.CutComplete, graph.CutPartial} {
@@ -257,6 +251,37 @@ func TestSeparateSourceEndsItsReadingWhileTheResourceIsOmitted(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestInverterReadingsOnlyRequiresAdmission(t *testing.T) {
+	temperature := retirementFact(retiredTemperature, "pv.dimension.inverter", "device", roomSetpointQuantity("29865", -2, "unit.kelvin"))
+	for _, tc := range []struct {
+		name              string
+		admitted, enabled bool
+	}{
+		{name: "lens rejected", enabled: true},
+		{name: "runtime disabled", admitted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := retirementInput(retirementCut{name: "bare", completeness: graph.CutComplete,
+				resources: map[string]string{"device": "resource.inverter"}, facts: []graph.LensFact{temperature}})
+			started := startVehicleInstance(t, input, nil, nil, nil)
+			input.settled(t)
+			peer := newVehicleReader(t, started.service)
+			read := servedMeasurement("Inverter", "componentTemperature")
+			if got := read(t, peer); !sameReading(got, ptrTo(25.5)) {
+				t.Fatalf("published temperature %s", readingText(got))
+			}
+			for _, value := range []eebusruntime.LensValue{{}, {Kind: "quantity", Coefficient: "30325", Exponent: -2}} {
+				started.binding.Apply(eebusruntime.LensResult{Family: "inverter", ResourceID: "device", ReadingsOnly: true,
+					LensAdmitted: tc.admitted, RuntimeEnabled: tc.enabled,
+					Facts: []eebusruntime.LensFact{{Element: retiredTemperature, Value: value, Unit: "unit.kelvin"}}})
+				if got := read(t, peer); !sameReading(got, ptrTo(25.5)) {
+					t.Errorf("rejected update with value kind %q changed temperature to %s", value.Kind, readingText(got))
+				}
+			}
+		})
 	}
 }
 
@@ -583,17 +608,19 @@ func TestRoomSettingsStayReadableWithoutTheirRoute(t *testing.T) {
 	for _, tc := range []struct {
 		name                          string
 		measured, reported, withdrawn bool
+		move                          bool
 	}{
 		{name: "temperature gone, settings omitted"},
 		{name: "temperature reported unavailable, settings omitted", reported: true},
 		{name: "temperature measured, settings omitted", measured: true, reported: true},
 		{name: "temperature gone, settings withdrawn", withdrawn: true},
+		{name: "zone moves while the room and settings are omitted", move: true},
 	} {
-		t.Run(tc.name, func(t *testing.T) { stopRoomSettings(t, tc.measured, tc.reported, tc.withdrawn) })
+		t.Run(tc.name, func(t *testing.T) { stopRoomSettings(t, tc.measured, tc.reported, tc.withdrawn, tc.move) })
 	}
 }
 
-func stopRoomSettings(t *testing.T, measured, reported, withdrawn bool) {
+func stopRoomSettings(t *testing.T, measured, reported, withdrawn, move bool) {
 	t.Helper()
 	const temperature, settings = "thermal.room.measurement_air_temperature", semreg.AssetID("asset:settings-a")
 	input := roomHeatingSetpointInput()
@@ -606,6 +633,17 @@ func stopRoomSettings(t *testing.T, measured, reported, withdrawn bool) {
 		}
 	}
 	page.Relations[0].AssetID = "asset:link-a"
+	if move {
+		page.Resources = append(page.Resources,
+			graph.LensResource{AssetID: "asset:other-circuit", Resource: semreg.Resource{ResourceID: "other-circuit", Kind: "resource.thermal_circuit", State: semreg.ResourceCurrent}},
+			graph.LensResource{AssetID: "asset:zone", Resource: semreg.Resource{ResourceID: "zone", Kind: "resource.zone", State: semreg.ResourceCurrent}})
+		parent := page.Relations[0]
+		parent.Definition.ID, parent.From = "thermal.relation.zone_room", "zone"
+		zone := parent
+		zone.Definition.ID, zone.From, zone.To, zone.AssetID = "thermal.relation.circuit_zone", "heat-circuit", "zone", "asset:zone"
+		page.Relations = append([]graph.LensRelation{parent}, page.Relations[1:]...)
+		page.Relations = append(page.Relations, zone)
+	}
 	for _, snapshot := range cut.Snapshots {
 		// The setpoint fixture reports the mode "auto", so the capability declares it.
 		choices := &snapshot.Capabilities[0].Constraints[0].Value
@@ -646,6 +684,18 @@ func stopRoomSettings(t *testing.T, measured, reported, withdrawn bool) {
 	cut.Snapshots = append(cut.Snapshots, source)
 	input.pages["bare"], input.commits["bare"] = page, cut
 	input.pages["stopped"], input.commits["stopped"] = stopped, stoppedCut
+	if move {
+		moved, movedCut := stopped, stoppedCut
+		moved.Cut.CutID = "moved"
+		moved.Cut.NotIncluded = append(slices.Clone(stopped.Cut.NotIncluded),
+			graph.NotIncludedAsset{AssetID: "asset:room-a", Reason: graph.NotIncludedSourceUnavailable})
+		moved.Resources = slices.DeleteFunc(slices.Clone(stopped.Resources), func(resource graph.LensResource) bool { return resource.AssetID == "asset:room-a" })
+		moved.Relations = slices.Clone(stopped.Relations)
+		moved.Relations[len(moved.Relations)-1].From = "other-circuit"
+		movedCut.Ref = moved.Cut
+		movedCut.Snapshots = slices.DeleteFunc(slices.Clone(stoppedCut.Snapshots), func(snapshot semreg.Snapshot) bool { return snapshot.AssetID == "asset:room-a" })
+		input.pages["moved"], input.commits["moved"] = moved, movedCut
+	}
 	owner := roomModeOwner{requests: make(chan roomModeRequest, 1)}
 	service, _ := startOutputWithOperations(t, input, owner)
 	input.settled(t)
@@ -654,11 +704,14 @@ func stopRoomSettings(t *testing.T, measured, reported, withdrawn bool) {
 	if len(rooms) != 2 {
 		t.Fatalf("managed output rooms: %v", rooms)
 	}
+	if move && len(rooms[0]) < len(rooms[1]) {
+		rooms[0], rooms[1] = rooms[1], rooms[0]
+	}
 	setpoint, hvac := peer.discovery(t).server(t, rooms[0], "Setpoint"), peer.discovery(t).server(t, rooms[0], "HVAC")
 	measurement := peer.discovery(t).server(t, rooms[0], "Measurement")
-	values := func() json.RawMessage {
+	values := func(address vehicleWireAddress) json.RawMessage {
 		t.Helper()
-		raw, err := peerReadResult(t, peer, setpoint, "setpointListData")
+		raw, err := peerReadResult(t, peer, address, "setpointListData")
 		if err != nil || len(raw) == 0 {
 			t.Fatalf("read setpoints: %s, %v", raw, err)
 		}
@@ -720,7 +773,7 @@ func stopRoomSettings(t *testing.T, measured, reported, withdrawn bool) {
 	require("published", roomState{true, true, true})
 	requireWrite("published", 0, "room-a")
 	stale := offlinepeer.RoomSetpointClient(t, service.LocalDevice(), setpoint.Entity, setpoint.Feature, nil)
-	heldValues := values()
+	heldValues := values(setpoint)
 	heldMode, changeable := mode()
 	if !changeable {
 		t.Fatal("published mode is not changeable")
@@ -733,7 +786,7 @@ func stopRoomSettings(t *testing.T, measured, reported, withdrawn bool) {
 			t.Errorf("withdrawn setpoints still answer %s", raw)
 		}
 	} else {
-		if got := values(); !reflect.DeepEqual(got, heldValues) {
+		if got := values(setpoint); !reflect.DeepEqual(got, heldValues) {
 			t.Errorf("held setpoints changed from %s to %s", heldValues, got)
 		}
 		if got, changeable := mode(); got != heldMode || changeable {
@@ -745,6 +798,30 @@ func stopRoomSettings(t *testing.T, measured, reported, withdrawn bool) {
 	}
 	requireWrite("stopped", 1, "room-b")
 
+	if move {
+		before := values(setpoint)
+		input.advance(t, "moved")
+		movedRooms := peer.discover(t)["HVACRoom"]
+		if len(movedRooms) != 2 || slices.ContainsFunc(movedRooms, func(address []uint) bool { return slices.Equal(address, rooms[0]) }) {
+			t.Fatalf("rooms after zone move %v, original room %v", movedRooms, rooms[0])
+		}
+		for _, address := range movedRooms {
+			if slices.Equal(address, rooms[1]) {
+				continue
+			}
+			movedSetpoint := peer.discovery(t).server(t, address, "Setpoint")
+			if got := values(movedSetpoint); !reflect.DeepEqual(got, before) {
+				t.Errorf("moved setpoints changed from %s to %s", before, got)
+			}
+			if setpointWriteOffered(t, peer, address) || heatingUseCaseAvailable(t, peer, address, "HVACRoom", fixtureHeatingConfig) {
+				t.Error("moved room still offers setpoint configuration")
+			}
+		}
+		if raw, err := peerReadResult(t, peer, setpoint, "setpointListData"); err == nil {
+			t.Errorf("old room address still answers %s", raw)
+		}
+		requireWrite("moved", 1, "room-b")
+	}
 	input.advance(t, "bare")
 	require("available again", roomState{true, true, true})
 	requireWrite("available again", 0, "room-a")
@@ -863,6 +940,14 @@ func retirementFact(element, dimension, resource string, value semreg.Value) gra
 	fact.Subject, fact.AssetID = semreg.ResourceID(resource), semreg.AssetID("asset-"+resource)
 	fact.Key.Dimensions = []semreg.Dimension{{ID: semreg.DefinitionID(dimension),
 		Value: semreg.Value{Kind: semreg.ValueText, Text: &resource}}}
+	return fact
+}
+
+func retirementMeterFact(element, coefficient string, exponent int32) graph.LensFact {
+	fact := retirementFact(element, "infrastructure.dimension.meter", "device", roomSetpointQuantity(coefficient, exponent, "unit.joule"))
+	pack := semreg.PackRef{ID: "helianthus.pack.infrastructure", Version: "1.0.0"}
+	fact.Definition.Pack, fact.Definition.Version = pack, pack.Version
+	fact.Key.PackID, fact.Key.PackVersion = pack.ID, pack.Version
 	return fact
 }
 

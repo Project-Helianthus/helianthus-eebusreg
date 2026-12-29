@@ -285,7 +285,6 @@ func (o *Output) record(prepared preparedCut, losses [][]string, settle bool) {
 				applied.asset = prepared.assets[result.ResourceID]
 				if settle {
 					applied.family = result.Family
-					applied.readings = prepared.readings[result.ResourceID]
 					_, applied.captured = prepared.captured[result.ResourceID]
 				}
 				if settle && !result.RetainParent {
@@ -309,6 +308,10 @@ func (o *Output) record(prepared preparedCut, losses [][]string, settle bool) {
 		}
 		if settle {
 			for id, applied := range state.applied {
+				if readings, updated := prepared.readings[id]; updated {
+					applied.readings = readings
+					state.applied[id] = applied
+				}
 				if _, present := prepared.seen[id]; present {
 					continue
 				}
@@ -653,7 +656,7 @@ func captureFacts(cut semdriver.SemanticCut, omissions []AssetGap, unavailable m
 		}
 		for _, envelope := range snapshot.Facts {
 			element := string(envelope.Key.FactID)
-			if element == batteryCharge && !readsEnergyFact(element, semreg.DefinitionRef{
+			if !readsEnergyFact(element, semreg.DefinitionRef{
 				Pack: semreg.PackRef{ID: envelope.Key.PackID, Version: envelope.Key.PackVersion}, ID: envelope.Key.FactID, Version: envelope.Key.PackVersion,
 			}, envelope.Key) {
 				continue
@@ -698,29 +701,47 @@ func (c *capturedFacts) holdsResource(asset, resource string) bool {
 	})
 }
 
-// holdsReading reports whether a selected asset still holds the reading, or
-// another asset holds the same value.
-func (c *capturedFacts) holdsReading(source servedReading, scope readingScope) bool {
-	return slices.ContainsFunc(c.held[resourceReading{source.resource, scope}], func(held heldFact) bool {
+// retainedReading keeps a selected supplier that still reports the fact. Once
+// all selected suppliers have ended it, the first captured supplier of the
+// same value takes over the reading and its future retirement.
+func (c *capturedFacts) retainedReading(source servedReading, scope readingScope) (servedReading, bool) {
+	key := resourceReading{source.resource, scope}
+	if _, unavailable := c.unavailable[key]; unavailable {
+		return source, false
+	}
+	if len(source.supplies) == 0 || slices.ContainsFunc(source.supplies, func(supply suppliedFact) bool {
+		return c.snapshots[supply.asset] == nil
+	}) {
+		return source, true
+	}
+	var replacement suppliedFact
+	for _, held := range c.held[key] {
 		candidate := promotedCandidate(held.fact)
-		return candidate != nil && slices.ContainsFunc(source.supplies, func(supply suppliedFact) bool {
-			return supply.asset == held.asset ||
-				supply.unit == quantityUnit(*candidate.Value) && reflect.DeepEqual(supply.value, lensValue(scope.element, *candidate.Value))
-		})
-	})
+		if c.snapshots[held.asset] == nil || candidate == nil {
+			continue
+		}
+		if slices.ContainsFunc(source.supplies, func(supply suppliedFact) bool { return supply.asset == held.asset }) {
+			return source, true
+		}
+		if replacement.asset != "" {
+			continue
+		}
+		value, unit := lensValue(scope.element, *candidate.Value), quantityUnit(*candidate.Value)
+		if slices.ContainsFunc(source.supplies, func(supply suppliedFact) bool {
+			return supply.unit == unit && reflect.DeepEqual(supply.value, value)
+		}) {
+			replacement = suppliedFact{held.asset, value, unit}
+		}
+	}
+	if replacement.asset == "" {
+		return source, false
+	}
+	source.supplies = []suppliedFact{replacement}
+	return source, true
 }
 
 func (c *capturedFacts) omitsSource(source servedReading) bool {
 	return slices.ContainsFunc(source.supplies, func(supply suppliedFact) bool { return omissionHas(c.omissions, supply.asset) })
-}
-
-func (c *capturedFacts) endedReading(source servedReading, scope readingScope) bool {
-	if _, unavailable := c.unavailable[resourceReading{source.resource, scope}]; unavailable {
-		return true
-	}
-	return len(source.supplies) != 0 && !slices.ContainsFunc(source.supplies, func(supply suppliedFact) bool {
-		return c.snapshots[supply.asset] == nil
-	}) && !c.holdsReading(source, scope)
 }
 
 // missingReading reports an unphased reading that the lens holds on another
@@ -785,10 +806,10 @@ func (o *Output) retireReadings(prepared *preparedCut, captured *capturedFacts) 
 				RetainParent: true, ReadingsOnly: true, LensAdmitted: true, RuntimeEnabled: o.enabled,
 			}
 			readings := retireResult(&result, applied.readings, captured, complete)
+			prepared.readings[id] = readings
 			if len(result.Facts) == 0 {
 				continue
 			}
-			prepared.readings[id] = readings
 			prepared.assets[id] = applied.asset
 			if applied.captured {
 				prepared.captured[id] = struct{}{}
@@ -830,9 +851,13 @@ func retireResult(result *eebusruntime.LensResult, served map[readingScope]serve
 		if _, cleared := unavailable[scope]; cleared {
 			continue
 		}
-		if complete || captured.missingReading(result.MissingElements, scope) || captured.endedReading(source, scope) {
-			result.Facts = append(result.Facts, eebusruntime.LensFact{Element: scope.element, Phase: scope.phase, Connector: scope.connector})
+		if !complete && !captured.missingReading(result.MissingElements, scope) {
+			if retained, keep := captured.retainedReading(source, scope); keep {
+				readings[scope] = retained
+				continue
+			}
 		}
+		result.Facts = append(result.Facts, eebusruntime.LensFact{Element: scope.element, Phase: scope.phase, Connector: scope.connector})
 	}
 	return readings
 }

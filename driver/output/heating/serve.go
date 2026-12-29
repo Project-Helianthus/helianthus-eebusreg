@@ -205,6 +205,12 @@ func equalData(feature spineapi.FeatureLocalInterface, function model.FunctionTy
 	return reflect.DeepEqual(feature.DataCopy(function), data)
 }
 
+// RebuildSetpointServer creates the room feature at a new address without a
+// write route. A later settings cut can configure it in the usual way.
+func (*roomSetpointFeature) RebuildSetpointServer(entity spineapi.EntityLocalInterface) (spineapi.FeatureLocalInterface, error) {
+	return newRoomSetpointFeature(entity)
+}
+
 // Operations offers the setpoint write only while a route can take it.
 func (feature *roomSetpointFeature) Operations() map[model.FunctionType]spineapi.OperationsInterface {
 	operations := feature.FeatureLocal.Operations()
