@@ -1,15 +1,20 @@
 package base
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/operation"
 )
 
 // TestOutputEntityAddressTwoLifecycles keeps one address per resource id across
@@ -634,4 +639,52 @@ func textPointer(text string) *semreg.Value {
 func symbolPointer(token string) *semreg.Value {
 	got := symbolValue(token)
 	return &got
+}
+
+type countedSettingPort struct {
+	semdriver.ScopedOperations
+	calls atomic.Int64
+}
+
+func (p *countedSettingPort) Invoke(context.Context, semdriver.OperationRequest) (semdriver.OperationResult, error) {
+	p.calls.Add(1)
+	return semdriver.OperationResult{Status: "protocol_ack", Delivery: operation.DeliverySent}, nil
+}
+
+func (p *countedSettingPort) InvokeCallBound(ctx context.Context, request semdriver.OperationRequest) (semdriver.OperationResult, error) {
+	return p.Invoke(ctx, request)
+}
+
+// recordedVehicleSession keeps the setting feed that the vehicle was served with.
+type recordedVehicleSession struct {
+	chargerOutputSession
+	vehicle settingFeed
+}
+
+func (s *recordedVehicleSession) VehicleFor(lens *eebusruntime.LensResult) ([]vehicleFact, map[string]string, string, bool, settingFeed) {
+	facts, phases, connector, partial, feed := s.chargerOutputSession.VehicleFor(lens)
+	s.vehicle = feed
+	return facts, phases, connector, partial, feed
+}
+
+// servedChargerWrites returns the peer write of the point, its owner timer
+// write and the peer write of the phase, as the binding obtains them.
+func servedChargerWrites(session *recordedVehicleSession, point, phase string) map[string]func() (operations.Outcome, error) {
+	writes := map[string]func() (operations.Outcome, error){"peer limit": nil, "owner timer": nil, "phase limit": nil}
+	release := operations.LimitWrite{}
+	if _, write := session.PowerLimitFor(point, operations.UseCaseConsumption); write != nil {
+		writes["peer limit"] = func() (operations.Outcome, error) { return write(release, time.Now().Add(time.Minute)) }
+	}
+	if ctx, _, write := session.PowerLimitOwnerFor(point, operations.UseCaseConsumption); write != nil {
+		writes["owner timer"] = func() (operations.Outcome, error) { return write(ctx, release) }
+	}
+	if _, _, write := session.vehicle(phase); write != nil {
+		inactive := false
+		args := []semreg.TypedField{{ID: "evse.limit.allocated_current_phase_active", Value: semreg.Value{Kind: semreg.ValueBoolean, Boolean: &inactive}}}
+		ref := semreg.DefinitionRef{Pack: evsePack, ID: "evse.operation.set_allocated_current_phase", Version: evsePack.Version}
+		writes["phase limit"] = func() (operations.Outcome, error) {
+			return write(session.ctx, ref, args, operations.Budget{Absolute: time.Now().Add(time.Minute), Timeout: time.Minute}, "CEM", "OPEV-003")
+		}
+	}
+	return writes
 }

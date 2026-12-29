@@ -3,11 +3,11 @@ package base
 import (
 	"context"
 	"errors"
-	"maps"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
@@ -31,19 +31,20 @@ type Output struct {
 type feedState struct {
 	reason  Reason
 	applied map[string]appliedResource
+	// The binding reads heldSettings under its own lock, so it is not read
+	// through withState, which calls the binding.
+	heldSettings atomic.Pointer[map[string]operations.Capture]
 }
 
 type appliedResource struct {
-	asset              string
-	arrayAssets        []string
-	family             string
-	parent             string
-	captured           bool
-	pack               bool
-	readings           map[readingScope]servedReading
-	settingsAdmitted   bool
-	vehicleConnector   string
-	vehiclePhaseAssets map[string]string
+	asset       string
+	arrayAssets []string
+	family      string
+	parent      string
+	captured    bool
+	pack        bool
+	readings    map[readingScope]servedReading
+	settings    map[string]operations.Capture // last admitted captures of a charger, or of a vehicle and its phases
 }
 
 // servedReading names the resource whose fact supplied a reading, and the
@@ -165,7 +166,7 @@ func (o *Output) StartOutput(ctx context.Context, input semdriver.SemanticInput,
 		if operations == nil {
 			o.binding.RetainSession(feed, o.fallbacks)
 		} else {
-			o.binding.RetainSession(retainedOutputSession{feed, ctx}, o.fallbacks)
+			o.binding.RetainSession(o.chargerSession(retainedOutputSession{feed, ctx}), o.fallbacks)
 		}
 		defer session.current.Store(nil)
 	}
@@ -247,14 +248,7 @@ func (o *Output) applyCut(ctx context.Context, input semdriver.SemanticInput, cu
 		for _, overrun := range prepared.overruns {
 			overrun.Live = live
 		}
-		settings := prepared
-		if len(prepared.observationOnly) != 0 {
-			settings.assets = maps.Clone(prepared.assets)
-			for id := range prepared.observationOnly {
-				delete(settings.assets, id)
-			}
-		}
-		session.retain(cut, settings)
+		o.retainSettings(cut, session, &prepared)
 		losses = o.binding.ApplyCut(prepared.results)
 	}
 	if blockBeforeRecord != nil {
@@ -298,7 +292,7 @@ func (o *Output) record(prepared preparedCut, losses [][]string, settle bool) {
 					applied.family = result.Family
 					_, applied.captured = prepared.captured[result.ResourceID]
 					_, applied.pack = prepared.packEnergy[result.ResourceID]
-					prepared.recordChargerSettingAdmission(result, &applied)
+					prepared.recordChargerSettings(result, &applied)
 				}
 				if settle && !result.RetainParent {
 					applied.parent = result.ParentResourceID
@@ -429,29 +423,30 @@ func copyReason(reason Reason) Reason {
 // of output resources the cut still holds. partial cuts do not withdraw the
 // resources they omit.
 type preparedCut struct {
-	results            []eebusruntime.LensResult
-	inverters          map[string]inverterEnergy
-	arrayInverters     map[string][]string
-	stringArrayAssets  map[string][]string
-	batteryParent      map[string]string
-	batteryOwners      map[string]batteryOwnerCut
-	vehicles           map[string]vehicleCut
-	vehiclePhaseAssets map[string]map[string]string
-	overruns           map[string]*eebusfacade.DHWOverrunObservation
-	roomSetpoints      map[string][]roomSetpointObservations
-	roomScalars        map[string][]graph.LensFact
-	grouping           map[string]string
-	assets             map[string]string
-	observationOnly    map[string]struct{}
-	seen               map[string]struct{}
-	omissions          []AssetGap
-	partial            bool
-	note               string
-	readings           map[string]map[readingScope]servedReading
-	packs              map[string]string
-	packEnergy         map[string]bool // packs read in this cut, with true for an available energy lens
-	captured           map[string]struct{}
-	ended              map[string]struct{}
+	results           []eebusruntime.LensResult
+	inverters         map[string]inverterEnergy
+	arrayInverters    map[string][]string
+	stringArrayAssets map[string][]string
+	batteryParent     map[string]string
+	batteryOwners     map[string]batteryOwnerCut
+	vehicles          map[string]vehicleCut
+	overruns          map[string]*eebusfacade.DHWOverrunObservation
+	roomSetpoints     map[string][]roomSetpointObservations
+	roomScalars       map[string][]graph.LensFact
+	grouping          map[string]string
+	assets            map[string]string
+	observationOnly   map[string]struct{}
+	settings          map[string]operations.Capture // captures that admit writes in this cut
+	heldSettings      map[string]operations.Capture // captures of announced controls that refuse writes
+	seen              map[string]struct{}
+	omissions         []AssetGap
+	partial           bool
+	note              string
+	readings          map[string]map[readingScope]servedReading
+	packs             map[string]string
+	packEnergy        map[string]bool // packs read in this cut, with true for an available energy lens
+	captured          map[string]struct{}
+	ended             map[string]struct{}
 }
 
 type resourceReading struct {
@@ -812,7 +807,7 @@ func (o *Output) retireReadings(prepared *preparedCut, captured *capturedFacts) 
 					retainedChargers[result.ResourceID] = struct{}{}
 				}
 			}
-			prepared.retainChargerSettings(result, applied, captured, retainedChargers)
+			prepared.holdChargerSettings(*result, applied, retainedChargers)
 			prepared.readings[result.ResourceID] = retireResult(result, applied.readings, captured, complete)
 		}
 		absent := make([]string, 0, len(state.applied))

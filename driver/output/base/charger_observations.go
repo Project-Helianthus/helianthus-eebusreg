@@ -2,12 +2,17 @@ package base
 
 import (
 	"context"
+	"maps"
 	"slices"
+	"sync/atomic"
+	"time"
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
+	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/operation"
 )
 
 const (
@@ -35,66 +40,137 @@ func (p *preparedCut) prepareVehiclePhases(item *draft, vehicle *vehicleCut, evs
 	item.facts = append(item.facts, facts...)
 	vehicle.connector = connector
 	vehicle.phases = make(map[string]string, len(targets))
-	phaseAssets := make(map[string]string, len(targets))
 	for letter, resource := range targets {
-		id, asset := string(resource.Resource.ResourceID), string(resource.AssetID)
+		id := string(resource.Resource.ResourceID)
 		vehicle.phases[letter] = id
-		phaseAssets[id] = asset
 		if admitted {
-			p.assets[id] = asset
+			p.assets[id] = string(resource.AssetID)
 		}
 	}
-	if p.vehiclePhaseAssets == nil {
-		p.vehiclePhaseAssets = map[string]map[string]string{}
-	}
-	p.vehiclePhaseAssets[item.id] = phaseAssets
 }
 
-func (p *preparedCut) recordChargerSettingAdmission(result eebusruntime.LensResult, applied *appliedResource) {
+// retainSettings opens the write routes of the cut. A resource that only the
+// per-resource charger reads reach gets none.
+func (o *Output) retainSettings(cut semdriver.SemanticCut, session *outputSession, prepared *preparedCut) {
+	settings := *prepared
+	if len(prepared.observationOnly) != 0 {
+		settings.assets = maps.Clone(prepared.assets)
+		for id := range prepared.observationOnly {
+			delete(settings.assets, id)
+		}
+	}
+	o.withState(func(state *feedState) { state.heldSettings.Store(&prepared.heldSettings) })
+	session.retain(cut, settings)
+	if current := session.current.Load(); current != nil {
+		prepared.settings = current.byResource
+	}
+}
+
+func (p *preparedCut) recordChargerSettings(result eebusruntime.LensResult, applied *appliedResource) {
 	if result.Family != "charger" && result.Family != "ev" {
 		return
 	}
-	id := result.ResourceID
-	_, observationOnly := p.observationOnly[id]
-	applied.settingsAdmitted = applied.captured && !observationOnly
-	applied.vehicleConnector = p.vehicles[id].connector
-	applied.vehiclePhaseAssets = p.vehiclePhaseAssets[id]
+	if _, held := p.heldSettings[result.ResourceID]; held {
+		return
+	}
+	ids := []string{result.ResourceID}
+	for _, phase := range p.vehicles[result.ResourceID].phases {
+		ids = append(ids, phase)
+	}
+	applied.settings = map[string]operations.Capture{}
+	for _, id := range ids {
+		if capture, ok := p.settings[id]; ok {
+			applied.settings[id] = capture
+		}
+	}
 }
 
-// A retained station link preserves setting admission for its point and
-// vehicle. The captures and capabilities still come from the new cut.
-func (p *preparedCut) retainChargerSettings(result *eebusruntime.LensResult, applied appliedResource, captured *capturedFacts, retainedChargers map[string]struct{}) {
-	id := result.ResourceID
-	if _, observationOnly := p.observationOnly[id]; !observationOnly || !applied.settingsAdmitted ||
-		applied.asset != p.assets[id] || !captured.holdsResource(applied.asset, id) {
+// holdChargerSettings keeps the controls of a point and its vehicle announced
+// while the source of their station is omitted. The cut does not state the
+// station link, so chargerOutputSession refuses every write to them.
+func (p *preparedCut) holdChargerSettings(result eebusruntime.LensResult, applied appliedResource, retainedChargers map[string]struct{}) {
+	id, charger := result.ResourceID, result.ResourceID
+	if result.Family == "ev" && result.ContainsCited && result.ParentResourceID == applied.parent {
+		charger = applied.parent
+	}
+	_, observationOnly := p.observationOnly[id]
+	_, retained := retainedChargers[charger]
+	if !observationOnly || !retained || applied.asset != p.assets[id] {
 		return
 	}
-	switch result.Family {
-	case "charger":
-		if _, retained := retainedChargers[id]; !retained {
-			return
-		}
-	case "ev":
-		if _, retained := retainedChargers[applied.parent]; !retained || !result.ContainsCited ||
-			result.ParentResourceID != applied.parent || p.vehicles[id].connector != applied.vehicleConnector {
-			return
-		}
-		if _, observationOnly := p.observationOnly[applied.parent]; observationOnly {
-			return
-		}
-		for phase, asset := range p.vehiclePhaseAssets[id] {
-			if applied.vehiclePhaseAssets[phase] != asset {
-				delete(p.vehiclePhaseAssets[id], phase)
-				continue
-			}
-			p.assets[phase] = asset
-		}
-	default:
-		return
+	if p.heldSettings == nil {
+		p.heldSettings = map[string]operations.Capture{}
 	}
-	snapshot := captured.snapshots[applied.asset]
-	result.Operations = operationsFor(id, snapshot.Services, snapshot.Capabilities)
-	delete(p.observationOnly, id)
+	maps.Copy(p.heldSettings, applied.settings)
+}
+
+// chargerOutputSession answers for the held controls of the cut being served
+// and leaves every other resource to the retained session.
+type chargerOutputSession struct {
+	retainedOutputSession
+	settings *atomic.Pointer[map[string]operations.Capture]
+}
+
+func (o *Output) chargerSession(session retainedOutputSession) chargerOutputSession {
+	served := chargerOutputSession{retainedOutputSession: session}
+	o.withState(func(state *feedState) { served.settings = &state.heldSettings })
+	return served
+}
+
+func (s chargerOutputSession) held(resource string) (operations.Capture, bool) {
+	settings := s.settings.Load()
+	if settings == nil {
+		return operations.Capture{}, false
+	}
+	capture, ok := (*settings)[resource]
+	return capture, ok
+}
+
+func heldSettingOutcome() operations.Outcome {
+	return operations.Outcome{
+		Result: operations.RouteResultUnknown, Report: operations.ReportUnknown, Reply: operations.ReplyNACK,
+		Delivery: operation.DeliveryNotSent, Held: true, Reason: settingTargetReason,
+	}
+}
+
+func (s chargerOutputSession) PowerLimitFor(resource string, use operations.UseCase) (operations.Capture, func(operations.LimitWrite, time.Time) (operations.Outcome, error)) {
+	capture, held := s.held(resource)
+	if !held {
+		return s.retainedOutputSession.PowerLimitFor(resource, use)
+	}
+	return capture, func(operations.LimitWrite, time.Time) (operations.Outcome, error) {
+		return heldSettingOutcome(), nil
+	}
+}
+
+func (s chargerOutputSession) PowerLimitOwnerFor(resource string, use operations.UseCase) (context.Context, string, func(context.Context, operations.LimitWrite) (operations.Outcome, error)) {
+	capture, held := s.held(resource)
+	if !held {
+		return s.retainedOutputSession.PowerLimitOwnerFor(resource, use)
+	}
+	owner, ok := capture.PowerLimitOwnerKey(resource, use)
+	if !ok {
+		return nil, "", nil
+	}
+	return s.ctx, owner, func(context.Context, operations.LimitWrite) (operations.Outcome, error) {
+		return heldSettingOutcome(), nil
+	}
+}
+
+func (s chargerOutputSession) VehicleFor(lens *eebusruntime.LensResult) ([]vehicleFact, map[string]string, string, bool, settingFeed) {
+	facts, phases, connector, partial, feed := s.retainedOutputSession.VehicleFor(lens)
+	if feed == nil {
+		return facts, phases, connector, partial, nil
+	}
+	return facts, phases, connector, partial, func(resource string) (semdriver.ScopedOperations, operations.Capture, settingWrite) {
+		capture, held := s.held(resource)
+		if !held {
+			return feed(resource)
+		}
+		return s.port, capture, func(context.Context, semreg.DefinitionRef, []semreg.TypedField, operations.Budget, string, string) (operations.Outcome, error) {
+			return heldSettingOutcome(), nil
+		}
+	}
 }
 
 // The charger replaces its measurement table on every cut. Carry forward

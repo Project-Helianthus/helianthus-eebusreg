@@ -15,6 +15,7 @@ import (
 
 	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/inbound"
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusservicebridge/hostsession"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/outputpeer"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
@@ -421,6 +422,9 @@ func TestStandaloneChargerVehicleServesMeasurementsWithoutWriteAdmission(t *test
 	}
 }
 
+// TestChargingPointKeepsStationWhenItsSourceIsOmitted keeps the controls of the
+// point and its vehicle announced during the omission, and sends no write that
+// rests on the station link the cut does not state.
 func TestChargingPointKeepsStationWhenItsSourceIsOmitted(t *testing.T) {
 	const pointID, connectorID, vehicleID, phaseID, asset = "point", "connector", "vehicle", "phase-a", "asset-points"
 	node, device := openFeedNodeAndDevice(t, 4711, feedTokenA)
@@ -433,9 +437,11 @@ func TestChargingPointKeepsStationWhenItsSourceIsOmitted(t *testing.T) {
 	t.Cleanup(output.dropState)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	session := newOutputSession(&callBoundSettingPort{})
+	port := &countedSettingPort{}
+	session := newOutputSession(port)
 	session.ctx = ctx
-	binding.RetainSession(retainedOutputSession{retainedSettingSession{session}, ctx}, fallbacks)
+	served := &recordedVehicleSession{chargerOutputSession: output.chargerSession(retainedOutputSession{retainedSettingSession{session}, ctx})}
+	binding.RetainSession(served, fallbacks)
 	station := lensResource("station", kindStation, "asset-station")
 	point := lensResource(pointID, kindEVSE, asset)
 	standalone := lensResource("standalone", kindEVSE, asset)
@@ -535,9 +541,9 @@ func TestChargingPointKeepsStationWhenItsSourceIsOmitted(t *testing.T) {
 			}
 			entity := publicationEntity(t, device, binding.EntityAddress("point"))
 			requirePublicationData(t, entity.FeatureOfTypeAndRole(model.FeatureTypeTypeMeasurement, model.RoleTypeServer), float64(cut.power))
-			wantWrite := cut.linked || cut.omitted
-			if got := node.HasUseCaseSupport(binding.EntityAddress(pointID), model.UseCaseActorTypeControllableSystem, model.UseCaseNameTypeLimitationOfPowerConsumption); got != wantWrite {
-				t.Errorf("Limitation of Power Consumption advertised = %t, want %t", got, wantWrite)
+			wantControl, wantWrite := cut.linked || cut.omitted, cut.linked
+			if got := node.HasUseCaseSupport(binding.EntityAddress(pointID), model.UseCaseActorTypeControllableSystem, model.UseCaseNameTypeLimitationOfPowerConsumption); got != wantControl {
+				t.Errorf("Limitation of Power Consumption advertised = %t, want %t", got, wantControl)
 			}
 			for _, id := range []string{pointID, vehicleID, phaseID} {
 				_, capture, write := session.SettingFor(id)
@@ -552,8 +558,27 @@ func TestChargingPointKeepsStationWhenItsSourceIsOmitted(t *testing.T) {
 				return function.Function != nil && *function.Function == model.FunctionTypeLoadControlLimitListData &&
 					function.PossibleOperations != nil && function.PossibleOperations.Write != nil
 			})
-			if phaseWrite != wantWrite {
-				t.Errorf("vehicle advertises writable phase limits = %t, want %t", phaseWrite, wantWrite)
+			if phaseWrite != wantControl {
+				t.Errorf("vehicle advertises writable phase limits = %t, want %t", phaseWrite, wantControl)
+			}
+			for name, write := range servedChargerWrites(served, pointID, phaseID) {
+				if (write != nil) != wantControl {
+					t.Errorf("%s has a handler = %t, want %t", name, write != nil, wantControl)
+				}
+				if write == nil {
+					continue
+				}
+				before := port.calls.Load()
+				outcome, err := write()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if sent := port.calls.Load() - before; (sent == 1) != wantWrite || (outcome.Reply == operations.ReplyACK) != wantWrite {
+					t.Errorf("%s reached the owner %d times with outcome %+v, want dispatch %t", name, sent, outcome, wantWrite)
+				}
+				if !wantWrite && !outcome.Held {
+					t.Errorf("%s was refused without being held: %+v", name, outcome)
+				}
 			}
 		})
 	}
