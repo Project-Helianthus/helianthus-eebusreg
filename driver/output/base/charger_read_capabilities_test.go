@@ -6,7 +6,9 @@ import (
 	"maps"
 	"slices"
 	"testing"
+	"time"
 
+	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/inbound"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
@@ -325,4 +327,58 @@ func TestChargerReadNamesItsScopeAndChargingPoint(t *testing.T) {
 			seen[read.InstanceID] = scope[0] + "/" + scope[1]
 		}
 	}
+}
+
+// awaitStation publishes the station right after a new notification of the peer
+// and waits until the reader keeps want. The registry evaluates every reading at
+// each commit and drops one of the peer after two seconds, so a commit on a slow
+// machine can come too late. Such an attempt starts again from the previous
+// counters: only its last commit, the one of the station, can lead to want.
+func (site *observationSite) awaitStation(t *testing.T, reader *observationReader, binding *eebusruntime.OutputBinding,
+	want map[string][]peerMeasurement, powers []string, energy map[string]string,
+) {
+	t.Helper()
+	before := site.energy
+	for deadline := time.Now().Add(observationDeadline / 3); ; {
+		site.publishPeer(t, powers...)
+		site.publishStation(t, energy)
+		got, kept := reader.keeps(t, binding, want)
+		if kept {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the reader got %v, want %v", got, want)
+		}
+		site.publishStation(t, before)
+	}
+}
+
+func (reader *observationReader) readAll(t *testing.T, binding *eebusruntime.OutputBinding, want map[string][]peerMeasurement) map[string][]peerMeasurement {
+	t.Helper()
+	got := map[string][]peerMeasurement{}
+	for id := range want {
+		got[id] = reader.read(t, binding.EntityAddress(id))
+	}
+	return got
+}
+
+// keeps reports that want is served for one second without a break. The output
+// writes one resource after the other, so a single match can be a state between
+// two of them.
+func (reader *observationReader) keeps(t *testing.T, binding *eebusruntime.OutputBinding, want map[string][]peerMeasurement) (map[string][]peerMeasurement, bool) {
+	t.Helper()
+	var got map[string][]peerMeasurement
+	var since time.Time
+	for deadline := time.Now().Add(observationDeadline / 6); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		got = reader.readAll(t, binding, want)
+		switch {
+		case !maps.EqualFunc(got, want, slices.Equal[[]peerMeasurement]):
+			since = time.Time{}
+		case since.IsZero():
+			since = time.Now()
+		case time.Since(since) >= time.Second:
+			return got, true
+		}
+	}
+	return got, false
 }
