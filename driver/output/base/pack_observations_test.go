@@ -354,10 +354,9 @@ func (input *packReadFailure) RetrieveLens(ctx context.Context, ref graph.CutRef
 	return *input.page, nil
 }
 
-// A pack whose lens cannot be read, or answers without the pack, keeps its own
-// values and leaves the settings and values of every other resource to the new
-// cut. Only a cut that no longer lists the pack, or an answer that lists it
-// without a reading, withdraws it.
+// An unavailable energy lens preserves prior energy readings while the peer
+// can still read new composition temperatures. Every cut keeps the sibling
+// pack and room setting independent of that failure.
 func TestPackReadFailureKeepsUnrelatedSettings(t *testing.T) {
 	const failing, sibling, unread = "resource:pack-a", "resource:pack-b", "battery pack lens read failed"
 	thermal := semreg.PackRef{ID: "helianthus.pack.thermal", Version: "1.0.0"}
@@ -386,17 +385,21 @@ func TestPackReadFailureKeepsUnrelatedSettings(t *testing.T) {
 		failing, sibling    float64
 		silent, unlisted    bool
 		withdrawn           bool
+		temperature         int
+		wantTemperature     int
+		unknownCurrent      bool
 	}{
 		{name: "first reply without the pack", current: "3", reply: withoutPack, note: unread, sibling: 3},
-		{name: "read", current: "4", failing: 4, sibling: 4},
-		{name: "read error", current: "5", err: errors.New("synthetic pack read failure"), note: unread, failing: 4, sibling: 5},
-		{name: "read again", current: "6", failing: 6, sibling: 6},
-		{name: "page of another cut", current: "7", cut: cutRef("pack-other", graph.CutComplete).CutID, note: unread, failing: 6, sibling: 7},
-		{name: "reply without the pack", current: "8", reply: withoutPack, note: unread, failing: 6, sibling: 8},
-		{name: "reply with a pack that is not current", current: "9", reply: notCurrent, note: unread, failing: 6, sibling: 9},
-		{name: "reply with another kind", current: "11", reply: otherKind, note: unread, failing: 6, sibling: 11},
-		{name: "reply without resources", current: "12", reply: []graph.LensResource{}, note: unread, failing: 6, sibling: 12},
-		{name: "refreshed", current: "13", failing: 13, sibling: 13},
+		{name: "read", current: "4", failing: 4, sibling: 4, temperature: 24, wantTemperature: 24},
+		{name: "read error", current: "5", err: errors.New("synthetic pack read failure"), note: unread, failing: 4, sibling: 5, temperature: 25, wantTemperature: 25},
+		{name: "read again", current: "6", failing: 6, sibling: 6, temperature: 26, wantTemperature: 26},
+		{name: "page of another cut", current: "7", cut: cutRef("pack-other", graph.CutComplete).CutID, note: unread, failing: 6, sibling: 7, wantTemperature: 26},
+		{name: "reply without the pack", current: "8", reply: withoutPack, note: unread, failing: 6, sibling: 8, temperature: 28, wantTemperature: 28},
+		{name: "reply with a pack that is not current", current: "9", reply: notCurrent, note: unread, failing: 6, sibling: 9, wantTemperature: 28},
+		{name: "reply with another kind", current: "11", reply: otherKind, note: unread, failing: 6, sibling: 11, wantTemperature: 28},
+		{name: "reply without resources", current: "12", reply: []graph.LensResource{}, note: unread, failing: 6, sibling: 12, wantTemperature: 28},
+		{name: "refreshed", current: "13", failing: 13, sibling: 13, temperature: 33, wantTemperature: 33},
+		{name: "valid page omits current", current: "13", silent: true, sibling: 13, temperature: 34, wantTemperature: 34, unknownCurrent: true},
 		{name: "pack without a reading", current: "14", silent: true, sibling: 14, withdrawn: true},
 		{name: "reading returned", current: "15", failing: 15, sibling: 15},
 		{name: "pack no longer listed", current: "16", unlisted: true, sibling: 16, withdrawn: true},
@@ -417,6 +420,10 @@ func TestPackReadFailureKeepsUnrelatedSettings(t *testing.T) {
 			page.Resources = page.Resources[1:]
 		}
 		input.setLens(ref, lensHierarchy, page)
+		if step.temperature != 0 {
+			kelvin := strconv.Itoa(27315 + step.temperature*100)
+			page.Facts = []graph.LensFact{packLensFact(failing, "storage.temperature.pack", kelvin, -2, "unit.kelvin")}
+		}
 		input.setLens(ref, lensComposition, page)
 		input.page, input.err = nil, step.err
 		if step.err == nil {
@@ -455,13 +462,18 @@ func TestPackReadFailureKeepsUnrelatedSettings(t *testing.T) {
 		if reason.Note != step.note || withdrawn(reason, failing) != step.withdrawn {
 			t.Fatalf("%s: reason %+v, want note %q and withdrawal %t", step.name, reason, step.note, step.withdrawn)
 		}
-		want := map[string]float64{sibling: step.sibling}
+		want := map[string][]packReading{sibling: {{scope: "dcCurrent", unit: "A", value: step.sibling}}}
 		present := output.binding.EntityPresent(failing)
-		if present != (step.failing != 0) {
+		if present != (step.failing != 0 || step.wantTemperature != 0) {
 			t.Fatalf("%s: pack is served: %t", step.name, present)
 		}
 		if present {
-			want[failing] = step.failing
+			if step.failing != 0 || step.unknownCurrent {
+				want[failing] = append(want[failing], packReading{scope: "dcCurrent", unit: "A", value: step.failing, unknown: step.unknownCurrent})
+			}
+			if step.wantTemperature != 0 {
+				want[failing] = append(want[failing], packReading{scope: "componentTemperature", unit: "degC", value: float64(step.wantTemperature)})
+			}
 			got := output.binding.EntityAddress(failing)
 			if address == "" {
 				address = got
@@ -470,10 +482,51 @@ func TestPackReadFailureKeepsUnrelatedSettings(t *testing.T) {
 				t.Fatalf("%s: pack moved from %s to %s", step.name, address, got)
 			}
 		}
-		for id, value := range want {
+		for id, readings := range want {
 			entity := publicationEntity(t, device, output.binding.EntityAddress(id))
-			requireReadings(t, step.name+" "+id, peer.readings(t, entity), []packReading{{scope: "dcCurrent", unit: "A", value: value}})
+			requireReadings(t, step.name+" "+id, peer.readings(t, entity), readings)
 		}
+	}
+}
+
+func TestPackTemperatureOnlyWhenEnergyReadFails(t *testing.T) {
+	const pack = "resource:temperature-only-pack"
+	input := &packReadFailure{feedScript: newFeedScript(graph.CutRef{}), pack: pack}
+	node, device := openFeedNodeAndDevice(t, 4711, feedTokenA)
+	binding := newFeedBinding(t, t.TempDir(), node)
+	output := New(binding, true, nil)
+	t.Cleanup(output.dropState)
+	session := newOutputSession(nil)
+	peer := newPackPeer(device)
+	for _, step := range []struct {
+		name, kelvin string
+		celsius      float64
+		energy       bool
+	}{
+		{name: "discover during failure", kelvin: "29815", celsius: 25},
+		{name: "refresh during failure", kelvin: "29915", celsius: 26},
+		{name: "restore energy page", kelvin: "30015", celsius: 27, energy: true},
+	} {
+		ref := cutRef(step.name, graph.CutComplete)
+		page := graph.LensResult{Cut: ref, Resources: []graph.LensResource{lensResource(pack, batteryPackKind, "asset-a")}}
+		input.setLens(ref, lensHierarchy, page)
+		energy := page
+		energy.Facts = []graph.LensFact{packLensFact(pack, packCurrent, "4", 0, "unit.ampere")}
+		input.setLens(ref, lensEnergy, energy)
+		page.Facts = []graph.LensFact{packLensFact(pack, "storage.temperature.pack", step.kelvin, -2, "unit.kelvin")}
+		input.setLens(ref, lensComposition, page)
+		input.err = nil
+		if !step.energy {
+			input.err = errors.New("synthetic pack read failure")
+		}
+		if err := output.applyCut(context.Background(), input, semdriver.SemanticCut{Ref: ref}, session, true); err != nil {
+			t.Fatalf("%s: applying the cut returned %v", step.name, err)
+		}
+		want := []packReading{{scope: "componentTemperature", unit: "degC", value: step.celsius}}
+		if step.energy {
+			want = append([]packReading{{scope: "dcCurrent", unit: "A", value: 4}}, want...)
+		}
+		requirePacks(t, &packRun{binding: binding, device: device}, peer, map[string][]packReading{pack: want})
 	}
 }
 

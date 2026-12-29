@@ -9,13 +9,16 @@ import (
 	"github.com/Project-Helianthus/helianthus-semreg/semreg/v1/graph"
 )
 
-const batteryPackKind = "resource.battery_pack"
+const (
+	batteryPackKind = "resource.battery_pack"
+	packTemperature = "storage.temperature.pack"
+)
 
 var packMeasurements = []semreg.DefinitionID{
 	"storage.state.soc", "storage.state.soh", "storage.state.cycle_count",
 	"storage.pack.power", "storage.pack.current", "storage.pack.voltage",
 	"storage.energy.remaining", "storage.energy.usable_capacity", "storage.energy.charged", "storage.energy.discharged",
-	"storage.temperature.pack",
+	packTemperature,
 }
 
 // readPackObservations adds one result for each pack with an observation of its
@@ -33,17 +36,18 @@ func (p *preparedCut) readPackObservations(ctx context.Context, input semdriver.
 		if err != nil && ctx.Err() != nil {
 			return err
 		}
-		if err != nil || !sameCut(ref, page.Cut) || resourceKinds(currentResources(page.Resources, nil))[id] != batteryPackKind {
-			// The composition lens lists this pack in the cut, so an answer
-			// without it says nothing about its readings. Discarding the cut
-			// would leave unrelated devices without their settings. This pack
-			// alone keeps what it served before.
-			p.note, p.seen[id] = "battery pack lens read failed", struct{}{}
-			continue
+		energyUnavailable := err != nil || !sameCut(ref, page.Cut) || resourceKinds(currentResources(page.Resources, nil))[id] != batteryPackKind
+		measurements := packMeasurements
+		if energyUnavailable {
+			// Keep earlier energy readings and qualify temperature against the
+			// pack from the accepted cut, independently of the failed page.
+			p.note = "battery pack lens read failed"
+			page = graph.LensResult{Resources: []graph.LensResource{resource}}
+			measurements = []semreg.DefinitionID{packTemperature}
 		}
 		omissions := omissionsOf(append(slices.Clone(cuts), page.Cut)...)
-		incomplete := p.partial || len(omissions) != 0
-		selected := selectPackFacts(page, id, facts, omissionSet(omissions))
+		incomplete := energyUnavailable || p.partial || len(omissions) != 0
+		selected := selectPackFacts(page, id, facts, omissionSet(omissions), measurements)
 		if len(selected) == 0 {
 			if incomplete {
 				p.seen[id] = struct{}{}
@@ -63,10 +67,10 @@ func (p *preparedCut) readPackObservations(ctx context.Context, input semdriver.
 
 // selectPackFacts keeps the pack's measurements from its energy page and from
 // the diagnostic facts of the composition lens.
-func selectPackFacts(page graph.LensResult, pack string, facts []graph.LensFact, omitted map[string]struct{}) []graph.LensFact {
+func selectPackFacts(page graph.LensResult, pack string, facts []graph.LensFact, omitted map[string]struct{}, measurements []semreg.DefinitionID) []graph.LensFact {
 	page.Facts = appendFacts(slices.Clone(page.Facts), facts)
 	var selected []graph.LensFact
-	for _, element := range packMeasurements {
+	for _, element := range measurements {
 		row := outputEnergyFact{storagePack, element, "storage.dimension.pack"}
 		selected = append(selected, row.selectFacts(page, pack, batteryPackKind, omitted)...)
 	}
