@@ -203,6 +203,97 @@ func TestUnlinkedChargerIsReadFromItsOwnEntry(t *testing.T) {
 	}
 }
 
+func TestChargingPointKeepsStationWhenItsSourceIsOmitted(t *testing.T) {
+	node, device := openFeedNodeAndDevice(t, 4711, feedTokenA)
+	binding := newFeedBinding(t, t.TempDir(), node)
+	output := New(binding, true, nil)
+	t.Cleanup(output.dropState)
+	session := newOutputSession(nil)
+	station := lensResource("station", kindStation, "asset-station")
+	point := lensResource("point", kindEVSE, "asset-points")
+	standalone := lensResource("standalone", kindEVSE, "asset-points")
+
+	for _, cut := range []struct {
+		name    string
+		omitted bool
+		linked  bool
+		power   int
+	}{
+		{name: "linked", linked: true, power: 3711},
+		{name: "station source omitted", omitted: true, power: 4200},
+		{name: "station source restored", linked: true, power: 4500},
+		{name: "link removed", power: 4857},
+	} {
+		t.Run(cut.name, func(t *testing.T) {
+			ref := cutRef(cut.name, graph.CutComplete)
+			pointPage := chargingPointPage(point, cut.power)
+			feed := chargerEntryFeed{points: map[semreg.ResourceID]graph.LensResult{point.Resource.ResourceID: pointPage}}
+			pointSnapshot := semreg.Snapshot{AssetID: point.AssetID, Resources: []semreg.Resource{point.Resource}}
+			if cut.omitted {
+				ref.Completeness = graph.CutPartial
+				ref.NotIncluded = oneGap(string(station.AssetID), graph.NotIncludedSourceUnavailable)
+				pointSnapshot.Resources = append(pointSnapshot.Resources, standalone.Resource)
+				feed.points[standalone.Resource.ResourceID] = chargingPointPage(standalone, 2950)
+			}
+			feed.feedScript = newFeedScript(ref)
+			snapshots := []semreg.Snapshot{pointSnapshot}
+			if !cut.omitted {
+				roots := graph.LensResult{Cut: ref, Resources: []graph.LensResource{station}}
+				if cut.linked {
+					roots.Resources = append(roots.Resources, point)
+					roots.Facts = pointPage.Facts
+					roots.Relations = []graph.LensRelation{containsRelation("station", "point", string(station.AssetID))}
+				}
+				feed.setLens(ref, lensHierarchy, roots)
+				snapshots = append(snapshots, semreg.Snapshot{AssetID: station.AssetID, Resources: []semreg.Resource{station.Resource}})
+			}
+			if err := output.applyCut(context.Background(), feed, semdriver.SemanticCut{Ref: ref, Snapshots: snapshots}, session, true); err != nil {
+				t.Fatal(err)
+			}
+			if cut.omitted {
+				if !binding.EntityPresent("standalone") || binding.ParentAddress("standalone") != "" {
+					t.Error("new charging point without a stated parent must be served at the top level")
+				}
+			}
+			wantParent := ""
+			if cut.linked || cut.omitted {
+				wantParent = binding.EntityAddress("station")
+				if !binding.EntityPresent("station") || !node.NestedUnder(binding.EntityAddress("point"), wantParent) {
+					t.Error("charging point is not nested under its station on the node")
+				}
+			}
+			if got := binding.ParentAddress("point"); got != wantParent {
+				t.Errorf("charging point parent %q, want %q", got, wantParent)
+			}
+			entity := publicationEntity(t, device, binding.EntityAddress("point"))
+			requirePublicationData(t, entity.FeatureOfTypeAndRole(model.FeatureTypeTypeMeasurement, model.RoleTypeServer), float64(cut.power))
+		})
+	}
+}
+
+type chargerEntryFeed struct {
+	*feedScript
+	points map[semreg.ResourceID]graph.LensResult
+}
+
+func (feed chargerEntryFeed) RetrieveLens(ctx context.Context, ref graph.CutRef, request graph.LensRequest) (graph.LensResult, error) {
+	if page, ok := feed.points[request.Entry.Resource]; ok && (request.Lens == lensHierarchy || request.Lens == lensComposition) {
+		page.Cut = ref
+		return page, nil
+	}
+	return feed.feedScript.RetrieveLens(ctx, ref, request)
+}
+
+func chargingPointPage(point graph.LensResource, power int) graph.LensResult {
+	fact := powerFact(string(point.Resource.ResourceID), "", strconv.Itoa(power), string(evsePack.Version))
+	fact.AssetID = point.AssetID
+	fact.Definition.ID = chargerTotalPower
+	fact.Key = semreg.FactKey{PackID: evsePack.ID, PackVersion: evsePack.Version, FactID: chargerTotalPower,
+		Dimensions: []semreg.Dimension{{ID: "evse.dimension.evse", Value: textValue(string(point.Resource.ResourceID))}},
+	}
+	return graph.LensResult{Resources: []graph.LensResource{point}, Facts: []graph.LensFact{fact}}
+}
+
 // TestUnlinkedChargerOfAnotherCutAppliesNothing answers the read of the
 // charging point from another cut.
 func TestUnlinkedChargerOfAnotherCutAppliesNothing(t *testing.T) {

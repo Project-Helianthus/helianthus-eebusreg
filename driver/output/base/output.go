@@ -788,7 +788,16 @@ func (o *Output) retireReadings(prepared *preparedCut, captured *capturedFacts) 
 			if captured.holdsResource(prepared.assets[result.ResourceID], result.ResourceID) {
 				prepared.captured[result.ResourceID] = struct{}{}
 			}
-			prepared.readings[result.ResourceID] = retireResult(result, state.applied[result.ResourceID].readings, captured, complete)
+			applied := state.applied[result.ResourceID]
+			if result.Family == "charger" && !result.ContainsCited && prepared.grouping[result.ResourceID] == "" {
+				// A point can still report readings when its station source is omitted.
+				parent := state.applied[applied.parent]
+				if parent.family == "charger" && omissionHas(prepared.omissions, parent.asset) &&
+					o.binding != nil && o.binding.ParentAddress(result.ResourceID) != "" {
+					result.RetainParent = true
+				}
+			}
+			prepared.readings[result.ResourceID] = retireResult(result, applied.readings, captured, complete)
 		}
 		absent := make([]string, 0, len(state.applied))
 		for id := range state.applied {
