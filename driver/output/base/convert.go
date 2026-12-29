@@ -65,14 +65,13 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 	if err != nil {
 		return preparedCut{omissions: omissions}, err
 	}
-	partial := ref.Completeness == graph.CutPartial
 	prepared := preparedCut{
 		grouping:  map[string]string{},
 		vehicles:  map[string]vehicleCut{},
 		assets:    map[string]string{},
 		seen:      map[string]struct{}{},
 		omissions: omissions,
-		partial:   partial,
+		partial:   ref.Completeness == graph.CutPartial,
 	}
 	inverterPages, err := prepared.readInverterEnergy(ctx, input, ref, cuts, currentResources(body.resources, omissionSet(omissions)))
 	if err != nil {
@@ -93,7 +92,7 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 	kinds := resourceKinds(body.resources)
 	current := currentResources(body.resources, omitted)
 	parentKinds := resourceKinds(current)
-	observationsComplete := !partial && len(omitted) == 0
+	observationsComplete := !prepared.partial && len(omitted) == 0
 	var drafts []draft
 	for _, resource := range current {
 		kind := string(resource.Resource.Kind)
@@ -121,6 +120,9 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 	relations := currentRelations(body.relations, parentKinds, omitted)
 	energyByEVSE, err := readOutputEnergy(ctx, input, ref, cuts, drafts, kinds, parentKinds, relations, omitted, inverterPages, &prepared)
 	if err != nil {
+		return preparedCut{omissions: prepared.omissions}, err
+	}
+	if err := prepared.readPackObservations(ctx, input, ref, cuts, current, body.facts, enabled); err != nil {
 		return preparedCut{omissions: prepared.omissions}, err
 	}
 	batteryHierarchyComplete := observationsComplete
@@ -175,7 +177,7 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 		}
 		prepared.grouping[result.ResourceID] = grouping
 		prepared.assets[result.ResourceID] = item.asset
-		result.LensAdmitted = item.kind != "resource.vehicle" || partial || cited
+		result.LensAdmitted = item.kind != "resource.vehicle" || prepared.partial || cited
 		if result.LensAdmitted {
 			prepared.seen[result.ResourceID] = struct{}{}
 		}
@@ -327,7 +329,7 @@ func convertDraft(item draft, parent string, cited, enabled bool, phases map[str
 			continue
 		}
 		candidate := promotedCandidate(fact)
-		energyMeasurement := fact.Definition.ID != "" && fact.Definition.ID == energyRow.element
+		energyMeasurement := item.kind == batteryPackKind || fact.Definition.ID != "" && fact.Definition.ID == energyRow.element
 		if energyMeasurement && candidate != nil && effectiveFreshness(fact, candidate) == semreg.FreshnessExpired {
 			candidate = nil
 		}

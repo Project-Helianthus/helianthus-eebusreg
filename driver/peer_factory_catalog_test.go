@@ -91,6 +91,7 @@ var inboundMappingRows = []inboundMappingRow{
 	{"EV", "currentPerPhase", "evse.ac.current", ""},
 	{"EV", "voltagePerPhase", "evse.ac.voltage", ""},
 	{"EV", "energyCharged", "evse.energy.session", ""},
+	{"EV", "phasesConnected", "evse.ac.connected_phases", ""},
 	{"EV", "stateOfCharge", "evse.vehicle.state_of_charge", ""},
 	{"EV", "nominalCapacity", "evse.vehicle.battery_capacity", ""},
 	{"EV", "stateOfHealth", "evse.vehicle.state_of_health", ""},
@@ -139,6 +140,7 @@ var inboundMappingRows = []inboundMappingRow{
 
 var canonicalCatalogElements = []canonicalElement{
 	{"evse.ac.active_power", "pack", "helianthus.pack.evse", "1.0.0", "1.0.0"},
+	{"evse.ac.connected_phases", "pack", "helianthus.pack.evse", "1.0.0", "1.0.0"},
 	{"evse.ac.current", "pack", "helianthus.pack.evse", "1.0.0", "1.0.0"},
 	{"evse.ac.frequency", "pack", "helianthus.pack.evse", "1.0.0", "1.0.0"},
 	{"evse.ac.total_active_power", "pack", "helianthus.pack.evse", "1.0.0", "1.0.0"},
