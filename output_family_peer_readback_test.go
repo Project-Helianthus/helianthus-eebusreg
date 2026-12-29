@@ -466,6 +466,17 @@ type familyMeasurementReadback struct {
 
 func assertFamilyMeasurements(t *testing.T, peer *vehicleReader, placements map[string]familyPlacement) []familyMeasurementReadback {
 	t.Helper()
+	if path := placements["resource:family-string"].wire; len(path) != 0 {
+		functions := advertisedFunctions(t, peer, path)
+		if names := advertisedNames(functions); !slices.Equal(names, pvStringFunctions) {
+			t.Errorf("family string advertises %v, want %v", names, pvStringFunctions)
+		}
+		for name, function := range functions {
+			if !function.read || function.write {
+				t.Errorf("family string advertises %s as %+v", name, function)
+			}
+		}
+	}
 	var readback []familyMeasurementReadback
 	for _, expected := range []struct {
 		resource, scope, unit string

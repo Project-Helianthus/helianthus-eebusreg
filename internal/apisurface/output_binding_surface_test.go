@@ -46,7 +46,7 @@ func TestOutputBindingSurfaceIsClosed(t *testing.T) {
 		"func OutputBinding.ServerFeatures":      "func (*OutputBinding) ServerFeatures(string) []string",
 		"func OutputBinding.ServiceCount":        "func (*OutputBinding) ServiceCount() int",
 		"func OutputBinding.Withdraw":            "func (*OutputBinding) Withdraw(string) error",
-		"type LensFact":                          "type LensFact struct{ Element string; Phase string; Connector string; Value LensValue; Unit string; Quality LensQuality }",
+		"type LensFact":                          "type LensFact struct{ Element string; Phase string; Connector string; Pack string; Value LensValue; Unit string; Quality LensQuality }",
 		"type LensMemberSum":                     "type LensMemberSum struct{ Withheld bool; Coefficient string; Exponent int32; Unit string; Reason string; NotIncludedCount int; NotIncluded []LensNotIncluded }",
 		"type LensNotIncluded":                   "type LensNotIncluded struct{ Asset string; Reason string }",
 		"type LensOperation":                     "type LensOperation struct{ Name string; Unit string; OwnCapability bool; Converted bool }",

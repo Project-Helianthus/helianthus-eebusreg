@@ -315,23 +315,31 @@ func (n *OutputNode) AddEntity(kind, address, parent string) error {
 		}
 		return nil
 	}
+	entity, err := n.newEntityLocked(kind, address, parent)
+	if err != nil {
+		return err
+	}
+	entity.Device().AddEntity(entity)
+	n.byLetter[address] = entity
+	return nil
+}
+
+// newEntityLocked builds an entity the local device does not know yet.
+func (n *OutputNode) newEntityLocked(kind, address, parent string) (spineapi.EntityLocalInterface, error) {
 	device := n.device()
 	spineType, ok := spineEntityType(kind)
 	if device == nil || !ok {
-		return errOutputNode
+		return nil, errOutputNode
 	}
 	entityAddress, err := n.entityAddress(device, address, parent)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	timeout := time.Duration(0)
 	if n.service.Configuration() != nil {
 		timeout = n.service.Configuration().HeartbeatTimeout()
 	}
-	entity := spine.NewEntityLocal(device, spineType, entityAddress, timeout)
-	device.AddEntity(entity)
-	n.byLetter[address] = entity
-	return nil
+	return spine.NewEntityLocal(device, spineType, entityAddress, timeout), nil
 }
 
 // RemoveEntity removes an added entity from the local device, including its

@@ -30,8 +30,19 @@ type fact = struct {
 // supplied as unknown replaces its previous value with an unknown, using the
 // error state for measurements. The returned losses are SemReg element IDs for
 // supplied facts that could not be published as known values.
+//
+// For resource.battery_pack it publishes the measurements alone, on an entity
+// from OutputNode.PrepareBatteryPack. The surface is that entity itself before it
+// is added, and the node afterwards. It announces no use case, because a pack is
+// not the battery that Monitoring of Battery describes.
 func Serve(surface any, address, resourceKind string, facts []fact) ([]string, error) {
 	node, entity := resolveEntity(surface, address)
+	if resourceKind == "resource.battery_pack" {
+		if prepared, ok := surface.(spineapi.EntityLocalInterface); ok {
+			entity = prepared
+		}
+		return servePack(entity, facts)
+	}
 	if resourceKind != "resource.battery" || entity == nil || entity.EntityType() != model.EntityTypeTypeBattery || inverterVariant(parentOf(entity)) == "" {
 		return nil, errors.New("existing battery hierarchy is unavailable")
 	}
@@ -46,13 +57,25 @@ func Serve(surface any, address, resourceKind string, facts []fact) ([]string, e
 		return nil, err
 	}
 	var losses []string
-	if err := publishMeasurements(entity, facts, &losses); err != nil {
+	if err := publishMeasurements(entity, "", facts, &losses); err != nil {
 		return losses, err
 	}
 	if err := publishMetadata(entity, facts, &losses); err != nil {
 		return losses, err
 	}
 	return losses, nil
+}
+
+// servePack needs the servers the node gave the pack before announcing it. A
+// server added here would never be announced to a subscribed peer.
+func servePack(entity spineapi.EntityLocalInterface, facts []fact) ([]string, error) {
+	if entity == nil || entity.EntityType() != model.EntityTypeTypeBattery || parentOf(entity) != nil ||
+		serverFeature(entity, model.FeatureTypeTypeMeasurement) == nil || serverFeature(entity, model.FeatureTypeTypeElectricalConnection) == nil {
+		return nil, errors.New("existing battery pack entity is unavailable")
+	}
+	var losses []string
+	err := publishMeasurements(entity, "battery pack", facts, &losses)
+	return losses, err
 }
 
 func resolveEntity(surface any, address string) (*eebusfacade.OutputNode, spineapi.EntityLocalInterface) {
