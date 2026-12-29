@@ -1,1 +1,1 @@
-An eeBUS instance key that is longer than 128 characters or is not valid UTF-8 is refused when the instance is planned, because such an instance could not have a Portal page.
+Planning and construction retain the original eeBUS instance key. The Portal page uses a derived contributor ID for keys longer than 128 Unicode code points, keys with invalid UTF-8, and keys already in the derived ID format.
