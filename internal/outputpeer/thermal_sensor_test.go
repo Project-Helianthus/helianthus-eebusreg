@@ -56,25 +56,30 @@ type thermalSender struct {
 	subs    *session.Instance
 	hub     *hub.Hub
 	ski     string
-	opened  chan string
-	closed  chan string
+
+	mu   sync.Mutex
+	link *thermalLink
+}
+
+// thermalLink is one SHIP data link of the sender to the receiver.
+type thermalLink struct {
+	ski      string
+	opened   time.Time
+	ended    chan struct{}
+	receiver func() shipapi.ShipConnectionDataReaderInterface
 
 	readsMu sync.Mutex
 	reads   map[string]bool
 }
 
-type thermalLink struct {
-	sender   *thermalSender
-	receiver func() shipapi.ShipConnectionDataReaderInterface
-}
-
-func (link thermalLink) HandleShipPayloadMessage(payload []byte) {
+func (link *thermalLink) HandleShipPayloadMessage(payload []byte) {
 	link.receiver().HandleShipPayloadMessage(payload)
-	link.sender.recordRead(payload)
+	link.recordRead(payload)
 }
 
 // recordRead notes the entity whose measurement values the receiver has read.
-func (sender *thermalSender) recordRead(payload []byte) {
+// The sender has answered the read by then.
+func (link *thermalLink) recordRead(payload []byte) {
 	var frame model.Datagram
 	if json.Unmarshal(payload, &frame) != nil || len(frame.Datagram.Payload.Cmd) != 1 {
 		return
@@ -84,34 +89,67 @@ func (sender *thermalSender) recordRead(payload []byte) {
 		frame.Datagram.Payload.Cmd[0].MeasurementListData == nil {
 		return
 	}
-	sender.readsMu.Lock()
-	defer sender.readsMu.Unlock()
-	sender.reads[fmt.Sprint(header.AddressDestination.Entity)] = true
+	link.readsMu.Lock()
+	defer link.readsMu.Unlock()
+	link.reads[fmt.Sprint(header.AddressDestination.Entity)] = true
+}
+
+func (link *thermalLink) hasRead(entity spineapi.EntityLocalInterface) bool {
+	link.readsMu.Lock()
+	defer link.readsMu.Unlock()
+	return link.reads[fmt.Sprint(entity.Address().Entity)]
 }
 
 func (sender *thermalSender) hasRead(entity spineapi.EntityLocalInterface) bool {
-	sender.readsMu.Lock()
-	defer sender.readsMu.Unlock()
-	return sender.reads[fmt.Sprint(entity.Address().Entity)]
+	link := sender.currentLink()
+	return link != nil && link.hasRead(entity)
+}
+
+func (sender *thermalSender) currentLink() *thermalLink {
+	sender.mu.Lock()
+	defer sender.mu.Unlock()
+	return sender.link
+}
+
+// endLink retires the data link to a receiver, if there is one.
+func (sender *thermalSender) endLink(ski string) {
+	sender.mu.Lock()
+	link := sender.link
+	if link == nil || link.ski != ski {
+		sender.mu.Unlock()
+		return
+	}
+	sender.link = nil
+	sender.mu.Unlock()
+	sender.subs.RemoteSKIDisconnected(nil, ski)
+	sender.device.RemoveRemoteDeviceConnection(ski)
+	close(link.ended)
 }
 
 func (sender *thermalSender) SetupRemoteDevice(ski string, writer shipapi.ShipConnectionDataWriterInterface) shipapi.ShipConnectionDataReaderInterface {
 	_ = sender.subs.Trust(ski, true)
-	sender.opened <- ski
 	// Setup sends discovery, so it waits for the first frame of the receiver.
-	return thermalLink{sender, sync.OnceValue(func() shipapi.ShipConnectionDataReaderInterface {
-		return sender.device.SetupRemoteDevice(ski, writer)
-	})}
+	link := &thermalLink{ski: ski, opened: time.Now(), ended: make(chan struct{}), reads: map[string]bool{},
+		receiver: sync.OnceValue(func() shipapi.ShipConnectionDataReaderInterface {
+			return sender.device.SetupRemoteDevice(ski, writer)
+		})}
+	sender.mu.Lock()
+	defer sender.mu.Unlock()
+	sender.link = link
+	return link
 }
 
+// RemoteSKIConnected ends the link that the new connection supersedes: the hub
+// does not report the closure of a superseded connection.
 func (sender *thermalSender) RemoteSKIConnected(ski string) {
+	sender.endLink(ski)
 	sender.subs.RemoteSKIConnected(nil, ski)
 }
 
+// RemoteSKIDisconnected also reports a connection that never became a data link.
 func (sender *thermalSender) RemoteSKIDisconnected(ski string) {
 	sender.subs.RemoteSKIDisconnected(nil, ski)
-	sender.device.RemoveRemoteDeviceConnection(ski)
-	sender.closed <- ski
+	sender.endLink(ski)
 }
 func (*thermalSender) AllowWaitingForTrust(string) bool                                  { return true }
 func (*thermalSender) VisibleRemoteServicesUpdated([]shipapi.RemoteService)              {}
@@ -216,9 +254,9 @@ func thermalPort(t *testing.T, address netip.Addr) netip.AddrPort {
 	return netip.AddrPortFrom(address, port)
 }
 
-func startThermalSender(t *testing.T, interfaceName string, address netip.Addr) *thermalSender {
+// newThermalSender returns a sender without a hub.
+func newThermalSender(t *testing.T, interfaceName string) *thermalSender {
 	t.Helper()
-	const name = "thermal-sender"
 	service, err := eebusfacade.NewPreparedOutputService(eebusfacade.RuntimeConfig{
 		Interface: interfaceName, ListenPort: 4711, ListenAddress: netip.MustParseAddrPort("192.0.2.1:4711"),
 	}, "0123456789abcdef0123456789abcdef")
@@ -228,18 +266,24 @@ func startThermalSender(t *testing.T, interfaceName string, address netip.Addr) 
 	requireThermal(t, err)
 	binding, err := eebusruntime.NewOutputBinding(&thermalOutputRuntime{node: node}, t.TempDir())
 	requireThermal(t, err)
+	sender := &thermalSender{device: service.LocalDevice(), binding: binding}
+	sender.subs, err = session.Attach(session.AttachConfig{Device: sender.device, StateRoot: t.TempDir()})
+	requireThermal(t, err)
+	t.Cleanup(func() { requireThermal(t, sender.subs.Close()) })
+	return sender
+}
 
+func startThermalSender(t *testing.T, interfaceName string, address netip.Addr) *thermalSender {
+	t.Helper()
+	const name = "thermal-sender"
+	sender := newThermalSender(t, interfaceName)
 	certificate, err := shipcert.CreateCertificate("", "Synthetic", "ZZ", name)
 	requireThermal(t, err)
 	leaf, err := x509.ParseCertificate(certificate.Certificate[0])
 	requireThermal(t, err)
 	ski, err := shipcert.SkiFromCertificate(leaf)
 	requireThermal(t, err)
-	sender := &thermalSender{device: service.LocalDevice(), binding: binding, ski: ski,
-		opened: make(chan string, 16), closed: make(chan string, 16), reads: map[string]bool{}}
-	sender.subs, err = session.Attach(session.AttachConfig{Device: sender.device, StateRoot: t.TempDir()})
-	requireThermal(t, err)
-	t.Cleanup(func() { requireThermal(t, sender.subs.Close()) })
+	sender.ski = ski
 	details := shipapi.NewServiceDetails(ski)
 	details.SetShipID(name)
 	details.SetDeviceType(string(model.DeviceTypeTypeEnergyManagementSystem))
@@ -261,9 +305,11 @@ func startThermalSender(t *testing.T, interfaceName string, address netip.Addr) 
 func (sender *thermalSender) withdraw(t *testing.T, resource string) {
 	t.Helper()
 	requireThermal(t, sender.binding.Withdraw(resource))
-	sender.readsMu.Lock()
-	defer sender.readsMu.Unlock()
-	clear(sender.reads)
+	if link := sender.currentLink(); link != nil {
+		link.readsMu.Lock()
+		defer link.readsMu.Unlock()
+		clear(link.reads)
+	}
 }
 
 // apply serves one temperature in hundredths of a kelvin. An empty text reports
@@ -364,15 +410,10 @@ func awaitThermal(t *testing.T, ctx context.Context, what string, ready func() (
 	}
 }
 
-func thermalLinkEvent(t *testing.T, ctx context.Context, what string, events <-chan string) string {
-	t.Helper()
-	select {
-	case ski := <-events:
-		return ski
-	case <-ctx.Done():
-		t.Fatalf("the link was not %s", what)
-		return ""
-	}
+// isThermalReplacement reports whether current is another link to the receiver
+// of previous.
+func isThermalReplacement(previous, current *thermalLink) bool {
+	return current != nil && current != previous && current.ski == previous.ski
 }
 
 // pairThermal pairs the receiver with the sender and connects once more: the
@@ -392,25 +433,67 @@ func pairThermal(t *testing.T, ctx context.Context, site *host.Site, sender *the
 		err := thermalCall(ctx, site, "confirm", input)
 		return err == nil, err
 	})
-	receiver := thermalLinkEvent(t, ctx, "opened", sender.opened)
-	sender.hub.SetAutoAccept(false)
-	sender.hub.UnregisterRemoteSKI(receiver)
-	thermalLinkEvent(t, ctx, "closed", sender.closed)
-	sender.hub.SetAutoAccept(true)
-	sender.hub.RegisterRemoteSKI(receiver)
-	awaitThermal(t, ctx, "first publication of the trusted partner", func() (bool, any) {
-		err := thermalCall(ctx, site, "retry_trusted", input)
-		return len(receivedTemperatures(t, ctx, site)) != 0, err
+	var previous *thermalLink
+	awaitThermal(t, ctx, "first link opened", func() (bool, any) {
+		previous = sender.currentLink()
+		return previous != nil, previous
+	})
+	reconnectThermal(t, ctx, site, sender, previous)
+}
+
+// reconnectThermal ends the previous link and waits for the first publication
+// that the receiver observed on a replacement. The sender keeps its trust: a
+// safe SHIP close takes half a second, and the receiver may dial again in that
+// time. The hub then supersedes the closing connection or refuses the dial,
+// depending on the order of the two SKIs.
+func reconnectThermal(t *testing.T, ctx context.Context, site *host.Site, sender *thermalSender, previous *thermalLink) {
+	t.Helper()
+	entities := sender.device.Entities()
+	outdoor := entities[len(entities)-1]
+	sender.hub.DisconnectSKI(previous.ski, "reconnect")
+	select {
+	case <-previous.ended:
+	case <-ctx.Done():
+		t.Fatal("the first link was not retired")
+	}
+	accepted, answer := false, ""
+	awaitThermal(t, ctx, "trusted reconnect and first publication", func() (bool, any) {
+		link := sender.currentLink()
+		if !isThermalReplacement(previous, link) {
+			if !accepted {
+				err := thermalCall(ctx, site, "retry_trusted", map[string]any{"ski": sender.ski})
+				if next := fmt.Sprint(err); next != answer {
+					answer = next
+					t.Logf("trusted retry: %s", answer)
+				}
+				accepted = err == nil
+			}
+			return false, fmt.Sprintf("no replacement link, trusted retry accepted=%t (%s)", accepted, answer)
+		}
+		if !link.hasRead(outdoor) {
+			return false, "replacement link open, outdoor measurement not read"
+		}
+		published := receivedTemperatures(t, ctx, site, link.opened)
+		return len(published) != 0 && sender.currentLink() == link,
+			fmt.Sprintf("outdoor measurement read on the replacement link, published since it opened: %v", published)
 	})
 }
 
-// receivedTemperatures returns every usable thermal quantity the receiver holds,
-// with the kind and slot of the resource that it belongs to.
-func receivedTemperatures(t *testing.T, ctx context.Context, site *host.Site) []string {
+// receivedTemperatures returns every usable thermal quantity the receiver holds
+// and observed at or after since. The zero time selects all of them.
+func receivedTemperatures(t *testing.T, ctx context.Context, site *host.Site, since time.Time) []string {
 	t.Helper()
 	// The wait that calls this reports its own timeout with the last observation.
 	cut, err := site.Tree().SemanticInput(semdriver.Filter{}).Capture(context.WithoutCancel(ctx), semdriver.Filter{})
 	requireThermal(t, err)
+	received, err := usableTemperatures(cut, since)
+	requireThermal(t, err)
+	return received
+}
+
+// usableTemperatures names each quantity with the kind and slot of the resource
+// that it belongs to.
+func usableTemperatures(cut semdriver.SemanticCut, since time.Time) ([]string, error) {
 	var received []string
 	subjects := map[string]string{}
 	for _, snapshot := range cut.Snapshots {
@@ -430,6 +513,13 @@ func receivedTemperatures(t *testing.T, ctx context.Context, site *host.Site) []
 					candidate.Quality.Availability != semreg.AvailabilityAvailable || candidate.Quality.Freshness != semreg.FreshnessFresh {
 					continue
 				}
+				observed, err := strconv.ParseInt(string(candidate.Times.ReceivedAt.UnixNanoseconds), 10, 64)
+				if err != nil {
+					return nil, err
+				}
+				if !since.IsZero() && observed < since.UnixNano() {
+					continue
+				}
 				quantity := candidate.Value.Quantity
 				subject := ""
 				if len(fact.Key.Dimensions) == 1 && fact.Key.Dimensions[0].Value.Text != nil {
@@ -440,7 +530,98 @@ func receivedTemperatures(t *testing.T, ctx context.Context, site *host.Site) []
 			}
 		}
 	}
-	return received
+	return received, nil
+}
+
+func TestThermalReplacementRequiresANewLinkToTheSameReceiver(t *testing.T) {
+	const receiver, other = "synthetic-receiver", "other-synthetic-receiver"
+	open := func(sender *thermalSender, ski string) {
+		sender.RemoteSKIConnected(ski)
+		sender.SetupRemoteDevice(ski, nil)
+	}
+	type event struct {
+		ski       string
+		connected bool
+	}
+	for _, test := range []struct {
+		name        string
+		events      []event
+		ended       bool
+		replacement bool
+	}{
+		{"link still open", nil, false, false},
+		{"closed", []event{{receiver, false}}, true, false},
+		{"closed and a later dial refused", []event{{receiver, false}, {receiver, false}}, true, false},
+		{"another receiver closed", []event{{other, false}}, false, false},
+		{"closed and another receiver connected", []event{{receiver, false}, {other, true}}, true, false},
+		{"closed and connected", []event{{receiver, false}, {receiver, true}}, true, true},
+		{"superseded without a reported closure", []event{{receiver, true}}, true, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			sender := newThermalSender(t, "lo")
+			sender.apply(t, "outdoor temperature", "outdoor", outdoorElement, "26815")
+			entities := sender.device.Entities()
+			outdoor := entities[len(entities)-1]
+			open(sender, receiver)
+			previous := sender.currentLink()
+			previous.reads[fmt.Sprint(outdoor.Address().Entity)] = true
+			if !sender.hasRead(outdoor) {
+				t.Fatal("the read on the open link is not recorded")
+			}
+			for _, next := range test.events {
+				if next.connected {
+					open(sender, next.ski)
+				} else {
+					sender.RemoteSKIDisconnected(next.ski)
+				}
+			}
+			ended := false
+			select {
+			case <-previous.ended:
+				ended = true
+			default:
+			}
+			replacement := isThermalReplacement(previous, sender.currentLink())
+			if ended != test.ended || replacement != test.replacement {
+				t.Fatalf("ended, replacement = %t, %t, want %t, %t", ended, replacement, test.ended, test.replacement)
+			}
+			if sender.hasRead(outdoor) == test.ended {
+				t.Fatalf("read of the previous link counts = %t after ended = %t", !test.ended, test.ended)
+			}
+		})
+	}
+}
+
+func TestThermalPublicationExcludesValuesObservedBeforeTheLink(t *testing.T) {
+	opened := time.Unix(1_700_000_000, 500)
+	cut := semdriver.SemanticCut{Snapshots: []semreg.Snapshot{{Facts: []semreg.FactEnvelope{{
+		Key: semreg.FactKey{FactID: outdoorElement},
+		Candidates: []semreg.FactCandidate{{
+			Value: &semreg.Value{Quantity: &semreg.Quantity{Number: semreg.Decimal{Coefficient: "26815", Exponent10: -2}, Unit: "unit.kelvin"}},
+			Quality: semreg.Quality{
+				Assertion: semreg.AssertionObserved, Availability: semreg.AvailabilityAvailable, Freshness: semreg.FreshnessFresh,
+			},
+			Times: semreg.Times{ReceivedAt: semreg.TimePoint{UnixNanoseconds: semreg.Int64(strconv.FormatInt(opened.UnixNano(), 10))}},
+		}},
+	}}}}}
+	for _, test := range []struct {
+		name  string
+		since time.Time
+		want  int
+	}{
+		{"any time", time.Time{}, 1},
+		{"observed after the link opened", opened.Add(-time.Nanosecond), 1},
+		{"observed as the link opened", opened, 1},
+		{"observed before the link opened", opened.Add(time.Nanosecond), 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := usableTemperatures(cut, test.since)
+			requireThermal(t, err)
+			if len(got) != test.want {
+				t.Fatalf("usable temperatures = %v, want %d", got, test.want)
+			}
+		})
+	}
 }
 
 func TestReceivingNodeReadsTheOutdoorSensorBesideEquipmentSensors(t *testing.T) {
@@ -486,7 +667,7 @@ func receiveOutdoorBesideEquipment(t *testing.T, end func(*testing.T, *thermalSe
 				hundredths + "e-2 unit.kelvin observed"}
 		}
 		awaitThermal(t, ctx, label, func() (bool, any) {
-			got := receivedTemperatures(t, ctx, site)
+			got := receivedTemperatures(t, ctx, site, time.Time{})
 			return slices.Equal(got, want), got
 		})
 	}
