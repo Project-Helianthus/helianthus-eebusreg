@@ -1,6 +1,7 @@
 package inbound
 
 import (
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,10 +17,12 @@ type attachedBatch struct {
 	capabilities []semreg.CapabilityInstance
 	links        []semreg.IdentityLink
 	withdrawals  []semreg.CandidateID
+	endedReads   []semreg.ServiceInstanceID
 }
 
 func (a attachedBatch) apply(batch *semreg.PublicationBatch) {
 	asset, source, epoch, generation := batch.AssetID, batch.SourceID, batch.SourceEpochID, batch.DriverGeneration
+	a.nameReadServices()
 	for i := range a.bindings {
 		a.bindings[i].AssetID = asset
 		a.bindings[i].SourceID = source
@@ -46,6 +49,7 @@ func (a attachedBatch) apply(batch *semreg.PublicationBatch) {
 	if len(a.services) > 0 {
 		batch.ServiceUpserts = a.services
 	}
+	batch.ServiceWithdrawals = append(batch.ServiceWithdrawals, a.endedReads...)
 	if len(a.capabilities) > 0 {
 		batch.CapabilityUpserts = a.capabilities
 	}
@@ -54,13 +58,13 @@ func (a attachedBatch) apply(batch *semreg.PublicationBatch) {
 	}
 }
 
-func publicationRecords(scope Scope, current *world) (attachedBatch, error) {
+func publicationRecords(scope Scope, current *world, revisions map[semreg.CapabilityInstanceID]uint64) (attachedBatch, error) {
 	ids := current.ids
-	facts, bindings, links, err := factRecords(scope, current, ids)
+	facts, bindings, links, err := factRecords(scope, current, ids, revisions)
 	if err != nil {
 		return attachedBatch{}, err
 	}
-	services, capabilities, extra, err := operationRecords(scope, current, ids)
+	services, capabilities, extra, err := operationRecords(scope, current, ids, revisions, links)
 	if err != nil {
 		return attachedBatch{}, err
 	}
@@ -118,7 +122,7 @@ func curveSlotCandidate(scope Scope, current *world, command commandRoute, vehic
 	return sample.Candidate, err
 }
 
-func factRecords(scope Scope, current *world, ids map[string]semreg.ResourceID) ([]semreg.FactCandidate, map[semreg.NativeBindingID]semreg.NativeBinding, map[semreg.NativeBindingID]semreg.IdentityLink, error) {
+func factRecords(scope Scope, current *world, ids map[string]semreg.ResourceID, revisions map[semreg.CapabilityInstanceID]uint64) ([]semreg.FactCandidate, map[semreg.NativeBindingID]semreg.NativeBinding, map[semreg.NativeBindingID]semreg.IdentityLink, error) {
 	bindings := map[semreg.NativeBindingID]semreg.NativeBinding{}
 	links := map[semreg.NativeBindingID]semreg.IdentityLink{}
 	if err := putDeviceBindings(scope, current, bindings); err != nil {
@@ -135,7 +139,7 @@ func factRecords(scope Scope, current *world, ids map[string]semreg.ResourceID) 
 		if !admittedSample(fact) {
 			continue
 		}
-		sample, err := sampleOf(scope, current.timed(fact), current.sourceOf(scope, fact, ids), ids[fact.slot])
+		sample, err := current.boundSample(scope, fact, current.sourceOf(scope, fact, ids), revisions)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -144,7 +148,7 @@ func factRecords(scope Scope, current *world, ids map[string]semreg.ResourceID) 
 			facts = append(facts, choices.Candidate)
 		}
 		if sample.Candidate.BindingID != nil {
-			if err := putBinding(bindings, *sample.Candidate.BindingID, fact.device); err != nil {
+			if err := putSlotBinding(bindings, scope, *sample.Candidate.BindingID, fact); err != nil {
 				return nil, nil, nil, err
 			}
 			if err := putLink(links, *sample.Candidate.BindingID, ids[fact.slot], fact.device); err != nil {
@@ -190,7 +194,9 @@ func copyConstraint(value semreg.Value) semreg.Value {
 	return value
 }
 
-func operationRecords(scope Scope, current *world, ids map[string]semreg.ResourceID) ([]semreg.ServiceInstance, []semreg.CapabilityInstance, map[semreg.NativeBindingID]semreg.NativeBinding, error) {
+func operationRecords(scope Scope, current *world, ids map[string]semreg.ResourceID,
+	revisions map[semreg.CapabilityInstanceID]uint64, links map[semreg.NativeBindingID]semreg.IdentityLink,
+) ([]semreg.ServiceInstance, []semreg.CapabilityInstance, map[semreg.NativeBindingID]semreg.NativeBinding, error) {
 	services := map[semreg.ServiceInstanceID]semreg.ServiceInstance{}
 	capabilities := map[semreg.CapabilityInstanceID]semreg.CapabilityInstance{}
 	bindings := map[semreg.NativeBindingID]semreg.NativeBinding{}
@@ -260,7 +266,175 @@ func operationRecords(scope Scope, current *world, ids map[string]semreg.Resourc
 			return nil, nil, nil, err
 		}
 	}
+	if err := chargerReadRecords(scope, current, revisions, services, capabilities, bindings, links); err != nil {
+		return nil, nil, nil, err
+	}
 	return sortedServices(services), sortedCapabilities(capabilities), bindings, nil
+}
+
+// chargerReads names the read service and capability of each charger dimension.
+// The catalog declares no read capability for a station.
+var chargerReads = map[string]struct{ service, capability string }{
+	"evse.dimension.evse":      {"evse.service.evse", "evse.capability.read.evse"},
+	"evse.dimension.connector": {"evse.service.connector", "evse.capability.read.connector"},
+	"evse.dimension.phase":     {"evse.service.phase", "evse.capability.read.phase"},
+	"evse.dimension.session":   {"evse.service.session", "evse.capability.read.session"},
+	"evse.dimension.vehicle":   {"evse.service.vehicle", "evse.capability.read.vehicle"},
+}
+
+const readCapabilityPrefix = "capability.read."
+
+// chargerReadOf returns the read of the resource of a published charger
+// observation, before any revision of its capability.
+func (w *world) chargerReadOf(scope Scope, fact placedFact) (service, capability string, id semreg.CapabilityInstanceID, ok bool) {
+	read, ok := chargerReads[factDimension(fact.fact)]
+	if !ok || w.ids[fact.slot] == "" || !admittedSample(fact) || !serviceAdmitted(read.service, w.nodes[fact.slot]) {
+		return "", "", "", false
+	}
+	return read.service, read.capability,
+		semreg.CapabilityInstanceID(opaqueID(readCapabilityPrefix, scope.Installation, scope.Instance, read.capability, fact.slot)), true
+}
+
+// readBinding returns the binding of a slot for one revision of its read. The
+// registry removes the instances of an ended read only together with their
+// binding, so a read that returns has a new binding too.
+func readBinding(scope Scope, fact placedFact, revision uint64) semreg.NativeBindingID {
+	binding := subjectBinding(scope, fact.device, fact.slot)
+	if revision == 0 {
+		return binding
+	}
+	return semreg.NativeBindingID(opaqueID("subject.", string(binding), strconv.FormatUint(revision, 10)))
+}
+
+// putSlotBinding adds a binding that names the same native resource in every
+// revision of a read.
+func putSlotBinding(bindings map[semreg.NativeBindingID]semreg.NativeBinding, scope Scope, id semreg.NativeBindingID, fact placedFact) error {
+	if err := putBinding(bindings, id, fact.device); err != nil {
+		return err
+	}
+	if id == featureBinding(scope, fact.device, fact.operation, fact.feature, fact.slot) {
+		return nil
+	}
+	proof, err := proofFor(fact.device, string(subjectBinding(scope, fact.device, fact.slot)))
+	if err != nil {
+		return err
+	}
+	binding := bindings[id]
+	binding.NativeResource = proof
+	bindings[id] = binding
+	return nil
+}
+
+// boundSample returns the sample of a fact on the binding of the read of its slot.
+func (w *world) boundSample(scope Scope, fact placedFact, source driver.Source, revisions map[semreg.CapabilityInstanceID]uint64) (driver.Sample, error) {
+	sample, err := sampleOf(scope, w.timed(fact), source, w.ids[fact.slot])
+	if err != nil || *sample.Candidate.BindingID != subjectBinding(scope, fact.device, fact.slot) {
+		return sample, err
+	}
+	if _, _, read, ok := w.chargerReadOf(scope, fact); ok {
+		binding := readBinding(scope, fact, revisions[read])
+		sample.Candidate.BindingID, sample.Candidate.Origin.BindingID = &binding, &binding
+	}
+	return sample, nil
+}
+
+// chargerReadRecords adds one read for each resource with a published charger
+// observation, on the binding of that observation. An unavailable or stale
+// observation keeps its read, because the fact states its own quality.
+func chargerReadRecords(scope Scope, current *world, revisions map[semreg.CapabilityInstanceID]uint64,
+	services map[semreg.ServiceInstanceID]semreg.ServiceInstance,
+	capabilities map[semreg.CapabilityInstanceID]semreg.CapabilityInstance,
+	bindings map[semreg.NativeBindingID]semreg.NativeBinding,
+	links map[semreg.NativeBindingID]semreg.IdentityLink,
+) error {
+	for _, fact := range current.facts {
+		service, capability, capabilityID, ok := current.chargerReadOf(scope, fact)
+		if _, listed := capabilities[capabilityID]; !ok || listed {
+			continue
+		}
+		resource := current.ids[fact.slot]
+		binding := readBinding(scope, fact, revisions[capabilityID])
+		if err := putSlotBinding(bindings, scope, binding, fact); err != nil {
+			return err
+		}
+		if err := putLink(links, binding, resource, fact.device); err != nil {
+			return err
+		}
+		proof, err := proofFor(capability, fact.slot)
+		if err != nil {
+			return err
+		}
+		serviceID := readServiceID(capabilityID)
+		services[serviceID] = semreg.ServiceInstance{
+			InstanceID: serviceID, AssetID: "asset.pending", Definition: thermalRef(service),
+			BindingID: binding, SourceEpochID: "epoch.pending", DriverGeneration: "1",
+			Qualification: semreg.QualificationQualified, Availability: semreg.AvailabilityAvailable,
+			Revision: "1", Resource: &resource,
+		}
+		capabilities[capabilityID] = semreg.CapabilityInstance{
+			InstanceID: capabilityID, AssetID: "asset.pending", ServiceInstance: serviceID,
+			Definition: thermalRef(capability), BindingID: binding, SourceEpochID: "epoch.pending",
+			DriverGeneration: "1", Qualification: semreg.QualificationQualified,
+			Availability: semreg.AvailabilityAvailable, Constraints: []semreg.TypedField{},
+			ActivationEvidence: []semreg.EvidenceRef{proof}, Revision: "1",
+		}
+	}
+	return nil
+}
+
+func readServiceID(capability semreg.CapabilityInstanceID) semreg.ServiceInstanceID {
+	return semreg.ServiceInstanceID(opaqueID("service.", string(capability)))
+}
+
+// nameReadServices gives the service of each read the revision of its
+// capability. A withdrawn instance is not available again, so a read that
+// returns has a new capability and a new service.
+func (a attachedBatch) nameReadServices() {
+	for i, capability := range a.capabilities {
+		read, ok := chargerReads[strings.Replace(string(capability.Definition.ID), "evse.capability.read.", "evse.dimension.", 1)]
+		if !ok || read.capability != string(capability.Definition.ID) {
+			continue
+		}
+		revised := readServiceID(capability.InstanceID)
+		for j := range a.services {
+			if a.services[j].InstanceID == capability.ServiceInstance {
+				a.services[j].InstanceID = revised
+			}
+		}
+		a.capabilities[i].ServiceInstance = revised
+	}
+	sort.Slice(a.services, func(i, j int) bool { return a.services[i].InstanceID < a.services[j].InstanceID })
+}
+
+// endReads withdraws the service of each withdrawn read capability and the
+// identity link of its binding. An available service must name a current
+// resource, and a resource can end with its last observation. The registry
+// removes a binding whose link is withdrawn, with its ended instances, in the
+// next batch. shown is the world of the last committed batch.
+func (a *attachedBatch) endReads(scope Scope, shown *world, revisions map[semreg.CapabilityInstanceID]uint64, withdrawn []semreg.CapabilityInstanceID) error {
+	ended := map[semreg.NativeBindingID]semreg.IdentityLink{}
+	services := map[semreg.ServiceInstanceID]bool{}
+	for _, fact := range shown.facts {
+		_, _, base, ok := shown.chargerReadOf(scope, fact)
+		id := revisedInstance(base, revisions[base])
+		if !ok || !slices.Contains(withdrawn, id) {
+			continue
+		}
+		services[readServiceID(id)] = true
+		if err := putLink(ended, readBinding(scope, fact, revisions[base]), shown.ids[fact.slot], fact.device); err != nil {
+			return err
+		}
+	}
+	for id := range services {
+		a.endedReads = append(a.endedReads, id)
+	}
+	slices.Sort(a.endedReads)
+	for _, link := range ended {
+		link.State, link.Revision = semreg.LinkWithdrawn, "2"
+		a.links = append(a.links, link)
+	}
+	slices.SortFunc(a.links, func(x, y semreg.IdentityLink) int { return strings.Compare(string(x.BindingID), string(y.BindingID)) })
+	return nil
 }
 
 func putDeviceBindings(scope Scope, current *world, bindings map[semreg.NativeBindingID]semreg.NativeBinding) error {
