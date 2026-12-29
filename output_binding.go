@@ -125,6 +125,7 @@ type boundEntity struct {
 	address          string
 	parent           string
 	withdrawn        bool
+	pack             bool
 	setting          any
 	powerLimit       any
 	render           func() error
@@ -677,12 +678,20 @@ func (b *OutputBinding) ensureEntity(result LensResult) error {
 	if err != nil {
 		return err
 	}
-	return b.addEntity(result.ResourceID, boundEntity{kind: kind, address: address, parent: parent})
+	entity := boundEntity{kind: kind, address: address, parent: parent}
+	if kind == "Battery" && observedAtPack(result) {
+		entity.pack, entity.batteryFacts = true, retainScopedFacts(nil, result.Facts)
+	}
+	return b.addEntity(result.ResourceID, entity)
 }
 
 func (b *OutputBinding) addEntity(resource string, entity boundEntity) error {
 	parent := b.byResource[entity.parent]
-	if parent.withdrawn || b.node.AddEntity(entity.kind, entity.address, parent.address) != nil {
+	add := b.node.AddEntity
+	if entity.pack {
+		add = func(_, address, parent string) error { return b.addPack(address, parent, entity.batteryFacts) }
+	}
+	if parent.withdrawn || add(entity.kind, entity.address, parent.address) != nil {
 		return errExistingNode
 	}
 	if _, known := b.byResource[resource]; !known {

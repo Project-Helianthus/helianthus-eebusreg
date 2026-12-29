@@ -461,10 +461,7 @@ func inspectGoBoundary(root string) (apiManifest, []string, error) {
 	modulePath := moduleFile.Module.Mod.Path
 	runtimeLifecycleActive := false
 	for _, required := range moduleFile.Require {
-		if required.Mod.Path == "github.com/Project-Helianthus/helianthus-eebus-go" {
-			runtimeLifecycleActive = true
-			break
-		}
+		runtimeLifecycleActive = runtimeLifecycleActive || required.Mod.Path == "github.com/Project-Helianthus/helianthus-eebus-go"
 	}
 
 	fset := token.NewFileSet()
@@ -507,10 +504,7 @@ func inspectGoBoundary(root string) (apiManifest, []string, error) {
 			if !allowed || file.Name.Name != allowedName {
 				violations = append(violations, fmt.Sprintf("%s: unexpected public package %s", rel, file.Name.Name))
 			} else {
-				importPath := modulePath
-				if directory != "." {
-					importPath += "/" + directory
-				}
+				importPath := filepath.ToSlash(filepath.Join(modulePath, directory))
 				inventory := packages[importPath]
 				if inventory == nil {
 					inventory = &packageInventory{
@@ -538,7 +532,7 @@ func inspectGoBoundary(root string) (apiManifest, []string, error) {
 			switch declaration := decl.(type) {
 			case *ast.FuncDecl:
 				if declaration.Name != nil {
-					checkExportedName(fset, rel, declaration.Name, &violations)
+					checkExportedFunctionName(fset, rel, file, declaration, &violations)
 					if declaration.Name.IsExported() {
 						checkExportedTypeSurface(fset, rel, declaration.Type, driverSemanticInputSelectors(file, directory, declaration), &violations)
 						checkInternalTypeEscape(fset, rel, declaration.Type, internalAliases, &violations)
@@ -572,6 +566,12 @@ func inspectGoBoundary(root string) (apiManifest, []string, error) {
 		return apiManifest{}, nil, err
 	}
 
+	// checkExportedFunctionName matches these result types by name.
+	for _, name := range []string{"byte", "error"} {
+		if inventory := packages[modulePath+"/driver"]; inventory != nil && inventory.types[name].spec != nil {
+			violations = append(violations, at(fset, inventory.types[name].spec.Pos(), inventory.types[name].rel, "public driver package must not redeclare "+name))
+		}
+	}
 	if err := appendDriverPackageViolations(root, modulePath, fset, packages, &violations); err != nil {
 		return apiManifest{}, nil, err
 	}
@@ -1347,10 +1347,8 @@ func validateRelativePath(path string) error {
 	if filepath.IsAbs(filepath.FromSlash(path)) {
 		return fmt.Errorf("absolute paths are forbidden")
 	}
-	for _, part := range strings.Split(path, "/") {
-		if part == ".." {
-			return fmt.Errorf("path traversal is forbidden")
-		}
+	if slices.Contains(strings.Split(path, "/"), "..") {
+		return fmt.Errorf("path traversal is forbidden")
 	}
 	return nil
 }
@@ -1359,13 +1357,8 @@ func symlinkViolation(path, target string) string {
 	targetKind := "relative"
 	if filepath.IsAbs(target) {
 		targetKind = "absolute"
-	} else {
-		for _, part := range strings.Split(filepath.ToSlash(target), "/") {
-			if part == ".." {
-				targetKind = "traversal"
-				break
-			}
-		}
+	} else if slices.Contains(strings.Split(filepath.ToSlash(target), "/"), "..") {
+		targetKind = "traversal"
 	}
 	return fmt.Sprintf("symlink is forbidden: %s has %s target %q", path, targetKind, target)
 }
@@ -1401,6 +1394,24 @@ func pathWithin(root, candidate string) (bool, error) {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))), nil
 }
 
+// checkExportedFunctionName checks the name of a function or method. The host's
+// driver page interface fixes one name that holds a forbidden term. Only that
+// method of the root driver package passes, with driver being the SemReg contract:
+//
+//	func (*Factory) PortalContribution(driver.InstanceKey) ([]byte, error)
+func checkExportedFunctionName(fset *token.FileSet, rel string, file *ast.File, declaration *ast.FuncDecl, violations *[]string) {
+	signature := declaration.Type
+	if filepath.ToSlash(filepath.Dir(rel)) == "driver" && file.Name.Name == "driver" && declaration.Name.Name == "PortalContribution" &&
+		declaration.Recv.NumFields() == 1 && types.ExprString(declaration.Recv.List[0].Type) == "*Factory" &&
+		signature.Params.NumFields() == 1 && signature.Results.NumFields() == 2 && len(signature.Results.List) == 2 &&
+		types.ExprString(signature.Results.List[0].Type) == "[]byte" && types.ExprString(signature.Results.List[1].Type) == "error" {
+		if key, ok := signature.Params.List[0].Type.(*ast.SelectorExpr); ok && key.Sel.Name == "InstanceKey" && driverImportedPackages(file)[types.ExprString(key.X)] == semregDriverContractPath {
+			return
+		}
+	}
+	checkExportedName(fset, rel, declaration.Name, violations)
+}
+
 func checkExportedName(fset *token.FileSet, rel string, ident *ast.Ident, violations *[]string) {
 	if ident == nil || !ident.IsExported() {
 		return
@@ -1410,10 +1421,7 @@ func checkExportedName(fset *token.FileSet, rel string, ident *ast.Ident, violat
 		return
 	}
 	for _, fragment := range forbiddenExportFragments {
-		if (name == "SHIPID" || name == "LocalSHIPID") && fragment == "SHIP" {
-			continue
-		}
-		if name == "SourceLayerV1SpineRoundTrip" && fragment == "Spine" {
+		if (name == "SHIPID" || name == "LocalSHIPID") && fragment == "SHIP" || name == "SourceLayerV1SpineRoundTrip" && fragment == "Spine" {
 			continue
 		}
 		if strings.Contains(name, fragment) {
@@ -1495,11 +1503,8 @@ func checkCrossRuntimeStrings(fset *token.FileSet, rel string, file *ast.File, v
 
 func looksLikeMutationSurface(name string) bool {
 	for _, verb := range mutationVerbs {
-		if !startsWithWord(name, verb) {
-			continue
-		}
 		for _, noun := range mutationNouns {
-			if strings.Contains(name, noun) {
+			if startsWithWord(name, verb) && strings.Contains(name, noun) {
 				return true
 			}
 		}
@@ -1519,12 +1524,7 @@ func startsWithWord(name string, word string) bool {
 }
 
 func hasPathSegment(path string, segment string) bool {
-	for _, part := range strings.Split(filepath.ToSlash(path), "/") {
-		if part == segment {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(strings.Split(filepath.ToSlash(path), "/"), segment)
 }
 
 func at(fset *token.FileSet, pos token.Pos, rel string, message string) string {

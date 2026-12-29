@@ -1,0 +1,1 @@
+Planning and construction retain the original eeBUS instance key. The Portal page uses a derived contributor ID for keys longer than 128 Unicode code points, keys with invalid UTF-8, and keys already in the derived ID format.

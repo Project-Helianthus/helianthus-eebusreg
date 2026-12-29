@@ -16,12 +16,14 @@ import (
 )
 
 // LensFact is one promoted SemReg element carried on a lens result.
-// Phase and Connector are the dimension values of that element.
+// Phase and Connector are the dimension values of that element. Pack is set when
+// the resource is the battery pack at which the element was observed.
 // The quantity stays in its SemReg unit.
 type LensFact struct {
 	Element   string
 	Phase     string
 	Connector string
+	Pack      string
 	Value     LensValue
 	Unit      string
 	Quality   LensQuality
@@ -240,6 +242,9 @@ func (b *OutputBinding) parentAdmitted(result LensResult, kind string) bool {
 }
 
 func (b *OutputBinding) applyBatteryMonitoring(result LensResult) error {
+	if observedAtPack(result) {
+		return b.applyPackObservations(result)
+	}
 	entity := b.byResource[result.ResourceID]
 	entity.batteryFacts = retainScopedFacts(entity.batteryFacts, result.Facts)
 	facts := publicationLeafFacts(entity.batteryFacts)
@@ -251,6 +256,51 @@ func (b *OutputBinding) applyBatteryMonitoring(result LensResult) error {
 			return nil
 		}
 		loss, err := battery.Serve(b.node, entity.address, "resource.battery", facts)
+		b.recordGaps(result.ResourceID, loss)
+		return err
+	}
+	b.byResource[result.ResourceID] = entity
+	return entity.render()
+}
+
+func observedAtPack(result LensResult) bool {
+	return len(result.Facts) != 0 && !slices.ContainsFunc(result.Facts, func(fact LensFact) bool { return fact.Pack != result.ResourceID })
+}
+
+// addPack stores the observations of the pack before the node announces it, so a
+// peer that reads on the announcement finds them. A pack that cannot be prepared
+// is not added. A pack has no parent entity.
+func (b *OutputBinding) addPack(address, parent string, observations []LensFact) error {
+	node, native := b.node.(*eebusfacade.OutputNode)
+	if !native || parent != "" {
+		return errExistingNode
+	}
+	pack, err := node.PrepareBatteryPack(address)
+	if err != nil {
+		return err
+	}
+	if _, err := battery.Serve(pack, address, "resource.battery_pack", publicationLeafFacts(observations)); err != nil {
+		return err
+	}
+	return node.AddBatteryPack(address, pack)
+}
+
+// applyPackObservations serves the measurements of a pack without a battery use
+// case. A measurement the pack stops reporting in a complete cut becomes unknown.
+func (b *OutputBinding) applyPackObservations(result LensResult) error {
+	entity := b.byResource[result.ResourceID]
+	update := slices.Clone(result.Facts)
+	if !result.RetainParent {
+		for _, previous := range entity.batteryFacts {
+			if !slices.ContainsFunc(result.Facts, func(fact LensFact) bool { return fact.Element == previous.Element }) {
+				update = append(update, LensFact{Element: previous.Element, Pack: previous.Pack})
+			}
+		}
+	}
+	entity.batteryFacts = retainScopedFacts(entity.batteryFacts, update)
+	facts := publicationLeafFacts(entity.batteryFacts)
+	entity.render = func() error {
+		loss, err := battery.Serve(b.node, entity.address, "resource.battery_pack", facts)
 		b.recordGaps(result.ResourceID, loss)
 		return err
 	}

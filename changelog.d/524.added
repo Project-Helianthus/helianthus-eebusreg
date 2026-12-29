@@ -1,0 +1,1 @@
+Each hosted eeBUS instance describes a read-only Portal page for the power, current, voltage, energy and vehicle values of its chargers. The page states the instance key as its contributor; for a key that is longer than 128 characters or is not valid UTF-8 it states a digest of the key, and the instance itself keeps its key.
