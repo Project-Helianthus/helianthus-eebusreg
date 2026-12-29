@@ -101,10 +101,10 @@ func terminalUnitFamily(family string) bool {
 
 // admitThermalEntity prepares the entity of a resource for a result of a sensor
 // or heat pump family. A terminal unit may change between its heat pump and its
-// sensor. A result that does not know the classification leaves an existing heat
-// pump in place. An outdoor, heat generator or terminal unit entity stays with its
-// subject, also after a withdrawal, and ensureEntity reports the merge. A
-// prohibited result changes nothing, and Apply reports the prohibition.
+// sensor. An unread classification or a reading retirement leaves the installed
+// terminal unit family in place. Outdoor, heat generator and terminal unit
+// entities stay with their subjects after withdrawal. ensureEntity reports any
+// merge, and Apply reports any prohibition.
 func (b *OutputBinding) admitThermalEntity(result LensResult) bool {
 	installed := b.installedFamily(result.ResourceID)
 	if installed == "" || installed == result.Family || b.prohibitedDeviceType(result) != nil {
@@ -115,7 +115,7 @@ func (b *OutputBinding) admitThermalEntity(result LensResult) bool {
 		b.requestKind(result.ResourceID, "")
 		return true
 	}
-	if !b.byResource[result.ResourceID].withdrawn && slices.Contains(result.MissingElements, terminalUnitTypeElement) {
+	if result.ReadingsOnly || !b.byResource[result.ResourceID].withdrawn && slices.Contains(result.MissingElements, terminalUnitTypeElement) {
 		return false
 	}
 	b.requestKind(result.ResourceID, outputEntityKinds[result.Family])

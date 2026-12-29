@@ -494,6 +494,62 @@ func TestTerminalUnitFollowsItsHeatPumpClassification(t *testing.T) {
 	}
 }
 
+func TestEndingTerminalReadingKeepsHeatPumpWithUnreadClassification(t *testing.T) {
+	air := reading(terminalAir, "29515", -2, "unit.kelvin")
+	heatPump := token(terminalType, "heat_pump_inverter")
+	coolingUnit := token(terminalType, "cooling_inverter")
+	for _, tc := range []struct {
+		name         string
+		completeness graph.Completeness
+		gaps         []graph.NotIncludedAsset
+	}{
+		{"partial cut", graph.CutPartial, nil},
+		{"complete cut with omission", graph.CutComplete, oneGap("asset:other", graph.NotIncludedSourceUnavailable)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stage := newThermalStage(t)
+			t.Cleanup(stage.output.dropState)
+			apply := func(completeness graph.Completeness, gaps []graph.NotIncludedAsset, facts ...thermalReading) {
+				t.Helper()
+				cut := stage.feed.publish(t, completeness, gaps, terminalSubject, facts...)
+				cut.Snapshots = stage.feed.members[cut.Ref.CutID]
+				if err := stage.output.applyCut(context.Background(), stage.feed, cut, stage.session, false); err != nil {
+					t.Fatal(err)
+				}
+				if reason := stage.output.Reason(); reason.Note != "" {
+					t.Fatalf("apply cut: %+v", reason)
+				}
+			}
+			apply(graph.CutComplete, nil, air, heatPump)
+			if kind := stage.kind(terminalSubject); kind != "HeatPumpAppliance" {
+				t.Fatalf("classified entity: %q", kind)
+			}
+			address := stage.binding.EntityAddress(terminalSubject.id)
+			entity := publicationEntity(t, stage.device, address)
+			apply(tc.completeness, tc.gaps, air)
+			if kind := stage.kind(terminalSubject); kind != "HeatPumpAppliance" {
+				t.Fatalf("unread classification left entity %q", kind)
+			}
+			apply(tc.completeness, tc.gaps)
+			if kind := stage.kind(terminalSubject); kind != "HeatPumpAppliance" || publicationEntity(t, stage.device, address) != entity {
+				t.Fatalf("ending the reading replaced the heat pump with %q: %+v", kind, stage.output.Reason())
+			}
+
+			apply(tc.completeness, tc.gaps, air, coolingUnit)
+			if kind := stage.kind(terminalSubject); kind != "TemperatureSensor" {
+				t.Fatalf("explicit reclassification left entity %q", kind)
+			}
+			if _, value := sensorRow(t, stage.device, address); value.Value == nil || value.Value.GetValue() != 22 {
+				t.Fatalf("reclassified sensor served %+v", value)
+			}
+			apply(graph.CutComplete, nil)
+			if kind := stage.kind(terminalSubject); kind != "" || !withdrawn(stage.output.Reason(), terminalSubject.id) {
+				t.Fatalf("complete withdrawal left entity %q: %+v", kind, stage.output.Reason())
+			}
+		})
+	}
+}
+
 func TestThermalObservationMatchesElementAndSubject(t *testing.T) {
 	quantity := func(element, dimension, id string) graph.LensFact {
 		fact := powerFact(id, "", "0", "1.0.0")
