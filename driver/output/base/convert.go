@@ -41,27 +41,17 @@ const (
 	operationPowerLimit        = "pv.operation.set_active_power_limit"
 )
 
-func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.CutRef, enabled bool) (preparedCut, error) {
-	hierarchy, err := readLens(ctx, input, ref, lensRequest(lensHierarchy, depthHierarchy, graph.EntryPoint{
-		Kind: graph.EntryLensRoots,
-		Lens: semreg.DefinitionID(lensHierarchy),
-	}))
+func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.CutRef, enabled bool, snapshots ...semreg.Snapshot) (preparedCut, error) {
+	pages, omissions, err := readHierarchyAndComposition(ctx, input, ref, snapshots)
 	if err != nil {
-		return preparedCut{}, err
+		return preparedCut{omissions: omissions}, err
 	}
-	composition, err := readLens(ctx, input, ref, lensRequest(lensComposition, depthComposition, graph.EntryPoint{
-		Kind: graph.EntryLensRoots,
-		Lens: semreg.DefinitionID(lensComposition),
-	}))
-	if err != nil {
-		return preparedCut{}, err
+	body := unionBodies(pages...)
+	thermalFacts, cuts, err := readThermalFacts(ctx, input, ref, body.resources, pages[0].Cut, pages[1].Cut)
+	for _, page := range pages[2:] {
+		cuts = append(cuts, page.Cut)
 	}
-	if !sameCut(ref, hierarchy.Cut, composition.Cut) {
-		return preparedCut{omissions: omissionsOf(ref, hierarchy.Cut, composition.Cut)}, errCutMismatch
-	}
-	body := unionBodies(hierarchy, composition)
-	thermalFacts, cuts, err := readThermalFacts(ctx, input, ref, body.resources, hierarchy.Cut, composition.Cut)
-	omissions := omissionsOf(cuts...)
+	omissions = omissionsOf(cuts...)
 	if err != nil {
 		return preparedCut{omissions: omissions}, err
 	}
@@ -82,12 +72,19 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 		return preparedCut{omissions: prepared.omissions}, err
 	}
 	if len(arrayPages) != 0 {
-		body = unionBodies(append([]graph.LensResult{hierarchy, composition}, arrayPages...)...)
+		body = unionBodies(append(pages, arrayPages...)...)
 		for _, page := range arrayPages {
 			cuts = append(cuts, page.Cut)
 		}
 		prepared.omissions = omissionsOf(cuts...)
 	}
+	// Per-resource charger reads extend observation coverage. Admit operations
+	// only from the topology we would have without those reads.
+	operationBody := body
+	if len(pages) > 2 {
+		operationBody = unionBodies(append(pages[:2:2], arrayPages...)...)
+	}
+	operationKinds := resourceKinds(operationBody.resources)
 	omitted := omissionSet(prepared.omissions)
 	kinds := resourceKinds(body.resources)
 	current := currentResources(body.resources, omitted)
@@ -113,8 +110,8 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 			family:   family,
 			asset:    string(resource.AssetID),
 			facts:    facts,
-			services: body.services,
-			caps:     body.capabilities,
+			services: operationBody.services,
+			caps:     operationBody.capabilities,
 		})
 	}
 	relations := currentRelations(body.relations, parentKinds, omitted)
@@ -123,6 +120,9 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 		return preparedCut{omissions: prepared.omissions}, err
 	}
 	if err := prepared.readPackObservations(ctx, input, ref, cuts, current, body.facts, enabled); err != nil {
+		return preparedCut{omissions: prepared.omissions}, err
+	}
+	if err := prepared.readStationEnergy(ctx, input, ref, cuts, drafts); err != nil {
 		return preparedCut{omissions: prepared.omissions}, err
 	}
 	batteryHierarchyComplete := observationsComplete
@@ -137,21 +137,23 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 	for _, item := range drafts {
 		parent, cited, grouping := parentOf(item.id, item.kind, relations, parentKinds, prepared.arrayInverters)
 		parent, cited, grouping = prepared.energyParent(item, parent, cited, grouping)
+		_, admitted := operationKinds[item.id]
 		vehicle := vehicleCut{preserveOmitted: !observationsComplete}
 		if energy, ok := energyByEVSE[parent]; item.kind == "resource.vehicle" && ok {
+			// Phase measurements can come from the energy lens, but phase
+			// writes require a vehicle and charging point in the original topology.
+			admitted = admitted && operationKinds[parent] == kindEVSE
 			sessionOmissions := omissionSet(omissionsOf(append(cuts, energy.Cut)...))
-			vehicle.preserveOmitted = vehicle.preserveOmitted || len(sessionOmissions) != 0
-			connectorFacts, targets, connector := vehicleConnectorFacts(item.id, parent, relations, energy, sessionOmissions)
-			item.facts = append(item.facts, connectorFacts...)
-			vehicle.connector = connector
-			vehicle.phases = make(map[string]string, len(targets))
-			for letter, resource := range targets {
-				id := string(resource.Resource.ResourceID)
-				vehicle.phases[letter] = id
-				prepared.assets[id] = string(resource.AssetID)
-			}
+			prepared.prepareVehiclePhases(&item, &vehicle, parent, relations, energy, sessionOmissions, admitted)
 		}
 		result, typed, overrun := convertDraft(item, parent, cited, enabled, vehicle.phases)
+		if !admitted {
+			if prepared.observationOnly == nil {
+				prepared.observationOnly = map[string]struct{}{}
+			}
+			prepared.observationOnly[item.id] = struct{}{}
+			result.Operations = nil
+		}
 		prepared.projectHybrid(item, enabled, &result)
 		if item.kind == "resource.battery" && !batteryHierarchyComplete && grouping == "missing" {
 			result.RetainParent = true

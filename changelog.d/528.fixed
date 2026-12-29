@@ -1,0 +1,1 @@
+A station that reports its lifetime energy and a paired eeBUS device with several charging points serve their own readings to another paired device, each on its own entity, and the charger output declares its measurement functions so a client can discover them.

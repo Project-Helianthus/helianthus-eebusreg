@@ -89,6 +89,9 @@ func publishMeasurements(node *eebusfacade.OutputNode, address string, result Re
 	if err := registerChargerUseCase(node, address, powerSupportFor(rows)); err != nil {
 		return err
 	}
+	if err := declareMeasurementFunctions(node, address); err != nil {
+		return err
+	}
 	if err := ensureConnection(node, address, entity); err != nil {
 		return err
 	}
@@ -98,6 +101,23 @@ func publishMeasurements(node *eebusfacade.OutputNode, address string, result Re
 		}
 	}
 	return deleteErr
+}
+
+func declareMeasurementFunctions(node *eebusfacade.OutputNode, address string) error {
+	local := chargerEntity(node, address)
+	if local == nil {
+		return errMeasurementRewrite
+	}
+	measurement := local.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeMeasurement, spinemodel.RoleTypeServer)
+	electrical := local.FeatureOfTypeAndRole(spinemodel.FeatureTypeTypeElectricalConnection, spinemodel.RoleTypeServer)
+	if measurement == nil || electrical == nil {
+		return errMeasurementRewrite
+	}
+	measurement.AddFunctionType(spinemodel.FunctionTypeMeasurementDescriptionListData, true, false)
+	measurement.AddFunctionType(spinemodel.FunctionTypeMeasurementListData, true, false)
+	electrical.AddFunctionType(spinemodel.FunctionTypeElectricalConnectionDescriptionListData, true, false)
+	electrical.AddFunctionType(spinemodel.FunctionTypeElectricalConnectionParameterDescriptionListData, true, false)
+	return nil
 }
 
 // retireUnannouncedMeasurements withdraws a measurement table when this cut

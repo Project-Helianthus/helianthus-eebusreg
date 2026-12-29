@@ -17,6 +17,9 @@ const (
 	elementExported      = "evse.energy.lifetime_exported"
 	elementFault         = "evse.status.fault"
 
+	elementStationCharged    = "evse.energy.station_lifetime_charged"
+	elementStationDischarged = "evse.energy.station_lifetime_discharged"
+
 	unitWatt   = "unit.watt"
 	unitAmpere = "unit.ampere"
 	unitVolt   = "unit.volt"
@@ -318,9 +321,9 @@ func measurementRow(fact quantityFact, missing []string) (wireRow, bool) {
 		return phaseVoltage(fact)
 	case elementFrequency:
 		return frequencyRow(fact)
-	case elementLifetime:
+	case elementLifetime, elementStationCharged:
 		return energyRow(fact, spinemodel.ScopeTypeTypeACEnergyConsumed, false)
-	case elementExported:
+	case elementExported, elementStationDischarged:
 		return energyRow(fact, spinemodel.ScopeTypeTypeACEnergyProduced, true)
 	default:
 		return wireRow{}, false
@@ -376,6 +379,28 @@ func frequencyRow(fact quantityFact) (wireRow, bool) {
 		number:  number,
 		scale:   scale,
 	}, true
+}
+
+func stationEnergyLosses(result Result) []string {
+	var loss []string
+	for _, fact := range result.Facts {
+		name := fact.Element
+		switch name {
+		case elementStationCharged:
+			fact.Element = elementLifetime
+		case elementStationDischarged:
+			fact.Element = elementExported
+		default:
+			continue
+		}
+		if listed(result.MissingElements, name) || listed(loss, name) {
+			continue
+		}
+		if _, lost := inexactEnergy(fact, nil); lost {
+			loss = append(loss, name)
+		}
+	}
+	return loss
 }
 
 func energyRow(fact quantityFact, scope spinemodel.ScopeTypeType, produced bool) (wireRow, bool) {

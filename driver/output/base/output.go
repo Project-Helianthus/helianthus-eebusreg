@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/operations"
@@ -30,6 +31,9 @@ type Output struct {
 type feedState struct {
 	reason  Reason
 	applied map[string]appliedResource
+	// The binding reads heldSettings under its own lock, so it is not read
+	// through withState, which calls the binding.
+	heldSettings atomic.Pointer[map[string]operations.Capture]
 }
 
 type appliedResource struct {
@@ -40,6 +44,7 @@ type appliedResource struct {
 	captured    bool
 	pack        bool
 	readings    map[readingScope]servedReading
+	settings    map[string]operations.Capture // last admitted captures of a charger, or of a vehicle and its phases
 }
 
 // servedReading names the resource whose fact supplied a reading, and the
@@ -50,12 +55,11 @@ type servedReading struct {
 	supplies []suppliedFact
 }
 
-// suppliedFact is the shown value of one selected fact and the asset that the
+// suppliedFact is one selected fact and the asset that the
 // lens took it from.
 type suppliedFact struct {
 	asset string
-	value eebusruntime.LensValue
-	unit  string
+	fact  eebusruntime.LensFact
 }
 
 type readingScope struct {
@@ -162,7 +166,7 @@ func (o *Output) StartOutput(ctx context.Context, input semdriver.SemanticInput,
 		if operations == nil {
 			o.binding.RetainSession(feed, o.fallbacks)
 		} else {
-			o.binding.RetainSession(retainedOutputSession{feed, ctx}, o.fallbacks)
+			o.binding.RetainSession(o.chargerSession(retainedOutputSession{feed, ctx}), o.fallbacks)
 		}
 		defer session.current.Store(nil)
 	}
@@ -218,10 +222,10 @@ func (o *Output) StartOutput(ctx context.Context, input semdriver.SemanticInput,
 func (o *Output) applyCut(ctx context.Context, input semdriver.SemanticInput, cut semdriver.SemanticCut, session *outputSession, live bool) error {
 	session.current.Store(nil)
 	reads := &lensReads{SemanticInput: input, pages: map[lensPage]graph.LensResult{}, unavailable: map[resourceReading]struct{}{}}
-	prepared, err := prepareCut(ctx, reads, cut.Ref, o.enabled)
+	prepared, err := prepareCut(ctx, reads, cut.Ref, o.enabled, cut.Snapshots...)
 	var suppliers map[string][]string
 	if err == nil {
-		suppliers, err = reads.suppliers(ctx, cut.Ref, o.enabled)
+		suppliers, err = reads.suppliers(ctx, cut.Ref, o.enabled, cut.Snapshots)
 	}
 	if err != nil {
 		if ctx.Err() != nil {
@@ -244,7 +248,7 @@ func (o *Output) applyCut(ctx context.Context, input semdriver.SemanticInput, cu
 		for _, overrun := range prepared.overruns {
 			overrun.Live = live
 		}
-		session.retain(cut, prepared)
+		o.retainSettings(cut, session, &prepared)
 		losses = o.binding.ApplyCut(prepared.results)
 	}
 	if blockBeforeRecord != nil {
@@ -288,6 +292,7 @@ func (o *Output) record(prepared preparedCut, losses [][]string, settle bool) {
 					applied.family = result.Family
 					_, applied.captured = prepared.captured[result.ResourceID]
 					_, applied.pack = prepared.packEnergy[result.ResourceID]
+					prepared.recordChargerSettings(result, &applied)
 				}
 				if settle && !result.RetainParent {
 					applied.parent = result.ParentResourceID
@@ -430,6 +435,9 @@ type preparedCut struct {
 	roomScalars       map[string][]graph.LensFact
 	grouping          map[string]string
 	assets            map[string]string
+	observationOnly   map[string]struct{}
+	settings          map[string]operations.Capture // captures that admit writes in this cut
+	heldSettings      map[string]operations.Capture // captures of announced controls that refuse writes
 	seen              map[string]struct{}
 	omissions         []AssetGap
 	partial           bool
@@ -531,8 +539,8 @@ func (supplierReads) SumMembers(context.Context, graph.CutRef, graph.LensRequest
 // suppliers names the asset of each fact that the cut selects. The lenses can
 // give one reading from several assets, also with equal values, so the asset
 // goes through the same selection as the fact. Only the names are used.
-func (reads *lensReads) suppliers(ctx context.Context, ref graph.CutRef, enabled bool) (map[string][]string, error) {
-	named, err := prepareCut(ctx, supplierReads{reads}, ref, enabled)
+func (reads *lensReads) suppliers(ctx context.Context, ref graph.CutRef, enabled bool, snapshots []semreg.Snapshot) (map[string][]string, error) {
+	named, err := prepareCut(ctx, supplierReads{reads}, ref, enabled, snapshots...)
 	if err != nil {
 		return nil, err
 	}
@@ -691,7 +699,7 @@ func (c *capturedFacts) sourceOf(resource string, scope readingScope, shown eebu
 	if slices.ContainsFunc(c.held[resourceReading{source.resource, scope}], func(held heldFact) bool {
 		return held.asset == asset && promotedCandidate(held.fact) != nil
 	}) {
-		source.supplies = []suppliedFact{{asset, shown.Value, shown.Unit}}
+		source.supplies = []suppliedFact{{asset, shown}}
 	}
 	return source
 }
@@ -734,10 +742,10 @@ func (c *capturedFacts) retainedReading(source servedReading, scope readingScope
 			continue
 		}
 		value, unit := lensValue(scope.element, *candidate.Value), quantityUnit(*candidate.Value)
-		if slices.ContainsFunc(source.supplies, func(supply suppliedFact) bool {
-			return supply.unit == unit && reflect.DeepEqual(supply.value, value)
-		}) {
-			replacement = suppliedFact{held.asset, value, unit}
+		if index := slices.IndexFunc(source.supplies, func(supply suppliedFact) bool {
+			return supply.fact.Unit == unit && reflect.DeepEqual(supply.fact.Value, value)
+		}); index >= 0 {
+			replacement = suppliedFact{held.asset, source.supplies[index].fact}
 		}
 	}
 	if replacement.asset == "" {
@@ -782,13 +790,25 @@ func (o *Output) retireReadings(prepared *preparedCut, captured *capturedFacts) 
 	prepared.ended = map[string]struct{}{}
 	o.withState(func(state *feedState) {
 		present := map[string]struct{}{}
+		retainedChargers := map[string]struct{}{}
 		for index := range prepared.results {
 			result := &prepared.results[index]
 			present[result.ResourceID] = struct{}{}
 			if captured.holdsResource(prepared.assets[result.ResourceID], result.ResourceID) {
 				prepared.captured[result.ResourceID] = struct{}{}
 			}
-			prepared.readings[result.ResourceID] = retireResult(result, state.applied[result.ResourceID].readings, captured, complete)
+			applied := state.applied[result.ResourceID]
+			if result.Family == "charger" && !result.ContainsCited && prepared.grouping[result.ResourceID] == "" {
+				// A point can still report readings when its station source is omitted.
+				parent := state.applied[applied.parent]
+				if parent.family == "charger" && omissionHas(prepared.omissions, parent.asset) &&
+					o.binding != nil && o.binding.ParentAddress(result.ResourceID) != "" {
+					result.RetainParent = true
+					retainedChargers[result.ResourceID] = struct{}{}
+				}
+			}
+			prepared.holdChargerSettings(*result, applied, retainedChargers)
+			prepared.readings[result.ResourceID] = retireResult(result, applied.readings, captured, complete)
 		}
 		absent := make([]string, 0, len(state.applied))
 		for id := range state.applied {
@@ -858,6 +878,12 @@ func retireResult(result *eebusruntime.LensResult, served map[readingScope]serve
 	}
 	for scope, source := range served {
 		if _, current := readings[scope]; current {
+			continue
+		}
+		if result.Family == "charger" && isStationCounter(scope.element) {
+			if retained := captured.restoreOmittedStationCounter(result, scope, source); len(retained.supplies) != 0 {
+				readings[scope] = retained
+			}
 			continue
 		}
 		readings[scope] = source

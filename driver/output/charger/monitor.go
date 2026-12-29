@@ -66,6 +66,7 @@ func Monitor(result Result) Outcome {
 		outcome.Loss = append(outcome.Loss, totalLoss(result)...)
 	}
 	outcome.Loss = append(outcome.Loss, energyLosses(result)...)
+	outcome.Loss = append(outcome.Loss, stationEnergyLosses(result)...)
 	outcome.Loss = append(outcome.Loss, "device classification")
 	for _, operation := range result.Operations {
 		if recognizedCurrent(operation) {
