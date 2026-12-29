@@ -354,8 +354,10 @@ func (input *packReadFailure) RetrieveLens(ctx context.Context, ref graph.CutRef
 	return *input.page, nil
 }
 
-// A pack whose lens cannot be read keeps its own values and leaves the settings
-// and values of every other resource to the new cut.
+// A pack whose lens cannot be read, or answers without the pack, keeps its own
+// values and leaves the settings and values of every other resource to the new
+// cut. Only a cut that no longer lists the pack, or an answer that lists it
+// without a reading, withdraws it.
 func TestPackReadFailureKeepsUnrelatedSettings(t *testing.T) {
 	const failing, sibling, unread = "resource:pack-a", "resource:pack-b", "battery pack lens read failed"
 	thermal := semreg.PackRef{ID: "helianthus.pack.thermal", Version: "1.0.0"}
@@ -369,31 +371,66 @@ func TestPackReadFailureKeepsUnrelatedSettings(t *testing.T) {
 	port := &settingPort{}
 	session := newOutputSession(port)
 	peer := newPackPeer(device)
-	otherCut := graph.LensResult{Cut: cutRef("pack-other", graph.CutComplete)}
+	// Each reply replaces the resources of the failing pack's complete energy
+	// page. The page still has a reading for the pack.
+	withoutPack := []graph.LensResource{lensResource(sibling, batteryPackKind, "asset-b")}
+	otherKind := []graph.LensResource{lensResource(failing, "resource.battery_module", "asset-a")}
+	notCurrent := []graph.LensResource{lensResource(failing, batteryPackKind, "asset-a")}
+	notCurrent[0].Resource.State = "superseded"
+	address := ""
 	for index, step := range []struct {
 		name, current, note string
-		page                *graph.LensResult
+		cut                 semreg.Digest
+		reply               []graph.LensResource
 		err                 error
 		failing, sibling    float64
+		silent, unlisted    bool
+		withdrawn           bool
 	}{
+		{name: "first reply without the pack", current: "3", reply: withoutPack, note: unread, sibling: 3},
 		{name: "read", current: "4", failing: 4, sibling: 4},
 		{name: "read error", current: "5", err: errors.New("synthetic pack read failure"), note: unread, failing: 4, sibling: 5},
 		{name: "read again", current: "6", failing: 6, sibling: 6},
-		{name: "page of another cut", current: "7", page: &otherCut, note: unread, failing: 6, sibling: 7},
-		{name: "cancelled", current: "8", err: context.Canceled},
+		{name: "page of another cut", current: "7", cut: cutRef("pack-other", graph.CutComplete).CutID, note: unread, failing: 6, sibling: 7},
+		{name: "reply without the pack", current: "8", reply: withoutPack, note: unread, failing: 6, sibling: 8},
+		{name: "reply with a pack that is not current", current: "9", reply: notCurrent, note: unread, failing: 6, sibling: 9},
+		{name: "reply with another kind", current: "11", reply: otherKind, note: unread, failing: 6, sibling: 11},
+		{name: "reply without resources", current: "12", reply: []graph.LensResource{}, note: unread, failing: 6, sibling: 12},
+		{name: "refreshed", current: "13", failing: 13, sibling: 13},
+		{name: "pack without a reading", current: "14", silent: true, sibling: 14, withdrawn: true},
+		{name: "reading returned", current: "15", failing: 15, sibling: 15},
+		{name: "pack no longer listed", current: "16", unlisted: true, sibling: 16, withdrawn: true},
+		{name: "listed again", current: "17", failing: 17, sibling: 17},
+		{name: "cancelled", current: "18", err: context.Canceled},
 	} {
 		ref := cutRef("pack-"+step.name, graph.CutComplete)
 		page := graph.LensResult{Cut: ref, Resources: []graph.LensResource{
-			lensResource("room", "resource.room", string(snapshot.AssetID)),
 			lensResource(failing, batteryPackKind, "asset-a"), lensResource(sibling, batteryPackKind, "asset-b"),
+			lensResource("room", "resource.room", string(snapshot.AssetID)),
 		}}
-		input.setLens(ref, lensHierarchy, page)
-		input.setLens(ref, lensComposition, page)
-		page.Facts = []graph.LensFact{
+		energy := page
+		energy.Facts = []graph.LensFact{
 			packLensFact(failing, packCurrent, step.current, 0, "unit.ampere"), packLensFact(sibling, packCurrent, step.current, 0, "unit.ampere"),
 		}
-		input.setLens(ref, lensEnergy, page)
-		input.page, input.err = step.page, step.err
+		input.setLens(ref, lensEnergy, energy)
+		if step.unlisted {
+			page.Resources = page.Resources[1:]
+		}
+		input.setLens(ref, lensHierarchy, page)
+		input.setLens(ref, lensComposition, page)
+		input.page, input.err = nil, step.err
+		if step.err == nil {
+			input.page = &energy
+		}
+		if step.reply != nil {
+			energy.Resources = step.reply
+		}
+		if step.cut != "" {
+			energy.Cut.CutID = step.cut
+		}
+		if step.silent {
+			energy.Facts = energy.Facts[1:]
+		}
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
 		if errors.Is(step.err, context.Canceled) {
@@ -414,10 +451,26 @@ func TestPackReadFailureKeepsUnrelatedSettings(t *testing.T) {
 		if err != nil || outcome.Reply != operations.ReplyACK || len(port.requests) != index+1 {
 			t.Fatalf("%s: room write %+v, error %v, %d requests", step.name, outcome, err, len(port.requests))
 		}
-		if got := output.Reason().Note; got != step.note {
-			t.Fatalf("%s: note %q, want %q", step.name, got, step.note)
+		reason := output.Reason()
+		if reason.Note != step.note || withdrawn(reason, failing) != step.withdrawn {
+			t.Fatalf("%s: reason %+v, want note %q and withdrawal %t", step.name, reason, step.note, step.withdrawn)
 		}
-		for id, value := range map[string]float64{failing: step.failing, sibling: step.sibling} {
+		want := map[string]float64{sibling: step.sibling}
+		present := output.binding.EntityPresent(failing)
+		if present != (step.failing != 0) {
+			t.Fatalf("%s: pack is served: %t", step.name, present)
+		}
+		if present {
+			want[failing] = step.failing
+			got := output.binding.EntityAddress(failing)
+			if address == "" {
+				address = got
+			}
+			if got != address {
+				t.Fatalf("%s: pack moved from %s to %s", step.name, address, got)
+			}
+		}
+		for id, value := range want {
 			entity := publicationEntity(t, device, output.binding.EntityAddress(id))
 			requireReadings(t, step.name+" "+id, peer.readings(t, entity), []packReading{{scope: "dcCurrent", unit: "A", value: value}})
 		}

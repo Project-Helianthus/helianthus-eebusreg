@@ -33,9 +33,11 @@ func (p *preparedCut) readPackObservations(ctx context.Context, input semdriver.
 		if err != nil && ctx.Err() != nil {
 			return err
 		}
-		if err != nil || !sameCut(ref, page.Cut) {
-			// Discarding the cut would leave unrelated devices without their
-			// settings. This pack alone keeps what it served before.
+		if err != nil || !sameCut(ref, page.Cut) || resourceKinds(currentResources(page.Resources, nil))[id] != batteryPackKind {
+			// The composition lens lists this pack in the cut, so an answer
+			// without it says nothing about its readings. Discarding the cut
+			// would leave unrelated devices without their settings. This pack
+			// alone keeps what it served before.
 			p.note, p.seen[id] = "battery pack lens read failed", struct{}{}
 			continue
 		}
