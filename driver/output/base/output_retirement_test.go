@@ -111,20 +111,15 @@ func TestReadingRetiresOnlyWhenItsOwnSourceEndedIt(t *testing.T) {
 				sources = []held{own}
 			}
 			first := eebusruntime.LensResult{ResourceID: own.resource, Facts: []eebusruntime.LensFact{{
-				Element: own.element, Phase: own.phase, Connector: own.connector, Value: eebusruntime.LensValue{Kind: "quantity", Coefficient: "7"},
+				Element: own.element, Phase: own.phase, Connector: own.connector, Value: eebusruntime.LensValue{Kind: "quantity", Coefficient: "7"}, Unit: "unit.ampere",
 			}}}
 			if tc.second {
 				first.Facts = append(first.Facts, first.Facts[0])
 				first.Facts[1].Value.Coefficient = "9"
 			}
 			published := captureFacts(cutOf([]string{"asset-a", "asset-b"}, sources), nil, nil)
-			published.supplies = map[resourceReading][]suppliedFact{}
-			for _, row := range sources {
-				if !row.unqualified {
-					reading := resourceReading{row.resource, scopeFor(row)}
-					published.supplies[reading] = append(published.supplies[reading],
-						suppliedFact{row.asset, *quantityPointer(cmp.Or(row.coefficient, "7"), 0, "unit.ampere")})
-				}
+			for _, row := range sources[:len(first.Facts)] {
+				published.suppliers = map[string][]string{own.resource: append(published.suppliers[own.resource], row.asset)}
 			}
 			served := retireResult(&first, nil, published, true)
 			unavailable := map[resourceReading]struct{}{}
@@ -296,9 +291,12 @@ func TestEnergyLensOmissionKeepsTheServedReading(t *testing.T) {
 		name, kind, element, dimension, coefficient, unit string
 		exponent                                          int32
 		want                                              float64
+		source                                            string
+		leaves                                            bool
 	}{
-		{"meter import", "resource.meter", "infrastructure.energy.import", "infrastructure.dimension.meter", "72", "unit.joule", 5, 2000},
-		{"hot water temperature", "resource.domestic_hot_water", "thermal.measurement.dhw_temperature", "thermal.dimension.dhw", "32315", "unit.kelvin", -2, 50},
+		{"meter import", "resource.meter", "infrastructure.energy.import", "infrastructure.dimension.meter", "72", "unit.joule", 5, 2000, "asset-target", false},
+		{"hot water temperature", "resource.domestic_hot_water", "thermal.measurement.dhw_temperature", "thermal.dimension.dhw", "32315", "unit.kelvin", -2, 50, "asset-target", false},
+		{"outdoor temperature from a separate source", "resource.thermal_system", "thermal.measurement.outdoor_air_temperature", "thermal.dimension.system", "29315", "unit.kelvin", -2, 20, "asset-source", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			node, device := openFeedNodeAndDevice(t, 4711, feedTokenA)
@@ -306,6 +304,7 @@ func TestEnergyLensOmissionKeepsTheServedReading(t *testing.T) {
 			output := New(binding, true, nil)
 			session := newOutputSession(nil)
 			fact := powerFact("target", "", "1", "1.0.0")
+			fact.AssetID = semreg.AssetID(tc.source)
 			fact.Definition.ID = semreg.DefinitionID(tc.element)
 			fact.Key.FactID = fact.Definition.ID
 			fact.Key.Dimensions = []semreg.Dimension{{ID: semreg.DefinitionID(tc.dimension), Value: textValue("target")}}
@@ -328,14 +327,24 @@ func TestEnergyLensOmissionKeepsTheServedReading(t *testing.T) {
 				}
 			}
 			apply("published", true, nil)
-			server := publicationEntity(t, device, binding.EntityAddress("target")).FeatureOfTypeAndRole(model.FeatureTypeTypeMeasurement, model.RoleTypeServer)
+			entity := publicationEntity(t, device, binding.EntityAddress("target"))
+			server := entity.FeatureOfTypeAndRole(model.FeatureTypeTypeMeasurement, model.RoleTypeServer)
 			requirePublicationData(t, server, tc.want)
-			apply("energy source unavailable", false, oneGap("asset-target", graph.NotIncludedSourceUnavailable))
+			apply("energy source unavailable", false, oneGap(tc.source, graph.NotIncludedSourceUnavailable))
+			if device.Entity(entity.Address().Entity) != entity || entity.FeatureOfTypeAndRole(model.FeatureTypeTypeMeasurement, model.RoleTypeServer) != server {
+				t.Fatal("energy omission removed the served address")
+			}
 			requirePublicationData(t, server, tc.want)
-			if !gapReason(output.Reason(), "asset-target", "source_unavailable") {
+			if !gapReason(output.Reason(), tc.source, "source_unavailable") {
 				t.Fatalf("energy omission is not reported: %+v", output.Reason().Omissions)
 			}
 			apply("ended", false, nil)
+			if tc.leaves {
+				if device.Entity(entity.Address().Entity) != nil || !binding.EntityPresent("reader") {
+					t.Fatal("ended sensor is still served or took the meter with it")
+				}
+				return
+			}
 			values, _ := spine.LocalFeatureDataCopyOfType[*model.MeasurementListDataType](server, model.FunctionTypeMeasurementListData)
 			if values == nil || len(values.MeasurementData) != 1 || values.MeasurementData[0].Value != nil {
 				t.Fatalf("ended reading is still served: %+v", values)

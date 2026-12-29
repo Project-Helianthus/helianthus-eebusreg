@@ -135,17 +135,21 @@ type boundEntity struct {
 	heatingFacts     []LensFact
 	dhwOverrun       *dhwOverrunState
 	pvStringFacts    []LensFact
+	endedFacts       []LensFact
 }
 
 // LensResult is an admitted lens result. It carries no SPINE type.
 // Facts are the promoted SemReg elements of that resource. MemberSum is the
 // same-cut member sum of an EVSE, when the cut asked for one. RetainParent
 // applies observations only to an existing entity when its hierarchy is unknown.
+// ReadingsOnly marks a result whose Facts end readings of a resource that the
+// cut does not give. It says nothing about the operations of the resource.
 type LensResult struct {
 	Family           string
 	ResourceID       string
 	ParentResourceID string
 	RetainParent     bool
+	ReadingsOnly     bool
 	LensAdmitted     bool
 	RuntimeEnabled   bool
 	InputDimension   bool
@@ -290,6 +294,9 @@ func (b *OutputBinding) applyResult(result LensResult, relay powerLimitRelay, or
 			result.ContainsCited = existing.parent != ""
 		}
 	}
+	if native, ok := node.(*eebusfacade.OutputNode); ok && result.ReadingsOnly && result.Family == "inverter" {
+		return b.endInverterReadings(native, result)
+	}
 	delete(b.gaps, result.ResourceID)
 	if entity := b.byResource[result.ResourceID]; entity.setting != nil {
 		entity.setting = nil
@@ -362,6 +369,7 @@ func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay, or
 		result.MemberSum = &sum
 	}
 	entity := b.byResource[result.ResourceID]
+	entity.endedFacts = nil
 	entity.render = func() error {
 		if result.Family == "charger" {
 			served := withExtensionElements(result)
@@ -375,7 +383,7 @@ func (b *OutputBinding) serveEntity(result LensResult, relay powerLimitRelay, or
 			b.recordGaps(result.ResourceID, loss)
 			return nil
 		}
-		err := b.applyInverterMonitoring(result, relay)
+		err := b.applyInverterMonitoring(b.withoutEndedReadings(result), relay)
 		feed, managed := b.retainedSession().operations.(interface {
 			ServeBatteryControl(any, string, string, string) ([]string, error)
 		})
@@ -461,6 +469,7 @@ func (b *OutputBinding) withdraw(resourceID, kind string) error {
 	entity.heatingFacts = nil
 	entity.dhwOverrun = nil
 	entity.pvStringFacts = nil
+	entity.endedFacts = nil
 	b.byResource[resourceID] = entity
 	delete(b.gaps, resourceID)
 	return nil

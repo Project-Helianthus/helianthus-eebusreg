@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/inverter"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 )
 
@@ -69,4 +70,31 @@ func (b *OutputBinding) omitsSetpoints(result LensResult) bool {
 	}
 	cut, ok := feed.RoomSetpointsFor(result.ResourceID).(eebusfacade.RoomSetpointCut)
 	return ok && len(cut.Cohorts) == 0 && !cut.ScalarAttempted
+}
+
+// endInverterReadings clears the readings of an inverter that the cut does not
+// give. Its limits, timers, settings and use cases stay as they are, because the
+// cut says nothing about them. A later rebuild of the entity keeps the readings
+// cleared.
+func (b *OutputBinding) endInverterReadings(node *eebusfacade.OutputNode, result LensResult) []string {
+	entity, ok := b.byResource[result.ResourceID]
+	if !ok || entity.withdrawn {
+		return nil
+	}
+	loss, err := inverter.Serve(node, entity.address, acMonitoringFacts(result.Facts))
+	if err != nil {
+		return applyLoss(err)
+	}
+	entity.endedFacts = retainScopedFacts(entity.endedFacts, result.Facts)
+	b.byResource[result.ResourceID] = entity
+	loss = append(loss, b.gaps[result.ResourceID]...)
+	slices.Sort(loss)
+	b.recordGaps(result.ResourceID, slices.Compact(loss))
+	return nil
+}
+
+// withoutEndedReadings clears the readings that ended after result was applied.
+func (b *OutputBinding) withoutEndedReadings(result LensResult) LensResult {
+	result.Facts = retainScopedFacts(result.Facts, b.byResource[result.ResourceID].endedFacts)
+	return result
 }

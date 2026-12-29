@@ -49,10 +49,12 @@ type servedReading struct {
 	supplies []suppliedFact
 }
 
-// suppliedFact is the value of one selected fact and the asset that held it.
+// suppliedFact is the shown value of one selected fact and the asset that the
+// lens took it from.
 type suppliedFact struct {
 	asset string
-	value semreg.Value
+	value eebusruntime.LensValue
+	unit  string
 }
 
 type readingScope struct {
@@ -214,8 +216,12 @@ func (o *Output) StartOutput(ctx context.Context, input semdriver.SemanticInput,
 
 func (o *Output) applyCut(ctx context.Context, input semdriver.SemanticInput, cut semdriver.SemanticCut, session *outputSession, live bool) error {
 	session.current.Store(nil)
-	reads := &lensReads{SemanticInput: input, unavailable: map[resourceReading]struct{}{}, supplies: map[resourceReading][]suppliedFact{}}
+	reads := &lensReads{SemanticInput: input, pages: map[lensPage]graph.LensResult{}, unavailable: map[resourceReading]struct{}{}}
 	prepared, err := prepareCut(ctx, reads, cut.Ref, o.enabled)
+	var suppliers map[string][]string
+	if err == nil {
+		suppliers, err = reads.suppliers(ctx, cut.Ref, o.enabled)
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -225,7 +231,7 @@ func (o *Output) applyCut(ctx context.Context, input semdriver.SemanticInput, cu
 	}
 	prepared.include(reads, cut.Ref)
 	captured := captureFacts(cut, prepared.omissions, reads.unavailable)
-	captured.supplies = reads.supplies
+	captured.suppliers = suppliers
 	o.retireReadings(&prepared, captured)
 	// Record the prepared lines before Apply. Apply is the long section that
 	// makes entity addresses visible, and a reader of those addresses must
@@ -444,24 +450,37 @@ type capturedFacts struct {
 	held        map[resourceReading][]heldFact
 	unavailable map[resourceReading]struct{}
 	omissions   []AssetGap
-	supplies    map[resourceReading][]suppliedFact
+	suppliers   map[string][]string // the asset of each fact of a result, in the order of its facts
 	packs       map[string]string
 }
 
 // lensReads notes what every lens read of one cut left out or could not give.
 type lensReads struct {
 	semdriver.SemanticInput
+	pages       map[lensPage]graph.LensResult
 	cuts        []graph.CutRef
 	topology    []graph.LensResult
 	unavailable map[resourceReading]struct{}
-	supplies    map[resourceReading][]suppliedFact
+}
+
+// lensPage is one page that prepareCut asks for.
+type lensPage struct {
+	lens  semreg.DefinitionID
+	entry graph.EntryPoint
+	depth int
+	token string
 }
 
 func (reads *lensReads) RetrieveLens(ctx context.Context, ref graph.CutRef, request graph.LensRequest) (graph.LensResult, error) {
+	key := lensPage{request.Lens, request.Entry, request.Depth, request.PageToken}
+	if page, read := reads.pages[key]; read {
+		return page, nil
+	}
 	page, err := reads.SemanticInput.RetrieveLens(ctx, ref, request)
 	if err != nil {
 		return page, err
 	}
+	reads.pages[key] = page
 	reads.cuts = append(reads.cuts, page.Cut)
 	if request.Lens == lensHierarchy || request.Lens == lensComposition {
 		reads.topology = append(reads.topology, page)
@@ -475,12 +494,48 @@ func (reads *lensReads) RetrieveLens(ctx context.Context, ref graph.CutRef, requ
 		if candidate == nil || element == "thermal.dhw.one_time_overrun" &&
 			(candidate.Quality.Assertion != semreg.AssertionObserved || effectiveFreshness(fact, candidate) != semreg.FreshnessFresh) {
 			reads.unavailable[resourceReading{string(fact.Subject), scopeOf(element, fact.Key)}] = struct{}{}
-		} else {
-			reading := resourceReading{string(fact.Subject), scopeOf(element, fact.Key)}
-			reads.supplies[reading] = append(reads.supplies[reading], suppliedFact{string(fact.AssetID), *candidate.Value})
 		}
 	}
 	return page, nil
+}
+
+// supplierReads gives the pages that were already read, with the asset of each
+// fact in the place of its validity.
+type supplierReads struct{ *lensReads }
+
+func (reads supplierReads) RetrieveLens(ctx context.Context, ref graph.CutRef, request graph.LensRequest) (graph.LensResult, error) {
+	page, err := reads.lensReads.RetrieveLens(ctx, ref, request)
+	page.Facts = slices.Clone(page.Facts)
+	for index := range page.Facts {
+		fact := &page.Facts[index]
+		fact.Candidates = slices.Clone(fact.Candidates)
+		for at := range fact.Candidates {
+			fact.Candidates[at].Quality.Validity = semreg.Validity(fact.AssetID)
+		}
+	}
+	return page, err
+}
+
+// SumMembers is not asked again, because a sum names no supplier.
+func (supplierReads) SumMembers(context.Context, graph.CutRef, graph.LensRequest, semreg.DefinitionRef, semreg.ResourceID) (graph.MemberSum, error) {
+	return graph.MemberSum{Withheld: true}, nil
+}
+
+// suppliers names the asset of each fact that the cut selects. The lenses can
+// give one reading from several assets, also with equal values, so the asset
+// goes through the same selection as the fact. Only the names are used.
+func (reads *lensReads) suppliers(ctx context.Context, ref graph.CutRef, enabled bool) (map[string][]string, error) {
+	named, err := prepareCut(ctx, supplierReads{reads}, ref, enabled)
+	if err != nil {
+		return nil, err
+	}
+	suppliers := make(map[string][]string, len(named.results))
+	for _, result := range named.results {
+		for _, fact := range result.Facts {
+			suppliers[result.ResourceID] = append(suppliers[result.ResourceID], fact.Quality.Validity)
+		}
+	}
+	return suppliers, nil
 }
 
 // batteryCharge is read from the pack of a battery and only in the energy lens.
@@ -521,17 +576,15 @@ func (prepared *preparedCut) include(reads *lensReads, ref graph.CutRef) {
 	complete := !prepared.partial && len(prepared.omissions) == 0
 	prepared.packs = reads.batteryPacks(prepared.omissions)
 	prepared.omissions = omissionsOf(append([]graph.CutRef{ref}, reads.cuts...)...)
-	if complete && len(prepared.omissions) != 0 {
-		// The elements were called absent before the omission was known.
-		for index := range prepared.results {
-			result := &prepared.results[index]
-			result.MissingElements = slices.DeleteFunc(result.MissingElements, func(element string) bool {
-				_, unavailable := reads.unavailable[resourceReading{result.ResourceID, readingScope{element: element}}]
-				return !unavailable
-			})
-		}
+	late := complete && len(prepared.omissions) != 0
+	if late {
+		prepared.retainUnread(reads)
 	}
 	for id, vehicle := range prepared.vehicles {
+		if late {
+			vehicle.preserveOmitted = true
+			prepared.vehicles[id] = vehicle
+		}
 		for letter, phase := range vehicle.phases {
 			for reading := range reads.unavailable {
 				if reading.resource == phase && reading.scope.phase == phase {
@@ -541,6 +594,40 @@ func (prepared *preparedCut) include(reads *lensReads, ref graph.CutRef) {
 				}
 			}
 		}
+	}
+}
+
+// retainUnread corrects a cut that was prepared as one without omissions, after
+// a later lens read reported one. What the cut lacks can belong to the omitted
+// asset, so it keeps its place as in a cut whose omission is known at the start.
+func (prepared *preparedCut) retainUnread(reads *lensReads) {
+	for _, resource := range currentResources(unionBodies(reads.topology...).resources, nil) {
+		if resource.Resource.Kind == "resource.thermal_system" {
+			prepared.seen[string(resource.Resource.ResourceID)] = struct{}{}
+		}
+	}
+	results := prepared.results
+	prepared.results = make([]eebusruntime.LensResult, 0, len(results))
+	for _, result := range results {
+		result.MissingElements = slices.DeleteFunc(result.MissingElements, func(element string) bool {
+			_, unavailable := reads.unavailable[resourceReading{result.ResourceID, readingScope{element: element}}]
+			return !unavailable
+		})
+		grouping := prepared.grouping[result.ResourceID]
+		switch {
+		case retainsObservationHierarchy(result, grouping):
+			prepared.seen[result.ResourceID] = struct{}{}
+			if !hasRetainedHierarchyObservation(result) {
+				continue
+			}
+			result.RetainParent = true
+		case result.Family == "battery" && grouping == "missing":
+			result.RetainParent = true
+		case result.Family == "inverter" && !prepared.inverters[result.ResourceID].hybrid:
+			result.RetainParent = true
+			prepared.seen[hybridPrefix+result.ResourceID] = struct{}{}
+		}
+		prepared.results = append(prepared.results, result)
 	}
 }
 
@@ -558,10 +645,12 @@ func captureFacts(cut semdriver.SemanticCut, omissions []AssetGap, unavailable m
 	for index := range cut.Snapshots {
 		snapshot := &cut.Snapshots[index]
 		asset := string(snapshot.AssetID)
-		if asset == "" || omissionHas(omissions, asset) {
+		if asset == "" {
 			continue
 		}
-		captured.snapshots[asset] = snapshot
+		if !omissionHas(omissions, asset) {
+			captured.snapshots[asset] = snapshot
+		}
 		for _, envelope := range snapshot.Facts {
 			element := string(envelope.Key.FactID)
 			if element == batteryCharge && !readsEnergyFact(element, semreg.DefinitionRef{
@@ -582,22 +671,17 @@ func captureFacts(cut semdriver.SemanticCut, omissions []AssetGap, unavailable m
 	return captured
 }
 
-// sourceOf names the fact that supplied the shown value. Several assets can
-// hold a fact with the same key. The output shows the first one in the order
-// of the lens.
-func (c *capturedFacts) sourceOf(resource string, scope readingScope, shown eebusruntime.LensValue) servedReading {
+// sourceOf names the fact that supplied a shown reading. The asset is known
+// only if its snapshot holds the reading, so that its end can be seen there.
+func (c *capturedFacts) sourceOf(resource string, scope readingScope, shown eebusruntime.LensFact, asset string) servedReading {
 	source := servedReading{resource: resource}
 	if pack := c.packs[resource]; pack != "" && scope.element == batteryCharge {
 		source.resource = pack
 	}
-	reading := resourceReading{source.resource, scope}
-	index := slices.IndexFunc(c.supplies[reading], func(supply suppliedFact) bool {
-		return reflect.DeepEqual(lensValue(scope.element, supply.value), shown) && slices.ContainsFunc(c.held[reading], func(held heldFact) bool {
-			return held.asset == supply.asset && promotedCandidate(held.fact) != nil
-		})
-	})
-	if index >= 0 {
-		source.supplies = []suppliedFact{c.supplies[reading][index]}
+	if slices.ContainsFunc(c.held[resourceReading{source.resource, scope}], func(held heldFact) bool {
+		return held.asset == asset && promotedCandidate(held.fact) != nil
+	}) {
+		source.supplies = []suppliedFact{{asset, shown.Value, shown.Unit}}
 	}
 	return source
 }
@@ -620,7 +704,8 @@ func (c *capturedFacts) holdsReading(source servedReading, scope readingScope) b
 	return slices.ContainsFunc(c.held[resourceReading{source.resource, scope}], func(held heldFact) bool {
 		candidate := promotedCandidate(held.fact)
 		return candidate != nil && slices.ContainsFunc(source.supplies, func(supply suppliedFact) bool {
-			return supply.asset == held.asset || reflect.DeepEqual(supply.value, *candidate.Value)
+			return supply.asset == held.asset ||
+				supply.unit == quantityUnit(*candidate.Value) && reflect.DeepEqual(supply.value, lensValue(scope.element, *candidate.Value))
 		})
 	})
 }
@@ -697,7 +782,7 @@ func (o *Output) retireReadings(prepared *preparedCut, captured *capturedFacts) 
 			}
 			result := eebusruntime.LensResult{
 				Family: applied.family, ResourceID: id, ParentResourceID: applied.parent, ContainsCited: applied.parent != "",
-				RetainParent: true, LensAdmitted: true, RuntimeEnabled: o.enabled,
+				RetainParent: true, ReadingsOnly: true, LensAdmitted: true, RuntimeEnabled: o.enabled,
 			}
 			readings := retireResult(&result, applied.readings, captured, complete)
 			if len(result.Facts) == 0 {
@@ -716,13 +801,18 @@ func (o *Output) retireReadings(prepared *preparedCut, captured *capturedFacts) 
 func retireResult(result *eebusruntime.LensResult, served map[readingScope]servedReading, captured *capturedFacts, complete bool) map[readingScope]servedReading {
 	readings := make(map[readingScope]servedReading, len(result.Facts))
 	unavailable := map[readingScope]struct{}{}
-	for _, fact := range result.Facts {
+	suppliers := captured.suppliers[result.ResourceID]
+	for index, fact := range result.Facts {
 		scope := readingScope{fact.Element, fact.Phase, fact.Connector}
 		if fact.Value.Kind == "" {
 			unavailable[scope] = struct{}{}
 			continue
 		}
-		source := captured.sourceOf(result.ResourceID, scope, fact.Value)
+		var supplier string
+		if index < len(suppliers) {
+			supplier = suppliers[index]
+		}
+		source := captured.sourceOf(result.ResourceID, scope, fact, supplier)
 		// Facts that differ in another dimension share one scope.
 		source.supplies = append(source.supplies, readings[scope].supplies...)
 		readings[scope] = source

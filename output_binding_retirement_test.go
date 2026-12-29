@@ -9,6 +9,9 @@ import (
 	"testing"
 	"time"
 
+	eebusruntime "github.com/Project-Helianthus/helianthus-eebusreg"
+	"github.com/Project-Helianthus/helianthus-eebusreg/driver/output/base"
+	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusservicebridge"
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/offlinepeer"
 	semreg "github.com/Project-Helianthus/helianthus-semreg/semreg/v1"
 	semdriver "github.com/Project-Helianthus/helianthus-semreg/semreg/v1/driver"
@@ -255,6 +258,159 @@ func TestSeparateSourceEndsItsReadingWhileTheResourceIsOmitted(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestEndedTemperatureOfAnOmittedInverterKeepsItsProductionLimit(t *testing.T) {
+	const resource, separate = "resource:inverter:plant", semreg.AssetID("asset-separate")
+	for _, completeness := range []graph.Completeness{graph.CutComplete, graph.CutPartial} {
+		t.Run(string(completeness), func(t *testing.T) {
+			binding, fallbacks, cuts, peerWrite := eebusruntime.NewPowerLimitHostFixture(t)
+			plant := cuts[0].Snapshots[0]
+			temperature := func(subject string, asset semreg.AssetID, coefficient string) graph.LensFact {
+				fact := retirementFact(retiredTemperature, "pv.dimension.inverter", subject, roomSetpointQuantity(coefficient, -2, "unit.kelvin"))
+				fact.AssetID = asset
+				return fact
+			}
+			first, sibling := temperature(resource, separate, "29865"), temperature("sibling", "asset-sibling", "30325")
+			envelope := func(fact graph.LensFact) []semreg.FactEnvelope {
+				return []semreg.FactEnvelope{{AssetID: fact.AssetID, Key: fact.Key, Candidates: fact.Candidates}}
+			}
+			input := retirementInput()
+			add := func(name semreg.Digest, captured, controlled, measured bool) {
+				ref := graph.CutRef{CutID: name, Completeness: completeness}
+				omitted := semreg.AssetID("asset-unrelated")
+				if !captured {
+					omitted = plant.AssetID
+				}
+				if name == "bare" {
+					ref.Completeness = graph.CutComplete
+				} else {
+					ref.NotIncluded = []graph.NotIncludedAsset{{AssetID: omitted, Reason: graph.NotIncludedSourceUnavailable}}
+				}
+				other := semreg.Resource{ResourceID: "sibling", Kind: "resource.inverter", State: semreg.ResourceCurrent}
+				page := graph.LensResult{Cut: ref, Resources: []graph.LensResource{{AssetID: "asset-sibling", Resource: other}}, Facts: []graph.LensFact{sibling}}
+				source := semreg.Snapshot{AssetID: separate}
+				cut := semdriver.SemanticCut{Ref: ref, SettingRoutes: cuts[0].SettingRoutes,
+					Snapshots: []semreg.Snapshot{{AssetID: "asset-sibling", Resources: []semreg.Resource{other}, Facts: envelope(sibling)}}}
+				if measured {
+					page.Facts = append(page.Facts, first)
+					source.Facts = envelope(first)
+				}
+				if captured {
+					snapshot := plant
+					if !controlled {
+						snapshot.Capabilities = nil
+					}
+					for _, row := range snapshot.Resources {
+						page.Resources = append(page.Resources, graph.LensResource{AssetID: snapshot.AssetID, Resource: row})
+					}
+					page.Services, page.Capabilities = snapshot.Services, snapshot.Capabilities
+					cut.Snapshots = append(cut.Snapshots, snapshot)
+				}
+				cut.Snapshots = append(cut.Snapshots, source)
+				input.pages[name], input.commits[name] = page, cut
+			}
+			add("bare", true, true, true)
+			add("ended", false, false, false)
+			add("again", true, true, true)
+			add("withdrawn", true, false, true)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() {
+				done <- base.New(binding, true, fallbacks).StartOutput(ctx, input, &expiryHostPort{calls: make(chan expiryHostCall, 8)})
+			}()
+			defer func() {
+				cancel()
+				<-done
+			}()
+			input.settled(t)
+			if !peerWrite(resource)() {
+				t.Fatal("owner did not accept the production limit")
+			}
+			node := vehicleFixtureField(binding, "node").Interface()
+			peer := newVehicleReader(t, vehicleFixtureField(node, "service").Interface().(*eebusservicebridge.Service))
+			limitOf := func() any { return boundProductionLimit(binding, resource) }
+			limit := limitOf()
+			if limit == nil {
+				t.Fatal("inverter has no production limit")
+			}
+			address := retirementEntity(t, peer, 25.5)
+			other := retirementEntity(t, peer, 30.1)
+			state := func() map[string]string {
+				t.Helper()
+				functions := map[string]string{}
+				for feature, function := range map[string]string{
+					"LoadControl": "loadControlLimitListData", "DeviceConfiguration": "deviceConfigurationKeyValueListData", "ElectricalConnection": "electricalConnectionCharacteristicListData",
+				} {
+					raw, err := peerReadResult(t, peer, peer.discovery(t).server(t, address, feature), function)
+					if err != nil {
+						t.Fatalf("read %s: %v", function, err)
+					}
+					functions[function] = string(raw)
+				}
+				raw, err := peerReadResult(t, peer, vehicleNodeManagement(), "nodeManagementUseCaseData")
+				if err != nil {
+					t.Fatal(err)
+				}
+				functions["use cases"] = string(raw)
+				return functions
+			}
+			measurement := func(entity []uint) *float64 {
+				return readMeasurement(t, peer, peer.discovery(t).server(t, entity, "Measurement"), "componentTemperature")
+			}
+			before := state()
+
+			input.advance(t, "ended")
+			if got := measurement(address); got != nil {
+				t.Errorf("ended temperature still served %s", readingText(got))
+			}
+			if got := measurement(other); !sameReading(got, ptrTo(30.1)) {
+				t.Errorf("sibling serves %s", readingText(got))
+			}
+			if got := state(); !reflect.DeepEqual(got, before) {
+				t.Errorf("limit state changed from %v to %v", before, got)
+			}
+			if limitOf() != limit || vehicleFixtureField(limit, "ctx").Interface().(context.Context).Err() != nil {
+				t.Error("production limit or its timer ended with the temperature")
+			}
+
+			input.advance(t, "again")
+			if got := measurement(address); !sameReading(got, ptrTo(25.5)) || limitOf() == nil {
+				t.Errorf("returned inverter serves %s, limit %v", readingText(got), limitOf())
+			}
+			if got := state(); !reflect.DeepEqual(got, before) {
+				t.Errorf("returned limit state changed from %v to %v", before, got)
+			}
+
+			input.advance(t, "withdrawn")
+			if got := measurement(address); !sameReading(got, ptrTo(25.5)) || limitOf() != nil ||
+				heatingUseCaseAvailable(t, peer, address, "ControllableSystem", "limitationOfPowerProduction") {
+				t.Errorf("withdrawn control: temperature %s, limit %v", readingText(got), limitOf())
+			}
+		})
+	}
+}
+
+// boundProductionLimit is the limit machine that the binding holds for resource.
+func boundProductionLimit(binding *eebusruntime.OutputBinding, resource string) any {
+	entity := vehicleFixtureField(binding, "byResource").MapIndex(reflect.ValueOf(resource))
+	limit := entity.FieldByName("powerLimit")
+	if limit.IsNil() {
+		return nil
+	}
+	return reflect.NewAt(limit.Elem().Type().Elem(), limit.Elem().UnsafePointer()).Interface()
+}
+
+func retirementEntity(t *testing.T, peer *vehicleReader, temperature float64) []uint {
+	t.Helper()
+	for _, entity := range peer.discover(t)["Inverter"] {
+		if sameReading(readMeasurement(t, peer, peer.discovery(t).server(t, entity, "Measurement"), "componentTemperature"), &temperature) {
+			return entity
+		}
+	}
+	t.Fatalf("no inverter serves %v", temperature)
+	return nil
 }
 
 func TestRetiredAddressNeverServesTheReplacement(t *testing.T) {
