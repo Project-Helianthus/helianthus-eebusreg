@@ -273,6 +273,66 @@ func TestUnlinkedChargerIsReadFromItsOwnEntry(t *testing.T) {
 	}
 }
 
+func TestStandaloneChargerServesMeasurementsWithoutPowerLimit(t *testing.T) {
+	const pointID, connectorID, asset = "point", "connector", "asset-charger"
+	point := lensResource(pointID, kindEVSE, asset)
+	connector := lensResource(connectorID, "resource.connector", asset)
+	service := serviceOn("connector-service", connectorID)
+	service.Qualification, service.Availability = semreg.QualificationQualified, semreg.AvailabilityAvailable
+	capability := capabilityOn("allocated-current", string(service.InstanceID), capabilityAllocatedCurrent, true)
+	capability.Definition.Pack, capability.Definition.Version = evsePack, evsePack.Version
+	snapshot := semreg.Snapshot{
+		AssetID: asset, Resources: []semreg.Resource{point.Resource, connector.Resource},
+		Services: []semreg.ServiceInstance{service}, Capabilities: []semreg.CapabilityInstance{capability},
+		Relations: []semreg.RelationInstance{{
+			Definition: semreg.PackElement(semreg.DefinitionRef{Pack: evsePack, ID: relationConnector, Version: evsePack.Version}),
+			From:       pointID, To: connectorID, State: semreg.LinkQualified,
+		}},
+	}
+	fallbacks := []eebusruntime.OutputPowerLimitFallback{{
+		Resource: pointID, Direction: eebusruntime.PowerLimitDirectionConsumption,
+		Power: *quantityPointer("3", 3, "unit.watt").Quantity,
+	}}
+	for _, linked := range []bool{false, true} {
+		name := "standalone"
+		if linked {
+			name = "reached from a station"
+		}
+		t.Run(name, func(t *testing.T) {
+			node, device := openFeedNodeAndDevice(t, 4711, feedTokenA)
+			binding := newFeedBinding(t, t.TempDir(), node)
+			output := New(binding, true, fallbacks)
+			t.Cleanup(output.dropState)
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			session := newOutputSession(&callBoundSettingPort{})
+			session.ctx = ctx
+			binding.RetainSession(retainedOutputSession{retainedSettingSession{session}, ctx}, fallbacks)
+			ref := cutRef(name, graph.CutComplete)
+			page := chargingPointPage(point, 3711)
+			feed := chargerEntryFeed{feedScript: newFeedScript(ref), points: map[semreg.ResourceID]graph.LensResult{pointID: page}}
+			if linked {
+				station := lensResource("station", kindStation, asset)
+				page.Cut = ref
+				page.Resources = append(page.Resources, station)
+				page.Relations = []graph.LensRelation{containsRelation("station", pointID, asset)}
+				feed.setLens(ref, lensHierarchy, page)
+			}
+			if err := output.applyCut(ctx, feed, semdriver.SemanticCut{Ref: ref, Snapshots: []semreg.Snapshot{snapshot}}, session, true); err != nil {
+				t.Fatal(err)
+			}
+			address := binding.EntityAddress(pointID)
+			want := []peerMeasurement{{"acPowerTotal", "W", 3711}}
+			if got := newObservationReader(t, device).read(t, address); !slices.Equal(got, want) {
+				t.Errorf("peer measurements %v, want %v", got, want)
+			}
+			if got := node.HasUseCaseSupport(address, model.UseCaseActorTypeControllableSystem, model.UseCaseNameTypeLimitationOfPowerConsumption); got != linked {
+				t.Errorf("Limitation of Power Consumption advertised = %t, want %t (losses: %v)", got, linked, binding.MonitoringLoss(pointID))
+			}
+		})
+	}
+}
+
 func TestChargingPointKeepsStationWhenItsSourceIsOmitted(t *testing.T) {
 	node, device := openFeedNodeAndDevice(t, 4711, feedTokenA)
 	binding := newFeedBinding(t, t.TempDir(), node)

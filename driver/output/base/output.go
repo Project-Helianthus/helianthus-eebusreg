@@ -3,6 +3,7 @@ package base
 import (
 	"context"
 	"errors"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -243,7 +244,14 @@ func (o *Output) applyCut(ctx context.Context, input semdriver.SemanticInput, cu
 		for _, overrun := range prepared.overruns {
 			overrun.Live = live
 		}
-		session.retain(cut, prepared)
+		settings := prepared
+		if len(prepared.observationOnly) != 0 {
+			settings.assets = maps.Clone(prepared.assets)
+			for id := range prepared.observationOnly {
+				delete(settings.assets, id)
+			}
+		}
+		session.retain(cut, settings)
 		losses = o.binding.ApplyCut(prepared.results)
 	}
 	if blockBeforeRecord != nil {
@@ -429,6 +437,7 @@ type preparedCut struct {
 	roomScalars       map[string][]graph.LensFact
 	grouping          map[string]string
 	assets            map[string]string
+	observationOnly   map[string]struct{}
 	seen              map[string]struct{}
 	omissions         []AssetGap
 	partial           bool

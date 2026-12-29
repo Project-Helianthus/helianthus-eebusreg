@@ -61,6 +61,16 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 		omissions: omissions,
 		partial:   ref.Completeness == graph.CutPartial,
 	}
+	// Per-resource charger reads extend observation coverage. Operation admission
+	// still comes from the hierarchy and composition roots.
+	rootChargers := map[string]struct{}{}
+	for _, page := range pages[:2] {
+		for _, resource := range page.Resources {
+			if resource.Resource.Kind == kindEVSE {
+				rootChargers[string(resource.Resource.ResourceID)] = struct{}{}
+			}
+		}
+	}
 	inverterPages, err := prepared.readInverterEnergy(ctx, input, ref, cuts, currentResources(body.resources, omissionSet(omissions)))
 	if err != nil {
 		return preparedCut{omissions: prepared.omissions}, err
@@ -146,6 +156,13 @@ func prepareCut(ctx context.Context, input semdriver.SemanticInput, ref graph.Cu
 			}
 		}
 		result, typed, overrun := convertDraft(item, parent, cited, enabled, vehicle.phases)
+		if _, reached := rootChargers[item.id]; item.kind == kindEVSE && !reached {
+			if prepared.observationOnly == nil {
+				prepared.observationOnly = map[string]struct{}{}
+			}
+			prepared.observationOnly[item.id] = struct{}{}
+			result.Operations = nil
+		}
 		prepared.projectHybrid(item, enabled, &result)
 		if item.kind == "resource.battery" && !batteryHierarchyComplete && grouping == "missing" {
 			result.RetainParent = true
