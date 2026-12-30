@@ -687,3 +687,108 @@ func TestRetainedPointsEndWhileAnotherPeerPublishes(t *testing.T) {
 		})
 	}
 }
+
+func TestRetainedPointsEndWithTheInstance(t *testing.T) {
+	site := openRetainedSite(t, retainedPeer)
+	at := time.Now().Add(-time.Minute)
+	site.runtime.sourceNotice(withMonitored(retainedNotice(retainedPeer, 4), at, gridPower("7")))
+	points := site.instance.monitoring.points
+	site.instance.FenceWithdrawal()
+	site.expect(gridPowerLabel, "", hostUnavailable, "", time.Time{})
+	site.runtime.sourceNotice(withMonitored(retainedNotice(retainedPeer, 5), at, gridPower("8")))
+	site.expect(gridPowerLabel, "", hostUnavailable, "", time.Time{})
+	if len(points.samples) != 0 {
+		t.Fatalf("the withdrawn instance holds %+v", points.samples)
+	}
+}
+
+type retainedStartupRuntime struct {
+	*retainedRuntime
+	notices []eebusfacade.RemoteSourceNotice
+}
+
+func (runtime retainedStartupRuntime) Start(ctx context.Context) error {
+	if err := runtime.retainedRuntime.Start(ctx); err != nil {
+		return err
+	}
+	for _, notice := range runtime.notices {
+		runtime.sourceNotice(notice)
+	}
+	return nil
+}
+
+type retainedStartupSession struct {
+	*retainedSession
+	firstPublication func() error
+}
+
+func (session *retainedStartupSession) Publisher() semdriver.Publisher { return session }
+
+func (session *retainedStartupSession) Begin(ctx context.Context) (semdriver.PublicationTransaction, error) {
+	if check := session.firstPublication; check != nil {
+		session.firstPublication = nil
+		if err := check(); err != nil {
+			return nil, err
+		}
+	}
+	return session.retainedSession.Begin(ctx)
+}
+
+func TestRetainedPointsRespectQueuedDisconnectDuringStartupPublication(t *testing.T) {
+	for _, failure := range []bool{false, true} {
+		name := "publication succeeds"
+		if failure {
+			name = "publication fails"
+		}
+		t.Run(name, func(t *testing.T) {
+			site := newRetainedSite(t, retainedPeer, retainedSibling)
+			at := time.Now().Add(-time.Minute)
+			reading := withMonitored(retainedNotice(retainedPeer, 4), at, gridPower("7"))
+			reading.PairingLineage = [32]byte{1}
+			sibling := withMonitored(retainedNotice(retainedSibling, 4), at, gridPower("8"))
+			sibling.PairingLineage = [32]byte{2}
+			site.instance.runtime = retainedStartupRuntime{site.runtime, []eebusfacade.RemoteSourceNotice{
+				reading, retainedStop(retainedPeer, 4), sibling,
+			}}
+			publicationFailure := errors.New("synthetic startup publication failure")
+			var during hostReading
+			session := &retainedStartupSession{retainedSession: site.session, firstPublication: func() error {
+				during = site.labels()[gridPowerLabel]
+				if failure {
+					return publicationFailure
+				}
+				return nil
+			}}
+			ctx := context.Background()
+			err := site.instance.Start(ctx, session)
+			if err == nil {
+				t.Cleanup(func() { site.instance.Stop(ctx) })
+			}
+			if during.status != hostStale || during.freshness != semreg.FreshnessStale || during.value != "" || during.received != at.UnixNano() {
+				t.Errorf("reading at the publication boundary = %+v, want stale with receipt %d", during, at.UnixNano())
+			}
+			if failure {
+				if !errors.Is(err, publicationFailure) {
+					t.Fatalf("startup returned %v, want %v", err, publicationFailure)
+				}
+				if site.instance.started {
+					t.Error("the instance is still started after the publication failure")
+				}
+				site.expect(gridPowerLabel, "", hostUnavailable, "", time.Time{})
+				if _, ok := site.labels()["grid_connection_point_of_premises p2.power 3"]; ok {
+					t.Error("startup replay declared the sibling after the publication failure")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("startup returned %v", err)
+			}
+			site.expect(gridPowerLabel, "", hostStale, semreg.FreshnessStale, at)
+			site.expect("grid_connection_point_of_premises p2.power 3", "8", hostCurrent, semreg.FreshnessFresh, at)
+			reconnected := withMonitored(retainedNotice(retainedPeer, 5), at.Add(time.Second), gridPower("9"))
+			reconnected.PairingLineage = reading.PairingLineage
+			site.runtime.sourceNotice(reconnected)
+			site.expect(gridPowerLabel, "9", hostCurrent, semreg.FreshnessFresh, at.Add(time.Second))
+		})
+	}
+}
