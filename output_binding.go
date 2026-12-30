@@ -303,7 +303,9 @@ func (b *OutputBinding) applyResult(result LensResult, relay powerLimitRelay, or
 	if native, ok := node.(*eebusfacade.OutputNode); ok && result.ReadingsOnly && result.Family == "inverter" {
 		return b.endInverterReadings(native, result)
 	}
-	delete(b.gaps, result.ResourceID)
+	if b.installedFamily(result.ResourceID) != familyHeatPump {
+		delete(b.gaps, result.ResourceID)
+	}
 	if entity := b.byResource[result.ResourceID]; entity.setting != nil {
 		entity.setting = nil
 		b.byResource[result.ResourceID] = entity

@@ -44,6 +44,7 @@ func (b *OutputBinding) serveHeatPump(resource string, overlapping bool) error {
 			}
 		}
 		loss, err := heating.Serve(node, entity.address, nil, owner)
+		delete(b.gaps, resource)
 		b.recordGaps(resource, loss)
 		return err
 	}
@@ -176,6 +177,7 @@ func (b *OutputBinding) presentTerminalUnit(resource string) error {
 	if b.removeEntity(b.node, resource) != nil {
 		return errExistingNode
 	}
+	delete(b.gaps, resource)
 	return b.addEntity(resource, entity)
 }
 
