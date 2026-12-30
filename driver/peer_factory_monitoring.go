@@ -3,7 +3,6 @@ package driver
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -70,11 +69,10 @@ func (monitoring *peerMonitoring) start(session semdriver.Session) error {
 	monitoring.points = newRetainedPoints(session, monitoring.places)
 	monitoring.pointsMu.Unlock()
 	monitoring.startLinks(session)
-	monitoring.replayPending()
-	return nil
+	return monitoring.replayPending()
 }
 
-func (monitoring *peerMonitoring) replayPending() {
+func (monitoring *peerMonitoring) replayPending() error {
 	pending := monitoring.pending
 	monitoring.pending = nil
 	// A queued stop already ended the connection, even if semantic replay has
@@ -88,9 +86,10 @@ func (monitoring *peerMonitoring) replayPending() {
 	}
 	for _, notice := range pending {
 		if err := monitoring.apply(notice, notice.Generation <= stopped[normalizeSKI(notice.SKI)]); err != nil {
-			slog.Error("eeBUS monitoring publication failed")
+			return err
 		}
 	}
+	return nil
 }
 
 // heldPoints returns the retained points without mu. The publication of another

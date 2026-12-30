@@ -967,23 +967,39 @@ func TestRetainedPointsRespectQueuedDisconnectDuringStartupPublication(t *testin
 			site.instance.runtime = retainedStartupRuntime{site.runtime, []eebusfacade.RemoteSourceNotice{
 				reading, retainedStop(retainedPeer, 4), sibling,
 			}}
+			publicationFailure := errors.New("synthetic startup publication failure")
 			var during hostReading
 			session := &retainedStartupSession{retainedSession: site.session, firstPublication: func() error {
 				during = site.labels()[gridPowerLabel]
 				if failure {
-					return errors.New("synthetic startup publication failure")
+					return publicationFailure
 				}
 				return nil
 			}}
 			ctx := context.Background()
 			err := site.instance.Start(ctx, session)
+			if err == nil {
+				t.Cleanup(func() { site.instance.Stop(ctx) })
+			}
 			if during.status != hostStale || during.freshness != semreg.FreshnessStale || during.value != "" || during.received != at.UnixNano() {
 				t.Errorf("reading at the publication boundary = %+v, want stale with receipt %d", during, at.UnixNano())
+			}
+			if failure {
+				if !errors.Is(err, publicationFailure) {
+					t.Fatalf("startup returned %v, want %v", err, publicationFailure)
+				}
+				if site.instance.started {
+					t.Error("the instance is still started after the publication failure")
+				}
+				site.expect(gridPowerLabel, "", hostUnavailable, "", time.Time{})
+				if _, ok := site.labels()["grid_connection_point_of_premises p2.power 3"]; ok {
+					t.Error("startup replay declared the sibling after the publication failure")
+				}
+				return
 			}
 			if err != nil {
 				t.Fatalf("startup returned %v", err)
 			}
-			t.Cleanup(func() { site.instance.Stop(ctx) })
 			site.expect(gridPowerLabel, "", hostStale, semreg.FreshnessStale, at)
 			site.expect("grid_connection_point_of_premises p2.power 3", "8", hostCurrent, semreg.FreshnessFresh, at)
 			reconnected := withMonitored(retainedNotice(retainedPeer, 5), at.Add(time.Second), gridPower("9"))
