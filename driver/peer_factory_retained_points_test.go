@@ -101,6 +101,20 @@ const retainedInstance = "energy.manager"
 
 func openRetainedSite(t *testing.T, remotes ...string) *retainedSite {
 	t.Helper()
+	site := newRetainedSite(t, remotes...)
+	ctx := context.Background()
+	if err := site.instance.Start(ctx, site.session); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { site.instance.Stop(ctx) })
+	if site.runtime.sourceNotice == nil {
+		t.Fatal("the managed instance installed no source callback")
+	}
+	return site
+}
+
+func newRetainedSite(t *testing.T, remotes ...string) *retainedSite {
+	t.Helper()
 	ctx := context.Background()
 	config := runtimeConfig(filepath.Join(t.TempDir(), "state"), "test-interface", "192.0.2.10:4711", nil)
 	for _, ski := range remotes {
@@ -127,13 +141,6 @@ func openRetainedSite(t *testing.T, remotes ...string) *retainedSite {
 		},
 	}}
 	site.instance.runtime, site.instance.admin = site.runtime, &pairingAdmin{revision: 7}
-	if err := site.instance.Start(ctx, site.session); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { site.instance.Stop(ctx) })
-	if site.runtime.sourceNotice == nil {
-		t.Fatal("the managed instance installed no source callback")
-	}
 	return site
 }
 
@@ -910,6 +917,81 @@ func (session retainedFailingSession) Publisher() semdriver.Publisher { return s
 
 func (retainedFailingSession) Begin(context.Context) (semdriver.PublicationTransaction, error) {
 	return nil, errors.New("synthetic publication failure")
+}
+
+type retainedStartupRuntime struct {
+	*retainedRuntime
+	notices []eebusfacade.RemoteSourceNotice
+}
+
+func (runtime retainedStartupRuntime) Start(ctx context.Context) error {
+	if err := runtime.retainedRuntime.Start(ctx); err != nil {
+		return err
+	}
+	for _, notice := range runtime.notices {
+		runtime.sourceNotice(notice)
+	}
+	return nil
+}
+
+type retainedStartupSession struct {
+	*retainedSession
+	firstPublication func() error
+}
+
+func (session *retainedStartupSession) Publisher() semdriver.Publisher { return session }
+
+func (session *retainedStartupSession) Begin(ctx context.Context) (semdriver.PublicationTransaction, error) {
+	if check := session.firstPublication; check != nil {
+		session.firstPublication = nil
+		if err := check(); err != nil {
+			return nil, err
+		}
+	}
+	return session.retainedSession.Begin(ctx)
+}
+
+func TestRetainedPointsRespectQueuedDisconnectDuringStartupPublication(t *testing.T) {
+	for _, failure := range []bool{false, true} {
+		name := "publication succeeds"
+		if failure {
+			name = "publication fails"
+		}
+		t.Run(name, func(t *testing.T) {
+			site := newRetainedSite(t, retainedPeer, retainedSibling)
+			at := time.Now().Add(-time.Minute)
+			reading := withMonitored(retainedNotice(retainedPeer, 4), at, gridPower("7"))
+			reading.PairingLineage = [32]byte{1}
+			sibling := withMonitored(retainedNotice(retainedSibling, 4), at, gridPower("8"))
+			sibling.PairingLineage = [32]byte{2}
+			site.instance.runtime = retainedStartupRuntime{site.runtime, []eebusfacade.RemoteSourceNotice{
+				reading, retainedStop(retainedPeer, 4), sibling,
+			}}
+			var during hostReading
+			session := &retainedStartupSession{retainedSession: site.session, firstPublication: func() error {
+				during = site.labels()[gridPowerLabel]
+				if failure {
+					return errors.New("synthetic startup publication failure")
+				}
+				return nil
+			}}
+			ctx := context.Background()
+			err := site.instance.Start(ctx, session)
+			if during.status != hostStale || during.freshness != semreg.FreshnessStale || during.value != "" || during.received != at.UnixNano() {
+				t.Errorf("reading at the publication boundary = %+v, want stale with receipt %d", during, at.UnixNano())
+			}
+			if err != nil {
+				t.Fatalf("startup returned %v", err)
+			}
+			t.Cleanup(func() { site.instance.Stop(ctx) })
+			site.expect(gridPowerLabel, "", hostStale, semreg.FreshnessStale, at)
+			site.expect("grid_connection_point_of_premises p2.power 3", "8", hostCurrent, semreg.FreshnessFresh, at)
+			reconnected := withMonitored(retainedNotice(retainedPeer, 5), at.Add(time.Second), gridPower("9"))
+			reconnected.PairingLineage = reading.PairingLineage
+			site.runtime.sourceNotice(reconnected)
+			site.expect(gridPowerLabel, "9", hostCurrent, semreg.FreshnessFresh, at.Add(time.Second))
+		})
+	}
 }
 
 func TestRetainedPointsDoNotDependOnPromotion(t *testing.T) {

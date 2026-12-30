@@ -145,7 +145,7 @@ func newRetainedPoints(session semdriver.Session, places map[string]int) *retain
 	return points
 }
 
-func (points *retainedPoints) hold(remote inbound.Remote) {
+func (points *retainedPoints) hold(remote inbound.Remote, stale bool) {
 	if points == nil {
 		return
 	}
@@ -160,7 +160,7 @@ func (points *retainedPoints) hold(remote inbound.Remote) {
 				continue
 			}
 			number, value := form.encode(reading.Text)
-			sample := retainedSample{number: number, received: reading.ObservedUnix, generation: remote.Generation}
+			sample := retainedSample{number: number, received: reading.ObservedUnix, generation: remote.Generation, stale: stale}
 			if other, repeated := current[key]; repeated {
 				// The received values decide, because two of them can round to one encoding.
 				if other.number == nil || number == nil || exact[key].Cmp(value) != 0 {

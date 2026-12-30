@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -69,14 +70,27 @@ func (monitoring *peerMonitoring) start(session semdriver.Session) error {
 	monitoring.points = newRetainedPoints(session, monitoring.places)
 	monitoring.pointsMu.Unlock()
 	monitoring.startLinks(session)
+	monitoring.replayPending()
+	return nil
+}
+
+func (monitoring *peerMonitoring) replayPending() {
 	pending := monitoring.pending
 	monitoring.pending = nil
+	// A queued stop already ended the connection, even if semantic replay has
+	// yet to publish its readings. Keep the receipt and expose it as stale.
+	stopped := make(map[string]uint64)
 	for _, notice := range pending {
-		if err := monitoring.apply(notice); err != nil {
-			return err
+		if notice.Kind == eebusfacade.RemoteSourceGenerationStopped {
+			peer := normalizeSKI(notice.SKI)
+			stopped[peer] = max(stopped[peer], notice.Generation)
 		}
 	}
-	return nil
+	for _, notice := range pending {
+		if err := monitoring.apply(notice, notice.Generation <= stopped[normalizeSKI(notice.SKI)]); err != nil {
+			slog.Error("eeBUS monitoring publication failed")
+		}
+	}
 }
 
 // heldPoints returns the retained points without mu. The publication of another
@@ -122,12 +136,12 @@ func (monitoring *peerMonitoring) source(notice eebusfacade.RemoteSourceNotice) 
 		monitoring.pending = append(monitoring.pending, notice)
 		return nil
 	}
-	return monitoring.apply(notice)
+	return monitoring.apply(notice, false)
 }
 
 // apply updates the retained points before it publishes, because a publication
 // can stall.
-func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice) error {
+func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice, stale bool) error {
 	current := monitoring.active[notice.SKI]
 	if notice.Generation == 0 || notice.Generation < current.generation ||
 		(notice.Generation == current.generation && current.retired) {
@@ -167,7 +181,7 @@ func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice) e
 	// The publisher refuses another pairing than the one it holds.
 	if held, holds := monitoring.admitted[notice.SKI]; paired && (!holds || held == notice.PairingLineage) {
 		monitoring.pairings[lineage] = false
-		monitoring.points.hold(remote)
+		monitoring.points.hold(remote, stale)
 	}
 	// A connection without a pairing or readings can be the only sign that trust
 	// ended. Its generation can be newer than the one that was published.
@@ -179,7 +193,7 @@ func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice) e
 	}
 	current = monitoring.active[notice.SKI]
 	if !remote.Ready && !current.published && current.lineageRequired && notice.Generation == current.generation {
-		monitoring.points.hold(remote)
+		monitoring.points.hold(remote, stale)
 		return nil
 	}
 	if paired {
@@ -201,7 +215,7 @@ func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice) e
 	if current.lineageRequired && (remote.Ready || notice.Generation != current.generation) {
 		return nil
 	}
-	monitoring.points.hold(remote)
+	monitoring.points.hold(remote, stale)
 	if current.published && current.generation < notice.Generation {
 		if err := monitoring.recordIdentity(monitoring.publisher.StopGeneration(ctx, monitoring.session, notice.SKI, current.generation)); err != nil {
 			return err
