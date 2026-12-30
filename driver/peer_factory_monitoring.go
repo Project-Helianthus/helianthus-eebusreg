@@ -23,6 +23,7 @@ type peerMonitoring struct {
 	closed    bool
 	links     peerLinks
 	places    map[string]int
+	pointsMu  sync.Mutex // guards the assignment of points, which heldPoints reads without mu
 	points    *retainedPoints
 
 	identityFailed atomic.Bool
@@ -64,7 +65,9 @@ func (monitoring *peerMonitoring) start(session semdriver.Session) error {
 	monitoring.active = make(map[string]peerMonitoringGeneration)
 	monitoring.pairings = make(map[peerPairing]bool)
 	monitoring.admitted = make(map[string][32]byte)
+	monitoring.pointsMu.Lock()
 	monitoring.points = newRetainedPoints(session, monitoring.places)
+	monitoring.pointsMu.Unlock()
 	monitoring.startLinks(session)
 	pending := monitoring.pending
 	monitoring.pending = nil
@@ -76,10 +79,20 @@ func (monitoring *peerMonitoring) start(session semdriver.Session) error {
 	return nil
 }
 
+// heldPoints returns the retained points without mu. The publication of another
+// peer can hold mu for long, and the points of a peer that ended must not stay
+// fresh for that time.
+func (monitoring *peerMonitoring) heldPoints() *retainedPoints {
+	monitoring.pointsMu.Lock()
+	defer monitoring.pointsMu.Unlock()
+	return monitoring.points
+}
+
 func (monitoring *peerMonitoring) close() {
 	if monitoring == nil {
 		return
 	}
+	monitoring.heldPoints().close()
 	monitoring.mu.Lock()
 	defer monitoring.mu.Unlock()
 	monitoring.stopLinks()
@@ -96,6 +109,9 @@ func (monitoring *peerMonitoring) close() {
 func (monitoring *peerMonitoring) source(notice eebusfacade.RemoteSourceNotice) error {
 	if monitoring == nil || (notice.Kind != eebusfacade.RemoteSourceQualifiedReadings && notice.Kind != eebusfacade.RemoteSourceGenerationStopped) {
 		return nil
+	}
+	if notice.Kind == eebusfacade.RemoteSourceGenerationStopped {
+		monitoring.heldPoints().stop(notice.SKI, notice.Generation)
 	}
 	monitoring.mu.Lock()
 	defer monitoring.mu.Unlock()
@@ -206,11 +222,13 @@ func (monitoring *peerMonitoring) revoke(ctx context.Context, ski string) error 
 	if monitoring == nil {
 		return nil
 	}
+	monitoring.heldPoints().withdraw(ski)
 	monitoring.mu.Lock()
 	defer monitoring.mu.Unlock()
 	if monitoring.session == nil {
 		return nil
 	}
+	// A notice that waited for mu can have added values since.
 	monitoring.points.withdraw(ski)
 	delete(monitoring.admitted, ski)
 	for pairing := range monitoring.pairings {

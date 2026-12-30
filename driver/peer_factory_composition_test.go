@@ -540,3 +540,93 @@ func TestRetainedPointsDoNotWaitForAStalledPublication(t *testing.T) {
 		})
 	}
 }
+
+func TestRetainedPointsEndWhileAnotherPeerPublishes(t *testing.T) {
+	ended := retainedKey{peer: retainedPeer, class: "grid_connection_point_of_premises", name: "power", index: "3"}
+	sibling := retainedKey{peer: retainedSibling, class: "heat_pump_appliance", name: "power", index: "1"}
+	at := time.Now().Add(-time.Minute)
+	siblingPower := func(text string, at time.Time) eebusfacade.RemoteSourceNotice {
+		return withMonitored(retainedNotice(retainedSibling, 4), at,
+			retainedValue{[]uint64{1}, "HeatPumpAppliance", "MonitoredUnit", "power", "", text, "W"})
+	}
+	for _, test := range []struct {
+		name string
+		end  func(*peerMonitoring) error
+		is   func(semdriver.NativeObservation, error) bool
+	}{
+		{"disconnect", func(monitoring *peerMonitoring) error {
+			return monitoring.source(retainedStop(retainedPeer, 4))
+		}, func(got semdriver.NativeObservation, err error) bool {
+			return err == nil && got.Freshness == semreg.FreshnessStale && got.Encoded == nil &&
+				string(got.ReceivedAt.UnixNanoseconds) == strconv.FormatInt(at.UnixNano(), 10)
+		}},
+		{"trust revocation", func(monitoring *peerMonitoring) error {
+			return monitoring.revoke(context.Background(), retainedPeer)
+		}, func(got semdriver.NativeObservation, err error) bool {
+			return err == nil && got.Absent
+		}},
+		{"instance withdrawal", func(monitoring *peerMonitoring) error {
+			monitoring.close()
+			return nil
+		}, func(_ semdriver.NativeObservation, err error) bool {
+			return errors.Is(err, errRetainedPointsClosed)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			managed, _ := composedMonitoring(t)
+			session := &retainedStallSession{declarationSession: &declarationSession{Session: managed}}
+			monitoring := new(peerMonitoring)
+			if err := monitoring.start(session); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(monitoring.close)
+			points := monitoring.points
+			for _, notice := range []eebusfacade.RemoteSourceNotice{
+				withMonitored(retainedNotice(retainedPeer, 4), at, gridPower("7")), siblingPower("17", at),
+			} {
+				if err := monitoring.source(notice); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got, err := points.observe(ended, time.Now()); err != nil || string(got.Encoded) != "7" || got.Freshness != semreg.FreshnessFresh {
+				t.Fatalf("point before the stall = %+v, %v", got, err)
+			}
+
+			// The sibling holds the shared publication before the peer ends.
+			stall := &retainedStall{began: make(chan struct{}, 8), release: make(chan struct{})}
+			session.stall = stall
+			published, finished := make(chan error, 1), make(chan error, 1)
+			go func() {
+				published <- monitoring.source(siblingPower("18", at.Add(time.Second)))
+			}()
+			select {
+			case <-stall.began:
+			case <-time.After(10 * time.Second):
+				t.Fatal("no publication began")
+			}
+			go func() { finished <- test.end(monitoring) }()
+			got, err := points.observe(ended, time.Now())
+			for deadline := time.Now().Add(5 * time.Second); !test.is(got, err) && time.Now().Before(deadline); {
+				time.Sleep(time.Millisecond)
+				got, err = points.observe(ended, time.Now())
+			}
+			if !test.is(got, err) {
+				t.Errorf("point of the ended peer during the stall = %+v, %v", got, err)
+			}
+			if test.name != "instance withdrawal" {
+				if other, err := points.observe(sibling, time.Now()); err != nil || string(other.Encoded) != "18" || other.Freshness != semreg.FreshnessFresh {
+					t.Errorf("point of the sibling during the stall = %+v, %v", other, err)
+				}
+			}
+			close(stall.release)
+			for _, result := range []chan error{published, finished} {
+				if err := <-result; err != nil {
+					t.Error(err)
+				}
+			}
+			if got, err := points.observe(ended, time.Now()); !test.is(got, err) {
+				t.Errorf("point of the ended peer after the stall = %+v, %v", got, err)
+			}
+		})
+	}
+}
