@@ -443,3 +443,100 @@ func TestRetainedPointsFollowAPairingAfterAFailedRevocation(t *testing.T) {
 		published(site, "11e0")
 	})
 }
+
+// retainedStallSession reports each publication that begins during a stall and
+// holds it until the stall is released.
+type retainedStallSession struct {
+	*declarationSession
+	stall *retainedStall
+	fail  bool
+}
+
+type retainedStall struct{ began, release chan struct{} }
+
+func (session *retainedStallSession) Publisher() semdriver.Publisher { return session }
+
+func (session *retainedStallSession) Begin(ctx context.Context) (semdriver.PublicationTransaction, error) {
+	if session.stall != nil {
+		session.stall.began <- struct{}{}
+		<-session.stall.release
+	}
+	if session.fail {
+		return nil, errors.New("synthetic publication failure")
+	}
+	return session.declarationSession.Begin(ctx)
+}
+
+func TestRetainedPointsDoNotWaitForAStalledPublication(t *testing.T) {
+	key := retainedKey{peer: retainedPeer, class: "grid_connection_point_of_premises", name: "power", index: "3"}
+	first := time.Now().Add(-time.Minute)
+	second := first.Add(time.Second)
+	paired := func(generation uint64, lineage byte, text string, at time.Time) eebusfacade.RemoteSourceNotice {
+		notice := withMonitored(retainedNotice(retainedPeer, generation), at, gridPower(text))
+		notice.PairingLineage = [32]byte{lineage}
+		return notice
+	}
+	absent := withMonitored(retainedNotice(retainedPeer, 4), second)
+	absent.PairingLineage = [32]byte{1}
+	for _, test := range []struct {
+		name      string
+		revoked   bool // the withdrawal of an earlier pairing is not published yet
+		notice    eebusfacade.RemoteSourceNotice
+		value     string
+		freshness semreg.Freshness
+	}{
+		{"next reading", false, paired(4, 1, "8", second), "8", semreg.FreshnessFresh},
+		{"next connection", false, paired(5, 1, "8", second), "8", semreg.FreshnessFresh},
+		{"reading no longer reported", false, absent, "", ""},
+		{"next reading before a repeated withdrawal", true, paired(5, 2, "8", second), "8", semreg.FreshnessFresh},
+		{"disconnect before a repeated withdrawal", true, retainedStop(retainedPeer, 5), "", semreg.FreshnessStale},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			managed, _ := composedMonitoring(t)
+			session := &retainedStallSession{declarationSession: &declarationSession{Session: managed}}
+			monitoring := new(peerMonitoring)
+			if err := monitoring.start(session); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(monitoring.close)
+			if err := monitoring.source(paired(4, 1, "7", first)); err != nil {
+				t.Fatal(err)
+			}
+			if test.revoked {
+				session.fail = true
+				if err := monitoring.revoke(context.Background(), retainedPeer); err == nil {
+					t.Fatal("the synthetic publication failure was not reported")
+				}
+				if err := monitoring.source(paired(5, 2, "7", first)); err == nil {
+					t.Fatal("the synthetic publication failure was not reported")
+				}
+				session.fail = false
+			}
+			point := func() (semdriver.NativeObservation, error) { return monitoring.points.observe(key, time.Now()) }
+			if got, err := point(); err != nil || string(got.Encoded) != "7" || got.Freshness != semreg.FreshnessFresh {
+				t.Fatalf("point before the stall = %+v, %v", got, err)
+			}
+
+			stall := &retainedStall{began: make(chan struct{}, 8), release: make(chan struct{})}
+			session.stall = stall
+			finished := make(chan error, 1)
+			go func() { finished <- monitoring.source(test.notice) }()
+			select {
+			case <-stall.began:
+			case <-time.After(10 * time.Second):
+				t.Error("no publication began")
+			}
+			got, err := point()
+			close(stall.release)
+			if failure := <-finished; failure != nil {
+				t.Error(failure)
+			}
+			if err != nil || string(got.Encoded) != test.value || got.Freshness != test.freshness || got.Absent != (test.freshness == "") {
+				t.Fatalf("point during the stall = %+v, %v, want value %q and freshness %q", got, err, test.value, test.freshness)
+			}
+			if again, err := point(); err != nil || string(again.Encoded) != test.value || again.Freshness != test.freshness {
+				t.Fatalf("point after the stall = %+v, %v, want value %q and freshness %q", again, err, test.value, test.freshness)
+			}
+		})
+	}
+}
