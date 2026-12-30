@@ -2,9 +2,11 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -246,3 +248,96 @@ func TestManagedHeatingAndElectricalValuesStandSideBySide(t *testing.T) {
 }
 
 func ptr[T any](value T) *T { return &value }
+
+// retainedOutageSession refuses each publication while its outage lasts.
+type retainedOutageSession struct {
+	*declarationSession
+	outage bool
+}
+
+func (session *retainedOutageSession) Publisher() semdriver.Publisher { return session }
+
+func (session *retainedOutageSession) Begin(ctx context.Context) (semdriver.PublicationTransaction, error) {
+	if session.outage {
+		return nil, errors.New("synthetic publication failure")
+	}
+	return session.declarationSession.Begin(ctx)
+}
+
+func TestRetainedPointsKeepAnEndedGenerationOutAfterAFailedPublication(t *testing.T) {
+	key := retainedKey{peer: retainedPeer, class: "grid_connection_point_of_premises", name: "power", index: "3"}
+	first := time.Now().Add(-time.Minute)
+	second := first.Add(time.Second)
+	for name, lineage := range map[string][32]byte{"with a pairing lineage": {1}, "without a pairing lineage": {}} {
+		reading := func(generation uint64, text string, at time.Time) eebusfacade.RemoteSourceNotice {
+			notice := withMonitored(retainedNotice(retainedPeer, generation), at, gridPower(text))
+			notice.PairingLineage = lineage
+			return notice
+		}
+		for _, test := range []struct {
+			name      string
+			end       func(*peerMonitoring) error
+			value     string
+			freshness semreg.Freshness
+			received  time.Time
+		}{
+			{"disconnect", func(monitoring *peerMonitoring) error {
+				return monitoring.source(retainedStop(retainedPeer, 4))
+			}, "", semreg.FreshnessStale, first},
+			{"trust revocation", func(monitoring *peerMonitoring) error {
+				return monitoring.revoke(context.Background(), retainedPeer)
+			}, "", "", time.Time{}},
+			{"next connection", func(monitoring *peerMonitoring) error {
+				return monitoring.source(reading(5, "9", second))
+			}, "9", semreg.FreshnessFresh, second},
+		} {
+			t.Run(test.name+" "+name, func(t *testing.T) {
+				managed, _ := composedMonitoring(t)
+				session := &retainedOutageSession{declarationSession: &declarationSession{Session: managed}}
+				monitoring := new(peerMonitoring)
+				if err := monitoring.start(session); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(monitoring.close)
+				check := func(value string, freshness semreg.Freshness, received time.Time) {
+					t.Helper()
+					got, err := monitoring.points.observe(key, time.Now())
+					if err != nil || string(got.Encoded) != value || got.Freshness != freshness || got.Absent != received.IsZero() {
+						t.Fatalf("point = %+v, %v, want value %q and freshness %q", got, err, value, freshness)
+					}
+					if !received.IsZero() && string(got.ReceivedAt.UnixNanoseconds) != strconv.FormatInt(received.UnixNano(), 10) {
+						t.Fatalf("receipt = %+v, want %d", got.ReceivedAt, received.UnixNano())
+					}
+				}
+				if err := monitoring.source(reading(4, "7", first)); err != nil {
+					t.Fatal(err)
+				}
+				check("7", semreg.FreshnessFresh, first)
+				session.outage = true
+				if err := test.end(monitoring); err == nil {
+					t.Fatal("the synthetic publication failure was not reported")
+				}
+				check(test.value, test.freshness, test.received)
+
+				// These notices were in flight when the generation ended.
+				if err := monitoring.source(reading(4, "8", second)); err == nil {
+					t.Fatal("the synthetic publication failure was not reported")
+				}
+				check(test.value, test.freshness, test.received)
+				session.outage = false
+				if err := monitoring.source(reading(4, "8", second)); err != nil {
+					t.Fatal(err)
+				}
+				check(test.value, test.freshness, test.received)
+
+				if test.received.IsZero() {
+					return
+				}
+				if err := monitoring.source(reading(6, "10", second)); err != nil {
+					t.Fatal(err)
+				}
+				check("10", semreg.FreshnessFresh, second)
+			})
+		}
+	}
+}

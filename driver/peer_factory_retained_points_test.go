@@ -882,6 +882,39 @@ func TestRetainedPointsDoNotDependOnPromotion(t *testing.T) {
 	}
 }
 
+func TestRetainedPointsCompareRepeatedReadingsExactly(t *testing.T) {
+	const label = "grid_connection_point_of_premises powerLimitationFactor 3"
+	at := time.Now().Add(-time.Minute)
+	type limit struct {
+		coefficient int64
+		scale       int8
+	}
+	half, equal, above := limit{50, 0}, limit{500, -1}, limit{50_000_000_000_000_001, -15}
+	for name, test := range map[string]struct {
+		limits    []limit
+		value     string
+		freshness semreg.Freshness
+	}{
+		"equal":              {[]limit{half, equal}, "50", semreg.FreshnessFresh},
+		"rounded together":   {[]limit{half, above}, "", semreg.FreshnessUnknown},
+		"last pair is equal": {[]limit{half, above, above}, "", semreg.FreshnessUnknown},
+	} {
+		t.Run(name, func(t *testing.T) {
+			site := openRetainedSite(t)
+			notice := retainedNotice(retainedPeer, 4)
+			for index, limit := range test.limits {
+				notice.Configuration = append(notice.Configuration, eebusfacade.QualifiedConfigurationValue{
+					Device: "synthetic-peer", Entity: []uint64{3}, EntityType: "GridConnectionPointOfPremises", Actor: "GridConnectionPoint",
+					Feature: 5, Key: uint64(index) + 7, Field: "powerLimitationFactor", Unit: "%", Generation: 4, ObservedAt: at,
+					Carrier: "reply", Coefficient: limit.coefficient, Scale: limit.scale,
+				})
+			}
+			site.runtime.sourceNotice(notice)
+			site.expect(label, test.value, hostCurrent, test.freshness, at)
+		})
+	}
+}
+
 func TestRetainedPointsNeedObservedMembers(t *testing.T) {
 	session := &gridMonitoringSession{}
 	session.root = semdriver.NodeRef{Bridge: "bridge.grid", ID: "resource.grid-driver"}

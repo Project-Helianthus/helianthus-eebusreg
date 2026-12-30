@@ -100,14 +100,23 @@ type retainedSample struct {
 	stale      bool
 }
 
+// retainedGeneration is the newest connection generation of one peer that the
+// points know. A generation that ended takes no further values, whether or not
+// its semantic withdrawal was published.
+type retainedGeneration struct {
+	number uint64
+	ended  bool
+}
+
 type retainedPoints struct {
 	registry semdriver.ObservedNativeRegistry
 	places   map[string]int
 	declared map[retainedKey]bool
 
-	mu      sync.Mutex
-	samples map[retainedKey]retainedSample
-	closed  bool
+	mu          sync.Mutex
+	samples     map[retainedKey]retainedSample
+	generations map[string]retainedGeneration
+	closed      bool
 }
 
 func configuredPeerPlaces(config eebusruntime.Config) map[string]int {
@@ -129,6 +138,7 @@ func newRetainedPoints(session semdriver.Session, places map[string]int) *retain
 	points := &retainedPoints{
 		registry: registry, places: maps.Clone(places),
 		declared: map[retainedKey]bool{}, samples: map[retainedKey]retainedSample{},
+		generations: map[string]retainedGeneration{},
 	}
 	if points.places == nil {
 		points.places = map[string]int{}
@@ -143,23 +153,32 @@ func (points *retainedPoints) hold(remote inbound.Remote) {
 	peer := normalizeSKI(remote.SKI)
 	current := map[retainedKey]retainedSample{}
 	forms := map[retainedKey]retainedForm{}
+	exact := map[retainedKey]*big.Rat{}
 	for _, entity := range remote.Entities {
 		for _, reading := range entity.Readings {
 			key, form, ok := retainedReading(peer, entity, reading)
 			if !ok {
 				continue
 			}
-			sample := retainedSample{number: form.encode(reading.Text), received: reading.ObservedUnix, generation: remote.Generation}
+			number, value := form.encode(reading.Text)
+			sample := retainedSample{number: number, received: reading.ObservedUnix, generation: remote.Generation}
 			if other, repeated := current[key]; repeated {
-				if !slices.Equal(other.number, sample.number) {
+				// The received values decide, because two of them can round to one encoding.
+				if other.number == nil || number == nil || exact[key].Cmp(value) != 0 {
 					sample.number = nil
 				}
 				sample.received = max(sample.received, other.received)
 			}
-			current[key], forms[key] = sample, form
+			current[key], forms[key], exact[key] = sample, form, value
 		}
 	}
 	points.mu.Lock()
+	known := points.generations[peer]
+	if remote.Generation < known.number || remote.Generation == known.number && known.ended {
+		points.mu.Unlock()
+		return
+	}
+	points.generations[peer] = retainedGeneration{number: remote.Generation}
 	for key, sample := range points.samples {
 		if key.peer != peer {
 			continue
@@ -198,6 +217,9 @@ func (points *retainedPoints) stop(ski string, generation uint64) {
 	peer := normalizeSKI(ski)
 	points.mu.Lock()
 	defer points.mu.Unlock()
+	if generation >= points.generations[peer].number {
+		points.generations[peer] = retainedGeneration{number: generation, ended: true}
+	}
 	for key, sample := range points.samples {
 		if key.peer == peer && sample.generation <= generation {
 			sample.stale = true
@@ -213,6 +235,7 @@ func (points *retainedPoints) withdraw(ski string) {
 	peer := normalizeSKI(ski)
 	points.mu.Lock()
 	defer points.mu.Unlock()
+	points.generations[peer] = retainedGeneration{number: points.generations[peer].number, ended: true}
 	maps.DeleteFunc(points.samples, func(key retainedKey, _ retainedSample) bool { return key.peer == peer })
 }
 
@@ -311,14 +334,16 @@ func retainedReading(peer string, entity inbound.Entity, reading inbound.Reading
 	return retainedKey{peer: peer, class: class, name: name, index: strconv.FormatUint(entity.Address[last], 10)}, form, true
 }
 
-func (form retainedForm) encode(text string) []byte {
+// encode returns the encoding of a reading and its exact value, or nothing for
+// a reading that is not a documented number.
+func (form retainedForm) encode(text string) ([]byte, *big.Rat) {
 	value, ok := new(big.Rat).SetString(text)
 	if !ok || form.limit > 0 && (value.Sign() < 0 || value.Cmp(big.NewRat(form.limit, 1)) > 0) {
-		return nil
+		return nil, nil
 	}
 	number, _ := value.Mul(value, big.NewRat(form.factor, 1)).Float64()
 	if math.IsInf(number, 0) {
-		return nil
+		return nil, nil
 	}
-	return strconv.AppendFloat(nil, number, 'g', -1, 64)
+	return strconv.AppendFloat(nil, number, 'g', -1, 64), value
 }
