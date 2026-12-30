@@ -277,6 +277,9 @@ func (o *Output) record(prepared preparedCut, losses [][]string, settle bool) {
 	o.withState(func(state *feedState) {
 		lines := make([]ResourceLine, 0, len(prepared.results))
 		for index, result := range prepared.results {
+			if result.ResourceID == "" {
+				continue
+			}
 			line := ResourceLine{
 				ResourceID: result.ResourceID,
 				Grouping:   prepared.grouping[result.ResourceID],
@@ -314,6 +317,7 @@ func (o *Output) record(prepared preparedCut, losses [][]string, settle bool) {
 			lines = append(lines, line)
 		}
 		if settle {
+			lines = o.recordThermalReclassifications(state, prepared.results, lines)
 			for id, applied := range state.applied {
 				if readings, updated := prepared.readings[id]; updated {
 					applied.readings = readings

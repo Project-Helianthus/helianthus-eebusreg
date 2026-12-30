@@ -9,6 +9,63 @@ import (
 	"github.com/Project-Helianthus/helianthus-eebusreg/internal/eebusfacade"
 )
 
+func TestHeatPumpMonitoringLossFollowsInstalledEntity(t *testing.T) {
+	const resource = "resource:terminal"
+	binding, _, peer := thermalBindingPeer(t)
+	pump := eebusruntime.LensResult{Family: "heat pump", ResourceID: resource, LensAdmitted: true, RuntimeEnabled: true}
+	sensor := pump
+	sensor.Family = "terminal unit temperature"
+	sensor.Facts = []eebusruntime.LensFact{{
+		Element: "thermal.measurement.terminal_unit_air_temperature", Unit: "unit.kelvin",
+		Value: eebusruntime.LensValue{Kind: "quantity", Coefficient: "29515", Exponent: -2},
+	}}
+	for _, withdraw := range []struct {
+		name    string
+		replace bool
+		apply   func(*testing.T)
+	}{
+		{"replacement", true, func(t *testing.T) {
+			if loss := binding.Apply(sensor); len(loss) != 0 {
+				t.Fatalf("classified sensor losses %v", loss)
+			}
+		}},
+		{"reclassification without temperature", false, func(*testing.T) {
+			binding.Apply(eebusruntime.LensResult{Family: sensor.Family, ParentResourceID: resource, LensAdmitted: true, RuntimeEnabled: true})
+		}},
+		{"withdrawal", false, func(t *testing.T) {
+			if err := binding.Withdraw(resource); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(withdraw.name, func(t *testing.T) {
+			binding.Apply(pump)
+			address := binding.EntityAddress(resource)
+			want := binding.MonitoringLoss(resource)
+			if !slices.Contains(want, "heating consumption-limit operation unknown") {
+				t.Fatalf("heat pump monitoring gaps %v", want)
+			}
+			unclassified := sensor
+			unclassified.MissingElements = []string{"thermal.configuration.ac_type"}
+			binding.ApplyCut([]eebusruntime.LensResult{unclassified})
+			if got := peer.discover(t); len(got["HeatPumpAppliance"]) != 1 || len(got["TemperatureSensor"]) != 0 || binding.EntityAddress(resource) != address {
+				t.Fatalf("refused replacement changed discovery: %v", got)
+			}
+			if got := binding.MonitoringLoss(resource); !slices.Equal(got, want) {
+				t.Errorf("refused replacement lost heat pump gaps: got %v, want %v", got, want)
+			}
+			withdraw.apply(t)
+			if got := peer.discover(t); len(got["HeatPumpAppliance"]) != 0 || (len(got["TemperatureSensor"]) == 1) != withdraw.replace ||
+				binding.EntityPresent(resource) != withdraw.replace {
+				t.Errorf("%s left unexpected discovery %v", withdraw.name, got)
+			}
+			if got := binding.MonitoringLoss(resource); len(got) != 0 {
+				t.Errorf("removed heat pump kept monitoring gaps %v", got)
+			}
+		})
+	}
+}
+
 func TestRejectedTerminalReclassificationKeepsHeatPump(t *testing.T) {
 	const resource = "heat-pump"
 	marker := eebusruntime.LensResult{

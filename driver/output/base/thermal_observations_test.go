@@ -142,14 +142,18 @@ func (feed *thermalFeed) RetrieveLens(_ context.Context, ref graph.CutRef, reque
 
 func (feed *thermalFeed) publish(t *testing.T, completeness graph.Completeness, gaps []graph.NotIncludedAsset, subject thermalSubject, readings ...thermalReading) semdriver.SemanticCut {
 	t.Helper()
-	snapshot := thermalSnapshot(t, feed.catalog, subject, readings)
-	cut, err := graph.AssembleCut([]semreg.Snapshot{snapshot}, feed.catalog, completeness)
+	return feed.publishSnapshots(t, completeness, gaps, thermalSnapshot(t, feed.catalog, subject, readings))
+}
+
+func (feed *thermalFeed) publishSnapshots(t *testing.T, completeness graph.Completeness, gaps []graph.NotIncludedAsset, snapshots ...semreg.Snapshot) semdriver.SemanticCut {
+	t.Helper()
+	cut, err := graph.AssembleCut(snapshots, feed.catalog, completeness)
 	if err != nil {
 		t.Fatal(err)
 	}
 	feed.membersMu.Lock()
 	defer feed.membersMu.Unlock()
-	feed.members[cut.ID()] = []semreg.Snapshot{snapshot}
+	feed.members[cut.ID()] = snapshots
 	if err := feed.store.Retain(cut, feed.members[cut.ID()], feed.catalog); err != nil {
 		t.Fatal(err)
 	}
@@ -353,6 +357,12 @@ func TestThermalObservationIsServedOnItsOwnSubject(t *testing.T) {
 			if types := stage.binding.EntityTypes(); !slices.Equal(types, []string{"CEM", "TemperatureSensor"}) {
 				t.Fatalf("the single subject produced entities %v", types)
 			}
+			waitUntil(t, func() bool {
+				line, _ := lineByID(stage.output.Reason(), tc.subject.id)
+				return line.Announced
+			})
+			entity := publicationEntity(t, stage.device, address)
+			wire := subscribePublication(t, stage.device, entity.FeatureOfTypeAndRole(model.FeatureTypeTypeMeasurement, model.RoleTypeServer))
 
 			invalid := reading(tc.element, "29515", -2, "unit.kelvin")
 			invalid.availability = semreg.AvailabilityUnavailable
@@ -364,6 +374,11 @@ func TestThermalObservationIsServedOnItsOwnSubject(t *testing.T) {
 			})
 			if _, value = sensorRow(t, stage.device, address); value.Value != nil || *value.ValueState != model.MeasurementValueStateTypeError {
 				t.Fatalf("unavailable reading kept %+v", value)
+			}
+			wire.requireFunctions(t, model.FunctionTypeMeasurementListData)
+			notified := wire.commands[0].MeasurementListData
+			if notified == nil || !reflect.DeepEqual(notified.MeasurementData, []model.MeasurementDataType{value}) {
+				t.Fatalf("peer received %+v, reading is %+v", notified, value)
 			}
 			stage.feed.push(cut(reading(tc.element, "29815", -2, "unit.kelvin")))
 			waitUntil(t, serves(celsius(25)))

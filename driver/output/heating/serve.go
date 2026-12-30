@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 	"sync"
 	"time"
 	"unsafe"
@@ -258,8 +259,7 @@ func publishMeasurement(entity spineapi.EntityLocalInterface, row measurementRow
 	if row.commodity != "" {
 		description.CommodityType = &row.commodity
 	}
-	if err := writeData(feature, model.FunctionTypeMeasurementDescriptionListData,
-		&model.MeasurementDescriptionListDataType{MeasurementDescriptionData: []model.MeasurementDescriptionDataType{description}}); err != nil {
+	if err := publishTemperatureDescription(feature, description); err != nil {
 		return false, err
 	}
 	data := model.MeasurementDataType{
@@ -276,12 +276,53 @@ func publishMeasurement(entity spineapi.EntityLocalInterface, row measurementRow
 	} else {
 		data.ValueState = ptr(model.MeasurementValueStateTypeNormal)
 	}
-	list := &model.MeasurementListDataType{MeasurementData: []model.MeasurementDataType{data}}
-	if data.Value == nil {
-		if !equalData(feature, model.FunctionTypeMeasurementListData, list) {
-			feature.SetData(model.FunctionTypeMeasurementListData, list)
-		}
-		return false, nil
+	return data.Value != nil, publishTemperatureValue(feature, data)
+}
+
+func publishTemperatureDescription(feature spineapi.FeatureLocalInterface, description model.MeasurementDescriptionDataType) error {
+	const function = model.FunctionTypeMeasurementDescriptionListData
+	list := &model.MeasurementDescriptionListDataType{}
+	if current, _ := feature.DataCopy(function).(*model.MeasurementDescriptionListDataType); current != nil {
+		list.MeasurementDescriptionData = slices.Clone(current.MeasurementDescriptionData)
 	}
-	return true, writeData(feature, model.FunctionTypeMeasurementListData, list)
+	index := slices.IndexFunc(list.MeasurementDescriptionData, func(row model.MeasurementDescriptionDataType) bool {
+		return row.MeasurementId != nil && *row.MeasurementId == *description.MeasurementId
+	})
+	if index < 0 {
+		list.MeasurementDescriptionData = append(list.MeasurementDescriptionData, description)
+	} else {
+		list.MeasurementDescriptionData[index] = description
+	}
+	return writeData(feature, function, list)
+}
+
+func publishTemperatureValue(feature spineapi.FeatureLocalInterface, value model.MeasurementDataType) error {
+	const function = model.FunctionTypeMeasurementListData
+	list := &model.MeasurementListDataType{}
+	if current, _ := feature.DataCopy(function).(*model.MeasurementListDataType); current != nil {
+		list.MeasurementData = slices.Clone(current.MeasurementData)
+	}
+	index := slices.IndexFunc(list.MeasurementData, func(row model.MeasurementDataType) bool {
+		return row.MeasurementId != nil && *row.MeasurementId == *value.MeasurementId &&
+			row.ValueType != nil && *row.ValueType == *value.ValueType
+	})
+	if index < 0 {
+		list.MeasurementData = append(list.MeasurementData, value)
+	} else {
+		if reflect.DeepEqual(list.MeasurementData[index], value) {
+			return nil
+		}
+		list.MeasurementData[index] = value
+	}
+	store, ok := feature.(interface {
+		StoreData(model.FunctionType, any) *model.ErrorType
+	})
+	if !ok {
+		return errors.New("measurement feature cannot store a complete list")
+	}
+	if err := store.StoreData(function, list); err != nil {
+		return fmt.Errorf("%s: %s", function, err.String())
+	}
+	feature.Device().NotifySubscribers(feature.Address(), model.CmdType{Function: ptr(function), MeasurementListData: list})
+	return nil
 }

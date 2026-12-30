@@ -1,0 +1,1 @@
+Temperature updates and invalidations keep other measurements intact and send subscribers the same list that a fresh read returns. A retained heat pump keeps its monitoring gaps when classification is omitted, and the publication reason names the resource when reclassification withdraws it.

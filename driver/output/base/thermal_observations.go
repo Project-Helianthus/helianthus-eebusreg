@@ -83,6 +83,25 @@ func (p *preparedCut) noteReclassification(id string, observed []graph.LensFact,
 	}
 }
 
+func (o *Output) recordThermalReclassifications(state *feedState, results []eebusruntime.LensResult, lines []ResourceLine) []ResourceLine {
+	if o.binding == nil {
+		return lines
+	}
+	for _, result := range results {
+		id := result.ParentResourceID
+		_, applied := state.applied[id]
+		if result.ResourceID != "" || result.Family != familyTerminalUnit || !applied {
+			continue
+		}
+		if !o.binding.EntityPresent(id) {
+			lines, _ = o.withdrawBranch(state, id, lines)
+		} else if !slices.ContainsFunc(lines, func(line ResourceLine) bool { return line.ResourceID == id }) {
+			lines = append(lines, ResourceLine{ResourceID: id, Announced: true, Losses: o.binding.MonitoringLoss(id)})
+		}
+	}
+	return lines
+}
+
 // observationFacts returns the served reading of a resource. In an incomplete
 // cut an unread terminal unit classification stays with the reading as a fact
 // without a value: the binding must not turn a heat pump into a sensor then.
