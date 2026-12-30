@@ -1,0 +1,1 @@
+Portal field tables for eeBUS charging points, connectors, phases, charging sessions and vehicles use each admitted resource's report lens. Independent charger readings can appear when their resources are outside a named lens root walk.

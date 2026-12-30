@@ -19,7 +19,6 @@ const (
 	portalManifestID           = "portal.eebus.evse"
 	portalManifestVersion      = "1.0.0"
 	portalNativeContractID     = "eebusreg.native"
-	portalLens                 = "lens.energy_flow"
 	// portalIDLimit is the contribution format's limit of an ID, in code points.
 	portalIDLimit = 128
 	// portalDerivedID starts the contributor ID of a key that is not used as it is.
@@ -84,7 +83,6 @@ type portalView struct {
 	Label         portalLabel `json:"label"`
 	Renderer      string      `json:"renderer"`
 	Slot          string      `json:"slot"`
-	Lens          string      `json:"lens"`
 	FieldIDs      []string    `json:"field_ids"`
 	DiagnosticIDs []string    `json:"diagnostic_ids"`
 	Order         int32       `json:"order"`
@@ -183,7 +181,7 @@ func (f *Factory) PortalContribution(key semdriver.InstanceKey) ([]byte, error) 
 		})
 		view := portalView{
 			ID: resource.group, Group: resource.group, Label: label, Renderer: "field_table",
-			Slot: "lens", Lens: portalLens, DiagnosticIDs: []string{}, Order: int32(order),
+			Slot: "lens", DiagnosticIDs: []string{}, Order: int32(order),
 		}
 		for _, value := range resource.fields {
 			fact := portalDefinition(value.fact)

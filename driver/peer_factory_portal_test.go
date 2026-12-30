@@ -76,7 +76,7 @@ func portalDocument(key semdriver.InstanceKey) string {
 				ref("evse.capability.read."+group.group), ref(field[1]), len(fields)))
 			ids = append(ids, fmt.Sprintf("%q", field[0]))
 		}
-		views = append(views, fmt.Sprintf(`{"id":%q,"group":%q,"label":%s,"renderer":"field_table","slot":"lens","lens":"lens.energy_flow","field_ids":[%s],"diagnostic_ids":[],"order":%d}`,
+		views = append(views, fmt.Sprintf(`{"id":%q,"group":%q,"label":%s,"renderer":"field_table","slot":"lens","field_ids":[%s],"diagnostic_ids":[],"order":%d}`,
 			group.group, group.group, label, strings.Join(ids, ","), order))
 	}
 	return fmt.Sprintf(`{"contract":"helianthus.gateway.portal-contribution/v1","manifest_id":"portal.eebus.evse","manifest_version":"1.0.0",`+
@@ -221,14 +221,12 @@ func TestPeerPageBindsOwnerIssuedDefinitions(t *testing.T) {
 	for _, group := range page.Groups {
 		contexts[group.ID] = group.ResourceContext
 	}
-	planes := map[string][]graph.PlaneID{}
+	const expectedHostReportLens = "lens.energy_flow"
+	var reportPlanes []graph.PlaneID
 	for _, lens := range catalog.Lenses() {
-		planes[string(lens.ID)] = lens.Planes
-	}
-	lensOf := map[string]string{}
-	for _, view := range page.Views {
-		for _, field := range view.FieldIDs {
-			lensOf[field] = view.Lens
+		if lens.ID == expectedHostReportLens {
+			reportPlanes = lens.Planes
+			break
 		}
 	}
 	for _, field := range page.Fields {
@@ -248,9 +246,9 @@ func TestPeerPageBindsOwnerIssuedDefinitions(t *testing.T) {
 			continue
 		}
 		if !slices.ContainsFunc(fact.Planes, func(plane graph.PlaneID) bool {
-			return slices.Contains(planes[lensOf[field.ID]], plane)
+			return slices.Contains(reportPlanes, plane)
 		}) {
-			t.Errorf("%s is outside lens %q", field.ID, lensOf[field.ID])
+			t.Errorf("%s is outside the expected host report lens %q", field.ID, expectedHostReportLens)
 		}
 	}
 }
