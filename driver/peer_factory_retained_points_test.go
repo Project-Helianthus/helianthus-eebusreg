@@ -411,8 +411,6 @@ func retainedFamilies() []retainedFamily {
 		}, []hostPoint{
 			{device: "dhw_circuit", point: "dhw_temperature", index: "1", quantity: "temperature", unit: "celsius", value: "48.5"},
 			{device: "dhw_circuit", point: "dhw_temperature_setpoint", index: "1", quantity: "temperature", unit: "celsius", value: "50"},
-			{device: "heating_zone", point: "air_temperature", index: "2", quantity: "temperature", unit: "celsius", value: "20.1"},
-			{device: "heating_zone", point: "temperature_setpoint", index: "2", quantity: "temperature", unit: "celsius", value: "21.1"},
 			{device: "hvac_room", point: "room_air_temperature", index: "5", quantity: "temperature", unit: "celsius", value: "20.1"},
 			{device: "temperature_sensor", point: "outdoor_air_temperature", index: "8", quantity: "temperature", unit: "celsius", value: "0"},
 		}},
@@ -506,7 +504,7 @@ func retainedFamilies() []retainedFamily {
 func TestRetainedPointsOfEachPeerFamily(t *testing.T) {
 	for _, family := range retainedFamilies() {
 		t.Run(family.name, func(t *testing.T) {
-			site := openRetainedSite(t)
+			site := openRetainedSite(t, retainedPeer)
 			if early := site.read(); len(early) != 0 {
 				t.Fatalf("points before the first observation: %+v", early)
 			}
@@ -556,7 +554,7 @@ func TestRetainedPointFamiliesCoverEachDeclaredField(t *testing.T) {
 }
 
 func TestRetainedPointStatesDifferFromARealZero(t *testing.T) {
-	site := openRetainedSite(t)
+	site := openRetainedSite(t, retainedPeer)
 	at := time.Now().Add(-time.Minute)
 	send := site.runtime.sourceNotice
 	send(withMonitored(retainedNotice(retainedPeer, 4), at, gridPower("0")))
@@ -601,7 +599,7 @@ func TestRetainedPointStatesDifferFromARealZero(t *testing.T) {
 }
 
 func TestRetainedPointsKeepReconnectGenerationsApart(t *testing.T) {
-	site := openRetainedSite(t)
+	site := openRetainedSite(t, retainedPeer)
 	first := time.Now().Add(-time.Hour)
 	second := first.Add(time.Minute)
 	send := func(notice eebusfacade.RemoteSourceNotice) {
@@ -637,7 +635,7 @@ func TestRetainedPointsKeepReconnectGenerationsApart(t *testing.T) {
 }
 
 func TestRetainedPointsRequireAnAdmittedPairing(t *testing.T) {
-	site := openRetainedSite(t)
+	site := openRetainedSite(t, retainedPeer)
 	at := time.Now().Add(-time.Minute)
 	paired := func(ski string, generation uint64, lineage byte, text string) eebusfacade.RemoteSourceNotice {
 		notice := withMonitored(retainedNotice(ski, generation), at, gridPower(text))
@@ -665,6 +663,7 @@ func TestRetainedPointsRequireAnAdmittedPairing(t *testing.T) {
 
 func TestRetainedPointsKeepPeersAndEntitiesApart(t *testing.T) {
 	unlisted := strings.Repeat("c", 40)
+	const unlistedLabel = "ev peer_83ba021acb570beb.entity_4.powerPerPhase.a 1"
 	site := openRetainedSite(t, retainedPeer, retainedSibling)
 	at := time.Now().Add(-time.Minute)
 	send := site.runtime.sourceNotice
@@ -677,7 +676,7 @@ func TestRetainedPointsKeepPeersAndEntitiesApart(t *testing.T) {
 	field.field, field.unit = "currentPerPhase", "A"
 	kind := charge("15", 4, 2)
 	kind.entityType, kind.actor = "Inverter", "MonitoredUnit"
-	// The unlisted peer arrives first and keeps the place after the listed ones.
+	// The unlisted peer arrives first and takes no place of the listed ones.
 	send(withMonitored(retainedNotice(unlisted, 4), at, charge("31", 4, 1)))
 	send(withMonitored(retainedNotice(retainedSibling, 4), at, charge("21", 4, 1)))
 	send(withMonitored(retainedNotice(retainedPeer, 4), at,
@@ -692,7 +691,7 @@ func TestRetainedPointsKeepPeersAndEntitiesApart(t *testing.T) {
 		"ev powerPerPhase.a 1":                "17",
 		"ev entity_4_1.powerPerPhase.a 1":     "18",
 		"ev p2.entity_4.powerPerPhase.a 1":    "21",
-		"ev p3.entity_4.powerPerPhase.a 1":    "31",
+		unlistedLabel:                         "31",
 	}
 	check := func() {
 		t.Helper()
@@ -718,15 +717,73 @@ func TestRetainedPointsKeepPeersAndEntitiesApart(t *testing.T) {
 	if err := site.instance.monitoring.revoke(context.Background(), unlisted); err != nil {
 		t.Fatal(err)
 	}
-	want["ev p3.entity_4.powerPerPhase.a 1"] = ""
+	want[unlistedLabel] = ""
 	check()
 	if status := site.labels()["ev p2.entity_4.powerPerPhase.a 1"].status; status != hostStale {
 		t.Fatalf("the disconnected sibling is %s", status)
 	}
 }
 
+func TestRetainedPointLabelsDoNotDependOnTheOrderOfUnlistedPeers(t *testing.T) {
+	at := time.Now().Add(-time.Minute)
+	power := map[string]string{retainedPeer: "11", retainedSibling: "21"}
+	labels := func(order ...string) map[string]string {
+		site := openRetainedSite(t, strings.Repeat("c", 40))
+		for _, ski := range order {
+			site.runtime.sourceNotice(withMonitored(retainedNotice(ski, 4), at, gridPower(power[ski])))
+		}
+		labels := map[string]string{}
+		for label, reading := range site.labels() {
+			labels[label] = reading.value
+		}
+		if len(labels) != len(order) {
+			t.Fatalf("labels = %v, want one for each of %d peers", labels, len(order))
+		}
+		return labels
+	}
+	first := labels(retainedPeer, retainedSibling)
+	if restarted := labels(retainedSibling, retainedPeer); !maps.Equal(restarted, first) {
+		t.Fatalf("a restart changed the labels from %v to %v", first, restarted)
+	}
+	for label, value := range labels(retainedSibling) {
+		if first[label] != value {
+			t.Fatalf("alone, the peer has the label %q, want one of %v", label, first)
+		}
+	}
+}
+
+func TestRetainedPointsShowRoomReadingsOnlyOnTheirRoom(t *testing.T) {
+	site := openRetainedSite(t, retainedPeer)
+	at := time.Now().Add(-time.Minute)
+	notice := retainedNotice(retainedPeer, 4)
+	var values []retainedValue
+	// Two zones and two rooms without a link: the notice pairs them by position.
+	for index, text := range []string{"201e-1", "223e-1"} {
+		zone, room := []uint64{uint64(index) + 1}, []uint64{uint64(index) + 5}
+		values = append(values,
+			retainedValue{address: zone, entityType: "HeatingZone", field: "air_temperature", text: text, unit: "degC"},
+			retainedValue{address: zone, entityType: "HeatingZone", field: "temperature_setpoint", text: "215e-1", unit: "degC"},
+			retainedValue{address: room, entityType: "HVACRoom", field: "room_air_temperature", text: text, unit: "degC"})
+		setpoint := roomSetpointFixture()
+		setpoint.Device, setpoint.Entity, setpoint.Generation, setpoint.ObservedAt = "synthetic-heating-device", room, 4, at
+		notice.RoomSetpoints = append(notice.RoomSetpoints, setpoint)
+	}
+	site.runtime.sourceNotice(withRetainedHeating(notice, at, values...))
+	got := map[string]string{}
+	for label, reading := range site.labels() {
+		got[label] = reading.value
+	}
+	want := map[string]string{
+		"hvac_room room_air_temperature 5": "20.1", "hvac_room room_temperature_setpoint 5": "21.5",
+		"hvac_room room_air_temperature 6": "22.3", "hvac_room room_temperature_setpoint 6": "21.5",
+	}
+	if !maps.Equal(got, want) {
+		t.Fatalf("points = %v, want %v", got, want)
+	}
+}
+
 func TestRetainedPointsLeaveUndocumentedValuesOut(t *testing.T) {
-	site := openRetainedSite(t)
+	site := openRetainedSite(t, retainedPeer)
 	at := time.Now()
 	unit, kind, phase, field := gridPower("1"), gridPower("1"), gridPower("1"), gridPower("1")
 	unit.unit, kind.entityType, kind.address, phase.phase, field.field = "kW", "_n:vendor_unit", []uint64{8}, "x", "unknown"
@@ -739,7 +796,7 @@ func TestRetainedPointsLeaveUndocumentedValuesOut(t *testing.T) {
 }
 
 func TestRetainedPointReadsUseOnlyHeldValues(t *testing.T) {
-	site := openRetainedSite(t)
+	site := openRetainedSite(t, retainedPeer)
 	at := time.Now().Add(-time.Minute)
 	site.runtime.sourceNotice(withMonitored(retainedNotice(retainedPeer, 4), at, gridPower("7")))
 	members := site.session.members
@@ -804,7 +861,7 @@ func TestRetainedPointReadsUseOnlyHeldValues(t *testing.T) {
 }
 
 func TestRetainedPointsStayCoherentDuringUpdates(t *testing.T) {
-	site := openRetainedSite(t)
+	site := openRetainedSite(t, retainedPeer)
 	start := time.Now().Add(-time.Hour)
 	send := func(number int) {
 		at := start.Add(time.Duration(number) * time.Second)
@@ -834,7 +891,7 @@ func TestRetainedPointsStayCoherentDuringUpdates(t *testing.T) {
 }
 
 func TestRetainedPointsEndWithTheInstance(t *testing.T) {
-	site := openRetainedSite(t)
+	site := openRetainedSite(t, retainedPeer)
 	at := time.Now().Add(-time.Minute)
 	site.runtime.sourceNotice(withMonitored(retainedNotice(retainedPeer, 4), at, gridPower("7")))
 	points := site.instance.monitoring.points
@@ -900,7 +957,7 @@ func TestRetainedPointsCompareRepeatedReadingsExactly(t *testing.T) {
 		"last pair is equal": {[]limit{half, above, above}, "", semreg.FreshnessUnknown},
 	} {
 		t.Run(name, func(t *testing.T) {
-			site := openRetainedSite(t)
+			site := openRetainedSite(t, retainedPeer)
 			notice := retainedNotice(retainedPeer, 4)
 			for index, limit := range test.limits {
 				notice.Configuration = append(notice.Configuration, eebusfacade.QualifiedConfigurationValue{

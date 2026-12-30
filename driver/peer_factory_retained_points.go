@@ -38,6 +38,9 @@ type retainedForm struct {
 	limit  int64
 }
 
+// retainedFields leaves out the temperature and the setpoint of a heating zone.
+// A zone reports neither: the driver copies them from a room, which it can select
+// by position alone. The room has its own points for both readings.
 var retainedFields = func() map[string]retainedForm {
 	fields := map[string]retainedForm{}
 	add := func(form retainedForm, names ...string) {
@@ -62,8 +65,7 @@ var retainedFields = func() map[string]retainedForm {
 		"powerLimitationFactor", "stateOfCharge", "stateOfHealth")
 	add(retainedForm{native: []string{""}, unit: "unit.count"}, "phasesConnected")
 	add(retainedForm{native: []string{"degC"}, unit: "unit.celsius", schema: retainedPointTemperature},
-		"dhw_temperature", "dhw_temperature_setpoint", "outdoor_air_temperature", "air_temperature", "temperature_setpoint",
-		"room_air_temperature", "room_temperature_setpoint")
+		"dhw_temperature", "dhw_temperature_setpoint", "outdoor_air_temperature", "room_air_temperature", "room_temperature_setpoint")
 	return fields
 }()
 
@@ -136,12 +138,9 @@ func newRetainedPoints(session semdriver.Session, places map[string]int) *retain
 		return nil
 	}
 	points := &retainedPoints{
-		registry: registry, places: maps.Clone(places),
+		registry: registry, places: places,
 		declared: map[retainedKey]bool{}, samples: map[retainedKey]retainedSample{},
 		generations: map[string]retainedGeneration{},
-	}
-	if points.places == nil {
-		points.places = map[string]int{}
 	}
 	return points
 }
@@ -253,15 +252,7 @@ func (points *retainedPoints) declare(key retainedKey, form retainedForm) error 
 	if points.declared[key] {
 		return nil
 	}
-	place, placed := points.places[key.peer]
-	if !placed {
-		place = len(points.places) + 1
-		points.places[key.peer] = place
-	}
-	name := key.name
-	if place > 1 {
-		name = fmt.Sprintf("p%d.%s", place, name)
-	}
+	name := points.peerPrefix(key.peer) + key.name
 	identity := fmt.Sprintf("%q/%q/%q/%q", key.peer, key.class, key.name, key.index)
 	root := points.registry.Root()
 	node, err := points.registry.Node(semdriver.NodeSpec{
@@ -281,6 +272,21 @@ func (points *retainedPoints) declare(key retainedKey, form retainedForm) error 
 	}
 	points.declared[key] = true
 	return nil
+}
+
+// peerPrefix returns the part of a point name that tells the peers apart. A peer
+// outside the configured remotes has no place, and the order in which such peers
+// report can change with each start, so its prefix depends on the peer alone.
+func (points *retainedPoints) peerPrefix(peer string) string {
+	place, configured := points.places[peer]
+	switch {
+	case !configured:
+		digest := sha256.Sum256([]byte(peer))
+		return fmt.Sprintf("peer_%x.", digest[:8])
+	case place > 1:
+		return fmt.Sprintf("p%d.", place)
+	}
+	return ""
 }
 
 func (points *retainedPoints) observe(key retainedKey, now time.Time) (semdriver.NativeObservation, error) {
