@@ -238,6 +238,26 @@ func (points *retainedPoints) withdraw(ski string) {
 	maps.DeleteFunc(points.samples, func(key retainedKey, _ retainedSample) bool { return key.peer == peer })
 }
 
+// unpair removes every value of a peer whose live connection has no pairing,
+// also the stale values of earlier connections. The connection can report again
+// after the peer is paired again, so its generation does not end here.
+func (points *retainedPoints) unpair(ski string, generation uint64) {
+	if points == nil {
+		return
+	}
+	peer := normalizeSKI(ski)
+	points.mu.Lock()
+	defer points.mu.Unlock()
+	known := points.generations[peer]
+	if generation < known.number {
+		return
+	}
+	if generation > known.number {
+		points.generations[peer] = retainedGeneration{number: generation}
+	}
+	maps.DeleteFunc(points.samples, func(key retainedKey, _ retainedSample) bool { return key.peer == peer })
+}
+
 func (points *retainedPoints) close() {
 	if points == nil {
 		return

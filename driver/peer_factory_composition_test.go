@@ -464,6 +464,41 @@ func TestRetainedPointsFollowAPairingAfterAFailedRevocation(t *testing.T) {
 		send(site, retainedNotice(retainedPeer, 5))
 		point(site, "", "")
 	})
+	t.Run("trust ended with a reading of an earlier connection", func(t *testing.T) {
+		site := open(t)
+		frequency := gridPower("50")
+		frequency.field, frequency.unit = "frequency", "Hz"
+		earlier := key
+		earlier.name = "frequency"
+		expect := func(value string, freshness semreg.Freshness) {
+			t.Helper()
+			got, err := site.monitoring.points.observe(earlier, time.Now())
+			if err != nil || string(got.Encoded) != value || got.Freshness != freshness || got.Absent != (freshness == "") {
+				t.Fatalf("frequency = %+v, %v, want value %q and freshness %q", got, err, value, freshness)
+			}
+		}
+		both := withMonitored(retainedNotice(retainedPeer, 4), at, gridPower("7"), frequency)
+		both.PairingLineage = [32]byte{1}
+		send(site, both)
+		expect("50", semreg.FreshnessFresh)
+		send(site, paired(5, 1, "8"))
+		point(site, "8", semreg.FreshnessFresh)
+		expect("", semreg.FreshnessStale)
+
+		// A late notice of the earlier connection does not end the trust of this one.
+		send(site, retainedNotice(retainedPeer, 4))
+		point(site, "8", semreg.FreshnessFresh)
+		expect("", semreg.FreshnessStale)
+
+		send(site, retainedNotice(retainedPeer, 5))
+		point(site, "", "")
+		expect("", "")
+
+		// The same connection reports again after the peer is paired again.
+		send(site, paired(5, 1, "9"))
+		point(site, "9", semreg.FreshnessFresh)
+		expect("", "")
+	})
 }
 
 // retainedStallSession reports each publication that begins during a stall and
