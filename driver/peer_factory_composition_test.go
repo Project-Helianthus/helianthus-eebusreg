@@ -341,3 +341,105 @@ func TestRetainedPointsKeepAnEndedGenerationOutAfterAFailedPublication(t *testin
 		}
 	}
 }
+
+func TestRetainedPointsFollowAPairingAfterAFailedRevocation(t *testing.T) {
+	key := retainedKey{peer: retainedPeer, class: "grid_connection_point_of_premises", name: "power", index: "3"}
+	at := time.Now().Add(-time.Minute)
+	paired := func(generation uint64, lineage byte, text string) eebusfacade.RemoteSourceNotice {
+		notice := withMonitored(retainedNotice(retainedPeer, generation), at, gridPower(text))
+		notice.PairingLineage = [32]byte{lineage}
+		return notice
+	}
+	type site struct {
+		*testing.T
+		session    *retainedOutageSession
+		monitoring *peerMonitoring
+	}
+	open := func(t *testing.T) site {
+		t.Helper()
+		managed, _ := composedMonitoring(t)
+		opened := site{t, &retainedOutageSession{declarationSession: &declarationSession{Session: managed}}, new(peerMonitoring)}
+		if err := opened.monitoring.start(opened.session); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(opened.monitoring.close)
+		return opened
+	}
+	send := func(site site, notice eebusfacade.RemoteSourceNotice) {
+		site.Helper()
+		if err := site.monitoring.source(notice); (err != nil) != site.session.outage {
+			site.Fatalf("notice during outage %t returned %v", site.session.outage, err)
+		}
+	}
+	revoke := func(site site) {
+		site.Helper()
+		if err := site.monitoring.revoke(context.Background(), retainedPeer); (err != nil) != site.session.outage {
+			site.Fatalf("revocation during outage %t returned %v", site.session.outage, err)
+		}
+	}
+	point := func(site site, value string, freshness semreg.Freshness) {
+		site.Helper()
+		got, err := site.monitoring.points.observe(key, time.Now())
+		if err != nil || string(got.Encoded) != value || got.Freshness != freshness || got.Absent != (freshness == "") {
+			site.Fatalf("point = %+v, %v, want value %q and freshness %q", got, err, value, freshness)
+		}
+	}
+	published := func(site site, want ...string) {
+		site.Helper()
+		if got := readComposed(site.T, site.session).facts["grid_connection infrastructure.power.pcc"]; !slices.Equal(got, want) {
+			site.Fatalf("published power = %q, want %q", got, want)
+		}
+	}
+
+	t.Run("paired again after the outage", func(t *testing.T) {
+		site := open(t)
+		send(site, paired(4, 1, "7"))
+		site.session.outage = true
+		revoke(site)
+		site.session.outage = false
+		send(site, paired(5, 1, "8"))
+		point(site, "", "")
+		published(site)
+		send(site, paired(5, 2, "9"))
+		point(site, "9", semreg.FreshnessFresh)
+		published(site, "9e0")
+	})
+	t.Run("paired again during the outage", func(t *testing.T) {
+		site := open(t)
+		send(site, paired(4, 1, "7"))
+		site.session.outage = true
+		revoke(site)
+		send(site, paired(5, 1, "8"))
+		send(site, withMonitored(retainedNotice(retainedPeer, 5), at, gridPower("8")))
+		point(site, "", "")
+		send(site, paired(5, 2, "9"))
+		point(site, "9", semreg.FreshnessFresh)
+		send(site, retainedStop(retainedPeer, 5))
+		point(site, "", semreg.FreshnessStale)
+		site.session.outage = false
+		send(site, paired(5, 2, "10"))
+		point(site, "", semreg.FreshnessStale)
+		published(site)
+		send(site, paired(6, 2, "11"))
+		point(site, "11", semreg.FreshnessFresh)
+		published(site, "11e0")
+	})
+	t.Run("revoked twice during the outage", func(t *testing.T) {
+		site := open(t)
+		send(site, paired(4, 1, "7"))
+		site.session.outage = true
+		revoke(site)
+		send(site, paired(5, 2, "9"))
+		revoke(site)
+		point(site, "", "")
+		site.session.outage = false
+		for _, lineage := range []byte{1, 2} {
+			send(site, paired(6, lineage, "10"))
+			point(site, "", "")
+			published(site)
+		}
+		send(site, paired(6, 3, "11"))
+		point(site, "11", semreg.FreshnessFresh)
+		published(site, "11e0")
+	})
+}
