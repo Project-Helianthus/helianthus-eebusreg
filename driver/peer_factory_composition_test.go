@@ -442,6 +442,28 @@ func TestRetainedPointsFollowAPairingAfterAFailedRevocation(t *testing.T) {
 		point(site, "11", semreg.FreshnessFresh)
 		published(site, "11e0")
 	})
+	// These trust changes arrive only as a notice without a pairing, because the
+	// revocation was stored but its request did not succeed.
+	t.Run("trust ended on a connection that was not published", func(t *testing.T) {
+		site := open(t)
+		send(site, paired(4, 1, "7"))
+		site.session.outage = true
+		send(site, paired(5, 1, "8"))
+		point(site, "8", semreg.FreshnessFresh)
+		site.session.outage = false
+		send(site, retainedNotice(retainedPeer, 5))
+		point(site, "", "")
+	})
+	t.Run("trust ended before a repeated withdrawal", func(t *testing.T) {
+		site := open(t)
+		send(site, paired(4, 1, "7"))
+		site.session.outage = true
+		revoke(site)
+		send(site, paired(5, 2, "8"))
+		point(site, "8", semreg.FreshnessFresh)
+		send(site, retainedNotice(retainedPeer, 5))
+		point(site, "", "")
+	})
 }
 
 // retainedStallSession reports each publication that begins during a stall and

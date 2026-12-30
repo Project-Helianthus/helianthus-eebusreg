@@ -169,6 +169,11 @@ func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice) e
 		monitoring.pairings[lineage] = false
 		monitoring.points.hold(remote)
 	}
+	// A connection without a pairing or readings can be the only sign that trust
+	// ended. Its generation can be newer than the one that was published.
+	if !paired && !remote.Ready {
+		monitoring.points.hold(remote)
+	}
 	if err := monitoring.repeatRevocation(notice.SKI); err != nil {
 		return err
 	}
