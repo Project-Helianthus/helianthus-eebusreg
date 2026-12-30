@@ -252,6 +252,7 @@ func (instance *peerInstance) Start(ctx context.Context, session semdriver.Sessi
 	}
 	if session != nil && instance.config.Enabled {
 		monitoring.links = configuredPeerLinks(instance.config)
+		monitoring.places = configuredPeerPlaces(instance.config)
 	}
 	instance.monitoring = monitoring
 	instance.session = session

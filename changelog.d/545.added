@@ -1,0 +1,1 @@
+Each paired eeBUS device publishes its documented numeric readings as retained native points under the contract `eebusreg.retained_point`, with their unit, receipt time and freshness. Reading a point sends nothing to the device.

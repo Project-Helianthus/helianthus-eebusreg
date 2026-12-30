@@ -17,9 +17,14 @@ type peerMonitoring struct {
 	publisher *inbound.Publisher
 	session   semdriver.Session
 	active    map[string]peerMonitoringGeneration
+	pairings  map[peerPairing]bool // true after the trust of that pairing was revoked
+	admitted  map[string][32]byte  // the pairing that the publisher holds for each peer
 	pending   []eebusfacade.RemoteSourceNotice
 	closed    bool
 	links     peerLinks
+	places    map[string]int
+	pointsMu  sync.Mutex // guards the assignment of points, which heldPoints reads without mu
+	points    *retainedPoints
 
 	identityFailed atomic.Bool
 }
@@ -29,6 +34,12 @@ type peerMonitoringGeneration struct {
 	published       bool
 	retired         bool
 	lineageRequired bool
+	revoking        bool // the withdrawal of the revoked peer is not published yet
+}
+
+type peerPairing struct {
+	ski     string
+	lineage [32]byte
 }
 
 func (monitoring *peerMonitoring) start(session semdriver.Session) error {
@@ -52,27 +63,58 @@ func (monitoring *peerMonitoring) start(session semdriver.Session) error {
 	monitoring.publisher = publisher
 	monitoring.session = session
 	monitoring.active = make(map[string]peerMonitoringGeneration)
+	monitoring.pairings = make(map[peerPairing]bool)
+	monitoring.admitted = make(map[string][32]byte)
+	monitoring.pointsMu.Lock()
+	monitoring.points = newRetainedPoints(session, monitoring.places)
+	monitoring.pointsMu.Unlock()
 	monitoring.startLinks(session)
+	return monitoring.replayPending()
+}
+
+func (monitoring *peerMonitoring) replayPending() error {
 	pending := monitoring.pending
 	monitoring.pending = nil
+	// A queued stop already ended the connection, even if semantic replay has
+	// yet to publish its readings. Keep the receipt and expose it as stale.
+	stopped := make(map[string]uint64)
 	for _, notice := range pending {
-		if err := monitoring.apply(notice); err != nil {
+		if notice.Kind == eebusfacade.RemoteSourceGenerationStopped {
+			peer := normalizeSKI(notice.SKI)
+			stopped[peer] = max(stopped[peer], notice.Generation)
+		}
+	}
+	for _, notice := range pending {
+		if err := monitoring.apply(notice, notice.Generation <= stopped[normalizeSKI(notice.SKI)]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// heldPoints returns the retained points without mu. The publication of another
+// peer can hold mu for long, and the points of a peer that ended must not stay
+// fresh for that time.
+func (monitoring *peerMonitoring) heldPoints() *retainedPoints {
+	monitoring.pointsMu.Lock()
+	defer monitoring.pointsMu.Unlock()
+	return monitoring.points
+}
+
 func (monitoring *peerMonitoring) close() {
 	if monitoring == nil {
 		return
 	}
+	monitoring.heldPoints().close()
 	monitoring.mu.Lock()
 	defer monitoring.mu.Unlock()
 	monitoring.stopLinks()
+	monitoring.points.close()
 	monitoring.session = nil
 	monitoring.publisher = nil
 	monitoring.active = nil
+	monitoring.pairings = nil
+	monitoring.admitted = nil
 	monitoring.pending = nil
 	monitoring.closed = true
 }
@@ -80,6 +122,9 @@ func (monitoring *peerMonitoring) close() {
 func (monitoring *peerMonitoring) source(notice eebusfacade.RemoteSourceNotice) error {
 	if monitoring == nil || (notice.Kind != eebusfacade.RemoteSourceQualifiedReadings && notice.Kind != eebusfacade.RemoteSourceGenerationStopped) {
 		return nil
+	}
+	if notice.Kind == eebusfacade.RemoteSourceGenerationStopped {
+		monitoring.heldPoints().stop(notice.SKI, notice.Generation)
 	}
 	monitoring.mu.Lock()
 	defer monitoring.mu.Unlock()
@@ -90,16 +135,26 @@ func (monitoring *peerMonitoring) source(notice eebusfacade.RemoteSourceNotice) 
 		monitoring.pending = append(monitoring.pending, notice)
 		return nil
 	}
-	return monitoring.apply(notice)
+	return monitoring.apply(notice, false)
 }
 
-func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice) error {
+// apply updates the retained points before it publishes, because a publication
+// can stall.
+func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice, stale bool) error {
 	current := monitoring.active[notice.SKI]
 	if notice.Generation == 0 || notice.Generation < current.generation ||
 		(notice.Generation == current.generation && current.retired) {
-		return nil
+		return monitoring.repeatRevocation(notice.SKI)
 	}
 	if notice.Kind == eebusfacade.RemoteSourceGenerationStopped {
+		monitoring.points.stop(notice.SKI, notice.Generation)
+		unrevoked := monitoring.repeatRevocation(notice.SKI)
+		current = monitoring.active[notice.SKI]
+		if unrevoked != nil {
+			current.generation = notice.Generation
+			monitoring.active[notice.SKI] = current
+			return unrevoked
+		}
 		if current.published || current.lineageRequired {
 			if err := monitoring.recordIdentity(monitoring.publisher.StopGeneration(context.Background(), monitoring.session, notice.SKI, current.generation)); err != nil {
 				return err
@@ -117,16 +172,37 @@ func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice) e
 	appendMonitored(&remote, notice)
 	appendInboundCommandEntities(&remote, notice.Commands)
 	remote.Ready = len(remote.Entities) != 0 || len(remote.Readings) != 0
+	lineage := peerPairing{notice.SKI, notice.PairingLineage}
+	paired := notice.PairingLineage != ([32]byte{})
+	if paired && monitoring.pairings[lineage] {
+		return monitoring.repeatRevocation(notice.SKI)
+	}
+	// The publisher refuses another pairing than the one it holds.
+	if held, holds := monitoring.admitted[notice.SKI]; paired && (!holds || held == notice.PairingLineage) {
+		monitoring.pairings[lineage] = false
+		monitoring.points.hold(remote, stale)
+	}
+	// A connection without a pairing or readings can be the only sign that trust
+	// ended. Its generation can be newer than the one that was published.
+	if !paired && !remote.Ready {
+		monitoring.points.unpair(notice.SKI, notice.Generation)
+	}
+	if err := monitoring.repeatRevocation(notice.SKI); err != nil {
+		return err
+	}
+	current = monitoring.active[notice.SKI]
 	if !remote.Ready && !current.published && current.lineageRequired && notice.Generation == current.generation {
+		monitoring.points.hold(remote, stale)
 		return nil
 	}
-	if notice.PairingLineage != ([32]byte{}) {
+	if paired {
 		pairing := eebusfacade.InboundPairing{SKI: notice.SKI, Generation: notice.Generation, Lineage: notice.PairingLineage}
 		ctx := pairing.Context(context.Background(), notice.Commands, notice.Settings...)
 		if err := monitoring.recordIdentity(monitoring.publisher.Apply(ctx, monitoring.session, []inbound.Remote{remote})); err != nil {
 			return err
 		}
 		if pairing.Admitted {
+			monitoring.admitted[notice.SKI] = notice.PairingLineage
 			monitoring.active[notice.SKI] = peerMonitoringGeneration{
 				generation: notice.Generation, lineageRequired: true,
 				published: remote.Ready || (current.published && current.generation == notice.Generation),
@@ -138,6 +214,7 @@ func (monitoring *peerMonitoring) apply(notice eebusfacade.RemoteSourceNotice) e
 	if current.lineageRequired && (remote.Ready || notice.Generation != current.generation) {
 		return nil
 	}
+	monitoring.points.hold(remote, stale)
 	if current.published && current.generation < notice.Generation {
 		if err := monitoring.recordIdentity(monitoring.publisher.StopGeneration(ctx, monitoring.session, notice.SKI, current.generation)); err != nil {
 			return err
@@ -163,15 +240,38 @@ func (monitoring *peerMonitoring) revoke(ctx context.Context, ski string) error 
 	if monitoring == nil {
 		return nil
 	}
+	monitoring.heldPoints().withdraw(ski)
 	monitoring.mu.Lock()
 	defer monitoring.mu.Unlock()
 	if monitoring.session == nil {
 		return nil
 	}
+	// A notice that waited for mu can have added values since.
+	monitoring.points.withdraw(ski)
+	delete(monitoring.admitted, ski)
+	for pairing := range monitoring.pairings {
+		if pairing.ski == ski {
+			monitoring.pairings[pairing] = true
+		}
+	}
+	return monitoring.publishRevocation(ctx, ski)
+}
+
+// repeatRevocation publishes a withdrawal that failed before. The publisher
+// refuses each later pairing until it has that withdrawal.
+func (monitoring *peerMonitoring) repeatRevocation(ski string) error {
+	if !monitoring.active[ski].revoking {
+		return nil
+	}
+	return monitoring.publishRevocation(context.Background(), ski)
+}
+
+// publishRevocation withdraws a revoked peer from the semantic publication. The
+// next notice of the peer repeats a withdrawal that failed.
+func (monitoring *peerMonitoring) publishRevocation(ctx context.Context, ski string) error {
 	err := monitoring.recordIdentity(monitoring.publisher.Revoke(ctx, monitoring.session, ski))
-	if err == nil {
-		current := monitoring.active[ski]
-		monitoring.active[ski] = peerMonitoringGeneration{generation: current.generation, retired: true, lineageRequired: true}
+	monitoring.active[ski] = peerMonitoringGeneration{
+		generation: monitoring.active[ski].generation, retired: true, lineageRequired: true, revoking: err != nil,
 	}
 	return err
 }
